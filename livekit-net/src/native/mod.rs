@@ -16,7 +16,8 @@ mod connection;
 mod proxy;
 
 use crate::{
-    Header, HttpClient, HttpMethod, HttpResponse, TransportError, WsClient, WsConnectResult,
+    Header, HttpBodyStream, HttpClient, HttpMethod, HttpResponse, HttpStreamClient,
+    HttpStreamResponse, TransportError, WsClient, WsConnectResult,
 };
 use std::sync::Arc;
 
@@ -87,6 +88,10 @@ pub(crate) fn native_ws_client() -> Arc<dyn WsClient> {
 }
 
 pub(crate) fn native_http_client() -> Arc<dyn HttpClient> {
+    default_transport()
+}
+
+pub(crate) fn native_http_stream_client() -> Arc<dyn HttpStreamClient> {
     default_transport()
 }
 
@@ -164,15 +169,54 @@ impl HttpClient for NativeTransport {
     }
 }
 
+#[async_trait::async_trait]
+impl HttpStreamClient for NativeTransport {
+    async fn request_stream(
+        &self,
+        method: HttpMethod,
+        url: String,
+        headers: Vec<Header>,
+        body: Option<Vec<u8>>,
+    ) -> Result<HttpStreamResponse, TransportError> {
+        let res = self.send(method, &url, &headers, body).await?;
+        Ok(HttpStreamResponse {
+            status: res.status().as_u16(),
+            headers: headers_of(&res),
+            body: Arc::new(NativeBody(tokio::sync::Mutex::new(res))),
+        })
+    }
+}
+
+/// A reqwest response body. Dropping it drops the response, which closes the
+/// connection instead of returning it to the pool with unread data.
+struct NativeBody(tokio::sync::Mutex<reqwest::Response>);
+
+#[async_trait::async_trait]
+impl HttpBodyStream for NativeBody {
+    async fn recv(&self) -> Result<Option<Vec<u8>>, TransportError> {
+        let chunk = self.0.lock().await.chunk().await;
+        chunk.map(|c| c.map(|c| c.to_vec())).map_err(|e| TransportError::Other(error_chain(&e)))
+    }
+}
+
+fn headers_of(res: &reqwest::Response) -> Vec<Header> {
+    res.headers()
+        .iter()
+        .filter_map(|(n, v)| {
+            v.to_str().ok().map(|v| Header { name: n.as_str().to_owned(), value: v.to_owned() })
+        })
+        .collect()
+}
+
 impl NativeTransport {
-    async fn request_inner(
+    /// Sends the request and returns once the status and headers have arrived.
+    async fn send(
         &self,
         method: HttpMethod,
         url: &str,
         headers: &[Header],
         body: Option<Vec<u8>>,
-        limit: Option<u64>,
-    ) -> Result<HttpResponse, TransportError> {
+    ) -> Result<reqwest::Response, TransportError> {
         let mut req = match method {
             HttpMethod::Get => self.http.get(url),
             HttpMethod::Post => self.http.post(url),
@@ -183,15 +227,20 @@ impl NativeTransport {
         if let Some(body) = body {
             req = req.body(body);
         }
-        let mut res = req.send().await.map_err(|e| TransportError::Connection(error_chain(&e)))?;
+        req.send().await.map_err(|e| TransportError::Connection(error_chain(&e)))
+    }
+
+    async fn request_inner(
+        &self,
+        method: HttpMethod,
+        url: &str,
+        headers: &[Header],
+        body: Option<Vec<u8>>,
+        limit: Option<u64>,
+    ) -> Result<HttpResponse, TransportError> {
+        let mut res = self.send(method, url, headers, body).await?;
         let status = res.status().as_u16();
-        let headers: Vec<_> = res
-            .headers()
-            .iter()
-            .filter_map(|(n, v)| {
-                v.to_str().ok().map(|v| Header { name: n.as_str().to_owned(), value: v.to_owned() })
-            })
-            .collect();
+        let headers = headers_of(&res);
         let Some(limit) = limit else {
             let body =
                 res.bytes().await.map_err(|e| TransportError::Other(e.to_string()))?.to_vec();
