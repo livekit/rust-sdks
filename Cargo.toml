@@ -44,6 +44,7 @@ members = [
     "examples/screensharing",
     "examples/session",
     "examples/telemetry_ping",
+    "examples/thread_api",
     "examples/token_source",
     "examples/webhooks",
 ]
