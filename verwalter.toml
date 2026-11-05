@@ -18,6 +18,7 @@ members = [
   "livekit-session",
   "livekit-signaling",
   "livekit-telemetry",
+  "livekit-thread",
   "livekit-token",
   "livekit-token-source",
   "livekit-wakeword",
