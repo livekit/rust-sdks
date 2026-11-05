@@ -535,8 +535,21 @@ impl Session {
     /// subscriber that falls further behind loses the oldest ones, and a
     /// warning is logged. [`messages`](Self::messages) always returns the
     /// complete feed. Drop the stream to unsubscribe.
+    ///
+    /// To show the feed and then follow it, use
+    /// [`subscribe_with_messages`](Self::subscribe_with_messages), which
+    /// takes both at once.
     pub fn subscribe(&self) -> SessionEventStream {
         SessionEventStream::new(self.inner.shared.subscribe())
+    }
+
+    /// The feed and a receiver of its later changes, taken together: no
+    /// change falls between the two, so the receiver does not replay what
+    /// the messages already hold. Like [`messages`](Self::messages) and
+    /// [`subscribe`](Self::subscribe) otherwise.
+    pub fn subscribe_with_messages(&self) -> (Vec<Message>, SessionEventStream) {
+        let (messages, receiver) = self.inner.shared.subscribe_with_messages();
+        (messages, SessionEventStream::new(receiver))
     }
 }
 
