@@ -199,7 +199,13 @@ message FfiRequest {
 
     SetRemoteTrackPublicationFecProtectionRequest set_remote_track_publication_fec_protection = 94;
 
-    // NEXT_ID: 95
+    StopAudioPlayoutRequest stop_audio_playout = 95;
+    AttachAudioPlayoutTrackRequest attach_audio_playout_track = 96;
+    DetachAudioPlayoutTrackRequest detach_audio_playout_track = 97;
+    NewAudioCaptureSourceRequest new_audio_capture_source = 98;
+    NewAudioPlayoutRequest new_audio_playout = 99;
+
+    // NEXT_ID: 100
   }
 }
 
@@ -342,7 +348,13 @@ message FfiResponse {
 
     SetRemoteTrackPublicationFecProtectionResponse set_remote_track_publication_fec_protection = 94;
 
-    // NEXT_ID: 95
+    StopAudioPlayoutResponse stop_audio_playout = 95;
+    AttachAudioPlayoutTrackResponse attach_audio_playout_track = 96;
+    DetachAudioPlayoutTrackResponse detach_audio_playout_track = 97;
+    NewAudioCaptureSourceResponse new_audio_capture_source = 98;
+    NewAudioPlayoutResponse new_audio_playout = 99;
+
+    // NEXT_ID: 100
   }
 }
 
@@ -418,7 +430,12 @@ message FfiEvent {
 
     PrepareConnectionCallback prepare_connection = 50;
 
-    // NEXT_ID: 51
+    StopAudioPlayoutCallback stop_audio_playout = 51;
+    AttachAudioPlayoutTrackCallback attach_audio_playout_track = 52;
+    DetachAudioPlayoutTrackCallback detach_audio_playout_track = 53;
+    NewAudioCaptureSourceCallback new_audio_capture_source = 54;
+
+    // NEXT_ID: 55
   }
 }
 
