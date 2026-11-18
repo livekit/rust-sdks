@@ -183,3 +183,76 @@ async fn does_not_reemit_on_close_when_the_attribute_already_matched_the_last_em
 
     assert_eq!(recorder.emissions(), pairs(&[("Hello", false)]));
 }
+
+#[tokio::test]
+async fn treats_a_close_with_no_finality_attribute_as_final() {
+    let (converter, recorder) = setup();
+    let (reader, stream) = transcription_stream("ST_1", &[("lk.segment_id", "SG_1")]);
+
+    let mut done = pin!(converter.handle_text_stream(reader, "agent-1".into()));
+    stream.write("Hello");
+    flush(done.as_mut()).await;
+    stream.close();
+    done.await;
+
+    assert_eq!(recorder.emissions(), pairs(&[("Hello", false), ("Hello", true)]));
+}
+
+#[tokio::test]
+async fn accepts_every_form_of_the_finality_attribute_agents_send() {
+    for raw in ["true", "1"] {
+        let (converter, recorder) = setup();
+        let (reader, stream) = transcription_stream(
+            "ST_1",
+            &[("lk.segment_id", "SG_1"), ("lk.transcription_final", raw)],
+        );
+        let mut done = pin!(converter.handle_text_stream(reader, "agent-1".into()));
+        stream.write("Hello");
+        flush(done.as_mut()).await;
+        stream.close();
+        done.await;
+        assert_eq!(recorder.emissions(), pairs(&[("Hello", true)]), "{raw}");
+    }
+}
+
+#[tokio::test]
+async fn falls_back_to_the_stream_id_when_the_segment_id_is_absent() {
+    let (converter, recorder) = setup();
+    let (reader, stream) = transcription_stream("ST_1", &[]);
+
+    let mut done = pin!(converter.handle_text_stream(reader, "agent-1".into()));
+    stream.write("Hello");
+    flush(done.as_mut()).await;
+    stream.close();
+    done.await;
+
+    assert_eq!(recorder.emitted()[0].segments[0].id, "ST_1");
+}
+
+#[tokio::test]
+async fn keys_partial_state_per_sender_so_two_speakers_do_not_interleave() {
+    let (converter, recorder) = setup();
+    let attributes = [("lk.segment_id", "SG_1"), ("lk.transcription_final", "false")];
+    let (alice_reader, alice) = transcription_stream("ST_A", &attributes);
+    let (bob_reader, bob) = transcription_stream("ST_B", &attributes);
+
+    let mut alice_done = pin!(converter.handle_text_stream(alice_reader, "alice".into()));
+    let mut bob_done = pin!(converter.handle_text_stream(bob_reader, "bob".into()));
+    alice.write("from alice");
+    bob.write("from bob");
+    flush(alice_done.as_mut()).await;
+    flush(bob_done.as_mut()).await;
+    alice.close_with(&[("lk.transcription_final", "true")]);
+    bob.close_with(&[("lk.transcription_final", "true")]);
+    tokio::join!(alice_done, bob_done);
+
+    let mut by_identity: HashMap<String, Vec<String>> = HashMap::new();
+    for transcription in recorder.emitted() {
+        by_identity
+            .entry(transcription.transcribed_participant_identity.clone())
+            .or_default()
+            .push(transcription.segments[0].text.clone());
+    }
+    assert_eq!(by_identity["alice"], ["from alice", "from alice"]);
+    assert_eq!(by_identity["bob"], ["from bob", "from bob"]);
+}
