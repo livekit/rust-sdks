@@ -30,6 +30,16 @@ mod tests;
 pub trait TranscriptionHost: Send + Sync {
     /// Called with a rebuilt transcription for every transcription update.
     fn emit(&self, transcription: proto::Transcription);
+
+    /// The sid of the microphone track published by `identity`, if it has one.
+    fn microphone_track_sid(&self, identity: &ParticipantIdentity) -> Option<String>;
+
+    /// The identity of a participant whose `lk.publish_on_behalf` attribute names `identity` - an
+    /// avatar worker speaking for an agent, if one is present.
+    fn delegating_publisher_identity(
+        &self,
+        identity: &ParticipantIdentity,
+    ) -> Option<ParticipantIdentity>;
 }
 
 /// In-flight state for one segment.
@@ -190,9 +200,10 @@ impl<H: TranscriptionHost> TranscriptionStreamConverter<H> {
         text: String,
         is_final: bool,
     ) {
+        let (identity, track_id) = self.resolve_speaker(&segment.sender, reader);
         self.host.emit(proto::Transcription {
-            transcribed_participant_identity: segment.sender.to_string(),
-            track_id: attribute(reader, attributes::TRANSCRIBED_TRACK_ID).unwrap_or_default(),
+            transcribed_participant_identity: identity.to_string(),
+            track_id,
             segments: vec![proto::TranscriptionSegment {
                 id: segment.segment_id.clone(),
                 text,
@@ -203,6 +214,35 @@ impl<H: TranscriptionHost> TranscriptionStreamConverter<H> {
                 language: String::new(),
             }],
         });
+    }
+
+    /// Works out which participant and track a transcription should be attributed to, matching
+    /// what the legacy channel reported.
+    ///
+    /// In an avatar session the legacy channel named the *delegating publisher* (the avatar
+    /// worker) rather than the agent it speaks for, and the stream's `lk.transcribed_track_id` is
+    /// absent because the agent publishes no microphone track of its own. Preferring the worker
+    /// keeps the identity stable across the cutover and lets the room resolve a publication.
+    fn resolve_speaker(
+        &self,
+        sender: &ParticipantIdentity,
+        reader: &TextStreamReader,
+    ) -> (ParticipantIdentity, String) {
+        // An empty answer means "nothing found" and falls through to the next candidate, rather
+        // than pinning the result to "": an empty identity resolves no participant, and an empty
+        // track sid resolves no publication, so treating either as a real answer would silently
+        // stop the transcription events from firing.
+        let non_empty = |value: Option<String>| value.filter(|value| !value.is_empty());
+        let identity = self
+            .host
+            .delegating_publisher_identity(sender)
+            .filter(|identity| !identity.as_str().is_empty())
+            .unwrap_or_else(|| sender.clone());
+        let track_id = non_empty(attribute(reader, attributes::TRANSCRIBED_TRACK_ID))
+            .or_else(|| non_empty(self.host.microphone_track_sid(&identity)))
+            .or_else(|| non_empty(self.host.microphone_track_sid(sender)))
+            .unwrap_or_default();
+        (identity, track_id)
     }
 }
 
