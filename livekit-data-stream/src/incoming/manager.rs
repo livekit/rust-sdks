@@ -48,14 +48,41 @@ use super::{
 /// Max data stream payload size, defaults to 5gb
 const DEFAULT_MAX_PAYLOAD_BYTE_LENGTH: usize = (5e9) as usize;
 
-struct Descriptor {
-    /// The token its [`StreamCloser`] cancels. Dropping the descriptor cancels it too, which ends
-    /// the stream's future in the manager's `closes`.
+/// One reader's feed of a stream.
+///
+/// A stream can have several readers, each fed the same content through its own sink. Everything
+/// that describes the *stream* (its info, progress, and sender) is held once in its [`Descriptor`]
+/// rather than copied per reader, so readers cannot disagree about it.
+struct Sink {
+    /// The token this reader's [`StreamCloser`] cancels. Dropping the sink cancels it too, which
+    /// ends the sink's future in the manager's `closes`.
     close_guard: DropGuard,
-    progress: StreamProgress,
     chunk_tx: UnboundedSender<StreamResult<Bytes>>,
-    /// Publishes `progress` updates to the reader's `progress()` stream.
+    /// Publishes progress updates to the reader's `progress()` stream.
     progress_tx: watch::Sender<StreamProgress>,
+}
+
+impl Sink {
+    /// Creates a reader for the stream described by `info`, and the sink that feeds it.
+    fn new(info: AnyStreamInfo) -> (AnyStreamReader, Self) {
+        let token = CancellationToken::new();
+        let closer = StreamCloser { token: token.clone() };
+        let (reader, chunk_tx, progress_tx) = AnyStreamReader::from(info, closer);
+        (reader, Self { close_guard: token.drop_guard(), chunk_tx, progress_tx })
+    }
+}
+
+/// Delivers `error` to every sink, ending each reader.
+fn send_error(sinks: &[Sink], error: StreamError) {
+    for sink in sinks {
+        let _ = sink.chunk_tx.send(Err(error.duplicate()));
+    }
+}
+
+struct Descriptor {
+    /// The readers of this stream. The stream stays open while any of them remains.
+    sinks: Vec<Sink>,
+    progress: StreamProgress,
     encryption_type: EncryptionType,
     /// Identity of the participant sending this stream; used to abort the stream
     /// if that participant disconnects mid-send.
@@ -354,16 +381,15 @@ impl Manager {
             return;
         }
 
-        let token = CancellationToken::new();
-        let closer = StreamCloser { token: token.clone() };
-        let (stream_reader, chunk_tx, progress_tx) = AnyStreamReader::from(info, closer);
+        let (stream_reader, sink) = Sink::new(info);
+        let sinks = vec![sink];
         let _ = self.inner.output_tx.send(
             StreamOpened { stream_reader, participant_identity: participant_identity.clone() }
                 .into(),
         );
 
         if bytes_total.is_some_and(|total| total > self.max_payload_byte_length as u64) {
-            let _ = chunk_tx.send(Err(StreamError::PayloadTooLarge));
+            send_error(&sinks, StreamError::PayloadTooLarge);
             self.inner.emit_stream_closed(&id, participant_identity, topic);
             return;
         }
@@ -378,14 +404,14 @@ impl Manager {
                     Err(error) => {
                         // Defensive: a conforming sender never sends a compressed stream we
                         // can't read, but drop gracefully if it happens.
-                        let _ = chunk_tx.send(Err(error));
+                        send_error(&sinks, error);
                         self.inner.emit_stream_closed(&id, participant_identity, topic);
                         return;
                     }
                 }
             } else {
                 if content.len() > self.max_payload_byte_length {
-                    let _ = chunk_tx.send(Err(StreamError::PayloadTooLarge));
+                    send_error(&sinks, StreamError::PayloadTooLarge);
                     self.inner.emit_stream_closed(&id, participant_identity, topic);
                     return;
                 }
@@ -398,36 +424,37 @@ impl Manager {
                 _ => None,
             };
             if let Some(error) = length_error {
-                let _ = chunk_tx.send(Err(error));
+                send_error(&sinks, error);
                 self.inner.emit_stream_closed(&id, participant_identity, topic);
                 return;
             }
             // The whole payload arrives at once, so publish a single completed progress update.
-            let _ = progress_tx.send(StreamProgress {
-                chunk_index: 0,
-                bytes_processed: content.len() as u64,
-                bytes_total,
-            });
+            let progress =
+                StreamProgress { chunk_index: 0, bytes_processed: content.len() as u64, bytes_total };
             // The full payload is complete and (for text) valid UTF-8, so deliver it as one chunk.
-            if !content.is_empty() {
-                let _ = chunk_tx.send(Ok(Bytes::from(content)));
+            let content = Bytes::from(content);
+            for sink in &sinks {
+                let _ = sink.progress_tx.send(progress);
+                if !content.is_empty() {
+                    let _ = sink.chunk_tx.send(Ok(content.clone()));
+                }
             }
-            // Dropping `chunk_tx` closes the reader.
+            // Dropping the sinks closes the readers.
             self.inner.emit_stream_closed(&id, participant_identity, topic);
             return;
         }
 
-        let closed = token.clone().cancelled_owned();
-        let closed_id = id.clone();
-        self.closes.push(Box::pin(async move {
-            closed.await;
-            closed_id
-        }));
+        for sink in &sinks {
+            let closed = sink.close_guard.token().clone().cancelled_owned();
+            let closed_id = id.clone();
+            self.closes.push(Box::pin(async move {
+                closed.await;
+                closed_id
+            }));
+        }
         let descriptor = Descriptor {
-            close_guard: token.drop_guard(),
+            sinks,
             progress: StreamProgress { bytes_total, ..Default::default() },
-            chunk_tx,
-            progress_tx,
             encryption_type: stream_encryption_type,
             sender_identity: participant_identity,
             topic,
@@ -656,8 +683,9 @@ impl ManagerInner {
         let Some(descriptor) = self.open_streams.get_mut(id) else {
             return;
         };
-        if descriptor.chunk_tx.send(Ok(chunk)).is_err() {
-            // Reader has been dropped, close the stream.
+        // Drop the sinks whose reader has been dropped; close the stream once none are left.
+        descriptor.sinks.retain(|sink| sink.chunk_tx.send(Ok(chunk.clone())).is_ok());
+        if descriptor.sinks.is_empty() {
             self.close_stream(id);
         }
     }
@@ -667,7 +695,9 @@ impl ManagerInner {
         if let Some(descriptor) = self.open_streams.get(id) {
             // `StreamProgress` is `Copy`; a send error just means the reader was dropped, which the
             // chunk channel already handles, so ignore it.
-            let _ = descriptor.progress_tx.send(descriptor.progress);
+            for sink in &descriptor.sinks {
+                let _ = sink.progress_tx.send(descriptor.progress);
+            }
         }
     }
 
@@ -678,17 +708,28 @@ impl ManagerInner {
         }
     }
 
-    /// Ends a stream on behalf of its reader (see [`StreamCloser`]), unless the stream ended
-    /// already or its id now belongs to a later stream, whose own token is not cancelled.
+    /// Ends a stream for the readers that closed it (see [`StreamCloser`]), and ends the stream
+    /// itself once no readers remain. Does nothing if the stream ended already or its id now
+    /// belongs to a later stream, whose own tokens are not cancelled.
     fn close_from_reader(&mut self, id: &StreamId) {
-        if self.open_streams.get(id).is_some_and(|d| d.close_guard.token().is_cancelled()) {
-            self.close_stream_with_error(id, StreamError::AlreadyClosed);
+        let Some(descriptor) = self.open_streams.get_mut(id) else {
+            return;
+        };
+        descriptor.sinks.retain(|sink| {
+            if !sink.close_guard.token().is_cancelled() {
+                return true;
+            }
+            let _ = sink.chunk_tx.send(Err(StreamError::AlreadyClosed));
+            false
+        });
+        if descriptor.sinks.is_empty() {
+            self.close_stream(id);
         }
     }
 
     fn close_stream_with_error(&mut self, id: &StreamId, error: StreamError) {
         if let Some(descriptor) = self.open_streams.remove(id) {
-            let _ = descriptor.chunk_tx.send(Err(error));
+            send_error(&descriptor.sinks, error);
             self.emit_stream_closed(id, descriptor.sender_identity, descriptor.topic);
         }
     }
@@ -701,7 +742,7 @@ impl ManagerInner {
         open_streams.retain(|id, descriptor| match checker(id, descriptor) {
             Ok(_) => true,
             Err(error) => {
-                let _ = descriptor.chunk_tx.send(Err(error));
+                send_error(&descriptor.sinks, error);
                 let _ = output_tx.send(OutputEvent::StreamClosed(StreamClosed {
                     stream_id: id.clone(),
                     participant_identity: descriptor.sender_identity.clone(),
