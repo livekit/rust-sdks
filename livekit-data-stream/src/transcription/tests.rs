@@ -1,0 +1,185 @@
+// Copyright 2026 LiveKit, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use std::{
+    collections::HashMap,
+    future::Future,
+    pin::{pin, Pin},
+    sync::Arc,
+    task::Poll,
+};
+
+use bytes::Bytes;
+use parking_lot::{Mutex, RwLock};
+use tokio::sync::mpsc::{self, UnboundedSender};
+
+use super::*;
+use crate::{
+    info::TextStreamInfo,
+    types::{Header, StreamId, TextHeader},
+    utils::StreamResult,
+};
+
+/// The host side of a converter under test: records every emitted transcription.
+#[derive(Clone, Default)]
+struct Recorder {
+    emitted: Arc<Mutex<Vec<proto::Transcription>>>,
+}
+
+impl TranscriptionHost for Recorder {
+    fn emit(&self, transcription: proto::Transcription) {
+        self.emitted.lock().push(transcription);
+    }
+}
+
+impl Recorder {
+    fn emitted(&self) -> Vec<proto::Transcription> {
+        self.emitted.lock().clone()
+    }
+
+    /// The emitted transcriptions as `(text, final)` pairs, for terse assertions.
+    fn emissions(&self) -> Vec<(String, bool)> {
+        self.emitted
+            .lock()
+            .iter()
+            .map(|transcription| {
+                let segment = &transcription.segments[0];
+                (segment.text.clone(), segment.r#final)
+            })
+            .collect()
+    }
+}
+
+fn setup() -> (TranscriptionStreamConverter<Recorder>, Recorder) {
+    let recorder = Recorder::default();
+    (TranscriptionStreamConverter::new(recorder.clone()), recorder)
+}
+
+/// Shorthand for an expected `emissions()` list.
+fn pairs(expected: &[(&str, bool)]) -> Vec<(String, bool)> {
+    expected.iter().map(|(text, is_final)| (text.to_string(), *is_final)).collect()
+}
+
+/// The sending side of a test stream, so a test can interleave writes, assertions, and a close
+/// that merges trailer attributes the way the real manager does.
+struct TestStream {
+    chunks: UnboundedSender<StreamResult<Bytes>>,
+    attributes: Arc<RwLock<HashMap<String, String>>>,
+}
+
+impl TestStream {
+    fn write(&self, text: &str) {
+        self.chunks.send(Ok(Bytes::copy_from_slice(text.as_bytes()))).unwrap();
+    }
+
+    fn close(self) {}
+
+    fn close_with(self, attributes: &[(&str, &str)]) {
+        let mut merged = self.attributes.write();
+        merged.extend(attributes.iter().map(|(k, v)| (k.to_string(), v.to_string())));
+    }
+}
+
+fn transcription_stream(id: &str, attributes: &[(&str, &str)]) -> (TextStreamReader, TestStream) {
+    let header = Header {
+        stream_id: StreamId::from(id),
+        timestamp: 0,
+        topic: "lk.transcription".to_string(),
+        mime_type: "text/plain".to_string(),
+        total_length: None,
+        attributes: attributes.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+        content_header: None,
+        inline_content: None,
+        compression: Default::default(),
+    };
+    let info = TextStreamInfo::from_headers(header, TextHeader::default());
+    let attributes = info.attributes_map.clone();
+    let (chunks, chunk_rx) = mpsc::unbounded_channel();
+    (TextStreamReader::new_for_test(info, chunk_rx), TestStream { chunks, attributes })
+}
+
+/// Lets `handling` consume everything written so far, without letting it finish.
+async fn flush<F: Future>(mut handling: Pin<&mut F>) {
+    let poll = std::future::poll_fn(|cx| Poll::Ready(handling.as_mut().poll(cx))).await;
+    assert!(poll.is_pending(), "the stream was handled to its end early");
+}
+
+#[tokio::test]
+async fn appends_deltas_within_one_stream_and_marks_final_on_the_closing_attribute() {
+    let (converter, recorder) = setup();
+    let (reader, stream) = transcription_stream(
+        "ST_1",
+        &[("lk.segment_id", "SG_1"), ("lk.transcription_final", "false")],
+    );
+
+    let mut done = pin!(converter.handle_text_stream(reader, "agent-1".into()));
+    stream.write("Hello");
+    flush(done.as_mut()).await;
+    stream.write(" world");
+    flush(done.as_mut()).await;
+    stream.close_with(&[("lk.transcription_final", "true")]);
+    done.await;
+
+    assert_eq!(
+        recorder.emissions(),
+        pairs(&[("Hello", false), ("Hello world", false), ("Hello world", true)])
+    );
+    assert_eq!(recorder.emitted()[0].segments[0].id, "SG_1");
+}
+
+#[tokio::test]
+async fn replaces_the_text_when_a_new_stream_reuses_a_segment_id() {
+    let (converter, recorder) = setup();
+
+    let (reader, interim) = transcription_stream(
+        "ST_1",
+        &[("lk.segment_id", "SG_1"), ("lk.transcription_final", "false")],
+    );
+    let mut interim_done = pin!(converter.handle_text_stream(reader, "user-1".into()));
+    interim.write("Hello");
+    flush(interim_done.as_mut()).await;
+    interim.close();
+    interim_done.await;
+
+    let (reader, last) = transcription_stream(
+        "ST_2",
+        &[("lk.segment_id", "SG_1"), ("lk.transcription_final", "true")],
+    );
+    let mut last_done = pin!(converter.handle_text_stream(reader, "user-1".into()));
+    last.write("Hello world!");
+    flush(last_done.as_mut()).await;
+    last.close();
+    last_done.await;
+
+    // Not "HelloHello world!": the second stream replaces rather than appends.
+    assert_eq!(recorder.emissions(), pairs(&[("Hello", false), ("Hello world!", true)]));
+    assert!(recorder.emitted().iter().all(|t| t.segments[0].id == "SG_1"));
+}
+
+#[tokio::test]
+async fn does_not_reemit_on_close_when_the_attribute_already_matched_the_last_emission() {
+    let (converter, recorder) = setup();
+    let (reader, stream) = transcription_stream(
+        "ST_1",
+        &[("lk.segment_id", "SG_1"), ("lk.transcription_final", "false")],
+    );
+
+    let mut done = pin!(converter.handle_text_stream(reader, "user-1".into()));
+    stream.write("Hello");
+    flush(done.as_mut()).await;
+    stream.close();
+    done.await;
+
+    assert_eq!(recorder.emissions(), pairs(&[("Hello", false)]));
+}

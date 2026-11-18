@@ -23,6 +23,9 @@ use parking_lot::Mutex;
 
 use crate::incoming::{StreamReader, TextStreamReader};
 
+#[cfg(test)]
+mod tests;
+
 /// What a [`TranscriptionStreamConverter`] needs from the room it belongs to.
 pub trait TranscriptionHost: Send + Sync {
     /// Called with a rebuilt transcription for every transcription update.
