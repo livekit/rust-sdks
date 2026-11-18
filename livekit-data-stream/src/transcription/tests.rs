@@ -426,3 +426,119 @@ mod speaker_and_track_resolution {
         assert_eq!(transcription.track_id, "TR_agent");
     }
 }
+
+mod json_format_payloads {
+    use super::*;
+
+    const INTERIM: [(&str, &str); 2] =
+        [("lk.segment_id", "SG_1"), ("lk.transcription_final", "false")];
+
+    #[tokio::test]
+    async fn unwraps_json_timed_string_chunks_into_plain_text() {
+        let (converter, recorder) = setup();
+        let (reader, stream) = transcription_stream("ST_1", &INTERIM);
+
+        let mut done = pin!(converter.handle_text_stream(reader, "agent-1".into()));
+        stream.write("{\"text\": \"Hello\", \"start_time\": 1.5}\n");
+        flush(done.as_mut()).await;
+        stream.write("{\"text\": \" world\", \"start_time\": 2.0}\n");
+        flush(done.as_mut()).await;
+        stream.close_with(&[("lk.transcription_final", "true")]);
+        done.await;
+
+        assert_eq!(
+            recorder.emissions(),
+            pairs(&[("Hello", false), ("Hello world", false), ("Hello world", true)])
+        );
+        // Timings stay zeroed, exactly as the legacy channel always reported them.
+        let first = &recorder.emitted()[0].segments[0];
+        assert_eq!((first.start_time, first.end_time), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn reassembles_a_timed_string_split_across_chunks_instead_of_leaking_raw_json() {
+        // A write larger than one packet is split by the transport, so a single TimedString can
+        // arrive in pieces that are not valid JSON on their own.
+        let (converter, recorder) = setup();
+        let (reader, stream) = transcription_stream("ST_1", &INTERIM);
+
+        let mut done = pin!(converter.handle_text_stream(reader, "agent-1".into()));
+        stream.write("{\"text\": \"Hel");
+        flush(done.as_mut()).await;
+        stream.write("lo\", \"start_time\": 1.5}\n{\"text\": \" wor");
+        flush(done.as_mut()).await;
+        stream.write("ld\"}\n");
+        flush(done.as_mut()).await;
+        stream.close_with(&[("lk.transcription_final", "true")]);
+        done.await;
+
+        assert_eq!(
+            recorder.emissions(),
+            pairs(&[("Hello", false), ("Hello world", false), ("Hello world", true)])
+        );
+    }
+
+    #[tokio::test]
+    async fn unwraps_several_timed_strings_that_arrive_in_one_chunk() {
+        let (converter, recorder) = setup();
+        let (reader, stream) = transcription_stream("ST_1", &[("lk.segment_id", "SG_1")]);
+
+        let mut done = pin!(converter.handle_text_stream(reader, "agent-1".into()));
+        stream.write("{\"text\": \"Hello\"}\n{\"text\": \" there\"}\n{\"text\": \" world\"}\n");
+        flush(done.as_mut()).await;
+        stream.close_with(&[("lk.transcription_final", "true")]);
+        done.await;
+
+        assert_eq!(recorder.emitted().last().unwrap().segments[0].text, "Hello there world");
+    }
+
+    #[tokio::test]
+    async fn appends_an_unterminated_plain_text_tail_when_the_stream_closes() {
+        // Agents write the final markup-stripped remainder of a segment without JSON encoding.
+        let (converter, recorder) = setup();
+        let (reader, stream) = transcription_stream("ST_1", &INTERIM);
+
+        let mut done = pin!(converter.handle_text_stream(reader, "agent-1".into()));
+        stream.write("{\"text\": \"Hello\"}\n");
+        flush(done.as_mut()).await;
+        stream.write(" world");
+        flush(done.as_mut()).await;
+        stream.close_with(&[("lk.transcription_final", "true")]);
+        done.await;
+
+        assert_eq!(recorder.emissions(), pairs(&[("Hello", false), ("Hello world", true)]));
+    }
+
+    #[tokio::test]
+    async fn decodes_a_buffered_timed_string_when_the_stream_ends_abnormally() {
+        let (converter, recorder) = setup();
+        let (reader, stream) = transcription_stream("ST_1", &INTERIM);
+
+        let mut done = pin!(converter.handle_text_stream(reader, "agent-1".into()));
+        stream.write("{\"text\": \"Hello\"}");
+        flush(done.as_mut()).await;
+        stream.fail(StreamError::AbnormalEnd("sender disconnected".to_string()));
+        done.await;
+
+        assert_eq!(recorder.emissions(), pairs(&[("Hello", true)]));
+    }
+
+    #[tokio::test]
+    async fn leaves_plain_text_chunks_untouched_including_ones_that_look_json_ish() {
+        let (converter, recorder) = setup();
+        let (reader, stream) = transcription_stream("ST_1", &[("lk.segment_id", "SG_1")]);
+
+        let mut done = pin!(converter.handle_text_stream(reader, "agent-1".into()));
+        stream.write("{not json at all");
+        flush(done.as_mut()).await;
+        stream.write(" {\"no_text_field\": 1}");
+        flush(done.as_mut()).await;
+        stream.close_with(&[("lk.transcription_final", "true")]);
+        done.await;
+
+        assert_eq!(
+            recorder.emitted().last().unwrap().segments[0].text,
+            "{not json at all {\"no_text_field\": 1}"
+        );
+    }
+}
