@@ -43,6 +43,12 @@ pub const CLIENT_PROTOCOL_DATA_STREAM_RPC: i32 = 1;
 /// Understands inline single-packet data streams (data streams v2).
 pub const CLIENT_PROTOCOL_DATA_STREAM_V2: i32 = 2;
 
+/// Rebuilds transcription events from `lk.transcription` text streams, so senders may omit the
+/// legacy `Transcription` data packet. Read in both directions: a client advertising this needs no
+/// legacy packets, and an agent advertising it publishes every transcription on the
+/// `lk.transcription` stream channel.
+pub const CLIENT_PROTOCOL_TRANSCRIPTION_STREAMS: i32 = 3;
+
 // -------------------------------------------------------------------------------------------------
 // Participant attributes
 // -------------------------------------------------------------------------------------------------

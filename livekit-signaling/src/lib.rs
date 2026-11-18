@@ -76,11 +76,12 @@ const CLIENT_CAPABILITIES: &[proto::client_info::Capability] = &[
 
 pub use livekit_common::{
     CLIENT_PROTOCOL_DATA_STREAM_RPC, CLIENT_PROTOCOL_DATA_STREAM_V2, CLIENT_PROTOCOL_DEFAULT,
+    CLIENT_PROTOCOL_TRANSCRIPTION_STREAMS,
 };
 
 /// The client protocol which is sent to other clients and indicates the set of apis that other
 /// clients should assume this client supports.
-const CLIENT_PROTOCOL_VERSION: i32 = CLIENT_PROTOCOL_DATA_STREAM_V2;
+const CLIENT_PROTOCOL_VERSION: i32 = CLIENT_PROTOCOL_TRANSCRIPTION_STREAMS;
 
 #[derive(Error, Debug)]
 #[non_exhaustive]
@@ -219,7 +220,7 @@ pub struct SignalOptions {
     /// caller's media stack cannot strip them.
     pub client_capabilities: Vec<proto::client_info::Capability>,
     /// Client protocol advertised to other participants in `ClientInfo.client_protocol`.
-    /// Defaults to [`CLIENT_PROTOCOL_DATA_STREAM_V2`].
+    /// Defaults to [`CLIENT_PROTOCOL_TRANSCRIPTION_STREAMS`].
     ///
     /// Advertise-only: other participants read it to decide what to send this client, but
     /// nothing in this crate changes behavior on it.
