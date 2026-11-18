@@ -16,7 +16,15 @@ use bytes::Bytes;
 use futures_util::{stream::FuturesUnordered, StreamExt};
 use livekit_common::{EncryptionType, ParticipantIdentity};
 use parking_lot::RwLock;
-use std::{collections::HashMap, future::Future, pin::Pin, sync::Arc};
+use std::{
+    collections::HashMap,
+    future::Future,
+    pin::Pin,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+};
 use tokio::sync::{
     mpsc::{self, UnboundedReceiver, UnboundedSender},
     watch,
@@ -188,6 +196,29 @@ impl ManagerInput {
     }
 }
 
+/// Receives the [`OutputEvent`]s the manager's run loop emits, and decides which optional events
+/// it emits at all.
+pub struct ManagerOutput {
+    output_rx: UnboundedReceiver<OutputEvent>,
+    /// Shared with the run loop, which reads it on every header.
+    transcription_events: Arc<AtomicBool>,
+}
+
+impl ManagerOutput {
+    /// Receives the next event, or `None` once the run loop has stopped.
+    pub async fn recv(&mut self) -> Option<OutputEvent> {
+        self.output_rx.recv().await
+    }
+
+    /// Whether the manager emits [`OutputEvent::TranscriptionStreamArrived`]. Off by default, so
+    /// no extra reader is allocated for a transcription stream until something downstream wants
+    /// one.
+    pub fn with_transcription_events(self, enabled: bool) -> Self {
+        self.transcription_events.store(enabled, Ordering::Relaxed);
+        self
+    }
+}
+
 /// Actor that owns all incoming-stream state and processes [`InputEvent`]s on a single task
 /// (see [`Self::run`]). Because it owns its state directly (no shared `Mutex`), its handlers can
 /// `.await` decompression on the run-loop task.
@@ -201,6 +232,9 @@ pub struct Manager {
 
     /// Max number of bytes that a data stream can contain before it is deemed to be malicious
     max_payload_byte_length: usize,
+
+    /// See [`ManagerOutput::with_transcription_events`].
+    transcription_events: Arc<AtomicBool>,
 }
 
 struct ManagerInner {
@@ -211,11 +245,12 @@ struct ManagerInner {
 impl Manager {
     pub fn new(
         max_payload_byte_length: Option<usize>,
-    ) -> (Self, ManagerInput, UnboundedReceiver<OutputEvent>) {
+    ) -> (Self, ManagerInput, ManagerOutput) {
         // Unbounded: inbound wire packets must never be dropped (a dropped chunk is an
         // unrecoverable `MissedChunk`) and must not head-of-line-block the engine event loop.
         let (input_tx, input_rx) = mpsc::unbounded_channel();
         let (output_tx, output_rx) = mpsc::unbounded_channel();
+        let transcription_events = Arc::new(AtomicBool::new(false));
         let manager = Self {
             inner: ManagerInner { open_streams: HashMap::new(), output_tx },
             input_rx,
@@ -223,8 +258,10 @@ impl Manager {
 
             max_payload_byte_length: max_payload_byte_length
                 .unwrap_or(DEFAULT_MAX_PAYLOAD_BYTE_LENGTH),
+            transcription_events: transcription_events.clone(),
         };
-        (manager, ManagerInput::new(input_tx), output_rx)
+        let output = ManagerOutput { output_rx, transcription_events };
+        (manager, ManagerInput::new(input_tx), output)
     }
 
     /// Runs the manager's event loop until the input channel closes (all
@@ -789,7 +826,7 @@ mod tests {
     /// `send_*` helpers to feed events, and `next_opened` to await the reader for a new stream.
     struct Harness {
         input: ManagerInput,
-        output_rx: UnboundedReceiver<OutputEvent>,
+        output: ManagerOutput,
     }
 
     impl Harness {
@@ -798,9 +835,9 @@ mod tests {
         }
 
         fn new_with_max_payload_length(max_payload_byte_length: Option<usize>) -> Self {
-            let (manager, input, output_rx) = Manager::new(max_payload_byte_length);
+            let (manager, input, output) = Manager::new(max_payload_byte_length);
             tokio::spawn(manager.run());
-            Self { input, output_rx }
+            Self { input, output }
         }
 
         fn send_packet(&self, packet: Packet) {
@@ -829,7 +866,7 @@ mod tests {
         /// Awaits the next opened stream's reader (skipping back-compat chunk/trailer outputs).
         async fn next_opened(&mut self) -> (AnyStreamReader, ParticipantIdentity) {
             loop {
-                match self.output_rx.recv().await.expect("a stream should be opened") {
+                match self.output.recv().await.expect("a stream should be opened") {
                     OutputEvent::StreamOpened(StreamOpened {
                         stream_reader,
                         participant_identity,
@@ -845,7 +882,7 @@ mod tests {
         /// after [`Self::open_stream_count`], which waits until the earlier events are handled.
         fn drain_closed_ids(&mut self) -> Vec<String> {
             let mut ids = Vec::new();
-            while let Ok(event) = self.output_rx.try_recv() {
+            while let Ok(event) = self.output.output_rx.try_recv() {
                 if let OutputEvent::StreamClosed(closed) = event {
                     ids.push(closed.stream_id.to_string());
                 }
@@ -856,7 +893,7 @@ mod tests {
         /// Awaits the next closed stream, returning its id, sender identity, and topic.
         async fn next_closed(&mut self) -> (String, String, String) {
             loop {
-                match self.output_rx.recv().await.expect("a stream should be closed") {
+                match self.output.recv().await.expect("a stream should be closed") {
                     OutputEvent::StreamClosed(StreamClosed {
                         stream_id,
                         participant_identity,
@@ -1863,14 +1900,14 @@ mod tests {
         #[tokio::test]
         async fn closer_after_shutdown_does_nothing() {
             // A manager whose run loop the test owns, with one open text stream.
-            let (manager, input, mut output_rx) = Manager::new(None);
+            let (manager, input, mut output) = Manager::new(None);
             let run = tokio::spawn(manager.run());
             let header = text_header("s1", Some(10), HashMap::new(), None, CompressionType::None);
             let packet = Packet::Header { header, encryption_type: EncryptionType::None };
             let identity = ParticipantIdentity::from(SENDER);
             input.send(PacketReceived::new(packet, identity).into()).unwrap();
             let reader = loop {
-                let event = output_rx.recv().await.expect("the stream should open");
+                let event = output.recv().await.expect("the stream should open");
                 if let OutputEvent::StreamOpened(StreamOpened {
                     stream_reader: AnyStreamReader::Text(reader),
                     ..
@@ -1896,7 +1933,7 @@ mod tests {
 
             // The output ends once the stopped manager is dropped, so this sees every event.
             let mut closes = 0;
-            while let Some(event) = output_rx.recv().await {
+            while let Some(event) = output.recv().await {
                 closes += usize::from(matches!(event, OutputEvent::StreamClosed(_)));
             }
             assert_eq!(closes, 1, "only the shutdown abort");
@@ -2096,7 +2133,7 @@ mod tests {
 
         #[tokio::test]
         async fn dropping_all_inputs_errors_open_streams() {
-            let Harness { input, mut output_rx } = Harness::new();
+            let Harness { input, mut output } = Harness::new();
             input
                 .send(InputEvent::PacketReceived(PacketReceived {
                     packet: Packet::Header {
@@ -2114,7 +2151,7 @@ mod tests {
                 .unwrap();
             let reader = loop {
                 if let OutputEvent::StreamOpened(StreamOpened { stream_reader, .. }) =
-                    output_rx.recv().await.expect("a stream should be opened")
+                    output.recv().await.expect("a stream should be opened")
                 {
                     break stream_reader;
                 }
@@ -2338,7 +2375,7 @@ mod tests {
         /// Awaits the next chunk/trailer output, returning the topic it reported.
         async fn next_raw_topic(h: &mut Harness) -> Option<String> {
             loop {
-                match h.output_rx.recv().await.expect("an output event should be emitted") {
+                match h.output.recv().await.expect("an output event should be emitted") {
                     OutputEvent::ChunkReceived(ChunkReceived { topic, .. })
                     | OutputEvent::TrailerReceived(TrailerReceived { topic, .. }) => {
                         return topic;

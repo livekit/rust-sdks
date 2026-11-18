@@ -50,7 +50,7 @@ use std::{
 use thiserror::Error;
 use tokio::sync::{
     broadcast,
-    mpsc::{self, UnboundedReceiver},
+    mpsc,
     oneshot, Mutex as AsyncMutex,
 };
 use tokio::task::JoinHandle;
@@ -2700,7 +2700,7 @@ impl livekit_common::RemoteParticipantRegistry for RoomSession {
 /// forwards the back-compat raw chunk/trailer notifications the actor emits for non-internal
 /// streams.
 async fn incoming_data_stream_task(
-    mut output: UnboundedReceiver<ds::incoming::OutputEvent>,
+    mut output: ds::incoming::ManagerOutput,
     dispatcher: Dispatcher<RoomEvent>,
     mut close_rx: broadcast::Receiver<()>,
     session: Arc<RoomSession>,
