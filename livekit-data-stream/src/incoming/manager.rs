@@ -40,7 +40,7 @@ use crate::{
 use super::{
     events::{
         ChunkReceived, InputEvent, OutputEvent, PacketReceived, StreamClosed, StreamOpened,
-        TrailerReceived,
+        TrailerReceived, TranscriptionStreamArrived, TRANSCRIPTION_TOPIC,
     },
     stream_reader::{AnyStreamReader, StreamCloser},
 };
@@ -381,12 +381,39 @@ impl Manager {
             return;
         }
 
+        // The transcription tap reads alongside the application, through its own reader, so the
+        // SDK can rebuild transcription events without taking the reserved topic away from an
+        // application that reads it too. It is only allocated when someone downstream wants it.
+        let transcription_info = match &info {
+            AnyStreamInfo::Text(info)
+                if topic == TRANSCRIPTION_TOPIC
+                    && self.transcription_events.load(Ordering::Relaxed) =>
+            {
+                Some(AnyStreamInfo::Text(info.clone()))
+            }
+            _ => None,
+        };
+
         let (stream_reader, sink) = Sink::new(info);
-        let sinks = vec![sink];
+        let mut sinks = vec![sink];
         let _ = self.inner.output_tx.send(
             StreamOpened { stream_reader, participant_identity: participant_identity.clone() }
                 .into(),
         );
+
+        if let Some(info) = transcription_info {
+            let (AnyStreamReader::Text(reader), sink) = Sink::new(info) else {
+                unreachable!("a text stream's info always makes a text reader");
+            };
+            sinks.push(sink);
+            let _ = self.inner.output_tx.send(
+                TranscriptionStreamArrived {
+                    reader,
+                    participant_identity: participant_identity.clone(),
+                }
+                .into(),
+            );
+        }
 
         if bytes_total.is_some_and(|total| total > self.max_payload_byte_length as u64) {
             send_error(&sinks, StreamError::PayloadTooLarge);
