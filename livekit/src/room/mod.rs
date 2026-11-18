@@ -48,11 +48,7 @@ use std::{
     time::Duration,
 };
 use thiserror::Error;
-use tokio::sync::{
-    broadcast,
-    mpsc,
-    oneshot, Mutex as AsyncMutex,
-};
+use tokio::sync::{broadcast, mpsc, oneshot, Mutex as AsyncMutex};
 use tokio::task::JoinHandle;
 
 pub use self::{
@@ -85,6 +81,8 @@ pub mod publication;
 mod rpc_transport;
 use rpc_transport::SessionTransport;
 pub mod track;
+mod transcription;
+use transcription::{SessionTranscriptionHost, TranscriptionConverter};
 
 pub const SDK_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -834,6 +832,9 @@ impl Room {
 
         let (incoming_stream_manager, incoming_data_stream_input, incoming_output) =
             ds::incoming::Manager::new(options.data_stream.max_payload_byte_length);
+        // Transcription events are rebuilt from `lk.transcription` streams, and anyone may be
+        // listening for them, so the tap is always on.
+        let incoming_output = incoming_output.with_transcription_events(true);
         let (outgoing_stream_manager, packet_rx) = ds::outgoing::Manager::new();
 
         let room_info = join_response.room.unwrap();
@@ -2189,18 +2190,17 @@ impl RoomSession {
         segments: Vec<TranscriptionSegment>,
     ) {
         let participant = self.get_local_or_remote_participant(&participant_identity);
-        let Ok(track_sid) = TrackSid::try_from(track_sid) else {
-            log::warn!("dropping transcription with an invalid track sid");
-            return;
-        };
-        let track_publication: Option<TrackPublication> = match &participant {
-            Some(Participant::Local(ref participant)) => {
-                participant.get_track_publication(&track_sid).map(TrackPublication::Local)
+        // A transcription rebuilt from a stream may resolve no track at all; it is still surfaced,
+        // just without a publication.
+        let track_sid = TrackSid::try_from(track_sid).ok();
+        let track_publication: Option<TrackPublication> = match (&participant, &track_sid) {
+            (Some(Participant::Local(ref participant)), Some(track_sid)) => {
+                participant.get_track_publication(track_sid).map(TrackPublication::Local)
             }
-            Some(Participant::Remote(ref participant)) => {
-                participant.get_track_publication(&track_sid).map(TrackPublication::Remote)
+            (Some(Participant::Remote(ref participant)), Some(track_sid)) => {
+                participant.get_track_publication(track_sid).map(TrackPublication::Remote)
             }
-            None => None,
+            _ => None,
         };
 
         self.dispatcher.dispatch(&RoomEvent::TranscriptionReceived {
@@ -2705,6 +2705,8 @@ async fn incoming_data_stream_task(
     mut close_rx: broadcast::Receiver<()>,
     session: Arc<RoomSession>,
 ) {
+    let transcription_converter =
+        Arc::new(TranscriptionConverter::new(SessionTranscriptionHost(Arc::downgrade(&session))));
     loop {
         tokio::select! {
             Some(event) = output.recv() => match event {
@@ -2764,6 +2766,16 @@ async fn incoming_data_stream_task(
                     if !topic.as_deref().is_some_and(is_internal_topic) {
                         dispatcher.dispatch(&RoomEvent::StreamTrailerReceived { trailer: trailer.into(), participant_identity: participant_identity.into() });
                     }
+                }
+                // The SDK's own reader of an `lk.transcription` stream, independent of the one the
+                // application gets through `TextStreamOpened`.
+                ds::incoming::OutputEvent::TranscriptionStreamArrived(
+                    ds::incoming::TranscriptionStreamArrived { reader, participant_identity }
+                ) => {
+                    let converter = transcription_converter.clone();
+                    tokio::spawn(async move {
+                        converter.handle_text_stream(reader, participant_identity).await;
+                    });
                 }
                 // The Rust SDK observes completion through the reader itself; the explicit
                 // closed signal exists for FFI hosts sequencing handlers on ordered topics.
