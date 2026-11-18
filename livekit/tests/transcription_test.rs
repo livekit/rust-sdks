@@ -29,7 +29,7 @@ use libwebrtc::{
     prelude::{AudioSourceOptions, RtcAudioSource},
 };
 use livekit::prelude::*;
-use livekit::SendTextOptions;
+use livekit::{SendTextOptions, StreamReader};
 use tokio::{sync::mpsc::UnboundedReceiver, time::timeout};
 
 mod common;
@@ -161,5 +161,66 @@ async fn a_transcription_stream_emits_a_transcription_event() -> Result<()> {
     let publication =
         received.track_publication.ok_or_else(|| anyhow!("no publication resolved"))?;
     assert_eq!(publication.sid().to_string(), track_sid);
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_publication_resolves_from_the_speakers_microphone_without_the_track_attribute(
+) -> Result<()> {
+    let Session { agent, mut listener_events, track_sid, .. } = agent_with_microphone().await?;
+
+    send_transcription(
+        &agent,
+        "No track attribute",
+        &[("lk.segment_id", "SG_1"), ("lk.transcription_final", "true")],
+    )
+    .await?;
+
+    let received = next_transcription(&mut listener_events).await?;
+    assert_eq!(received.segments[0].text, "No track attribute");
+    let publication =
+        received.track_publication.ok_or_else(|| anyhow!("no publication resolved"))?;
+    assert_eq!(publication.sid().to_string(), track_sid);
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_application_reading_the_topic_still_receives_the_stream() -> Result<()> {
+    let Session { agent, mut listener_events, .. } = agent_with_microphone().await?;
+
+    send_transcription(
+        &agent,
+        "Hello world",
+        &[("lk.segment_id", "SG_1"), ("lk.transcription_final", "true")],
+    )
+    .await?;
+
+    // The SDK taps the topic rather than claiming it: the application gets its own reader of the
+    // stream, and the transcription event fires too.
+    let mut app_text = None;
+    let mut transcription_text = None;
+    timeout(Duration::from_secs(10), async {
+        while app_text.is_none() || transcription_text.is_none() {
+            match listener_events.recv().await {
+                Some(RoomEvent::TextStreamOpened { reader, topic, .. })
+                    if topic == TRANSCRIPTION_TOPIC =>
+                {
+                    let reader = reader.take().ok_or_else(|| anyhow!("reader already taken"))?;
+                    app_text = Some(reader.read_all().await?);
+                }
+                Some(RoomEvent::TranscriptionReceived { segments, .. }) => {
+                    transcription_text = Some(segments[0].text.clone());
+                }
+                Some(_) => {}
+                None => return Err(anyhow!("the room's events ended")),
+            }
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|_| anyhow!("the stream or its transcription never arrived"))??;
+
+    assert_eq!(app_text.as_deref(), Some("Hello world"));
+    assert_eq!(transcription_text.as_deref(), Some("Hello world"));
     Ok(())
 }
