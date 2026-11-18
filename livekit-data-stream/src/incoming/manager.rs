@@ -2650,5 +2650,69 @@ mod tests {
             assert_eq!(h.open_stream_count().await, 0);
             assert_eq!(h.drain_closed_ids(), vec!["s1".to_string()]);
         }
+
+        /// Waits until the manager handled everything sent so far, then reports whether it emitted
+        /// a transcription tap reader.
+        async fn emitted_a_transcription_stream(h: &mut Harness) -> bool {
+            h.open_stream_count().await;
+            let mut emitted = false;
+            while let Ok(event) = h.output.output_rx.try_recv() {
+                emitted |= matches!(event, OutputEvent::TranscriptionStreamArrived(_));
+            }
+            emitted
+        }
+
+        #[tokio::test]
+        async fn arrives_when_the_application_drops_its_reader() {
+            let mut h = Harness::new_with_transcription_events();
+            let text = "hello world";
+            h.send_packet(Packet::Header {
+                header: transcription_header("s1", text, HashMap::new(), false),
+                encryption_type: EncryptionType::None,
+            });
+            // Nothing in the application wants the stream.
+            drop(h.next_opened().await);
+            let (tap_reader, _) = h.next_transcription().await;
+            finish(&h, "s1", text, HashMap::new());
+
+            assert_eq!(tap_reader.read_all().await.unwrap(), text);
+        }
+
+        #[tokio::test]
+        async fn does_not_arrive_for_any_other_topic() {
+            let mut h = Harness::new_with_transcription_events();
+            let text = "hi";
+            h.send_packet(Packet::Header {
+                header: text_header(
+                    "s1",
+                    Some(text.len() as u64),
+                    HashMap::new(),
+                    None,
+                    CompressionType::None,
+                ),
+                encryption_type: EncryptionType::None,
+            });
+            let (app_reader, _) = h.next_opened().await;
+            finish(&h, "s1", text, HashMap::new());
+
+            assert_eq!(read_text(app_reader).await.unwrap(), text);
+            assert!(!emitted_a_transcription_stream(&mut h).await);
+        }
+
+        #[tokio::test]
+        async fn does_not_arrive_when_transcription_events_are_off() {
+            let mut h = Harness::new();
+            let text = "hi";
+            h.send_packet(Packet::Header {
+                header: transcription_header("s1", text, HashMap::new(), false),
+                encryption_type: EncryptionType::None,
+            });
+            let (app_reader, _) = h.next_opened().await;
+            finish(&h, "s1", text, HashMap::new());
+
+            // The application still gets the stream; only the tap is gated.
+            assert_eq!(read_text(app_reader).await.unwrap(), text);
+            assert!(!emitted_a_transcription_stream(&mut h).await);
+        }
     }
 }
