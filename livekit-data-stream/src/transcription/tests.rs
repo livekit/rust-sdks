@@ -31,19 +31,45 @@ use crate::{
     utils::{StreamError, StreamResult},
 };
 
-/// The host side of a converter under test: records every emitted transcription.
+/// The host side of a converter under test: records every emitted transcription, and answers
+/// the converter's room lookups from fixed tables.
 #[derive(Clone, Default)]
 struct Recorder {
     emitted: Arc<Mutex<Vec<proto::Transcription>>>,
+    /// Microphone track sid by publisher identity.
+    microphones: HashMap<String, String>,
+    /// Delegating publisher (avatar worker) identity by the identity it speaks for.
+    delegates: HashMap<String, String>,
 }
 
 impl TranscriptionHost for Recorder {
     fn emit(&self, transcription: proto::Transcription) {
         self.emitted.lock().push(transcription);
     }
+
+    fn microphone_track_sid(&self, identity: &ParticipantIdentity) -> Option<String> {
+        self.microphones.get(identity.as_str()).cloned()
+    }
+
+    fn delegating_publisher_identity(
+        &self,
+        identity: &ParticipantIdentity,
+    ) -> Option<ParticipantIdentity> {
+        self.delegates.get(identity.as_str()).map(|worker| worker.as_str().into())
+    }
 }
 
 impl Recorder {
+    fn with_microphone(mut self, identity: &str, track_sid: &str) -> Self {
+        self.microphones.insert(identity.to_string(), track_sid.to_string());
+        self
+    }
+
+    fn with_delegate(mut self, identity: &str, worker: &str) -> Self {
+        self.delegates.insert(identity.to_string(), worker.to_string());
+        self
+    }
+
     fn emitted(&self) -> Vec<proto::Transcription> {
         self.emitted.lock().clone()
     }
@@ -62,7 +88,10 @@ impl Recorder {
 }
 
 fn setup() -> (TranscriptionStreamConverter<Recorder>, Recorder) {
-    let recorder = Recorder::default();
+    setup_with(Recorder::default())
+}
+
+fn setup_with(recorder: Recorder) -> (TranscriptionStreamConverter<Recorder>, Recorder) {
     (TranscriptionStreamConverter::new(recorder.clone()), recorder)
 }
 
@@ -315,4 +344,85 @@ async fn drops_in_flight_segment_state_on_reset() {
     second_done.await;
 
     assert_eq!(recorder.emissions(), pairs(&[("Hello", false), ("Fresh", false)]));
+}
+
+mod speaker_and_track_resolution {
+    use super::*;
+
+    /// Drives one complete single-chunk segment from `sender` and returns the last emission.
+    async fn emit_one(
+        recorder: Recorder,
+        sender: &str,
+        attributes: &[(&str, &str)],
+    ) -> proto::Transcription {
+        let (converter, recorder) = setup_with(recorder);
+        let (reader, stream) = transcription_stream("ST_1", attributes);
+        let mut done = pin!(converter.handle_text_stream(reader, sender.into()));
+        stream.write("Hello");
+        flush(done.as_mut()).await;
+        stream.close_with(&[("lk.transcription_final", "true")]);
+        done.await;
+        recorder.emitted().pop().expect("a transcription should be emitted")
+    }
+
+    #[tokio::test]
+    async fn prefers_the_transcribed_track_id_attribute() {
+        let recorder = Recorder::default().with_microphone("agent-1", "TR_fallback");
+        let transcription = emit_one(
+            recorder,
+            "agent-1",
+            &[("lk.segment_id", "SG_1"), ("lk.transcribed_track_id", "TR_attribute")],
+        )
+        .await;
+        assert_eq!(transcription.track_id, "TR_attribute");
+        assert_eq!(transcription.transcribed_participant_identity, "agent-1");
+    }
+
+    #[tokio::test]
+    async fn falls_back_to_the_speakers_microphone_track_when_the_attribute_is_absent() {
+        let recorder = Recorder::default().with_microphone("user-1", "TR_mic");
+        let transcription = emit_one(recorder, "user-1", &[("lk.segment_id", "SG_1")]).await;
+        assert_eq!(transcription.track_id, "TR_mic");
+    }
+
+    #[tokio::test]
+    async fn attributes_an_avatar_delegated_stream_to_the_delegating_publisher_and_its_track() {
+        let recorder = Recorder::default()
+            .with_delegate("agent-1", "avatar-worker")
+            .with_microphone("avatar-worker", "TR_avatar");
+        let transcription = emit_one(recorder, "agent-1", &[("lk.segment_id", "SG_1")]).await;
+        // Legacy named the avatar worker, and it is the participant publishing the audio track.
+        assert_eq!(transcription.transcribed_participant_identity, "avatar-worker");
+        assert_eq!(transcription.track_id, "TR_avatar");
+    }
+
+    #[tokio::test]
+    async fn falls_back_to_the_senders_own_microphone_track_when_the_delegate_has_none() {
+        let recorder = Recorder::default()
+            .with_delegate("agent-1", "avatar-worker")
+            .with_microphone("agent-1", "TR_agent");
+        let transcription = emit_one(recorder, "agent-1", &[("lk.segment_id", "SG_1")]).await;
+        assert_eq!(transcription.track_id, "TR_agent");
+    }
+
+    #[tokio::test]
+    async fn leaves_the_track_id_empty_when_nothing_resolves() {
+        let transcription =
+            emit_one(Recorder::default(), "agent-1", &[("lk.segment_id", "SG_1")]).await;
+        assert_eq!(transcription.track_id, "");
+    }
+
+    #[tokio::test]
+    async fn treats_an_empty_string_from_a_resolver_as_not_found() {
+        // A resolver reporting "nothing found" as "" rather than `None` must not pin the result:
+        // an empty identity resolves no participant and an empty sid resolves no publication, so
+        // either would silently stop transcription events reaching track-bound consumers.
+        let recorder = Recorder::default()
+            .with_delegate("agent-1", "")
+            .with_microphone("agent-1", "TR_agent")
+            .with_microphone("avatar-worker", "");
+        let transcription = emit_one(recorder, "agent-1", &[("lk.segment_id", "SG_1")]).await;
+        assert_eq!(transcription.transcribed_participant_identity, "agent-1");
+        assert_eq!(transcription.track_id, "TR_agent");
+    }
 }
