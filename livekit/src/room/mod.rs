@@ -1303,9 +1303,6 @@ impl RoomSession {
             EngineEvent::ChatMessage { participant_identity, message } => {
                 self.handle_chat_message(participant_identity, message);
             }
-            EngineEvent::Transcription { participant_identity, track_sid, segments } => {
-                self.handle_transcription(participant_identity, track_sid, segments);
-            }
             EngineEvent::SipDTMF { code, digit, participant_identity } => {
                 self.handle_dtmf(code, digit, participant_identity);
             }
