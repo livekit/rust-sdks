@@ -2714,5 +2714,21 @@ mod tests {
             assert_eq!(read_text(app_reader).await.unwrap(), text);
             assert!(!emitted_a_transcription_stream(&mut h).await);
         }
+
+        #[tokio::test]
+        async fn every_reader_settles_when_all_streams_are_aborted() {
+            let mut h = Harness::new_with_transcription_events();
+            h.send_packet(Packet::Header {
+                header: transcription_header("s1", "hello world", HashMap::new(), false),
+                encryption_type: EncryptionType::None,
+            });
+            let (app_reader, _) = h.next_opened().await;
+            let (tap_reader, _) = h.next_transcription().await;
+
+            h.input.send(InputEvent::AbortAllStreams).unwrap();
+
+            assert!(matches!(tap_reader.read_all().await, Err(StreamError::AbnormalEnd(_))));
+            assert!(matches!(read_text(app_reader).await, Err(StreamError::AbnormalEnd(_))));
+        }
     }
 }
