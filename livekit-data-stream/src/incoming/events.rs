@@ -16,9 +16,14 @@ use from_variants::FromVariants;
 use livekit_common::ParticipantIdentity;
 
 use crate::{
-    incoming::AnyStreamReader,
+    incoming::{AnyStreamReader, TextStreamReader},
     types::{Chunk, Packet, StreamId, Trailer},
 };
+
+/// Reserved topic carrying transcription text streams. The manager taps this topic with
+/// [`OutputEvent::TranscriptionStreamArrived`] so the SDK can rebuild transcription events while
+/// still delivering the stream to the application.
+pub const TRANSCRIPTION_TOPIC: &str = "lk.transcription";
 
 pub struct PacketReceived {
     pub packet: Packet,
@@ -99,6 +104,17 @@ pub struct TrailerReceived {
     pub topic: Option<String>,
 }
 
+/// A text stream opened on the reserved [`TRANSCRIPTION_TOPIC`]. Emitted when the stream *starts*,
+/// before any text has been read: the payload carries a reader, not a finished transcription.
+pub struct TranscriptionStreamArrived {
+    /// An independent reader over the transcription stream. Reading it does not consume the stream
+    /// for any other consumer: the [`StreamOpened`] reader for the same stream is separate.
+    pub reader: TextStreamReader,
+    /// The stream's sender. Transcriptions are published on behalf of the *transcribed*
+    /// participant, so this is the speaker rather than the agent that produced the transcription.
+    pub participant_identity: ParticipantIdentity,
+}
+
 /// An event emitted by [`IncomingStreamManager::run`] for the host crate to surface. The manager
 /// stays decoupled from `RoomEvent`; the host maps these onto its own event types.
 #[derive(FromVariants)]
@@ -108,4 +124,5 @@ pub enum OutputEvent {
     StreamClosed(StreamClosed),
     ChunkReceived(ChunkReceived),
     TrailerReceived(TrailerReceived),
+    TranscriptionStreamArrived(TranscriptionStreamArrived),
 }
