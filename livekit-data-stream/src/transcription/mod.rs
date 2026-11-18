@@ -139,16 +139,20 @@ impl<H: TranscriptionHost> TranscriptionStreamConverter<H> {
             }
         }
 
-        while let Some(chunk) = reader.next().await {
-            let chunk = match chunk {
-                Ok(chunk) => chunk,
-                Err(error) => {
+        // Chunk boundaries follow the transport's packet splitting, not the sender's writes, so
+        // payload decoding has to carry state across chunks for the lifetime of this stream.
+        let mut decoder = TranscriptStreamDecoder::default();
+
+        let is_final = loop {
+            let chunk = match reader.next().await {
+                Some(Ok(chunk)) => chunk,
+                None => break declared_final(&reader).unwrap_or(true),
+                Some(Err(error)) => {
                     // The stream ended abnormally (sender disconnected mid-segment, decode
                     // failure). Whatever was accumulated is all there will ever be, so close the
                     // segment out.
                     log::debug!("lk.transcription stream ended abnormally: {error}");
-                    self.close_segment(&segment, &reader, true);
-                    return;
+                    break true;
                 }
             };
             let update = {
@@ -160,20 +164,25 @@ impl<H: TranscriptionHost> TranscriptionStreamConverter<H> {
                     // A newer stream for this segment took over while this one was still draining.
                     return;
                 };
-                partial.text.push_str(&chunk);
+                partial.text.push_str(&decoder.push(&chunk));
                 let is_final = declared_final(&reader).unwrap_or(false);
                 partial.take_update(is_final).map(|text| (text, is_final))
             };
             if let Some((text, is_final)) = update {
                 self.emit(&segment, &reader, text, is_final);
             }
-        }
+        };
 
-        let is_final = declared_final(&reader).unwrap_or(true);
-        self.close_segment(&segment, &reader, is_final);
+        self.close_segment(&segment, &reader, is_final, &decoder.flush());
     }
 
-    fn close_segment(&self, segment: &StreamSegment, reader: &TextStreamReader, is_final: bool) {
+    fn close_segment(
+        &self,
+        segment: &StreamSegment,
+        reader: &TextStreamReader,
+        is_final: bool,
+        trailing_text: &str,
+    ) {
         let text = {
             let mut partials = self.partials.lock();
             let key = segment.key();
@@ -182,6 +191,7 @@ impl<H: TranscriptionHost> TranscriptionStreamConverter<H> {
             else {
                 return;
             };
+            partial.text.push_str(trailing_text);
             let text = partial.take_update(is_final);
             if is_final {
                 partials.remove(&key);
@@ -254,4 +264,73 @@ fn attribute(reader: &TextStreamReader, key: &str) -> Option<String> {
 /// The finality the sender declared, or `None` when it declared none at all.
 fn declared_final(reader: &TextStreamReader) -> Option<bool> {
     attribute(reader, attributes::TRANSCRIPTION_FINAL).map(|raw| raw == "true" || raw == "1")
+}
+
+/// Decodes the chunks of a single `lk.transcription` stream into transcript text, unwrapping the
+/// payloads of an agent running with `json_format`. That mode wraps every write as a JSON
+/// `TimedString` (`{"text": "...", "start_time": 1.5}`) terminated by a newline.
+///
+/// There is no wire marker for this mode - no attribute, no distinct mime type - so the stream's
+/// first chunk is sniffed: one opening with `{"` puts the whole stream in JSON mode. A plain-text
+/// transcript that happens to start that way still comes through intact, since lines that fail to
+/// parse as a `TimedString` are passed through verbatim; it just isn't surfaced until each newline
+/// (or the stream's close) arrives. The durable fix is a marker attribute on the agent side.
+///
+/// A chunk is a transport packet, not a sender write: a `TimedString` larger than one packet
+/// arrives split across chunks, and one chunk may hold several. So JSON mode buffers and only
+/// decodes complete newline-terminated lines. Whatever is left unterminated when the stream closes
+/// (agents write their final markup-stripped tail unencoded) is decoded by [`Self::flush`].
+///
+/// Only the text is taken. `TimedString` also carries `start_time`/`end_time` as floating point
+/// values in an undocumented unit, while the proto segment fields are `u64` - and the legacy
+/// channel always reported zero - so the timings are deliberately dropped rather than guessed at.
+#[derive(Default)]
+struct TranscriptStreamDecoder {
+    /// Whether the stream is in JSON mode; `None` until the first non-blank chunk decides.
+    json: Option<bool>,
+    /// JSON mode only: the trailing, not yet newline-terminated part of the stream.
+    buffered: String,
+}
+
+impl TranscriptStreamDecoder {
+    /// Returns the transcript text the chunk completes, possibly empty.
+    fn push(&mut self, chunk: &str) -> String {
+        if self.json.is_none() {
+            let trimmed = chunk.trim();
+            if !trimmed.is_empty() {
+                self.json = Some(trimmed.starts_with("{\""));
+            }
+        }
+        if self.json != Some(true) {
+            return chunk.to_string();
+        }
+
+        self.buffered.push_str(chunk);
+        let Some(end) = self.buffered.rfind('\n') else {
+            return String::new();
+        };
+        let rest = self.buffered.split_off(end + 1);
+        let complete = std::mem::replace(&mut self.buffered, rest);
+        complete[..end]
+            .split('\n')
+            .map(|line| unwrap_timed_string(line).unwrap_or_else(|| format!("{line}\n")))
+            .collect()
+    }
+
+    /// Returns any text still buffered at the end of the stream.
+    fn flush(&mut self) -> String {
+        let rest = std::mem::take(&mut self.buffered);
+        unwrap_timed_string(&rest).unwrap_or(rest)
+    }
+}
+
+/// The `text` of a JSON `TimedString` line, or `None` if the line is not one.
+fn unwrap_timed_string(line: &str) -> Option<String> {
+    let trimmed = line.trim();
+    if !trimmed.starts_with('{') || !trimmed.ends_with('}') {
+        return None;
+    }
+    // Not JSON after all - it is ordinary transcript text that happens to be brace-wrapped.
+    let parsed: serde_json::Value = serde_json::from_str(trimmed).ok()?;
+    parsed.get("text")?.as_str().map(str::to_string)
 }
