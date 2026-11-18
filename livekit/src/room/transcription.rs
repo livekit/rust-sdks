@@ -22,6 +22,7 @@ use livekit_data_stream::backend::transcription::{
 };
 use livekit_protocol as proto;
 
+#[allow(deprecated)]
 use super::{id::ParticipantIdentity, track::TrackSource, RoomSession, TranscriptionSegment};
 
 /// The converter a room feeds its `lk.transcription` streams through.
@@ -33,6 +34,7 @@ pub(super) type TranscriptionConverter = TranscriptionStreamConverter<SessionTra
 pub(super) struct SessionTranscriptionHost(pub(super) Weak<RoomSession>);
 
 impl TranscriptionHost for SessionTranscriptionHost {
+    #[allow(deprecated)]
     fn emit(&self, transcription: proto::Transcription) {
         let Some(session) = self.0.upgrade() else {
             return;

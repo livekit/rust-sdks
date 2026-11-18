@@ -19,6 +19,8 @@
 //!   cargo test -p livekit --features "__lk-e2e-test,native-tls" --test transcription_test -- --nocapture
 
 #![cfg(feature = "__lk-e2e-test")]
+// These tests exercise the deprecated transcription surface on purpose.
+#![allow(deprecated)]
 
 use std::time::Duration;
 

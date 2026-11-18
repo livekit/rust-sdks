@@ -106,6 +106,7 @@ pub enum RoomError {
 
 #[derive(Clone, Debug)]
 #[non_exhaustive]
+#[allow(deprecated)]
 pub enum RoomEvent {
     /// Remote participant joined the room.
     ///
@@ -212,6 +213,9 @@ pub enum RoomEvent {
         kind: DataPacketKind,
         participant: Option<RemoteParticipant>,
     },
+    #[deprecated(
+        note = "Register a text stream handler for the `lk.transcription` topic instead (`RoomEvent::TextStreamOpened`)"
+    )]
     TranscriptionReceived {
         participant: Option<Participant>,
         track_publication: Option<TrackPublication>,
@@ -321,13 +325,20 @@ impl Default for DataPacket {
     }
 }
 
+#[deprecated(
+    note = "Register a text stream handler for the `lk.transcription` topic instead (`RoomEvent::TextStreamOpened`)"
+)]
 #[derive(Default, Debug, Clone)]
+#[allow(deprecated)]
 pub struct Transcription {
     pub participant_identity: String,
     pub track_id: String,
     pub segments: Vec<TranscriptionSegment>,
 }
 
+#[deprecated(
+    note = "Register a text stream handler for the `lk.transcription` topic instead (`RoomEvent::TextStreamOpened`)"
+)]
 #[derive(Default, Debug, Clone)]
 pub struct TranscriptionSegment {
     pub id: String,
@@ -2180,6 +2191,7 @@ impl RoomSession {
         self.dispatcher.dispatch(&RoomEvent::SipDTMFReceived { code, digit, participant });
     }
 
+    #[allow(deprecated)]
     fn handle_transcription(
         &self,
         participant_identity: ParticipantIdentity,

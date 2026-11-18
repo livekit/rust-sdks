@@ -26,6 +26,7 @@ use super::{
     ClientCapability, ConnectionQuality, ParticipantInner, ParticipantKind, ParticipantKindDetail,
     ParticipantState, ParticipantTrackPermission,
 };
+#[allow(deprecated)]
 use crate::{
     data_stream::api::{
         ByteStreamInfo, ByteStreamWriter, SendByteOptions, SendTextOptions, StreamByteOptions,
@@ -860,6 +861,10 @@ impl LocalParticipant {
         Ok(())
     }
 
+    #[allow(deprecated)]
+    #[deprecated(
+        note = "Receivers advertising client protocol 3 ignore legacy transcription packets; send an `lk.transcription` text stream instead"
+    )]
     pub async fn publish_transcription(&self, packet: Transcription) -> RoomResult<()> {
         let segments: Vec<proto::TranscriptionSegment> = packet
             .segments
