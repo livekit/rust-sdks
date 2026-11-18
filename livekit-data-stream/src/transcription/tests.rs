@@ -28,7 +28,7 @@ use super::*;
 use crate::{
     info::TextStreamInfo,
     types::{Header, StreamId, TextHeader},
-    utils::StreamResult,
+    utils::{StreamError, StreamResult},
 };
 
 /// The host side of a converter under test: records every emitted transcription.
@@ -88,6 +88,10 @@ impl TestStream {
     fn close_with(self, attributes: &[(&str, &str)]) {
         let mut merged = self.attributes.write();
         merged.extend(attributes.iter().map(|(k, v)| (k.to_string(), v.to_string())));
+    }
+
+    fn fail(self, error: StreamError) {
+        self.chunks.send(Err(error)).unwrap();
     }
 }
 
@@ -255,4 +259,60 @@ async fn keys_partial_state_per_sender_so_two_speakers_do_not_interleave() {
     }
     assert_eq!(by_identity["alice"], ["from alice", "from alice"]);
     assert_eq!(by_identity["bob"], ["from bob", "from bob"]);
+}
+
+#[tokio::test]
+async fn emits_nothing_for_a_stream_that_closes_without_any_content() {
+    let (converter, recorder) = setup();
+    let (reader, stream) = transcription_stream("ST_1", &[("lk.segment_id", "SG_1")]);
+
+    let done = converter.handle_text_stream(reader, "agent-1".into());
+    stream.close();
+    done.await;
+
+    assert!(recorder.emitted().is_empty());
+}
+
+#[tokio::test]
+async fn closes_a_segment_out_as_final_when_the_stream_errors_mid_segment() {
+    let (converter, recorder) = setup();
+    let (reader, stream) = transcription_stream(
+        "ST_1",
+        &[("lk.segment_id", "SG_1"), ("lk.transcription_final", "false")],
+    );
+
+    let mut done = pin!(converter.handle_text_stream(reader, "agent-1".into()));
+    stream.write("Hel");
+    flush(done.as_mut()).await;
+    stream.fail(StreamError::AbnormalEnd("sender disconnected".to_string()));
+    done.await;
+
+    assert_eq!(recorder.emissions(), pairs(&[("Hel", false), ("Hel", true)]));
+}
+
+#[tokio::test]
+async fn drops_in_flight_segment_state_on_reset() {
+    let (converter, recorder) = setup();
+    let attributes = [("lk.segment_id", "SG_1"), ("lk.transcription_final", "false")];
+    let (reader, first) = transcription_stream("ST_1", &attributes);
+    let mut first_done = pin!(converter.handle_text_stream(reader, "agent-1".into()));
+    first.write("Hello");
+    flush(first_done.as_mut()).await;
+    first.close();
+    first_done.await;
+
+    converter.reset();
+
+    // Same stream id as the first stream, deliberately: replace-on-new-stream-id would produce
+    // "Fresh" on its own, so reusing "ST_1" is what makes this assertion discriminate. Without
+    // reset() the partial for (agent-1, SG_1) is still open on stream "ST_1", so the write would
+    // append and the text would be "HelloFresh".
+    let (reader, second) = transcription_stream("ST_1", &attributes);
+    let mut second_done = pin!(converter.handle_text_stream(reader, "agent-1".into()));
+    second.write("Fresh");
+    flush(second_done.as_mut()).await;
+    second.close();
+    second_done.await;
+
+    assert_eq!(recorder.emissions(), pairs(&[("Hello", false), ("Fresh", false)]));
 }
