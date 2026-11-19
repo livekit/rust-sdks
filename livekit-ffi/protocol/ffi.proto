@@ -59,6 +59,7 @@ option csharp_namespace = "LiveKit.Proto";
 // This is the input of livekit_ffi_request function
 // We always expect a response (FFIResponse, even if it's empty)
 message FfiRequest {
+  reserved 95 to 97, 99; // Removed GStreamer audio playout.
   oneof message {
     DisposeRequest dispose = 2;
 
@@ -199,11 +200,7 @@ message FfiRequest {
 
     SetRemoteTrackPublicationFecProtectionRequest set_remote_track_publication_fec_protection = 94;
 
-    StopAudioPlayoutRequest stop_audio_playout = 95;
-    AttachAudioPlayoutTrackRequest attach_audio_playout_track = 96;
-    DetachAudioPlayoutTrackRequest detach_audio_playout_track = 97;
     NewAudioCaptureSourceRequest new_audio_capture_source = 98;
-    NewAudioPlayoutRequest new_audio_playout = 99;
 
     // NEXT_ID: 100
   }
@@ -211,6 +208,7 @@ message FfiRequest {
 
 // This is the output of livekit_ffi_request function.
 message FfiResponse {
+  reserved 95 to 97, 99; // Removed GStreamer audio playout.
   oneof message {
     DisposeResponse dispose = 2;
 
@@ -348,11 +346,7 @@ message FfiResponse {
 
     SetRemoteTrackPublicationFecProtectionResponse set_remote_track_publication_fec_protection = 94;
 
-    StopAudioPlayoutResponse stop_audio_playout = 95;
-    AttachAudioPlayoutTrackResponse attach_audio_playout_track = 96;
-    DetachAudioPlayoutTrackResponse detach_audio_playout_track = 97;
     NewAudioCaptureSourceResponse new_audio_capture_source = 98;
-    NewAudioPlayoutResponse new_audio_playout = 99;
 
     // NEXT_ID: 100
   }
@@ -362,6 +356,7 @@ message FfiResponse {
 // It is easily deducible from the room events and it turned out that is is easier to implement
 // on the ffi client side.
 message FfiEvent {
+  reserved 51 to 53; // Removed GStreamer audio playout.
   reserved 48; // Removed CaptureSourceEvent.
   oneof message {
     RoomEvent room_event = 1;
@@ -430,9 +425,6 @@ message FfiEvent {
 
     PrepareConnectionCallback prepare_connection = 50;
 
-    StopAudioPlayoutCallback stop_audio_playout = 51;
-    AttachAudioPlayoutTrackCallback attach_audio_playout_track = 52;
-    DetachAudioPlayoutTrackCallback detach_audio_playout_track = 53;
     NewAudioCaptureSourceCallback new_audio_capture_source = 54;
 
     // NEXT_ID: 55
