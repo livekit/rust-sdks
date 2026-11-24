@@ -10,7 +10,7 @@ readme = "README.md"
 [features]
 default = ["native"]
 
-# Backend and TLS pass-throughs, forwarded to the call (livekit-session), the
+# Backend and TLS pass-throughs, forwarded to the session (livekit-session), the
 # A2A stream (livekit-net) and the threads service (livekit-api).
 native = ["livekit-session/native", "livekit-net/native"]
 native-tls = ["livekit-session/native-tls", "livekit-net/native-tls", "livekit-api/native-tls"]

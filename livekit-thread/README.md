@@ -21,7 +21,7 @@ let directory = ThreadDirectory::with_api_key(
         endpoint: "chat".into(),
         scope: "user-123".into(),
         deployment: None,
-        call_options: SessionOptions::default(),
+        session_options: SessionOptions::default(),
     },
 );
 

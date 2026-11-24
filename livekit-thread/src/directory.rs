@@ -51,9 +51,9 @@ pub struct ThreadDirectoryOptions {
     /// `production` for it: no worker registered under that name. An empty
     /// name means the same as `None`.
     pub deployment: Option<String>,
-    /// Options for the call of every thread, such as whether it uses the
-    /// platform's audio devices.
-    pub call_options: SessionOptions,
+    /// Options for the [`Session`](livekit_session::Session) of every thread,
+    /// such as whether it uses the platform's audio devices.
+    pub session_options: SessionOptions,
 }
 
 /// The platform's record of a thread, as [`ThreadDirectory::list`] and
@@ -312,7 +312,7 @@ mod tests {
             endpoint: "frontend".into(),
             scope: "demo-user".into(),
             deployment: deployment.map(str::to_owned),
-            call_options: SessionOptions::default(),
+            session_options: SessionOptions::default(),
         }
     }
 

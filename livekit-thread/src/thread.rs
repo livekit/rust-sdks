@@ -22,7 +22,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 
 use crate::a2a_client::{A2aClient, ClientEvent};
-use crate::credentials::CallTokenSource;
+use crate::credentials::RoomTokenSource;
 use crate::directory::{Directory, ThreadInfo};
 use crate::error::SendError;
 use crate::feed::{lock, Shared, Update};
@@ -115,8 +115,8 @@ impl Thread {
     pub(crate) fn new(directory: Arc<Directory>, info: ThreadInfo, history: Vec<Update>) -> Self {
         let shared = Arc::new(Shared::new(history));
         let session = Session::new(
-            CallTokenSource::new(Arc::clone(&directory), &info.id),
-            directory.options.call_options.clone(),
+            RoomTokenSource::new(Arc::clone(&directory), &info.id),
+            directory.options.session_options.clone(),
         );
         let (a2a, a2a_events) = A2aClient::new(Arc::clone(&directory), &info.id);
         let mut owned = Owned::default();
@@ -200,7 +200,7 @@ impl Thread {
     ///
     /// Awaiting the acceptance is usually one round trip to the endpoint.
     /// Only the caller waits: the turn then runs in its own task, and the
-    /// feed and the call stay live. Spawn the send if the caller must not
+    /// feed and the session stay live. Spawn the send if the caller must not
     /// block, e.g. the one loop of an actor.
     pub async fn send_text(&self, text: &str) -> Result<Message, SendError> {
         if lock(&self.owned).ended {
@@ -274,13 +274,13 @@ impl Drop for Thread {
 /// Copies the session's messages and the A2A client's events into the
 /// thread's feed and state, until the thread aborts this task.
 async fn forward(
-    mut call: mpsc::UnboundedReceiver<SessionEvent>,
+    mut session: mpsc::UnboundedReceiver<SessionEvent>,
     mut text: mpsc::UnboundedReceiver<ClientEvent>,
     shared: Arc<Shared>,
 ) {
     loop {
         tokio::select! {
-            event = call.recv() => match event {
+            event = session.recv() => match event {
                 Some(SessionEvent::MessageUpserted(message)) => {
                     shared.upsert(Update::from(message));
                 }
@@ -318,7 +318,7 @@ mod tests {
                 endpoint: "chat".into(),
                 scope: "user".into(),
                 deployment: None,
-                call_options: SessionOptions::default(),
+                session_options: SessionOptions::default(),
             },
         );
         let info = agent_thread::Thread { thread_id: "AT_test".into(), ..Default::default() };

@@ -175,7 +175,7 @@ mod tests {
                 endpoint: "chat".into(),
                 scope: "user".into(),
                 deployment: None,
-                call_options: SessionOptions::default(),
+                session_options: SessionOptions::default(),
             },
         );
         let (client, mut events) = A2aClient::new(Arc::clone(&directory.inner), "AT_test");

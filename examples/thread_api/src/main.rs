@@ -198,7 +198,7 @@ async fn chat(
             endpoint,
             scope: scope.to_owned(),
             deployment,
-            call_options: SessionOptions::default(),
+            session_options: SessionOptions::default(),
         },
     );
     let thread = match env::var("THREAD_ID") {
