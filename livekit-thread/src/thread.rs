@@ -27,7 +27,7 @@ use crate::credentials::CallTokenSource;
 use crate::directory::{Directory, ThreadInfo};
 use crate::error::SendError;
 use crate::feed::{lock, Shared, Update};
-use crate::turn::Turn;
+use crate::turn::{Recovery, Turn};
 
 /// A change to a [`Thread`]'s feed or turns. The turn state is also
 /// observed through [`Thread::state`].
@@ -49,7 +49,8 @@ pub enum TurnOutcome {
     Completed,
     /// The agent asked a question. The next [`Thread::send_text`] answers it.
     InputRequired,
-    /// The turn was cancelled, e.g. because a newer message interrupted it.
+    /// The agent cancelled the turn, or the handler reported it as
+    /// interrupted.
     Canceled,
     /// The turn failed.
     Failed { reason: String },
@@ -191,9 +192,16 @@ impl Thread {
     /// Returns when the agent accepted the message, which is then in the feed
     /// as [`MessageOrigin::UserInput`]. The answer arrives in the feed as
     /// [`MessageOrigin::AgentText`], and the turn ends with
-    /// [`ThreadEvent::TurnEnded`]. A new message interrupts a turn that still
-    /// runs. After [`TurnOutcome::InputRequired`], the message answers the
-    /// agent's question.
+    /// [`ThreadEvent::TurnEnded`]. A new message does not interrupt a turn
+    /// that still runs: the agent queues it, and its turn starts after the
+    /// first ends. A queued message can fail if it waits too long (one minute
+    /// by default). After [`TurnOutcome::InputRequired`], the message
+    /// answers the agent's question.
+    ///
+    /// If the connection breaks during a turn, the agent cannot resume the
+    /// stream. The turn then reads the final task state once. It ends as
+    /// [`TurnOutcome::Failed`] if the task still runs, and progress and
+    /// answer chunks that were lost are not replayed.
     ///
     /// Awaiting the acceptance is usually one round trip to the endpoint.
     /// Only the caller waits: the turn then runs in its own task, and the
@@ -214,9 +222,11 @@ impl Thread {
             input_task.as_deref(),
             text,
         );
+        let options = &self.directory.options;
         let token =
-            self.directory.api_key.thread_token(&self.directory.options.scope, thread_id)?;
-        let mut frames = a2a::open(&self.directory.endpoint_url, &token, body).await?;
+            self.directory.api_key.thread_token(&options.scope, thread_id, &options.agent_name)?;
+        let mut frames =
+            a2a::open(&self.directory.endpoint_url, &token, "text/event-stream", body).await?;
 
         // The first frame says whether the agent accepted the message.
         let first = frames.next().await?.ok_or(SendError::EmptyResponse)?;
@@ -244,7 +254,12 @@ impl Thread {
         } else {
             // Turns that ended are removed, so the set does not grow.
             while owned.tasks.try_join_next().is_some() {}
-            owned.tasks.spawn(turn.run(frames));
+            let recovery = Recovery {
+                url: self.directory.endpoint_url.clone(),
+                token,
+                context_id: thread_id.clone(),
+            };
+            owned.tasks.spawn(turn.run(frames, recovery));
         }
         Ok(message)
     }

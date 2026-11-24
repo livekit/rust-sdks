@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! One turn of the agent: the frames of one `message/stream` response, into
+//! One turn of the agent: the frames of one `SendStreamingMessage` response, into
 //! the feed as one growing answer.
 
 use std::sync::Arc;
@@ -24,6 +24,13 @@ use livekit_session::MessageOrigin;
 use crate::a2a::{self, Frame, Frames, TaskState, WireMessage};
 use crate::feed::{Shared, Update};
 use crate::thread::TurnOutcome;
+
+/// Where to ask for the state of a task after its stream broke.
+pub(crate) struct Recovery {
+    pub url: String,
+    pub token: String,
+    pub context_id: String,
+}
 
 pub(crate) struct Turn {
     shared: Arc<Shared>,
@@ -39,8 +46,9 @@ impl Turn {
         Self { shared, agent, started: Utc::now(), task_id: None, answer: String::new() }
     }
 
-    /// Follows the remaining frames until the turn ends, then ends it.
-    pub(crate) async fn run(mut self, mut frames: Frames) {
+    /// Follows the remaining frames until the turn ends, then ends it. When
+    /// the stream breaks first, asks the agent how the task ended.
+    pub(crate) async fn run(mut self, mut frames: Frames, recovery: Recovery) {
         let outcome = loop {
             match frames.next().await {
                 Ok(Some(frame)) => {
@@ -49,14 +57,45 @@ impl Turn {
                     }
                 }
                 Ok(None) => {
-                    break TurnOutcome::Failed {
-                        reason: "the stream ended before the turn finished".into(),
-                    }
+                    break self
+                        .recover(&recovery, "the stream ended before the turn finished")
+                        .await
                 }
-                Err(error) => break TurnOutcome::Failed { reason: error.to_string() },
+                Err(error) => break self.recover(&recovery, &error.to_string()).await,
             }
         };
         self.end(outcome);
+    }
+
+    /// The outcome of a turn whose stream broke because of `cause`.
+    ///
+    /// The agent stores no stream events, so the stream cannot resume. One
+    /// `GetTask` gives the final state and answer of a task that already
+    /// ended. A task that still runs, and the progress and answer chunks that
+    /// were lost, cannot be recovered: the turn then fails.
+    async fn recover(&mut self, recovery: &Recovery, cause: &str) -> TurnOutcome {
+        let lost = |detail: &str| TurnOutcome::Failed {
+            reason: format!("connection lost ({cause}); {detail}"),
+        };
+        let Some(task_id) = self.task_id.clone() else {
+            return lost("the agent did not name the task");
+        };
+        let body = a2a::get_task_request("recover", &recovery.context_id, &task_id);
+        let data = match a2a::open(&recovery.url, &recovery.token, "application/json", body).await {
+            Ok(mut frames) => frames.next_data().await,
+            Err(error) => Err(error),
+        };
+        let frame = match data {
+            Ok(Some(data)) => a2a::task_frame(&data).map_err(|error| error.to_string()),
+            Ok(None) => return lost("the agent sent no task state"),
+            Err(error) => return lost(&format!("the task state could not be read: {error}")),
+        };
+        match frame {
+            Ok(frame) => self
+                .apply(frame)
+                .unwrap_or_else(|| lost("the task still runs, and its answer is not recoverable")),
+            Err(error) => lost(&format!("the task state is not valid: {error}")),
+        }
     }
 
     /// Ends the turn with `outcome`.

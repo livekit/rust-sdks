@@ -24,7 +24,7 @@ use serde_json::json;
 
 use crate::error::SendError;
 
-/// The body of a `message/stream` request: `text` from the user in the thread
+/// The body of a `SendStreamingMessage` request: `text` from the user in the thread
 /// `context_id`. `task_id` continues a task that waits for input.
 pub(crate) fn stream_request(
     request_id: &str,
@@ -35,9 +35,9 @@ pub(crate) fn stream_request(
 ) -> Vec<u8> {
     let mut message = json!({
         "messageId": message_id,
-        "role": "user",
+        "role": "ROLE_USER",
         "contextId": context_id,
-        "parts": [{ "kind": "text", "text": text }],
+        "parts": [{ "text": text }],
     });
     if let Some(task_id) = task_id {
         message["taskId"] = task_id.into();
@@ -45,20 +45,43 @@ pub(crate) fn stream_request(
     json!({
         "jsonrpc": "2.0",
         "id": request_id,
-        "method": "message/stream",
+        "method": "SendStreamingMessage",
         "params": { "message": message },
     })
     .to_string()
     .into_bytes()
 }
 
+/// The body of a `GetTask` request for the task `task_id` of the thread
+/// `context_id`.
+///
+/// The agent does not store stream events, so this is the only way to learn
+/// how a task ended after its stream broke.
+pub(crate) fn get_task_request(request_id: &str, context_id: &str, task_id: &str) -> Vec<u8> {
+    json!({
+        "jsonrpc": "2.0",
+        "id": request_id,
+        "method": "GetTask",
+        "params": { "id": task_id, "contextId": context_id },
+    })
+    .to_string()
+    .into_bytes()
+}
+
 /// Posts `body` to the endpoint at `url` and returns its frames once the
-/// status and headers have arrived.
-pub(crate) async fn open(url: &str, token: &str, body: Vec<u8>) -> Result<Frames, SendError> {
+/// status and headers have arrived. `accept` is the media type that the
+/// caller expects: `text/event-stream` for a stream, else `application/json`.
+pub(crate) async fn open(
+    url: &str,
+    token: &str,
+    accept: &str,
+    body: Vec<u8>,
+) -> Result<Frames, SendError> {
     let client = livekit_net::http_stream_client().ok_or(SendError::TransportNotConfigured)?;
     let headers = vec![
         header("Content-Type", "application/json"),
-        header("Accept", "text/event-stream"),
+        header("Accept", accept),
+        header("A2A-Version", "1.0"),
         header("Authorization", &format!("Bearer {token}")),
     ];
     let response =
@@ -105,9 +128,18 @@ pub(crate) struct Frames {
 impl Frames {
     /// The next frame, or `None` when the response is complete.
     pub(crate) async fn next(&mut self) -> Result<Option<Frame>, SendError> {
+        let Some(data) = self.next_data().await? else {
+            return Ok(None);
+        };
+        Ok(Some(serde_json::from_str(&data)?))
+    }
+
+    /// The raw JSON of the next frame, or `None` when the response is
+    /// complete.
+    pub(crate) async fn next_data(&mut self) -> Result<Option<String>, SendError> {
         loop {
             if let Some(data) = self.ready.pop_front() {
-                return Ok(Some(serde_json::from_str(&data)?));
+                return Ok(Some(data));
             }
             if self.done {
                 return Ok(None);
@@ -163,6 +195,24 @@ fn cut_events(buffer: &mut Vec<u8>) -> Vec<String> {
 pub(crate) struct Frame {
     pub result: Option<FrameResult>,
     pub error: Option<RpcError>,
+}
+
+/// The response to `GetTask`. Its result is the task itself, not a stream
+/// frame that wraps one.
+#[derive(Debug, Deserialize)]
+struct TaskResponse {
+    result: Option<Task>,
+    error: Option<RpcError>,
+}
+
+/// Reads the response to `GetTask` as the frame of a task, so that it
+/// applies to a turn like the first frame of a stream does.
+pub(crate) fn task_frame(data: &str) -> Result<Frame, serde_json::Error> {
+    let response: TaskResponse = serde_json::from_str(data)?;
+    Ok(Frame {
+        result: response.result.map(|task| FrameResult { task: Some(task), ..Default::default() }),
+        error: response.error,
+    })
 }
 
 #[derive(Debug, Deserialize)]
@@ -338,10 +388,35 @@ mod tests {
     }
 
     #[test]
+    fn task_frame_wraps_the_task_of_a_get_response() {
+        let frame = task_frame(
+            r#"{"jsonrpc":"2.0","id":"1","result":{"id":"t","contextId":"AT_1",
+                "status":{"state":"TASK_STATE_COMPLETED"},
+                "artifacts":[{"parts":[{"text":"Done"}]}]}}"#,
+        )
+        .unwrap();
+        let task = frame.result.unwrap().task.unwrap();
+        assert_eq!(task.id, "t");
+        assert_eq!(text_of(&task.artifacts[0].parts), "Done");
+
+        let frame = task_frame(r#"{"error":{"code":-32001,"message":"no task"}}"#).unwrap();
+        assert_eq!(frame.error.unwrap().code, -32001);
+    }
+
+    #[test]
+    fn get_task_request_names_the_thread_and_the_task() {
+        let body: serde_json::Value =
+            serde_json::from_slice(&get_task_request("1", "AT_1", "t")).unwrap();
+        assert_eq!(body["method"], "GetTask");
+        assert_eq!(body["params"], json!({ "id": "t", "contextId": "AT_1" }));
+    }
+
+    #[test]
     fn stream_request_continues_a_task_only_when_given() {
         let body: serde_json::Value =
             serde_json::from_slice(&stream_request("1", "m", "AT_1", None, "Hi")).unwrap();
-        assert_eq!(body["method"], "message/stream");
+        assert_eq!(body["method"], "SendStreamingMessage");
+        assert_eq!(body["params"]["message"]["role"], "ROLE_USER");
         assert_eq!(body["params"]["message"]["contextId"], "AT_1");
         assert!(body["params"]["message"].get("taskId").is_none());
 

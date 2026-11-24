@@ -20,7 +20,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use livekit_protocol::{RoomAgentDispatch, RoomConfiguration};
-use livekit_token::{AccessToken, AccessTokenError, AgentThreadGrants, VideoGrants};
+use livekit_token::{
+    AccessToken, AccessTokenError, AgentEndpointGrants, AgentThreadGrants, VideoGrants,
+};
 use livekit_token_source::{
     TokenSourceError, TokenSourceFixed, TokenSourceResponse, TokenSourceResult,
 };
@@ -43,15 +45,24 @@ impl ApiKey {
     }
 
     /// A token for the text endpoint that may read and write `thread_id`, and
-    /// nothing else.
+    /// call the endpoints of `agent_name`, and nothing else.
+    ///
+    /// The server needs both grants: `agentThread` for the thread, and
+    /// `agentEndpoint` to reach the agent through it.
     pub(crate) fn thread_token(
         &self,
         scope: &str,
         thread_id: &str,
+        agent_name: &str,
     ) -> Result<String, AccessTokenError> {
         AccessToken::with_api_key(&self.api_key, &self.api_secret)
             .with_identity(scope)
             .with_ttl(THREAD_TOKEN_TTL)
+            .with_agent_endpoint_grants(AgentEndpointGrants {
+                call: true,
+                agent_name: agent_name.to_owned(),
+                ..Default::default()
+            })
             .with_agent_thread_grants(AgentThreadGrants {
                 scope: scope.to_owned(),
                 thread_ids: vec![thread_id.to_owned()],
@@ -85,7 +96,8 @@ impl ApiKey {
 
 /// The token source of a thread's call. Every fetch signs a token for a new
 /// room, because an agent does not rejoin a room that already existed. The
-/// dispatch metadata names the thread, so the agent continues it.
+/// dispatch names the thread in its `thread_id` field, so the agent continues
+/// it. Without that field, the call runs in memory and keeps no history.
 pub(crate) struct CallTokenSource {
     directory: Arc<Directory>,
     thread_id: String,
@@ -104,7 +116,7 @@ impl TokenSourceFixed for CallTokenSource {
         let room = format!("thread-{}-{:08x}", self.thread_id, rand::random::<u32>());
         let dispatch = RoomAgentDispatch {
             agent_name: options.agent_name.clone(),
-            metadata: serde_json::json!({ "thread_id": self.thread_id }).to_string(),
+            thread_id: self.thread_id.clone(),
             deployment: options.deployment.clone().unwrap_or_default(),
             ..Default::default()
         };
@@ -118,5 +130,25 @@ impl TokenSourceFixed for CallTokenSource {
                 body: format!("failed to sign the room token: {error}"),
             })?;
         Ok(TokenSourceResponse { server_url: self.directory.server_url.clone(), participant_token })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use livekit_token::TokenVerifier;
+
+    use super::*;
+
+    #[test]
+    fn thread_token_grants_the_thread_and_the_endpoint() {
+        let key = ApiKey::new("key", "secret");
+        let token = key.thread_token("user", "AT_1", "dentist").unwrap();
+        let claims = TokenVerifier::with_api_key("key", "secret").verify(&token).unwrap();
+
+        assert!(claims.agent_thread.read && claims.agent_thread.write);
+        assert_eq!(claims.agent_thread.thread_ids, ["AT_1"]);
+        assert!(claims.agent_endpoint.allows("dentist", "_"));
+        assert!(claims.agent_endpoint.allows("dentist", "dev"));
+        assert!(!claims.agent_endpoint.allows("other", "_"));
     }
 }

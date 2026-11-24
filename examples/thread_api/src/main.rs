@@ -10,7 +10,9 @@
 //! optionally `THREAD_SCOPE` (default `demo-user`), `THREAD_ID` (default: the
 //! newest thread for `list_threads`, a new thread for `chat`), `AGENT_NAME`
 //! (default `dentist`), `AGENT_ENDPOINT` (default `frontend`) and
-//! `LIVEKIT_AGENT_DEPLOYMENT` (the agent worker's deployment).
+//! `LIVEKIT_AGENT_DEPLOYMENT` (the agent worker's deployment). Leave the
+//! deployment unset or empty for an agent shipped with `lk agent deploy`, and set it to
+//! the name given to `lk agent dev --deployment <name>` for a local worker.
 
 use std::collections::HashMap;
 use std::env;
@@ -35,8 +37,8 @@ use tokio::sync::{mpsc, watch};
 
 const PAGE_SIZE: i32 = 50;
 const DEFAULT_SCOPE: &str = "demo-user";
-const DEFAULT_AGENT: &str = "dentist";
-const DEFAULT_ENDPOINT: &str = "frontend";
+const DEFAULT_AGENT: &str = "my-agent-2";
+const DEFAULT_ENDPOINT: &str = "chat";
 
 /// A protobuf timestamp as `YYYY-MM-DD HH:MM:SS` in UTC.
 fn time(seconds: i64, nanos: i32) -> String {
@@ -173,6 +175,18 @@ async fn chat(
     api_secret: &str,
     scope: &str,
 ) -> Result<(), Box<dyn Error>> {
+    let agent_name = env::var("AGENT_NAME").unwrap_or_else(|_| DEFAULT_AGENT.to_owned());
+    let endpoint = env::var("AGENT_ENDPOINT").unwrap_or_else(|_| DEFAULT_ENDPOINT.to_owned());
+    // The same variable the agent worker registers its deployment with.
+    // An empty value means no deployment, like an unset variable.
+    let deployment = env::var("LIVEKIT_AGENT_DEPLOYMENT").ok().filter(|name| !name.is_empty());
+    println!("Agent:      {agent_name}");
+    println!("Endpoint:   {endpoint}");
+    println!(
+        "Deployment: {}",
+        deployment.as_deref().unwrap_or("(none: the agent registered without one)")
+    );
+
     // For development only, the directory signs every token locally with the
     // project key.
     let directory = ThreadDirectory::with_api_key(
@@ -180,11 +194,10 @@ async fn chat(
         api_key,
         api_secret,
         ThreadDirectoryOptions {
-            agent_name: env::var("AGENT_NAME").unwrap_or_else(|_| DEFAULT_AGENT.to_owned()),
-            endpoint: env::var("AGENT_ENDPOINT").unwrap_or_else(|_| DEFAULT_ENDPOINT.to_owned()),
+            agent_name,
+            endpoint,
             scope: scope.to_owned(),
-            // The same variable the agent worker registers its deployment with.
-            deployment: env::var("LIVEKIT_AGENT_DEPLOYMENT").ok(),
+            deployment,
             call_options: SessionOptions::default(),
         },
     );
@@ -327,6 +340,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let (api_key, api_secret) =
         get_env_keys().map_err(|_| "set LIVEKIT_API_KEY and LIVEKIT_API_SECRET")?;
     let scope = env::var("THREAD_SCOPE").unwrap_or_else(|_| DEFAULT_SCOPE.to_owned());
+
+    // The API key is an identifier. The secret is never printed.
+    println!("URL:        {url}");
+    println!("API key:    {api_key}");
+    println!("Scope:      {scope}");
 
     match command.as_str() {
         "list_threads" => list_threads_command(&url, &api_key, &api_secret, &scope).await,
