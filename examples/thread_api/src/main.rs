@@ -29,8 +29,8 @@ use livekit_protocol::agent::chat_context::chat_item;
 use livekit_protocol::agent::chat_message::chat_content::Payload;
 use livekit_protocol::agent::{ChatMessage, ChatRole};
 use livekit_thread::{
-    Message, MessageOrigin, SessionOptions, ThreadDirectory, ThreadDirectoryOptions, ThreadEvent,
-    ThreadState, TurnOutcome,
+    Message, MessageOrigin, SessionOptions, SessionState, ThreadDirectory, ThreadDirectoryOptions,
+    ThreadEvent, TurnOutcome,
 };
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::{mpsc, watch};
@@ -209,7 +209,6 @@ async fn chat(
     // The feed and its later changes, taken together so that no update is
     // lost or shown twice.
     let (messages, events) = thread.subscribe_with_messages();
-    let state = thread.state();
     println!(
         "Thread {}. Type a message, /call to start or end a call, /quit to leave.",
         thread.id()
@@ -218,7 +217,7 @@ async fn chat(
         print_message(message);
     }
     let feed = tokio::spawn(print_feed(events));
-    let call_state = tokio::spawn(print_call_state(state.clone()));
+    let call_state = tokio::spawn(print_call_state(thread.session().state()));
     prompt();
 
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
@@ -227,11 +226,11 @@ async fn chat(
             "" => prompt(),
             "/quit" => break,
             "/call" => {
-                let in_call = state.borrow().call.connection.is_connected();
+                let in_call = thread.session().state().borrow().connection.is_connected();
                 if in_call {
-                    thread.call().end().await;
+                    thread.session().end().await;
                 } else {
-                    match thread.call().start().await {
+                    match thread.session().start().await {
                         Ok(()) => println!("(in a call: speak now, /call to end it)"),
                         Err(error) => println!("(call failed: {error})"),
                     }
@@ -256,10 +255,10 @@ async fn chat(
 }
 
 /// Prints the call's connection and agent state when they change.
-async fn print_call_state(mut state: watch::Receiver<ThreadState>) {
-    let mut call = state.borrow_and_update().call;
+async fn print_call_state(mut state: watch::Receiver<SessionState>) {
+    let mut call = *state.borrow_and_update();
     while state.changed().await.is_ok() {
-        let current = state.borrow_and_update().call;
+        let current = *state.borrow_and_update();
         if current != call {
             call = current;
             println!("(call: {:?}, agent: {:?})", call.connection, call.agent);

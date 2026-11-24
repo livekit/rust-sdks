@@ -16,9 +16,9 @@
 //!
 //! A [`Thread`] is one conversation with an Agent 2.0 agent that lasts across
 //! text and calls. Text goes to the agent's text endpoint over A2A. The
-//! thread's [`Call`] joins a room with the agent for the same thread. Both
-//! write into one feed of [`Message`]s, and one [`ThreadState`] covers the
-//! text turns and the call.
+//! thread's [`Session`] joins a room with the agent for the same thread. Both
+//! write into one feed of [`Message`]s, and [`ThreadState`] covers the text
+//! turns. The session has its own [`SessionState`].
 //!
 //! A [`ThreadDirectory`] lists the threads of one scope (usually one user),
 //! creates new threads and opens existing ones. Threads run their tasks on
@@ -45,14 +45,14 @@
 //! thread.send_text("Hello!").await?;
 //! thread.state().wait_for(|state| state.turn.is_idle()).await?;
 //!
-//! thread.call().start().await?;
-//! thread.state().wait_for(|state| state.call.agent.is_connected()).await?;
+//! thread.session().start().await?;
+//! thread.session().state().wait_for(|state| state.agent.is_connected()).await?;
 //! # Ok(())
 //! # }
 //! ```
 
 mod a2a;
-mod call;
+mod a2a_client;
 mod credentials;
 mod directory;
 mod error;
@@ -60,12 +60,11 @@ mod feed;
 mod thread;
 mod turn;
 
-pub use call::Call;
 pub use directory::{PageToken, ThreadDirectory, ThreadDirectoryOptions, ThreadInfo, ThreadPage};
-pub use error::{CallError, DirectoryError, SendError};
+pub use error::{DirectoryError, SendError};
 pub use thread::{Thread, ThreadEvent, ThreadState, TurnOutcome, TurnState};
 
 pub use livekit_session::{
-    AgentActivity, AgentFailure, AgentState, Message, MessageOrigin, SessionConnectionState,
-    SessionOptions, SessionState,
+    AgentActivity, AgentFailure, AgentState, Message, MessageOrigin, Session,
+    SessionConnectionState, SessionOptions, SessionStartError, SessionState,
 };

@@ -17,17 +17,15 @@ use std::sync::{Arc, Mutex};
 
 use chrono::Utc;
 use livekit::prelude::ParticipantIdentity;
-use livekit_session::{Message, MessageOrigin, Session, SessionEvent, SessionState};
+use livekit_session::{Message, MessageOrigin, Session, SessionEvent};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 
-use crate::a2a;
-use crate::call::Call;
+use crate::a2a_client::{A2aClient, ClientEvent};
 use crate::credentials::CallTokenSource;
 use crate::directory::{Directory, ThreadInfo};
 use crate::error::SendError;
 use crate::feed::{lock, Shared, Update};
-use crate::turn::{Recovery, Turn};
 
 /// A change to a [`Thread`]'s feed or turns. The turn state is also
 /// observed through [`Thread::state`].
@@ -80,34 +78,31 @@ impl TurnState {
 pub struct ThreadState {
     /// What the agent is doing with the thread's text.
     pub turn: TurnState,
-    /// The connection and agent state of the thread's [`Call`].
-    pub call: SessionState,
 }
 
 /// One conversation with an agent that lasts across text and calls, from a
 /// [`ThreadDirectory`](crate::ThreadDirectory).
 ///
-/// Text goes to the agent over A2A with [`send_text`](Self::send_text). The
-/// thread's [`call`](Self::call) joins a room with the agent for the same
-/// thread. The feed ([`messages`](Self::messages),
+/// A thread is the memory of the conversation. It composes two transports: an
+/// A2A client for text ([`send_text`](Self::send_text)), and a [`Session`]
+/// for calls ([`session`](Self::session)), which joins a room with the agent
+/// for the same thread. The feed ([`messages`](Self::messages),
 /// [`subscribe`](Self::subscribe)) merges the history, the text turns and the
-/// call's transcripts, and [`state`](Self::state) covers the turns and the
-/// call.
+/// session's transcripts, and [`state`](Self::state) covers the text turns.
 ///
 /// [`end`](Self::end) or dropping the thread stops its turns and ends its
-/// call. The thread itself stays on the server and can be opened again.
+/// session. The thread itself stays on the server and can be opened again.
 pub struct Thread {
     info: ThreadInfo,
-    directory: Arc<Directory>,
     shared: Arc<Shared>,
     user: ParticipantIdentity,
-    agent: ParticipantIdentity,
-    call: Call,
+    a2a: A2aClient,
+    session: Session,
     owned: Mutex<Owned>,
 }
 
-/// The tasks that the thread owns: its turns, and the task that copies the
-/// call into the thread.
+/// The task that the thread owns: the one that copies the transports into the
+/// feed.
 #[derive(Default)]
 struct Owned {
     ended: bool,
@@ -123,15 +118,15 @@ impl Thread {
             CallTokenSource::new(Arc::clone(&directory), &info.id),
             directory.options.call_options.clone(),
         );
+        let (a2a, a2a_events) = A2aClient::new(Arc::clone(&directory), &info.id);
         let mut owned = Owned::default();
-        owned.tasks.spawn(forward_call(session.subscribe(), session.state(), Arc::clone(&shared)));
+        owned.tasks.spawn(forward(session.subscribe(), a2a_events, Arc::clone(&shared)));
         Self {
             user: ParticipantIdentity(directory.options.scope.clone()),
-            agent: ParticipantIdentity(directory.options.agent_name.clone()),
-            call: Call::new(session, Arc::clone(&shared)),
+            a2a,
+            session,
             shared,
             owned: Mutex::new(owned),
-            directory,
             info,
         }
     }
@@ -212,34 +207,16 @@ impl Thread {
             return Err(SendError::Ended);
         }
 
-        let thread_id = &self.info.id;
-        let message_id = new_id("msg");
-        let input_task = self.shared.input_task();
-        let body = a2a::stream_request(
-            &new_id("rpc"),
-            &message_id,
-            thread_id,
-            input_task.as_deref(),
-            text,
-        );
-        let options = &self.directory.options;
-        let token =
-            self.directory.api_key.thread_token(&options.scope, thread_id, &options.agent_name)?;
-        let mut frames =
-            a2a::open(&self.directory.endpoint_url, &token, "text/event-stream", body).await?;
+        let accepted = self.a2a.send(text).await?;
 
-        // The first frame says whether the agent accepted the message.
-        let first = frames.next().await?.ok_or(SendError::EmptyResponse)?;
-        if let Some(error) = first.error {
-            return Err(SendError::Rejected { code: error.code, reason: error.reason });
-        }
-
-        let mut owned = lock(&self.owned);
+        let owned = lock(&self.owned);
         if owned.ended {
             return Err(SendError::Ended);
         }
+        // The user's message and the turn's start come before any frame of the
+        // turn reaches the feed: the turn runs only after `start`.
         let message = self.shared.upsert(Update {
-            id: message_id,
+            id: accepted.message_id().to_owned(),
             timestamp: Utc::now(),
             origin: MessageOrigin::UserInput,
             participant_identity: self.user.clone(),
@@ -247,32 +224,29 @@ impl Thread {
             is_final: true,
         });
         self.shared.begin_turn();
-
-        let mut turn = Turn::new(Arc::clone(&self.shared), self.agent.clone());
-        if let Some(outcome) = turn.apply(first) {
-            turn.end(outcome);
-        } else {
-            // Turns that ended are removed, so the set does not grow.
-            while owned.tasks.try_join_next().is_some() {}
-            let recovery = Recovery {
-                url: self.directory.endpoint_url.clone(),
-                token,
-                context_id: thread_id.clone(),
-            };
-            owned.tasks.spawn(turn.run(frames, recovery));
-        }
+        accepted.start();
+        drop(owned);
         Ok(message)
     }
 
-    /// The thread's call. [`Call::start`] joins a room with the agent, and
-    /// its state is [`ThreadState::call`].
-    pub fn call(&self) -> &Call {
-        &self.call
+    /// The thread's session, for calls. [`Session::start`] joins a new room
+    /// with the agent, which continues the thread, and the session's state is
+    /// [`Session::state`].
+    ///
+    /// - The session's transcripts appear in the thread's feed. Send text with
+    ///   [`send_text`](Self::send_text) instead of [`Session::send_text`]: the
+    ///   thread's text turns go over A2A, which is not the case for text sent
+    ///   in the room.
+    /// - Every start joins a new room, so register RPC methods and other room
+    ///   state again after each start.
+    /// - [`end`](Self::end) ends the session, but does not stop it from
+    ///   starting again. Do not start the session of an ended thread.
+    pub fn session(&self) -> &Session {
+        &self.session
     }
 
-    /// Ends the thread: stops its turns, ends its call and ends the feed.
-    /// Later sends fail with [`SendError::Ended`], and the call does not
-    /// start again.
+    /// Ends the thread: stops its turns, ends its session and ends the feed.
+    /// Later sends fail with [`SendError::Ended`].
     pub async fn end(&self) {
         let mut tasks = {
             let mut owned = lock(&self.owned);
@@ -283,30 +257,30 @@ impl Thread {
             mem::take(&mut owned.tasks)
         };
         tasks.shutdown().await;
-        self.call.close();
-        self.call.end().await;
+        self.a2a.end().await;
+        self.session.end().await;
         self.shared.close();
     }
 }
 
 impl Drop for Thread {
     fn drop(&mut self) {
-        // The tasks stop when their `JoinSet` drops with the thread, and the
-        // call's session closes its room when the call drops with it.
+        // The tasks stop when their `JoinSet`s drop with the thread and its
+        // A2A client, and the session closes its room when it drops.
         self.shared.close();
     }
 }
 
-/// Copies the call's messages into the thread's feed and the call's state
-/// into the thread's state, until the thread aborts this task.
-async fn forward_call(
-    mut events: mpsc::UnboundedReceiver<SessionEvent>,
-    mut state: watch::Receiver<SessionState>,
+/// Copies the session's messages and the A2A client's events into the
+/// thread's feed and state, until the thread aborts this task.
+async fn forward(
+    mut call: mpsc::UnboundedReceiver<SessionEvent>,
+    mut text: mpsc::UnboundedReceiver<ClientEvent>,
     shared: Arc<Shared>,
 ) {
     loop {
         tokio::select! {
-            event = events.recv() => match event {
+            event = call.recv() => match event {
                 Some(SessionEvent::MessageUpserted(message)) => {
                     shared.upsert(Update::from(message));
                 }
@@ -314,18 +288,16 @@ async fn forward_call(
                 // The session is gone, which only happens with the thread.
                 None => return,
             },
-            changed = state.changed() => {
-                if changed.is_err() {
-                    return;
+            event = text.recv() => match event {
+                Some(ClientEvent::Message(update)) => {
+                    shared.upsert(update);
                 }
-                shared.sync_call(&state);
-            }
+                Some(ClientEvent::TurnEnded(outcome)) => shared.end_turn(outcome),
+                // The client is gone, which only happens with the thread.
+                None => return,
+            },
         }
     }
-}
-
-fn new_id(prefix: &str) -> String {
-    format!("{prefix}_{:032x}", rand::random::<u128>())
 }
 
 #[cfg(test)]
@@ -334,7 +306,7 @@ mod tests {
 
     use livekit_protocol::agent::agent_thread;
 
-    use crate::{CallError, SessionOptions, ThreadDirectory, ThreadDirectoryOptions};
+    use crate::{SessionOptions, ThreadDirectory, ThreadDirectoryOptions};
 
     fn thread() -> Thread {
         let directory = ThreadDirectory::with_api_key(
@@ -369,7 +341,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dropping_the_thread_frees_its_feed_and_its_call() {
+    async fn dropping_the_thread_frees_its_feed_and_its_transports() {
         let thread = thread();
         let shared = Arc::downgrade(&thread.shared);
         let mut events = thread.subscribe();
@@ -379,15 +351,14 @@ mod tests {
         settle().await;
 
         assert!(events.recv().await.is_none());
-        // The call and the forwarding task held the other strong references
-        // to the feed: both are gone with the thread, and the call's session
-        // with the call.
+        // The forwarding task held the other strong reference to the feed: it
+        // is gone with the thread, and the session and the A2A client with it.
         assert!(shared.upgrade().is_none());
         assert!(state.changed().await.is_err());
     }
 
     #[tokio::test]
-    async fn ending_the_thread_stops_sends_and_calls() {
+    async fn ending_the_thread_stops_sends() {
         let thread = thread();
         let mut events = thread.subscribe();
 
@@ -395,10 +366,8 @@ mod tests {
 
         assert!(events.recv().await.is_none());
         assert!(matches!(thread.send_text("Hi").await, Err(SendError::Ended)));
-        assert!(matches!(thread.call().start().await, Err(CallError::ThreadEnded)));
         assert_eq!(*thread.state().borrow(), ThreadState::default());
-        // The forwarding task released the feed: only the thread and its
-        // call hold it.
-        assert_eq!(Arc::strong_count(&thread.shared), 2);
+        // The forwarding task released the feed: only the thread holds it.
+        assert_eq!(Arc::strong_count(&thread.shared), 1);
     }
 }

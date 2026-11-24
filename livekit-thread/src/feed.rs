@@ -20,7 +20,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use chrono::{DateTime, Utc};
 use livekit::prelude::ParticipantIdentity;
-use livekit_session::{Message, MessageOrigin, SessionState};
+use livekit_session::{Message, MessageOrigin};
 use tokio::sync::{mpsc, watch};
 
 use crate::thread::{ThreadEvent, ThreadState, TurnOutcome, TurnState};
@@ -118,9 +118,6 @@ impl Feed {
 struct Turns {
     /// Turns that the agent accepted and that have not ended.
     active: usize,
-    /// The task that waits for the user's input, which the next message
-    /// continues.
-    input_task: Option<String>,
 }
 
 pub(crate) struct Shared {
@@ -174,28 +171,19 @@ impl Shared {
         self.state.subscribe()
     }
 
-    pub(crate) fn input_task(&self) -> Option<String> {
-        lock(&self.turns).input_task.clone()
-    }
-
-    /// Starts a turn that the agent accepted. A message continues the task
-    /// that waited for input, so that task no longer waits.
+    /// Starts a turn that the agent accepted.
     pub(crate) fn begin_turn(&self) {
         let mut turns = lock(&self.turns);
-        turns.input_task = None;
         turns.active += 1;
         self.set_turn(TurnState::Working);
     }
 
     /// Ends a turn: publishes its outcome, and the idle state when no other
     /// turn runs.
-    pub(crate) fn end_turn(&self, outcome: TurnOutcome, task_id: Option<String>) {
+    pub(crate) fn end_turn(&self, outcome: TurnOutcome) {
         {
             let mut turns = lock(&self.turns);
             turns.active = turns.active.saturating_sub(1);
-            if outcome == TurnOutcome::InputRequired {
-                turns.input_task = task_id;
-            }
             if turns.active == 0 {
                 self.set_turn(TurnState::Idle);
             }
@@ -203,20 +191,7 @@ impl Shared {
         lock(&self.feed).dispatch(&ThreadEvent::TurnEnded(outcome));
     }
 
-    /// Copies the call's current state into the thread's state. The call's
-    /// state is read under the thread's state lock, so that of two writers
-    /// the older state can never land last.
-    pub(crate) fn sync_call(&self, call: &watch::Receiver<SessionState>) {
-        self.state.send_if_modified(|state| {
-            let current = *call.borrow();
-            let changed = state.call != current;
-            state.call = current;
-            changed
-        });
-    }
-
-    /// Ends the feed: subscribers' receivers end, and the state is idle and
-    /// disconnected.
+    /// Ends the feed: subscribers' receivers end, and the state is idle.
     pub(crate) fn close(&self) {
         {
             let mut feed = lock(&self.feed);
@@ -299,30 +274,10 @@ mod tests {
         let state = shared.watch();
         shared.begin_turn();
         shared.begin_turn();
-        shared.end_turn(TurnOutcome::Canceled, None);
+        shared.end_turn(TurnOutcome::Canceled);
         assert_eq!(state.borrow().turn, TurnState::Working);
-        shared.end_turn(TurnOutcome::InputRequired, Some("t".into()));
+        shared.end_turn(TurnOutcome::InputRequired);
         assert!(state.borrow().turn.is_idle());
-        assert_eq!(shared.input_task().as_deref(), Some("t"));
-
-        shared.begin_turn();
-        assert_eq!(shared.input_task(), None);
-    }
-
-    #[test]
-    fn sync_call_mirrors_the_call_state_until_close() {
-        use livekit_session::SessionConnectionState;
-
-        let shared = Shared::new(Vec::new());
-        let state = shared.watch();
-        let (sender, call) = watch::channel(SessionState::default());
-        sender.send_modify(|state| state.connection = SessionConnectionState::Connecting);
-
-        shared.sync_call(&call);
-        assert_eq!(state.borrow().call.connection, SessionConnectionState::Connecting);
-
-        shared.close();
-        assert_eq!(*state.borrow(), ThreadState::default());
     }
 
     #[test]

@@ -13,16 +13,18 @@
 // limitations under the License.
 
 //! One turn of the agent: the frames of one `SendStreamingMessage` response, into
-//! the feed as one growing answer.
+//! events as one growing answer.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, Utc};
 use livekit::prelude::ParticipantIdentity;
 use livekit_session::MessageOrigin;
+use tokio::sync::mpsc;
 
 use crate::a2a::{self, Frame, Frames, TaskState, WireMessage};
-use crate::feed::{Shared, Update};
+use crate::a2a_client::ClientEvent;
+use crate::feed::{lock, Update};
 use crate::thread::TurnOutcome;
 
 /// Where to ask for the state of a task after its stream broke.
@@ -33,7 +35,9 @@ pub(crate) struct Recovery {
 }
 
 pub(crate) struct Turn {
-    shared: Arc<Shared>,
+    events: mpsc::UnboundedSender<ClientEvent>,
+    /// Set when the turn ends with a question for the user.
+    input_task: Arc<Mutex<Option<String>>>,
     agent: ParticipantIdentity,
     started: DateTime<Utc>,
     /// The task of the turn. The answer message has this id.
@@ -42,8 +46,19 @@ pub(crate) struct Turn {
 }
 
 impl Turn {
-    pub(crate) fn new(shared: Arc<Shared>, agent: ParticipantIdentity) -> Self {
-        Self { shared, agent, started: Utc::now(), task_id: None, answer: String::new() }
+    pub(crate) fn new(
+        events: mpsc::UnboundedSender<ClientEvent>,
+        input_task: Arc<Mutex<Option<String>>>,
+        agent: ParticipantIdentity,
+    ) -> Self {
+        Self {
+            events,
+            input_task,
+            agent,
+            started: Utc::now(),
+            task_id: None,
+            answer: String::new(),
+        }
     }
 
     /// Follows the remaining frames until the turn ends, then ends it. When
@@ -100,10 +115,14 @@ impl Turn {
 
     /// Ends the turn with `outcome`.
     pub(crate) fn end(self, outcome: TurnOutcome) {
-        self.shared.end_turn(outcome, self.task_id);
+        if outcome == TurnOutcome::InputRequired {
+            *lock(&self.input_task) = self.task_id;
+        }
+        // The receiver is gone only when the thread is.
+        let _ = self.events.send(ClientEvent::TurnEnded(outcome));
     }
 
-    /// Applies one frame to the feed. Returns the outcome when the turn ended.
+    /// Applies one frame to the answer. Returns the outcome when the turn ended.
     pub(crate) fn apply(&mut self, frame: Frame) -> Option<TurnOutcome> {
         if let Some(error) = frame.error {
             return Some(self.finish(TaskState::Failed, None, Some(error.reason)));
@@ -145,7 +164,7 @@ impl Turn {
         None
     }
 
-    /// Completes the answer in the feed and maps the final state to the
+    /// Completes the answer and maps the final state to the
     /// turn's outcome.
     fn finish(
         &mut self,
@@ -189,14 +208,15 @@ impl Turn {
         let Some(task_id) = &self.task_id else {
             return;
         };
-        self.shared.upsert(Update {
+        // The receiver is gone only when the thread is.
+        let _ = self.events.send(ClientEvent::Message(Update {
             id: task_id.clone(),
             timestamp: self.started,
             origin: MessageOrigin::AgentText,
             participant_identity: self.agent.clone(),
             text: self.answer.clone(),
             is_final,
-        });
+        }));
     }
 }
 
@@ -208,15 +228,34 @@ mod tests {
         serde_json::from_str(json).unwrap()
     }
 
-    fn turn() -> (Arc<Shared>, Turn) {
-        let shared = Arc::new(Shared::new(Vec::new()));
-        let turn = Turn::new(Arc::clone(&shared), ParticipantIdentity("agent".into()));
-        (shared, turn)
+    struct Harness {
+        events: mpsc::UnboundedReceiver<ClientEvent>,
+        input_task: Arc<Mutex<Option<String>>>,
+    }
+
+    impl Harness {
+        /// The answer messages reported so far.
+        fn messages(&mut self) -> Vec<Update> {
+            let mut messages = Vec::new();
+            while let Ok(event) = self.events.try_recv() {
+                if let ClientEvent::Message(update) = event {
+                    messages.push(update);
+                }
+            }
+            messages
+        }
+    }
+
+    fn turn() -> (Harness, Turn) {
+        let (sender, events) = mpsc::unbounded_channel();
+        let input_task = Arc::<Mutex<Option<String>>>::default();
+        let turn = Turn::new(sender, Arc::clone(&input_task), ParticipantIdentity("agent".into()));
+        (Harness { events, input_task }, turn)
     }
 
     #[test]
     fn streamed_answer_grows_and_completes() {
-        let (shared, mut turn) = turn();
+        let (mut harness, mut turn) = turn();
         let frames = [
             r#"{"result":{"task":{"id":"t","status":{"state":"TASK_STATE_SUBMITTED"}}}}"#,
             r#"{"result":{"statusUpdate":{"taskId":"t","status":{"state":"TASK_STATE_WORKING"}}}}"#,
@@ -226,25 +265,27 @@ mod tests {
         for json in frames {
             assert_eq!(turn.apply(frame(json)), None);
         }
-        let messages = shared.messages();
-        assert_eq!((messages[0].text.as_str(), messages[0].is_final), ("Hello", false));
+        // Each chunk reports the whole answer so far.
+        let messages = harness.messages();
+        let last = messages.last().expect("an answer message");
+        assert_eq!((last.text.as_str(), last.is_final), ("Hello", false));
 
         let done = r#"{"result":{"statusUpdate":{"taskId":"t","final":true,"status":{"state":"TASK_STATE_COMPLETED"}}}}"#;
         assert_eq!(turn.apply(frame(done)), Some(TurnOutcome::Completed));
-        let messages = shared.messages();
+        let messages = harness.messages();
         assert_eq!(messages.len(), 1);
         assert_eq!((messages[0].id.as_str(), messages[0].is_final), ("t", true));
     }
 
     #[test]
     fn input_required_shows_the_question() {
-        let (shared, mut turn) = turn();
+        let (mut harness, mut turn) = turn();
         let ask = r#"{"result":{"statusUpdate":{"taskId":"t","final":true,"status":{"state":"TASK_STATE_INPUT_REQUIRED",
             "message":{"role":"ROLE_AGENT","parts":[{"text":"Which day?"}]}}}}}"#;
         assert_eq!(turn.apply(frame(ask)), Some(TurnOutcome::InputRequired));
-        assert_eq!(shared.messages()[0].text, "Which day?");
+        assert_eq!(harness.messages()[0].text, "Which day?");
         turn.end(TurnOutcome::InputRequired);
-        assert_eq!(shared.input_task().as_deref(), Some("t"));
+        assert_eq!(lock(&harness.input_task).as_deref(), Some("t"));
     }
 
     #[test]

@@ -14,7 +14,6 @@
 
 use livekit_api::services::ServiceError;
 use livekit_net::TransportError;
-use livekit_session::SessionStartError;
 use livekit_token::AccessTokenError;
 use thiserror::Error;
 
@@ -57,16 +56,4 @@ pub enum SendError {
     /// The agent endpoint closed the response without a frame.
     #[error("the agent endpoint sent no response")]
     EmptyResponse,
-}
-
-/// Why a [`Call`](crate::Call) could not start.
-#[derive(Debug, Error)]
-#[non_exhaustive]
-pub enum CallError {
-    /// The thread has ended, which also ends its call.
-    #[error("the thread has ended")]
-    ThreadEnded,
-    /// The call's session failed to start.
-    #[error("failed to start the call: {0}")]
-    Start(#[from] SessionStartError),
 }
