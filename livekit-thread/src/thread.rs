@@ -22,7 +22,6 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 
 use crate::a2a_client::{A2aClient, ClientEvent};
-use crate::credentials::RoomTokenSource;
 use crate::directory::{Directory, ThreadInfo};
 use crate::error::SendError;
 use crate::feed::{lock, Shared, Update};
@@ -114,11 +113,13 @@ impl Thread {
     /// Must be called within a Tokio runtime.
     pub(crate) fn new(directory: Arc<Directory>, info: ThreadInfo, history: Vec<Update>) -> Self {
         let shared = Arc::new(Shared::new(history));
-        let session = Session::new(
-            RoomTokenSource::new(Arc::clone(&directory), &info.id),
-            directory.options.session_options.clone(),
+        let session = directory.room_tokens.session(&directory.options, &info.id);
+        let (a2a, a2a_events) = A2aClient::new(
+            Arc::clone(&directory.a2a_tokens),
+            &directory.endpoint_url,
+            &directory.options.agent_name,
+            &info.id,
         );
-        let (a2a, a2a_events) = A2aClient::new(Arc::clone(&directory), &info.id);
         let mut owned = Owned::default();
         owned.tasks.spawn(forward(session.subscribe(), a2a_events, Arc::clone(&shared)));
         Self {

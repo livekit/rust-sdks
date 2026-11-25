@@ -14,8 +14,9 @@
 
 use livekit_api::services::ServiceError;
 use livekit_net::TransportError;
-use livekit_token::AccessTokenError;
 use thiserror::Error;
+
+use crate::credentials::TokenError;
 
 /// Why a [`ThreadDirectory`](crate::ThreadDirectory) request failed.
 #[derive(Debug, Error)]
@@ -24,6 +25,21 @@ pub enum DirectoryError {
     /// The threads service refused the request or could not be reached.
     #[error("threads service request failed: {0}")]
     Service(#[from] ServiceError),
+    /// The token for the threads service could not be obtained.
+    #[error("failed to get the threads service token: {reason}")]
+    Token { reason: String },
+}
+
+impl From<TokenError> for DirectoryError {
+    fn from(error: TokenError) -> Self {
+        Self::Token { reason: error.reason }
+    }
+}
+
+impl From<TokenError> for SendError {
+    fn from(error: TokenError) -> Self {
+        Self::Token { reason: error.reason }
+    }
 }
 
 /// Why [`Thread::send_text`](crate::Thread::send_text) failed. The message
@@ -37,9 +53,9 @@ pub enum SendError {
     /// No HTTP client is available.
     #[error("no HTTP client available; enable a livekit-net backend feature or call livekit_net::set_http_stream_client")]
     TransportNotConfigured,
-    /// The token for the agent endpoint could not be signed.
-    #[error("failed to sign the thread token: {0}")]
-    Token(#[from] AccessTokenError),
+    /// The token for the agent endpoint could not be obtained.
+    #[error("failed to get the thread token: {reason}")]
+    Token { reason: String },
     /// The request did not reach the agent endpoint.
     #[error("request failed: {0}")]
     Transport(#[from] TransportError),

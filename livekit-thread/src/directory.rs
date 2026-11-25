@@ -23,8 +23,9 @@ use livekit_protocol::agent::chat_context::chat_item;
 use livekit_protocol::agent::chat_message::chat_content::Payload;
 use livekit_protocol::agent::ChatRole;
 use livekit_session::{MessageOrigin, SessionOptions};
+use livekit_token_source::TokenSourceConfigurable;
 
-use crate::credentials::ApiKey;
+use crate::credentials::{A2aTokenSource, ApiKeyTokens, DirectoryTokenSource, RoomTokens};
 use crate::error::DirectoryError;
 use crate::feed::Update;
 use crate::thread::Thread;
@@ -118,13 +119,27 @@ pub struct ThreadDirectory {
     pub(crate) inner: Arc<Directory>,
 }
 
+#[derive(Clone)]
 pub(crate) struct Directory {
     pub(crate) options: ThreadDirectoryOptions,
-    pub(crate) server_url: String,
-    pub(crate) api_key: ApiKey,
+    server_url: String,
     /// The JSON-RPC URL of the text endpoint.
     pub(crate) endpoint_url: String,
-    threads: ThreadClient,
+    directory_tokens: Arc<dyn DirectoryTokenSource>,
+    pub(crate) a2a_tokens: Arc<dyn A2aTokenSource>,
+    pub(crate) room_tokens: RoomTokens,
+}
+
+impl Directory {
+    /// A threads service client for one operation, with a token that is fresh
+    /// when the operation starts.
+    ///
+    /// The client is built per operation, because the service's client takes
+    /// a fixed token. That costs a connection per operation.
+    async fn threads(&self) -> Result<ThreadClient, DirectoryError> {
+        let token = self.directory_tokens.fetch_directory_token().await?;
+        Ok(ThreadClient::with_token(&self.server_url, &token))
+    }
 }
 
 impl ThreadDirectory {
@@ -142,15 +157,40 @@ impl ThreadDirectory {
         options: ThreadDirectoryOptions,
     ) -> Self {
         let endpoint_url = endpoint_url(server_url, &options);
+        let tokens = Arc::new(ApiKeyTokens::new(api_key, api_secret, server_url, &options));
         Self {
             inner: Arc::new(Directory {
-                threads: ThreadClient::with_api_key(server_url, api_key, api_secret),
-                api_key: ApiKey::new(api_key, api_secret),
                 server_url: server_url.to_owned(),
                 endpoint_url,
                 options,
+                directory_tokens: tokens.clone(),
+                a2a_tokens: tokens.clone(),
+                room_tokens: RoomTokens::Local(tokens),
             }),
         }
+    }
+
+    /// Fetches the room tokens of the threads' sessions from `token_source`
+    /// instead of signing them locally. Directory and text tokens are still
+    /// signed locally.
+    ///
+    /// Every session start fetches with the agent's name, the scope as the
+    /// participant identity, the deployment if set, and the thread's id
+    /// ([`TokenSourceFetchOptions::with_thread_id`]), which the token server
+    /// puts in the agent dispatch. Pass the source itself, not one wrapped in
+    /// [`cached`](TokenSourceConfigurable::cached): every start joins a new
+    /// room.
+    ///
+    /// Applies to threads created or opened afterwards.
+    ///
+    /// [`TokenSourceFetchOptions::with_thread_id`]: livekit_token_source::TokenSourceFetchOptions::with_thread_id
+    pub fn with_room_token_source(
+        self,
+        token_source: impl TokenSourceConfigurable + Send + Sync + 'static,
+    ) -> Self {
+        let mut directory = (*self.inner).clone();
+        directory.room_tokens = RoomTokens::Remote(Arc::new(token_source));
+        Self { inner: Arc::new(directory) }
     }
 
     /// The options the directory was created with.
@@ -184,20 +224,20 @@ impl ThreadDirectory {
             page_token: after.map(|token| token.0.clone()).unwrap_or_default(),
             limit: PAGE_SIZE,
         };
-        Ok(self.inner.threads.list(request).await?.into())
+        Ok(self.inner.threads().await?.list(request).await?.into())
     }
 
     /// The current record of the thread `thread_id`, e.g. to refresh one
     /// entry of a list after a turn.
     pub async fn get(&self, thread_id: &str) -> Result<ThreadInfo, DirectoryError> {
-        Ok(self.inner.threads.get(thread_id).await?.into())
+        Ok(self.inner.threads().await?.get(thread_id).await?.into())
     }
 
     /// Creates a new, empty thread in the scope.
     pub async fn create(&self) -> Result<Thread, DirectoryError> {
         let request =
             CreateRequest { scope: self.inner.options.scope.clone(), ..Default::default() };
-        let created = self.inner.threads.create(request).await?;
+        let created = self.inner.threads().await?.create(request).await?;
         Ok(Thread::new(Arc::clone(&self.inner), created.into(), Vec::new()))
     }
 
@@ -207,7 +247,9 @@ impl ThreadDirectory {
     /// The history is the agent's own lane, which holds its text turns and
     /// its calls.
     pub async fn open(&self, thread_id: &str) -> Result<Thread, DirectoryError> {
-        let (info, history) = tokio::try_join!(self.get(thread_id), self.history(thread_id))?;
+        let threads = self.inner.threads().await?;
+        let (info, history) =
+            tokio::try_join!(get_info(&threads, thread_id), self.history(&threads, thread_id))?;
         Ok(Thread::new(Arc::clone(&self.inner), info, history))
     }
 
@@ -215,11 +257,15 @@ impl ThreadDirectory {
     /// [`Thread`] open on it is not ended: its later sends fail at the
     /// endpoint.
     pub async fn delete(&self, thread_id: &str) -> Result<(), DirectoryError> {
-        Ok(self.inner.threads.delete(thread_id).await?)
+        Ok(self.inner.threads().await?.delete(thread_id).await?)
     }
 
     /// Every text message of the agent's lane in `thread_id`, oldest first.
-    async fn history(&self, thread_id: &str) -> Result<Vec<Update>, DirectoryError> {
+    async fn history(
+        &self,
+        threads: &ThreadClient,
+        thread_id: &str,
+    ) -> Result<Vec<Update>, DirectoryError> {
         let user = ParticipantIdentity(self.inner.options.scope.clone());
         let agent = ParticipantIdentity(self.inner.options.agent_name.clone());
         let mut history = Vec::new();
@@ -232,7 +278,7 @@ impl ThreadDirectory {
                 limit: PAGE_SIZE,
                 sort_order: agent_thread::SortOrder::Asc as i32,
             };
-            let page = self.inner.threads.items(request).await?;
+            let page = threads.items(request).await?;
             history
                 .extend(page.items.iter().filter_map(|item| history_update(item, &user, &agent)));
             if page.next_page_token.is_empty() {
@@ -241,6 +287,10 @@ impl ThreadDirectory {
             page_token = page.next_page_token;
         }
     }
+}
+
+async fn get_info(threads: &ThreadClient, thread_id: &str) -> Result<ThreadInfo, DirectoryError> {
+    Ok(threads.get(thread_id).await?.into())
 }
 
 /// `https://<project>/agents/<agent>/<deployment>/<endpoint>/v1` for the

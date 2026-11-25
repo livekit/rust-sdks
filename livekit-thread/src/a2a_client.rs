@@ -23,7 +23,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
 use crate::a2a::{self, Frame, Frames};
-use crate::directory::Directory;
+use crate::credentials::A2aTokenSource;
 use crate::error::SendError;
 use crate::feed::{lock, Update};
 use crate::thread::TurnOutcome;
@@ -42,7 +42,9 @@ pub(crate) enum ClientEvent {
 /// The text transport of one thread. Owns the tasks of its turns, which stop
 /// with [`end`](Self::end) or when the client drops.
 pub(crate) struct A2aClient {
-    directory: Arc<Directory>,
+    tokens: Arc<dyn A2aTokenSource>,
+    /// The JSON-RPC URL of the text endpoint.
+    endpoint_url: String,
     thread_id: String,
     agent: ParticipantIdentity,
     /// Unbounded: a turn must never block on the thread, and the rate is
@@ -60,15 +62,17 @@ impl A2aClient {
     /// Creates the client and the receiver of its events. The receiver ends
     /// when the client drops.
     pub(crate) fn new(
-        directory: Arc<Directory>,
+        tokens: Arc<dyn A2aTokenSource>,
+        endpoint_url: &str,
+        agent_name: &str,
         thread_id: &str,
     ) -> (Self, mpsc::UnboundedReceiver<ClientEvent>) {
         let (events, receiver) = mpsc::unbounded_channel();
-        let agent = ParticipantIdentity(directory.options.agent_name.clone());
         let client = Self {
-            directory,
+            tokens,
+            endpoint_url: endpoint_url.to_owned(),
             thread_id: thread_id.to_owned(),
-            agent,
+            agent: ParticipantIdentity(agent_name.to_owned()),
             events,
             input_task: Arc::default(),
             turns: Mutex::default(),
@@ -90,14 +94,8 @@ impl A2aClient {
             input_task.as_deref(),
             text,
         );
-        let options = &self.directory.options;
-        let token = self.directory.api_key.thread_token(
-            &options.scope,
-            &self.thread_id,
-            &options.agent_name,
-        )?;
-        let mut frames =
-            a2a::open(&self.directory.endpoint_url, &token, "text/event-stream", body).await?;
+        let token = self.tokens.fetch_thread_token(&self.thread_id).await?;
+        let mut frames = a2a::open(&self.endpoint_url, &token, "text/event-stream", body).await?;
 
         // The first frame says whether the agent accepted the message.
         let first = frames.next().await?.ok_or(SendError::EmptyResponse)?;
@@ -143,7 +141,7 @@ impl Accepted<'_> {
             return;
         }
         let recovery = Recovery {
-            url: client.directory.endpoint_url.clone(),
+            url: client.endpoint_url.clone(),
             token: self.token,
             context_id: client.thread_id.clone(),
         };
@@ -161,24 +159,23 @@ fn new_id(prefix: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ThreadDirectory, ThreadDirectoryOptions};
-    use livekit_session::SessionOptions;
+    use crate::credentials::TokenError;
+
+    struct NoTokens;
+
+    #[async_trait::async_trait]
+    impl A2aTokenSource for NoTokens {
+        async fn fetch_thread_token(&self, _thread_id: &str) -> Result<String, TokenError> {
+            Err(TokenError { reason: "no tokens".into() })
+        }
+    }
 
     #[tokio::test]
-    async fn dropping_the_client_ends_its_events() {
-        let directory = ThreadDirectory::with_api_key(
-            "wss://example.invalid",
-            "key",
-            "secret",
-            ThreadDirectoryOptions {
-                agent_name: "agent".into(),
-                endpoint: "chat".into(),
-                scope: "user".into(),
-                deployment: None,
-                session_options: SessionOptions::default(),
-            },
-        );
-        let (client, mut events) = A2aClient::new(Arc::clone(&directory.inner), "AT_test");
+    async fn a_failed_token_fails_the_send_and_dropping_the_client_ends_its_events() {
+        let (client, mut events) =
+            A2aClient::new(Arc::new(NoTokens), "https://example.invalid", "agent", "AT_test");
+
+        assert!(matches!(client.send("Hi").await, Err(SendError::Token { .. })));
 
         client.end().await;
         drop(client);
