@@ -87,6 +87,8 @@ pub mod ffi {
 
         type PeerConnection = crate::peer_connection::ffi::PeerConnection;
         type PeerConnectionFactory;
+        type NeuralResidualEchoModel =
+            crate::neural_residual_echo_model::ffi::NeuralResidualEchoModel;
 
         fn create_peer_connection_factory() -> SharedPtr<PeerConnectionFactory>;
         fn create_peer_connection_factory_with_zero_playout_delay(
@@ -95,6 +97,11 @@ pub mod ffi {
             zero_playout_delay: bool,
             enable_warp: bool,
         ) -> SharedPtr<PeerConnectionFactory>;
+        fn create_peer_connection_factory_with_neural_residual_echo_model(
+            zero_playout_delay: bool,
+            enable_warp: bool,
+            model: &NeuralResidualEchoModel,
+        ) -> Result<SharedPtr<PeerConnectionFactory>>;
 
         fn zero_playout_delay_enabled(self: &PeerConnectionFactory) -> bool;
 

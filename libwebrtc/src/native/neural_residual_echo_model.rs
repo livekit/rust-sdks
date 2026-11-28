@@ -99,4 +99,20 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn creates_peer_connection_factory_with_model() {
+        let Ok(path) = std::env::var("LK_TEST_NEURAL_RESIDUAL_ECHO_MODEL") else {
+            return;
+        };
+        let data = std::fs::read(path).expect("model file should be readable");
+        let model = NeuralResidualEchoModel::new(&data).expect("model should load");
+        for _ in 0..3 {
+            let factory = crate::peer_connection_factory::PeerConnectionFactory::with_neural_residual_echo_model(
+                false, false, &model,
+            )
+            .expect("factory should be created");
+            drop(factory);
+        }
+    }
 }
