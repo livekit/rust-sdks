@@ -13,8 +13,9 @@
 // limitations under the License.
 
 use cxx::UniquePtr;
-use webrtc_sys::apm::ffi as sys_apm;
+use webrtc_sys::{apm::ffi as sys_apm, rtc_error as sys_err};
 
+use super::neural_residual_echo_model::NeuralResidualEchoModel;
 use crate::{RtcError, RtcErrorType};
 
 pub struct AudioProcessingModule {
@@ -36,6 +37,32 @@ impl AudioProcessingModule {
                 noise_suppression_enabled,
             ),
         }
+    }
+
+    /// Same as [`AudioProcessingModule::new`], with an echo canceller that runs
+    /// `model` to estimate the echo left after linear cancellation.
+    ///
+    /// The model only has an effect while `echo_canceller_enabled` is true.
+    /// Fails if an estimator can't be created from the model.
+    pub fn with_neural_residual_echo_model(
+        echo_canceller_enabled: bool,
+        gain_controller_enabled: bool,
+        high_pass_filter_enabled: bool,
+        noise_suppression_enabled: bool,
+        model: &NeuralResidualEchoModel,
+    ) -> Result<Self, RtcError> {
+        sys_apm::create_apm_with_neural_residual_echo_model(
+            echo_canceller_enabled,
+            gain_controller_enabled,
+            high_pass_filter_enabled,
+            noise_suppression_enabled,
+            &model.sys_handle,
+        )
+        .map(|sys_handle| Self { sys_handle })
+        .map_err(
+            // SAFETY: `from` has no caller invariants and falls back for malformed input.
+            |e| unsafe { sys_err::ffi::RtcError::from(e.what()).into() },
+        )
     }
 
     pub fn process_stream(
