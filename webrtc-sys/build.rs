@@ -472,8 +472,8 @@ fn configure_darwin_sysroot(builder: &mut cc::Build) {
         }
     }
 
-    // Two arguments rather than the joined -isysroot<path> form, which compiler
-    // caches such as kache do not support.
+    // Two arguments rather than the joined -isysroot<path> form, which some
+    // compiler caches do not support.
     builder.flag("-isysroot").flag(sysroot);
 }
 
