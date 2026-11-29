@@ -472,13 +472,15 @@ fn configure_darwin_sysroot(builder: &mut cc::Build) {
         }
     }
 
-    builder.flag(format!("-isysroot{}", sysroot).as_str());
+    // Two arguments rather than the joined -isysroot<path> form, which compiler
+    // caches such as kache do not support.
+    builder.flag("-isysroot").flag(sysroot);
 }
 
 fn configure_android_sysroot(builder: &mut cc::Build) {
     let toolchain = webrtc_sys_build::android_ndk_toolchain().unwrap();
     let sysroot = toolchain.join("sysroot").canonicalize().unwrap();
-    builder.flag(format!("-isysroot{}", sysroot.display()).as_str());
+    builder.flag("-isysroot").flag(&sysroot);
 }
 
 fn add_lazy_load_so(builder: &mut cc::Build, name: &str, libraries: Vec<String>) {
