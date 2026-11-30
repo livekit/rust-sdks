@@ -27,10 +27,10 @@ use tokio::{
 pub mod audio;
 pub mod video;
 
-struct TestEnvironment {
-    api_key: String,
-    api_secret: String,
-    server_url: String,
+pub struct TestEnvironment {
+    pub api_key: String,
+    pub api_secret: String,
+    pub server_url: String,
 }
 
 impl TestEnvironment {
@@ -149,9 +149,10 @@ pub async fn test_engine() -> Result<RtcEngine> {
         .to_jwt()
         .context("Failed to generate JWT")?;
 
-    let (engine, _, _) = RtcEngine::connect(&test_env.server_url, &token, Default::default(), None)
-        .await
-        .context("Failed to connect to engine")?;
+    let (engine, ..) =
+        RtcEngine::connect(&test_env.server_url, &token, Default::default(), None, &[])
+            .await
+            .context("Failed to connect to engine")?;
 
     Ok(engine)
 }

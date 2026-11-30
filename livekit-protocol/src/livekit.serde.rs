@@ -262,7 +262,7 @@ impl<'de> serde::Deserialize<'de> for ApiCallInfo {
                             if status__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("status"));
                             }
-                            status__ = 
+                            status__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -318,7 +318,7 @@ impl<'de> serde::Deserialize<'de> for ApiCallInfo {
                             if duration_ns__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("durationNs"));
                             }
-                            duration_ns__ = 
+                            duration_ns__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -1405,7 +1405,7 @@ impl<'de> serde::Deserialize<'de> for AddTrackRequest {
                             if width__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("width"));
                             }
-                            width__ = 
+                            width__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -1413,7 +1413,7 @@ impl<'de> serde::Deserialize<'de> for AddTrackRequest {
                             if height__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("height"));
                             }
-                            height__ = 
+                            height__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -1746,7 +1746,7 @@ impl<'de> serde::Deserialize<'de> for agent_db::AgentDatabase {
                             if tip__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("tip"));
                             }
-                            tip__ = 
+                            tip__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -2356,7 +2356,7 @@ impl<'de> serde::Deserialize<'de> for agent_db::ExportResponse {
                             if tip__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("tip"));
                             }
-                            tip__ = 
+                            tip__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -2563,7 +2563,7 @@ impl<'de> serde::Deserialize<'de> for agent_db::ListRequest {
                             if page_size__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("pageSize"));
                             }
-                            page_size__ = 
+                            page_size__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -3160,7 +3160,7 @@ impl<'de> serde::Deserialize<'de> for agent_db::wire::ClientMessage {
                             if request_id__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("requestId"));
                             }
-                            request_id__ = 
+                            request_id__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -3398,7 +3398,7 @@ impl<'de> serde::Deserialize<'de> for agent_db::wire::Column {
                             if types__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("types"));
                             }
-                            types__ = 
+                            types__ =
                                 Some(map_.next_value::<::pbjson::private::BytesDeserialize<_>>()?.0)
                             ;
                         }
@@ -3406,7 +3406,7 @@ impl<'de> serde::Deserialize<'de> for agent_db::wire::Column {
                             if ints__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("ints"));
                             }
-                            ints__ = 
+                            ints__ =
                                 Some(map_.next_value::<Vec<::pbjson::private::NumberDeserialize<_>>>()?
                                     .into_iter().map(|x| x.0).collect())
                             ;
@@ -3415,7 +3415,7 @@ impl<'de> serde::Deserialize<'de> for agent_db::wire::Column {
                             if doubles__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("doubles"));
                             }
-                            doubles__ = 
+                            doubles__ =
                                 Some(map_.next_value::<Vec<::pbjson::private::NumberDeserialize<_>>>()?
                                     .into_iter().map(|x| x.0).collect())
                             ;
@@ -3424,7 +3424,7 @@ impl<'de> serde::Deserialize<'de> for agent_db::wire::Column {
                             if text_data__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("textData"));
                             }
-                            text_data__ = 
+                            text_data__ =
                                 Some(map_.next_value::<::pbjson::private::BytesDeserialize<_>>()?.0)
                             ;
                         }
@@ -3432,7 +3432,7 @@ impl<'de> serde::Deserialize<'de> for agent_db::wire::Column {
                             if text_ends__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("textEnds"));
                             }
-                            text_ends__ = 
+                            text_ends__ =
                                 Some(map_.next_value::<Vec<::pbjson::private::NumberDeserialize<_>>>()?
                                     .into_iter().map(|x| x.0).collect())
                             ;
@@ -3441,7 +3441,7 @@ impl<'de> serde::Deserialize<'de> for agent_db::wire::Column {
                             if blob_data__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("blobData"));
                             }
-                            blob_data__ = 
+                            blob_data__ =
                                 Some(map_.next_value::<::pbjson::private::BytesDeserialize<_>>()?.0)
                             ;
                         }
@@ -3449,7 +3449,7 @@ impl<'de> serde::Deserialize<'de> for agent_db::wire::Column {
                             if blob_ends__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("blobEnds"));
                             }
-                            blob_ends__ = 
+                            blob_ends__ =
                                 Some(map_.next_value::<Vec<::pbjson::private::NumberDeserialize<_>>>()?
                                     .into_iter().map(|x| x.0).collect())
                             ;
@@ -3579,7 +3579,7 @@ impl<'de> serde::Deserialize<'de> for agent_db::wire::ColumnBatch {
                             if rows__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("rows"));
                             }
-                            rows__ = 
+                            rows__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -3587,7 +3587,7 @@ impl<'de> serde::Deserialize<'de> for agent_db::wire::ColumnBatch {
                             if statement__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("statement"));
                             }
-                            statement__ = 
+                            statement__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -3702,7 +3702,7 @@ impl<'de> serde::Deserialize<'de> for agent_db::wire::Columns {
                             if statement__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("statement"));
                             }
-                            statement__ = 
+                            statement__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -3872,7 +3872,7 @@ impl<'de> serde::Deserialize<'de> for agent_db::wire::Credit {
                             if batches__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("batches"));
                             }
-                            batches__ = 
+                            batches__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -3984,7 +3984,7 @@ impl<'de> serde::Deserialize<'de> for agent_db::wire::Done {
                             if tip__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("tip"));
                             }
-                            tip__ = 
+                            tip__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -3992,7 +3992,7 @@ impl<'de> serde::Deserialize<'de> for agent_db::wire::Done {
                             if total_rows__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("totalRows"));
                             }
-                            total_rows__ = 
+                            total_rows__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -4018,18 +4018,24 @@ impl serde::Serialize for agent_db::wire::Error {
     {
         use serde::ser::SerializeStruct;
         let mut len = 0;
-        if !self.code.is_empty() {
+        if self.code != 0 {
             len += 1;
         }
-        if !self.message.is_empty() {
+        if !self.name.is_empty() {
+            len += 1;
+        }
+        if !self.description.is_empty() {
             len += 1;
         }
         let mut struct_ser = serializer.serialize_struct("livekit.AgentDB.Wire.Error", len)?;
-        if !self.code.is_empty() {
+        if self.code != 0 {
             struct_ser.serialize_field("code", &self.code)?;
         }
-        if !self.message.is_empty() {
-            struct_ser.serialize_field("message", &self.message)?;
+        if !self.name.is_empty() {
+            struct_ser.serialize_field("name", &self.name)?;
+        }
+        if !self.description.is_empty() {
+            struct_ser.serialize_field("description", &self.description)?;
         }
         struct_ser.end()
     }
@@ -4042,13 +4048,15 @@ impl<'de> serde::Deserialize<'de> for agent_db::wire::Error {
     {
         const FIELDS: &[&str] = &[
             "code",
-            "message",
+            "name",
+            "description",
         ];
 
         #[allow(clippy::enum_variant_names)]
         enum GeneratedField {
             Code,
-            Message,
+            Name,
+            Description,
             __SkipField__,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
@@ -4072,7 +4080,8 @@ impl<'de> serde::Deserialize<'de> for agent_db::wire::Error {
                     {
                         match value {
                             "code" => Ok(GeneratedField::Code),
-                            "message" => Ok(GeneratedField::Message),
+                            "name" => Ok(GeneratedField::Name),
+                            "description" => Ok(GeneratedField::Description),
                             _ => Ok(GeneratedField::__SkipField__),
                         }
                     }
@@ -4093,20 +4102,29 @@ impl<'de> serde::Deserialize<'de> for agent_db::wire::Error {
                     V: serde::de::MapAccess<'de>,
             {
                 let mut code__ = None;
-                let mut message__ = None;
+                let mut name__ = None;
+                let mut description__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
                         GeneratedField::Code => {
                             if code__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("code"));
                             }
-                            code__ = Some(map_.next_value()?);
+                            code__ =
+                                Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
+                            ;
                         }
-                        GeneratedField::Message => {
-                            if message__.is_some() {
-                                return Err(serde::de::Error::duplicate_field("message"));
+                        GeneratedField::Name => {
+                            if name__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("name"));
                             }
-                            message__ = Some(map_.next_value()?);
+                            name__ = Some(map_.next_value()?);
+                        }
+                        GeneratedField::Description => {
+                            if description__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("description"));
+                            }
+                            description__ = Some(map_.next_value()?);
                         }
                         GeneratedField::__SkipField__ => {
                             let _ = map_.next_value::<serde::de::IgnoredAny>()?;
@@ -4115,7 +4133,8 @@ impl<'de> serde::Deserialize<'de> for agent_db::wire::Error {
                 }
                 Ok(agent_db::wire::Error {
                     code: code__.unwrap_or_default(),
-                    message: message__.unwrap_or_default(),
+                    name: name__.unwrap_or_default(),
+                    description: description__.unwrap_or_default(),
                 })
             }
         }
@@ -4240,7 +4259,7 @@ impl<'de> serde::Deserialize<'de> for agent_db::wire::ExecResult {
                             if rows_affected__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("rowsAffected"));
                             }
-                            rows_affected__ = 
+                            rows_affected__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -4248,7 +4267,7 @@ impl<'de> serde::Deserialize<'de> for agent_db::wire::ExecResult {
                             if last_insert_id__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("lastInsertId"));
                             }
-                            last_insert_id__ = 
+                            last_insert_id__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -4256,7 +4275,7 @@ impl<'de> serde::Deserialize<'de> for agent_db::wire::ExecResult {
                             if tip__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("tip"));
                             }
-                            tip__ = 
+                            tip__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -4264,7 +4283,7 @@ impl<'de> serde::Deserialize<'de> for agent_db::wire::ExecResult {
                             if statement__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("statement"));
                             }
-                            statement__ = 
+                            statement__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -4298,12 +4317,18 @@ impl serde::Serialize for agent_db::wire::Hello {
         if !self.database_id.is_empty() {
             len += 1;
         }
+        if !self.client_version.is_empty() {
+            len += 1;
+        }
         let mut struct_ser = serializer.serialize_struct("livekit.AgentDB.Wire.Hello", len)?;
         if !self.token.is_empty() {
             struct_ser.serialize_field("token", &self.token)?;
         }
         if !self.database_id.is_empty() {
             struct_ser.serialize_field("databaseId", &self.database_id)?;
+        }
+        if !self.client_version.is_empty() {
+            struct_ser.serialize_field("clientVersion", &self.client_version)?;
         }
         struct_ser.end()
     }
@@ -4318,12 +4343,15 @@ impl<'de> serde::Deserialize<'de> for agent_db::wire::Hello {
             "token",
             "database_id",
             "databaseId",
+            "client_version",
+            "clientVersion",
         ];
 
         #[allow(clippy::enum_variant_names)]
         enum GeneratedField {
             Token,
             DatabaseId,
+            ClientVersion,
             __SkipField__,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
@@ -4348,6 +4376,7 @@ impl<'de> serde::Deserialize<'de> for agent_db::wire::Hello {
                         match value {
                             "token" => Ok(GeneratedField::Token),
                             "databaseId" | "database_id" => Ok(GeneratedField::DatabaseId),
+                            "clientVersion" | "client_version" => Ok(GeneratedField::ClientVersion),
                             _ => Ok(GeneratedField::__SkipField__),
                         }
                     }
@@ -4369,6 +4398,7 @@ impl<'de> serde::Deserialize<'de> for agent_db::wire::Hello {
             {
                 let mut token__ = None;
                 let mut database_id__ = None;
+                let mut client_version__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
                         GeneratedField::Token => {
@@ -4383,6 +4413,12 @@ impl<'de> serde::Deserialize<'de> for agent_db::wire::Hello {
                             }
                             database_id__ = Some(map_.next_value()?);
                         }
+                        GeneratedField::ClientVersion => {
+                            if client_version__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("clientVersion"));
+                            }
+                            client_version__ = Some(map_.next_value()?);
+                        }
                         GeneratedField::__SkipField__ => {
                             let _ = map_.next_value::<serde::de::IgnoredAny>()?;
                         }
@@ -4391,6 +4427,7 @@ impl<'de> serde::Deserialize<'de> for agent_db::wire::Hello {
                 Ok(agent_db::wire::Hello {
                     token: token__.unwrap_or_default(),
                     database_id: database_id__.unwrap_or_default(),
+                    client_version: client_version__.unwrap_or_default(),
                 })
             }
         }
@@ -4501,7 +4538,7 @@ impl<'de> serde::Deserialize<'de> for agent_db::wire::HelloOk {
                             if tip__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("tip"));
                             }
-                            tip__ = 
+                            tip__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -4509,7 +4546,7 @@ impl<'de> serde::Deserialize<'de> for agent_db::wire::HelloOk {
                             if ping_interval_ms__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("pingIntervalMs"));
                             }
-                            ping_interval_ms__ = 
+                            ping_interval_ms__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -4517,7 +4554,7 @@ impl<'de> serde::Deserialize<'de> for agent_db::wire::HelloOk {
                             if ping_timeout_ms__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("pingTimeoutMs"));
                             }
-                            ping_timeout_ms__ = 
+                            ping_timeout_ms__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -4619,7 +4656,7 @@ impl<'de> serde::Deserialize<'de> for agent_db::wire::Ping {
                             if timestamp_ms__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("timestampMs"));
                             }
-                            timestamp_ms__ = 
+                            timestamp_ms__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -4732,7 +4769,7 @@ impl<'de> serde::Deserialize<'de> for agent_db::wire::Pong {
                             if last_ping_timestamp_ms__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("lastPingTimestampMs"));
                             }
-                            last_ping_timestamp_ms__ = 
+                            last_ping_timestamp_ms__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -4740,7 +4777,7 @@ impl<'de> serde::Deserialize<'de> for agent_db::wire::Pong {
                             if timestamp_ms__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("timestampMs"));
                             }
-                            timestamp_ms__ = 
+                            timestamp_ms__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -5032,7 +5069,7 @@ impl<'de> serde::Deserialize<'de> for agent_db::wire::ServerMessage {
                             if request_id__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("requestId"));
                             }
-                            request_id__ = 
+                            request_id__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -5757,7 +5794,7 @@ impl<'de> serde::Deserialize<'de> for AgentDeployment {
                             if replicas__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("replicas"));
                             }
-                            replicas__ = 
+                            replicas__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -5765,7 +5802,7 @@ impl<'de> serde::Deserialize<'de> for AgentDeployment {
                             if min_replicas__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("minReplicas"));
                             }
-                            min_replicas__ = 
+                            min_replicas__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -5773,7 +5810,7 @@ impl<'de> serde::Deserialize<'de> for AgentDeployment {
                             if max_replicas__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("maxReplicas"));
                             }
-                            max_replicas__ = 
+                            max_replicas__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -5918,6 +5955,9 @@ impl serde::Serialize for AgentDispatch {
         if !self.attributes.is_empty() {
             len += 1;
         }
+        if !self.thread_id.is_empty() {
+            len += 1;
+        }
         let mut struct_ser = serializer.serialize_struct("livekit.AgentDispatch", len)?;
         if !self.id.is_empty() {
             struct_ser.serialize_field("id", &self.id)?;
@@ -5945,6 +5985,9 @@ impl serde::Serialize for AgentDispatch {
         if !self.attributes.is_empty() {
             struct_ser.serialize_field("attributes", &self.attributes)?;
         }
+        if !self.thread_id.is_empty() {
+            struct_ser.serialize_field("threadId", &self.thread_id)?;
+        }
         struct_ser.end()
     }
 }
@@ -5965,6 +6008,8 @@ impl<'de> serde::Deserialize<'de> for AgentDispatch {
             "restartPolicy",
             "deployment",
             "attributes",
+            "thread_id",
+            "threadId",
         ];
 
         #[allow(clippy::enum_variant_names)]
@@ -5977,6 +6022,7 @@ impl<'de> serde::Deserialize<'de> for AgentDispatch {
             RestartPolicy,
             Deployment,
             Attributes,
+            ThreadId,
             __SkipField__,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
@@ -6007,6 +6053,7 @@ impl<'de> serde::Deserialize<'de> for AgentDispatch {
                             "restartPolicy" | "restart_policy" => Ok(GeneratedField::RestartPolicy),
                             "deployment" => Ok(GeneratedField::Deployment),
                             "attributes" => Ok(GeneratedField::Attributes),
+                            "threadId" | "thread_id" => Ok(GeneratedField::ThreadId),
                             _ => Ok(GeneratedField::__SkipField__),
                         }
                     }
@@ -6034,6 +6081,7 @@ impl<'de> serde::Deserialize<'de> for AgentDispatch {
                 let mut restart_policy__ = None;
                 let mut deployment__ = None;
                 let mut attributes__ = None;
+                let mut thread_id__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
                         GeneratedField::Id => {
@@ -6086,6 +6134,12 @@ impl<'de> serde::Deserialize<'de> for AgentDispatch {
                                 map_.next_value::<std::collections::HashMap<_, _>>()?
                             );
                         }
+                        GeneratedField::ThreadId => {
+                            if thread_id__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("threadId"));
+                            }
+                            thread_id__ = Some(map_.next_value()?);
+                        }
                         GeneratedField::__SkipField__ => {
                             let _ = map_.next_value::<serde::de::IgnoredAny>()?;
                         }
@@ -6100,6 +6154,7 @@ impl<'de> serde::Deserialize<'de> for AgentDispatch {
                     restart_policy: restart_policy__.unwrap_or_default(),
                     deployment: deployment__.unwrap_or_default(),
                     attributes: attributes__.unwrap_or_default(),
+                    thread_id: thread_id__.unwrap_or_default(),
                 })
             }
         }
@@ -6230,7 +6285,7 @@ impl<'de> serde::Deserialize<'de> for AgentDispatchState {
                             if created_at__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("createdAt"));
                             }
-                            created_at__ = 
+                            created_at__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -6238,7 +6293,7 @@ impl<'de> serde::Deserialize<'de> for AgentDispatchState {
                             if deleted_at__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("deletedAt"));
                             }
-                            deleted_at__ = 
+                            deleted_at__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -6449,7 +6504,7 @@ impl<'de> serde::Deserialize<'de> for AgentEvent {
                             if count__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("count"));
                             }
-                            count__ = 
+                            count__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -6922,7 +6977,7 @@ impl<'de> serde::Deserialize<'de> for agent_http::AgentEndpointSettings {
                             if protocol__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("protocol"));
                             }
-                            protocol__ = 
+                            protocol__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -7283,7 +7338,7 @@ impl<'de> serde::Deserialize<'de> for agent_http::StreamPreamble {
                             if timeout_ms__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("timeoutMs"));
                             }
-                            timeout_ms__ = 
+                            timeout_ms__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -7644,7 +7699,7 @@ impl<'de> serde::Deserialize<'de> for AgentSecret {
                             if value__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("value"));
                             }
-                            value__ = 
+                            value__ =
                                 Some(map_.next_value::<::pbjson::private::BytesDeserialize<_>>()?.0)
                             ;
                         }
@@ -8349,7 +8404,7 @@ impl<'de> serde::Deserialize<'de> for AnalyticsClientMeta {
                             if client_connect_time__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("clientConnectTime"));
                             }
-                            client_connect_time__ = 
+                            client_connect_time__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -8381,7 +8436,7 @@ impl<'de> serde::Deserialize<'de> for AnalyticsClientMeta {
                             if isp_asn__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("ispAsn"));
                             }
-                            isp_asn__ = 
+                            isp_asn__ =
                                 map_.next_value::<::std::option::Option<::pbjson::private::NumberDeserialize<_>>>()?.map(|x| x.0)
                             ;
                         }
@@ -8980,7 +9035,7 @@ impl<'de> serde::Deserialize<'de> for AnalyticsEvent {
                             if video_layer__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("videoLayer"));
                             }
-                            video_layer__ = 
+                            video_layer__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -9524,7 +9579,7 @@ impl<'de> serde::Deserialize<'de> for AnalyticsNodeRooms {
                             if sequence_number__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("sequenceNumber"));
                             }
-                            sequence_number__ = 
+                            sequence_number__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -10161,7 +10216,7 @@ impl<'de> serde::Deserialize<'de> for AnalyticsStat {
                             if score__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("score"));
                             }
-                            score__ = 
+                            score__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -10181,7 +10236,7 @@ impl<'de> serde::Deserialize<'de> for AnalyticsStat {
                             if min_score__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("minScore"));
                             }
-                            min_score__ = 
+                            min_score__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -10189,7 +10244,7 @@ impl<'de> serde::Deserialize<'de> for AnalyticsStat {
                             if median_score__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("medianScore"));
                             }
-                            median_score__ = 
+                            median_score__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -10581,7 +10636,7 @@ impl<'de> serde::Deserialize<'de> for AnalyticsStream {
                             if ssrc__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("ssrc"));
                             }
-                            ssrc__ = 
+                            ssrc__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -10589,7 +10644,7 @@ impl<'de> serde::Deserialize<'de> for AnalyticsStream {
                             if primary_packets__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("primaryPackets"));
                             }
-                            primary_packets__ = 
+                            primary_packets__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -10597,7 +10652,7 @@ impl<'de> serde::Deserialize<'de> for AnalyticsStream {
                             if primary_bytes__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("primaryBytes"));
                             }
-                            primary_bytes__ = 
+                            primary_bytes__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -10605,7 +10660,7 @@ impl<'de> serde::Deserialize<'de> for AnalyticsStream {
                             if retransmit_packets__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("retransmitPackets"));
                             }
-                            retransmit_packets__ = 
+                            retransmit_packets__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -10613,7 +10668,7 @@ impl<'de> serde::Deserialize<'de> for AnalyticsStream {
                             if retransmit_bytes__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("retransmitBytes"));
                             }
-                            retransmit_bytes__ = 
+                            retransmit_bytes__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -10621,7 +10676,7 @@ impl<'de> serde::Deserialize<'de> for AnalyticsStream {
                             if padding_packets__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("paddingPackets"));
                             }
-                            padding_packets__ = 
+                            padding_packets__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -10629,7 +10684,7 @@ impl<'de> serde::Deserialize<'de> for AnalyticsStream {
                             if padding_bytes__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("paddingBytes"));
                             }
-                            padding_bytes__ = 
+                            padding_bytes__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -10637,7 +10692,7 @@ impl<'de> serde::Deserialize<'de> for AnalyticsStream {
                             if packets_lost__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("packetsLost"));
                             }
-                            packets_lost__ = 
+                            packets_lost__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -10645,7 +10700,7 @@ impl<'de> serde::Deserialize<'de> for AnalyticsStream {
                             if frames__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("frames"));
                             }
-                            frames__ = 
+                            frames__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -10653,7 +10708,7 @@ impl<'de> serde::Deserialize<'de> for AnalyticsStream {
                             if rtt__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("rtt"));
                             }
-                            rtt__ = 
+                            rtt__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -10661,7 +10716,7 @@ impl<'de> serde::Deserialize<'de> for AnalyticsStream {
                             if jitter__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("jitter"));
                             }
-                            jitter__ = 
+                            jitter__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -10669,7 +10724,7 @@ impl<'de> serde::Deserialize<'de> for AnalyticsStream {
                             if nacks__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("nacks"));
                             }
-                            nacks__ = 
+                            nacks__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -10677,7 +10732,7 @@ impl<'de> serde::Deserialize<'de> for AnalyticsStream {
                             if plis__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("plis"));
                             }
-                            plis__ = 
+                            plis__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -10685,7 +10740,7 @@ impl<'de> serde::Deserialize<'de> for AnalyticsStream {
                             if firs__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("firs"));
                             }
-                            firs__ = 
+                            firs__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -10711,7 +10766,7 @@ impl<'de> serde::Deserialize<'de> for AnalyticsStream {
                             if packets_out_of_order__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("packetsOutOfOrder"));
                             }
-                            packets_out_of_order__ = 
+                            packets_out_of_order__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -10857,7 +10912,7 @@ impl<'de> serde::Deserialize<'de> for AnalyticsVideoLayer {
                             if layer__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("layer"));
                             }
-                            layer__ = 
+                            layer__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -10865,7 +10920,7 @@ impl<'de> serde::Deserialize<'de> for AnalyticsVideoLayer {
                             if packets__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("packets"));
                             }
-                            packets__ = 
+                            packets__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -10873,7 +10928,7 @@ impl<'de> serde::Deserialize<'de> for AnalyticsVideoLayer {
                             if bytes__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("bytes"));
                             }
-                            bytes__ = 
+                            bytes__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -10881,7 +10936,7 @@ impl<'de> serde::Deserialize<'de> for AnalyticsVideoLayer {
                             if frames__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("frames"));
                             }
-                            frames__ = 
+                            frames__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -12586,7 +12641,7 @@ impl<'de> serde::Deserialize<'de> for ChatMessage {
                             if timestamp__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("timestamp"));
                             }
-                            timestamp__ = 
+                            timestamp__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -12594,7 +12649,7 @@ impl<'de> serde::Deserialize<'de> for ChatMessage {
                             if edit_timestamp__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("editTimestamp"));
                             }
-                            edit_timestamp__ = 
+                            edit_timestamp__ =
                                 map_.next_value::<::std::option::Option<::pbjson::private::NumberDeserialize<_>>>()?.map(|x| x.0)
                             ;
                         }
@@ -13101,7 +13156,7 @@ impl<'de> serde::Deserialize<'de> for ClientInfo {
                             if protocol__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("protocol"));
                             }
-                            protocol__ = 
+                            protocol__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -13157,7 +13212,7 @@ impl<'de> serde::Deserialize<'de> for ClientInfo {
                             if client_protocol__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("clientProtocol"));
                             }
-                            client_protocol__ = 
+                            client_protocol__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -14542,7 +14597,7 @@ impl<'de> serde::Deserialize<'de> for ConnectionQualityInfo {
                             if score__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("score"));
                             }
-                            score__ = 
+                            score__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -14679,6 +14734,9 @@ impl serde::Serialize for ConnectionSettings {
         if self.auto_subscribe_data_track.is_some() {
             len += 1;
         }
+        if self.candidate_protocol != 0 {
+            len += 1;
+        }
         let mut struct_ser = serializer.serialize_struct("livekit.ConnectionSettings", len)?;
         if self.auto_subscribe {
             struct_ser.serialize_field("autoSubscribe", &self.auto_subscribe)?;
@@ -14694,6 +14752,11 @@ impl serde::Serialize for ConnectionSettings {
         }
         if let Some(v) = self.auto_subscribe_data_track.as_ref() {
             struct_ser.serialize_field("autoSubscribeDataTrack", v)?;
+        }
+        if self.candidate_protocol != 0 {
+            let v = CandidateProtocol::try_from(self.candidate_protocol)
+                .map_err(|_| serde::ser::Error::custom(format!("Invalid variant {}", self.candidate_protocol)))?;
+            struct_ser.serialize_field("candidateProtocol", &v)?;
         }
         struct_ser.end()
     }
@@ -14715,6 +14778,8 @@ impl<'de> serde::Deserialize<'de> for ConnectionSettings {
             "disableIceLite",
             "auto_subscribe_data_track",
             "autoSubscribeDataTrack",
+            "candidate_protocol",
+            "candidateProtocol",
         ];
 
         #[allow(clippy::enum_variant_names)]
@@ -14724,6 +14789,7 @@ impl<'de> serde::Deserialize<'de> for ConnectionSettings {
             SubscriberAllowPause,
             DisableIceLite,
             AutoSubscribeDataTrack,
+            CandidateProtocol,
             __SkipField__,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
@@ -14751,6 +14817,7 @@ impl<'de> serde::Deserialize<'de> for ConnectionSettings {
                             "subscriberAllowPause" | "subscriber_allow_pause" => Ok(GeneratedField::SubscriberAllowPause),
                             "disableIceLite" | "disable_ice_lite" => Ok(GeneratedField::DisableIceLite),
                             "autoSubscribeDataTrack" | "auto_subscribe_data_track" => Ok(GeneratedField::AutoSubscribeDataTrack),
+                            "candidateProtocol" | "candidate_protocol" => Ok(GeneratedField::CandidateProtocol),
                             _ => Ok(GeneratedField::__SkipField__),
                         }
                     }
@@ -14775,6 +14842,7 @@ impl<'de> serde::Deserialize<'de> for ConnectionSettings {
                 let mut subscriber_allow_pause__ = None;
                 let mut disable_ice_lite__ = None;
                 let mut auto_subscribe_data_track__ = None;
+                let mut candidate_protocol__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
                         GeneratedField::AutoSubscribe => {
@@ -14807,6 +14875,12 @@ impl<'de> serde::Deserialize<'de> for ConnectionSettings {
                             }
                             auto_subscribe_data_track__ = map_.next_value()?;
                         }
+                        GeneratedField::CandidateProtocol => {
+                            if candidate_protocol__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("candidateProtocol"));
+                            }
+                            candidate_protocol__ = Some(map_.next_value::<CandidateProtocol>()? as i32);
+                        }
                         GeneratedField::__SkipField__ => {
                             let _ = map_.next_value::<serde::de::IgnoredAny>()?;
                         }
@@ -14818,6 +14892,7 @@ impl<'de> serde::Deserialize<'de> for ConnectionSettings {
                     subscriber_allow_pause: subscriber_allow_pause__,
                     disable_ice_lite: disable_ice_lite__.unwrap_or_default(),
                     auto_subscribe_data_track: auto_subscribe_data_track__,
+                    candidate_protocol: candidate_protocol__.unwrap_or_default(),
                 })
             }
         }
@@ -14924,6 +14999,9 @@ impl serde::Serialize for CreateAgentDispatchRequest {
         if !self.attributes.is_empty() {
             len += 1;
         }
+        if !self.thread_id.is_empty() {
+            len += 1;
+        }
         let mut struct_ser = serializer.serialize_struct("livekit.CreateAgentDispatchRequest", len)?;
         if !self.agent_name.is_empty() {
             struct_ser.serialize_field("agentName", &self.agent_name)?;
@@ -14945,6 +15023,9 @@ impl serde::Serialize for CreateAgentDispatchRequest {
         if !self.attributes.is_empty() {
             struct_ser.serialize_field("attributes", &self.attributes)?;
         }
+        if !self.thread_id.is_empty() {
+            struct_ser.serialize_field("threadId", &self.thread_id)?;
+        }
         struct_ser.end()
     }
 }
@@ -14963,6 +15044,8 @@ impl<'de> serde::Deserialize<'de> for CreateAgentDispatchRequest {
             "restartPolicy",
             "deployment",
             "attributes",
+            "thread_id",
+            "threadId",
         ];
 
         #[allow(clippy::enum_variant_names)]
@@ -14973,6 +15056,7 @@ impl<'de> serde::Deserialize<'de> for CreateAgentDispatchRequest {
             RestartPolicy,
             Deployment,
             Attributes,
+            ThreadId,
             __SkipField__,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
@@ -15001,6 +15085,7 @@ impl<'de> serde::Deserialize<'de> for CreateAgentDispatchRequest {
                             "restartPolicy" | "restart_policy" => Ok(GeneratedField::RestartPolicy),
                             "deployment" => Ok(GeneratedField::Deployment),
                             "attributes" => Ok(GeneratedField::Attributes),
+                            "threadId" | "thread_id" => Ok(GeneratedField::ThreadId),
                             _ => Ok(GeneratedField::__SkipField__),
                         }
                     }
@@ -15026,6 +15111,7 @@ impl<'de> serde::Deserialize<'de> for CreateAgentDispatchRequest {
                 let mut restart_policy__ = None;
                 let mut deployment__ = None;
                 let mut attributes__ = None;
+                let mut thread_id__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
                         GeneratedField::AgentName => {
@@ -15066,6 +15152,12 @@ impl<'de> serde::Deserialize<'de> for CreateAgentDispatchRequest {
                                 map_.next_value::<std::collections::HashMap<_, _>>()?
                             );
                         }
+                        GeneratedField::ThreadId => {
+                            if thread_id__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("threadId"));
+                            }
+                            thread_id__ = Some(map_.next_value()?);
+                        }
                         GeneratedField::__SkipField__ => {
                             let _ = map_.next_value::<serde::de::IgnoredAny>()?;
                         }
@@ -15078,6 +15170,7 @@ impl<'de> serde::Deserialize<'de> for CreateAgentDispatchRequest {
                     restart_policy: restart_policy__.unwrap_or_default(),
                     deployment: deployment__.unwrap_or_default(),
                     attributes: attributes__.unwrap_or_default(),
+                    thread_id: thread_id__.unwrap_or_default(),
                 })
             }
         }
@@ -15229,7 +15322,7 @@ impl<'de> serde::Deserialize<'de> for CreateAgentRequest {
                             if replicas__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("replicas"));
                             }
-                            replicas__ = 
+                            replicas__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -15237,7 +15330,7 @@ impl<'de> serde::Deserialize<'de> for CreateAgentRequest {
                             if max_replicas__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("maxReplicas"));
                             }
-                            max_replicas__ = 
+                            max_replicas__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -16024,6 +16117,289 @@ impl<'de> serde::Deserialize<'de> for CreateIngressRequest {
         deserializer.deserialize_struct("livekit.CreateIngressRequest", FIELDS, GeneratedVisitor)
     }
 }
+impl serde::Serialize for CreateJobTokenRequest {
+    #[allow(deprecated)]
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+        let mut len = 0;
+        if !self.request_id.is_empty() {
+            len += 1;
+        }
+        if !self.job_id.is_empty() {
+            len += 1;
+        }
+        if !self.claims.is_empty() {
+            len += 1;
+        }
+        let mut struct_ser = serializer.serialize_struct("livekit.CreateJobTokenRequest", len)?;
+        if !self.request_id.is_empty() {
+            struct_ser.serialize_field("requestId", &self.request_id)?;
+        }
+        if !self.job_id.is_empty() {
+            struct_ser.serialize_field("jobId", &self.job_id)?;
+        }
+        if !self.claims.is_empty() {
+            struct_ser.serialize_field("claims", &self.claims)?;
+        }
+        struct_ser.end()
+    }
+}
+impl<'de> serde::Deserialize<'de> for CreateJobTokenRequest {
+    #[allow(deprecated)]
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        const FIELDS: &[&str] = &[
+            "request_id",
+            "requestId",
+            "job_id",
+            "jobId",
+            "claims",
+        ];
+
+        #[allow(clippy::enum_variant_names)]
+        enum GeneratedField {
+            RequestId,
+            JobId,
+            Claims,
+            __SkipField__,
+        }
+        impl<'de> serde::Deserialize<'de> for GeneratedField {
+            fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                struct GeneratedVisitor;
+
+                impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+                    type Value = GeneratedField;
+
+                    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        write!(formatter, "expected one of: {:?}", &FIELDS)
+                    }
+
+                    #[allow(unused_variables)]
+                    fn visit_str<E>(self, value: &str) -> std::result::Result<GeneratedField, E>
+                    where
+                        E: serde::de::Error,
+                    {
+                        match value {
+                            "requestId" | "request_id" => Ok(GeneratedField::RequestId),
+                            "jobId" | "job_id" => Ok(GeneratedField::JobId),
+                            "claims" => Ok(GeneratedField::Claims),
+                            _ => Ok(GeneratedField::__SkipField__),
+                        }
+                    }
+                }
+                deserializer.deserialize_identifier(GeneratedVisitor)
+            }
+        }
+        struct GeneratedVisitor;
+        impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+            type Value = CreateJobTokenRequest;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("struct livekit.CreateJobTokenRequest")
+            }
+
+            fn visit_map<V>(self, mut map_: V) -> std::result::Result<CreateJobTokenRequest, V::Error>
+                where
+                    V: serde::de::MapAccess<'de>,
+            {
+                let mut request_id__ = None;
+                let mut job_id__ = None;
+                let mut claims__ = None;
+                while let Some(k) = map_.next_key()? {
+                    match k {
+                        GeneratedField::RequestId => {
+                            if request_id__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("requestId"));
+                            }
+                            request_id__ = Some(map_.next_value()?);
+                        }
+                        GeneratedField::JobId => {
+                            if job_id__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("jobId"));
+                            }
+                            job_id__ = Some(map_.next_value()?);
+                        }
+                        GeneratedField::Claims => {
+                            if claims__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("claims"));
+                            }
+                            claims__ = Some(map_.next_value()?);
+                        }
+                        GeneratedField::__SkipField__ => {
+                            let _ = map_.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(CreateJobTokenRequest {
+                    request_id: request_id__.unwrap_or_default(),
+                    job_id: job_id__.unwrap_or_default(),
+                    claims: claims__.unwrap_or_default(),
+                })
+            }
+        }
+        deserializer.deserialize_struct("livekit.CreateJobTokenRequest", FIELDS, GeneratedVisitor)
+    }
+}
+impl serde::Serialize for CreateJobTokenResponse {
+    #[allow(deprecated)]
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+        let mut len = 0;
+        if !self.request_id.is_empty() {
+            len += 1;
+        }
+        if !self.token.is_empty() {
+            len += 1;
+        }
+        if self.expires_at != 0 {
+            len += 1;
+        }
+        if !self.error.is_empty() {
+            len += 1;
+        }
+        let mut struct_ser = serializer.serialize_struct("livekit.CreateJobTokenResponse", len)?;
+        if !self.request_id.is_empty() {
+            struct_ser.serialize_field("requestId", &self.request_id)?;
+        }
+        if !self.token.is_empty() {
+            struct_ser.serialize_field("token", &self.token)?;
+        }
+        if self.expires_at != 0 {
+            #[allow(clippy::needless_borrow)]
+            #[allow(clippy::needless_borrows_for_generic_args)]
+            struct_ser.serialize_field("expiresAt", ToString::to_string(&self.expires_at).as_str())?;
+        }
+        if !self.error.is_empty() {
+            struct_ser.serialize_field("error", &self.error)?;
+        }
+        struct_ser.end()
+    }
+}
+impl<'de> serde::Deserialize<'de> for CreateJobTokenResponse {
+    #[allow(deprecated)]
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        const FIELDS: &[&str] = &[
+            "request_id",
+            "requestId",
+            "token",
+            "expires_at",
+            "expiresAt",
+            "error",
+        ];
+
+        #[allow(clippy::enum_variant_names)]
+        enum GeneratedField {
+            RequestId,
+            Token,
+            ExpiresAt,
+            Error,
+            __SkipField__,
+        }
+        impl<'de> serde::Deserialize<'de> for GeneratedField {
+            fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                struct GeneratedVisitor;
+
+                impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+                    type Value = GeneratedField;
+
+                    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        write!(formatter, "expected one of: {:?}", &FIELDS)
+                    }
+
+                    #[allow(unused_variables)]
+                    fn visit_str<E>(self, value: &str) -> std::result::Result<GeneratedField, E>
+                    where
+                        E: serde::de::Error,
+                    {
+                        match value {
+                            "requestId" | "request_id" => Ok(GeneratedField::RequestId),
+                            "token" => Ok(GeneratedField::Token),
+                            "expiresAt" | "expires_at" => Ok(GeneratedField::ExpiresAt),
+                            "error" => Ok(GeneratedField::Error),
+                            _ => Ok(GeneratedField::__SkipField__),
+                        }
+                    }
+                }
+                deserializer.deserialize_identifier(GeneratedVisitor)
+            }
+        }
+        struct GeneratedVisitor;
+        impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+            type Value = CreateJobTokenResponse;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("struct livekit.CreateJobTokenResponse")
+            }
+
+            fn visit_map<V>(self, mut map_: V) -> std::result::Result<CreateJobTokenResponse, V::Error>
+                where
+                    V: serde::de::MapAccess<'de>,
+            {
+                let mut request_id__ = None;
+                let mut token__ = None;
+                let mut expires_at__ = None;
+                let mut error__ = None;
+                while let Some(k) = map_.next_key()? {
+                    match k {
+                        GeneratedField::RequestId => {
+                            if request_id__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("requestId"));
+                            }
+                            request_id__ = Some(map_.next_value()?);
+                        }
+                        GeneratedField::Token => {
+                            if token__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("token"));
+                            }
+                            token__ = Some(map_.next_value()?);
+                        }
+                        GeneratedField::ExpiresAt => {
+                            if expires_at__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("expiresAt"));
+                            }
+                            expires_at__ =
+                                Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
+                            ;
+                        }
+                        GeneratedField::Error => {
+                            if error__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("error"));
+                            }
+                            error__ = Some(map_.next_value()?);
+                        }
+                        GeneratedField::__SkipField__ => {
+                            let _ = map_.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(CreateJobTokenResponse {
+                    request_id: request_id__.unwrap_or_default(),
+                    token: token__.unwrap_or_default(),
+                    expires_at: expires_at__.unwrap_or_default(),
+                    error: error__.unwrap_or_default(),
+                })
+            }
+        }
+        deserializer.deserialize_struct("livekit.CreateJobTokenResponse", FIELDS, GeneratedVisitor)
+    }
+}
 impl serde::Serialize for CreatePrivateLinkRequest {
     #[allow(deprecated)]
     fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
@@ -16171,7 +16547,7 @@ impl<'de> serde::Deserialize<'de> for CreatePrivateLinkRequest {
                             if port__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("port"));
                             }
-                            port__ = 
+                            port__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -16634,7 +17010,7 @@ impl<'de> serde::Deserialize<'de> for CreateRoomRequest {
                             if empty_timeout__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("emptyTimeout"));
                             }
-                            empty_timeout__ = 
+                            empty_timeout__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -16642,7 +17018,7 @@ impl<'de> serde::Deserialize<'de> for CreateRoomRequest {
                             if departure_timeout__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("departureTimeout"));
                             }
-                            departure_timeout__ = 
+                            departure_timeout__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -16650,7 +17026,7 @@ impl<'de> serde::Deserialize<'de> for CreateRoomRequest {
                             if max_participants__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("maxParticipants"));
                             }
-                            max_participants__ = 
+                            max_participants__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -16684,7 +17060,7 @@ impl<'de> serde::Deserialize<'de> for CreateRoomRequest {
                             if min_playout_delay__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("minPlayoutDelay"));
                             }
-                            min_playout_delay__ = 
+                            min_playout_delay__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -16692,7 +17068,7 @@ impl<'de> serde::Deserialize<'de> for CreateRoomRequest {
                             if max_playout_delay__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("maxPlayoutDelay"));
                             }
-                            max_playout_delay__ = 
+                            max_playout_delay__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -18162,7 +18538,7 @@ impl<'de> serde::Deserialize<'de> for DataBlob {
                             if contents__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("contents"));
                             }
-                            contents__ = 
+                            contents__ =
                                 Some(map_.next_value::<::pbjson::private::BytesDeserialize<_>>()?.0)
                             ;
                         }
@@ -18401,7 +18777,7 @@ impl<'de> serde::Deserialize<'de> for DataChannelInfo {
                             if id__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("id"));
                             }
-                            id__ = 
+                            id__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -18524,7 +18900,7 @@ impl<'de> serde::Deserialize<'de> for DataChannelReceiveState {
                             if last_seq__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("lastSeq"));
                             }
-                            last_seq__ = 
+                            last_seq__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -18893,7 +19269,7 @@ impl<'de> serde::Deserialize<'de> for DataPacket {
                             if sequence__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("sequence"));
                             }
-                            sequence__ = 
+                            sequence__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -19532,7 +19908,7 @@ impl<'de> serde::Deserialize<'de> for data_stream::Chunk {
                             if chunk_index__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("chunkIndex"));
                             }
-                            chunk_index__ = 
+                            chunk_index__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -19540,7 +19916,7 @@ impl<'de> serde::Deserialize<'de> for data_stream::Chunk {
                             if content__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("content"));
                             }
-                            content__ = 
+                            content__ =
                                 Some(map_.next_value::<::pbjson::private::BytesDeserialize<_>>()?.0)
                             ;
                         }
@@ -19548,7 +19924,7 @@ impl<'de> serde::Deserialize<'de> for data_stream::Chunk {
                             if version__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("version"));
                             }
-                            version__ = 
+                            version__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -19556,7 +19932,7 @@ impl<'de> serde::Deserialize<'de> for data_stream::Chunk {
                             if iv__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("iv"));
                             }
-                            iv__ = 
+                            iv__ =
                                 map_.next_value::<::std::option::Option<::pbjson::private::BytesDeserialize<_>>>()?.map(|x| x.0)
                             ;
                         }
@@ -19851,7 +20227,7 @@ impl<'de> serde::Deserialize<'de> for data_stream::Header {
                             if timestamp__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("timestamp"));
                             }
-                            timestamp__ = 
+                            timestamp__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -19871,7 +20247,7 @@ impl<'de> serde::Deserialize<'de> for data_stream::Header {
                             if total_length__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("totalLength"));
                             }
-                            total_length__ = 
+                            total_length__ =
                                 map_.next_value::<::std::option::Option<::pbjson::private::NumberDeserialize<_>>>()?.map(|x| x.0)
                             ;
                         }
@@ -19893,7 +20269,7 @@ impl<'de> serde::Deserialize<'de> for data_stream::Header {
                             if inline_content__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("inlineContent"));
                             }
-                            inline_content__ = 
+                            inline_content__ =
                                 map_.next_value::<::std::option::Option<::pbjson::private::BytesDeserialize<_>>>()?.map(|x| x.0)
                             ;
                         }
@@ -20147,7 +20523,7 @@ impl<'de> serde::Deserialize<'de> for data_stream::TextHeader {
                             if version__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("version"));
                             }
-                            version__ = 
+                            version__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -20316,6 +20692,122 @@ impl<'de> serde::Deserialize<'de> for data_stream::Trailer {
             }
         }
         deserializer.deserialize_struct("livekit.DataStream.Trailer", FIELDS, GeneratedVisitor)
+    }
+}
+impl serde::Serialize for DataTrackDemandUpdate {
+    #[allow(deprecated)]
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+        let mut len = 0;
+        if self.pub_handle != 0 {
+            len += 1;
+        }
+        if self.has_subscribers {
+            len += 1;
+        }
+        let mut struct_ser = serializer.serialize_struct("livekit.DataTrackDemandUpdate", len)?;
+        if self.pub_handle != 0 {
+            struct_ser.serialize_field("pubHandle", &self.pub_handle)?;
+        }
+        if self.has_subscribers {
+            struct_ser.serialize_field("hasSubscribers", &self.has_subscribers)?;
+        }
+        struct_ser.end()
+    }
+}
+impl<'de> serde::Deserialize<'de> for DataTrackDemandUpdate {
+    #[allow(deprecated)]
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        const FIELDS: &[&str] = &[
+            "pub_handle",
+            "pubHandle",
+            "has_subscribers",
+            "hasSubscribers",
+        ];
+
+        #[allow(clippy::enum_variant_names)]
+        enum GeneratedField {
+            PubHandle,
+            HasSubscribers,
+            __SkipField__,
+        }
+        impl<'de> serde::Deserialize<'de> for GeneratedField {
+            fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                struct GeneratedVisitor;
+
+                impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+                    type Value = GeneratedField;
+
+                    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        write!(formatter, "expected one of: {:?}", &FIELDS)
+                    }
+
+                    #[allow(unused_variables)]
+                    fn visit_str<E>(self, value: &str) -> std::result::Result<GeneratedField, E>
+                    where
+                        E: serde::de::Error,
+                    {
+                        match value {
+                            "pubHandle" | "pub_handle" => Ok(GeneratedField::PubHandle),
+                            "hasSubscribers" | "has_subscribers" => Ok(GeneratedField::HasSubscribers),
+                            _ => Ok(GeneratedField::__SkipField__),
+                        }
+                    }
+                }
+                deserializer.deserialize_identifier(GeneratedVisitor)
+            }
+        }
+        struct GeneratedVisitor;
+        impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+            type Value = DataTrackDemandUpdate;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("struct livekit.DataTrackDemandUpdate")
+            }
+
+            fn visit_map<V>(self, mut map_: V) -> std::result::Result<DataTrackDemandUpdate, V::Error>
+                where
+                    V: serde::de::MapAccess<'de>,
+            {
+                let mut pub_handle__ = None;
+                let mut has_subscribers__ = None;
+                while let Some(k) = map_.next_key()? {
+                    match k {
+                        GeneratedField::PubHandle => {
+                            if pub_handle__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("pubHandle"));
+                            }
+                            pub_handle__ =
+                                Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
+                            ;
+                        }
+                        GeneratedField::HasSubscribers => {
+                            if has_subscribers__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("hasSubscribers"));
+                            }
+                            has_subscribers__ = Some(map_.next_value()?);
+                        }
+                        GeneratedField::__SkipField__ => {
+                            let _ = map_.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(DataTrackDemandUpdate {
+                    pub_handle: pub_handle__.unwrap_or_default(),
+                    has_subscribers: has_subscribers__.unwrap_or_default(),
+                })
+            }
+        }
+        deserializer.deserialize_struct("livekit.DataTrackDemandUpdate", FIELDS, GeneratedVisitor)
     }
 }
 impl serde::Serialize for DataTrackExtensionId {
@@ -20847,7 +21339,7 @@ impl<'de> serde::Deserialize<'de> for DataTrackInfo {
                             if pub_handle__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("pubHandle"));
                             }
-                            pub_handle__ = 
+                            pub_handle__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -21526,7 +22018,7 @@ impl<'de> serde::Deserialize<'de> for DataTrackSubscriptionOptions {
                             if target_fps__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("targetFps"));
                             }
-                            target_fps__ = 
+                            target_fps__ =
                                 map_.next_value::<::std::option::Option<::pbjson::private::NumberDeserialize<_>>>()?.map(|x| x.0)
                             ;
                         }
@@ -22533,7 +23025,7 @@ impl<'de> serde::Deserialize<'de> for DependencyDescriptorForwarderState {
                             if ext_last_frame_number__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("extLastFrameNumber"));
                             }
-                            ext_last_frame_number__ = 
+                            ext_last_frame_number__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -22722,7 +23214,7 @@ impl<'de> serde::Deserialize<'de> for DeployAgentRequest {
                             if replicas__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("replicas"));
                             }
-                            replicas__ = 
+                            replicas__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -22730,7 +23222,7 @@ impl<'de> serde::Deserialize<'de> for DeployAgentRequest {
                             if max_replicas__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("maxReplicas"));
                             }
-                            max_replicas__ = 
+                            max_replicas__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -25091,7 +25583,7 @@ impl<'de> serde::Deserialize<'de> for EgressInfo {
                             if started_at__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("startedAt"));
                             }
-                            started_at__ = 
+                            started_at__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -25099,7 +25591,7 @@ impl<'de> serde::Deserialize<'de> for EgressInfo {
                             if ended_at__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("endedAt"));
                             }
-                            ended_at__ = 
+                            ended_at__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -25107,7 +25599,7 @@ impl<'de> serde::Deserialize<'de> for EgressInfo {
                             if updated_at__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("updatedAt"));
                             }
-                            updated_at__ = 
+                            updated_at__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -25145,7 +25637,7 @@ impl<'de> serde::Deserialize<'de> for EgressInfo {
                             if error_code__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("errorCode"));
                             }
-                            error_code__ = 
+                            error_code__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -25171,7 +25663,7 @@ impl<'de> serde::Deserialize<'de> for EgressInfo {
                             if retry_count__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("retryCount"));
                             }
-                            retry_count__ = 
+                            retry_count__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -25910,7 +26402,7 @@ impl<'de> serde::Deserialize<'de> for EncodingOptions {
                             if width__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("width"));
                             }
-                            width__ = 
+                            width__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -25918,7 +26410,7 @@ impl<'de> serde::Deserialize<'de> for EncodingOptions {
                             if height__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("height"));
                             }
-                            height__ = 
+                            height__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -25926,7 +26418,7 @@ impl<'de> serde::Deserialize<'de> for EncodingOptions {
                             if depth__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("depth"));
                             }
-                            depth__ = 
+                            depth__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -25934,7 +26426,7 @@ impl<'de> serde::Deserialize<'de> for EncodingOptions {
                             if framerate__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("framerate"));
                             }
-                            framerate__ = 
+                            framerate__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -25948,7 +26440,7 @@ impl<'de> serde::Deserialize<'de> for EncodingOptions {
                             if audio_bitrate__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("audioBitrate"));
                             }
-                            audio_bitrate__ = 
+                            audio_bitrate__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -25956,7 +26448,7 @@ impl<'de> serde::Deserialize<'de> for EncodingOptions {
                             if audio_frequency__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("audioFrequency"));
                             }
-                            audio_frequency__ = 
+                            audio_frequency__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -25970,7 +26462,7 @@ impl<'de> serde::Deserialize<'de> for EncodingOptions {
                             if video_bitrate__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("videoBitrate"));
                             }
-                            video_bitrate__ = 
+                            video_bitrate__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -25978,7 +26470,7 @@ impl<'de> serde::Deserialize<'de> for EncodingOptions {
                             if key_frame_interval__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("keyFrameInterval"));
                             }
-                            key_frame_interval__ = 
+                            key_frame_interval__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -25986,7 +26478,7 @@ impl<'de> serde::Deserialize<'de> for EncodingOptions {
                             if audio_quality__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("audioQuality"));
                             }
-                            audio_quality__ = 
+                            audio_quality__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -25994,7 +26486,7 @@ impl<'de> serde::Deserialize<'de> for EncodingOptions {
                             if video_quality__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("videoQuality"));
                             }
-                            video_quality__ = 
+                            video_quality__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -26239,7 +26731,7 @@ impl<'de> serde::Deserialize<'de> for EncryptedPacket {
                             if iv__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("iv"));
                             }
-                            iv__ = 
+                            iv__ =
                                 Some(map_.next_value::<::pbjson::private::BytesDeserialize<_>>()?.0)
                             ;
                         }
@@ -26247,7 +26739,7 @@ impl<'de> serde::Deserialize<'de> for EncryptedPacket {
                             if key_index__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("keyIndex"));
                             }
-                            key_index__ = 
+                            key_index__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -26255,7 +26747,7 @@ impl<'de> serde::Deserialize<'de> for EncryptedPacket {
                             if encrypted_value__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("encryptedValue"));
                             }
-                            encrypted_value__ = 
+                            encrypted_value__ =
                                 Some(map_.next_value::<::pbjson::private::BytesDeserialize<_>>()?.0)
                             ;
                         }
@@ -26958,7 +27450,7 @@ impl<'de> serde::Deserialize<'de> for EventMetric {
                             if label__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("label"));
                             }
-                            label__ = 
+                            label__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -26966,7 +27458,7 @@ impl<'de> serde::Deserialize<'de> for EventMetric {
                             if participant_identity__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("participantIdentity"));
                             }
-                            participant_identity__ = 
+                            participant_identity__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -26974,7 +27466,7 @@ impl<'de> serde::Deserialize<'de> for EventMetric {
                             if track_sid__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("trackSid"));
                             }
-                            track_sid__ = 
+                            track_sid__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -26982,7 +27474,7 @@ impl<'de> serde::Deserialize<'de> for EventMetric {
                             if start_timestamp_ms__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("startTimestampMs"));
                             }
-                            start_timestamp_ms__ = 
+                            start_timestamp_ms__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -26990,7 +27482,7 @@ impl<'de> serde::Deserialize<'de> for EventMetric {
                             if end_timestamp_ms__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("endTimestampMs"));
                             }
-                            end_timestamp_ms__ = 
+                            end_timestamp_ms__ =
                                 map_.next_value::<::std::option::Option<::pbjson::private::NumberDeserialize<_>>>()?.map(|x| x.0)
                             ;
                         }
@@ -27016,7 +27508,7 @@ impl<'de> serde::Deserialize<'de> for EventMetric {
                             if rid__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("rid"));
                             }
-                            rid__ = 
+                            rid__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -27232,7 +27724,7 @@ impl<'de> serde::Deserialize<'de> for ExportReplayRequest {
                             if start_offset_ms__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("startOffsetMs"));
                             }
-                            start_offset_ms__ = 
+                            start_offset_ms__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -27240,7 +27732,7 @@ impl<'de> serde::Deserialize<'de> for ExportReplayRequest {
                             if end_offset_ms__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("endOffsetMs"));
                             }
-                            end_offset_ms__ = 
+                            end_offset_ms__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -28052,7 +28544,7 @@ impl<'de> serde::Deserialize<'de> for FileInfo {
                             if started_at__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("startedAt"));
                             }
-                            started_at__ = 
+                            started_at__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -28060,7 +28552,7 @@ impl<'de> serde::Deserialize<'de> for FileInfo {
                             if ended_at__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("endedAt"));
                             }
-                            ended_at__ = 
+                            ended_at__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -28068,7 +28560,7 @@ impl<'de> serde::Deserialize<'de> for FileInfo {
                             if duration__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("duration"));
                             }
-                            duration__ = 
+                            duration__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -28076,7 +28568,7 @@ impl<'de> serde::Deserialize<'de> for FileInfo {
                             if size__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("size"));
                             }
-                            size__ = 
+                            size__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -28784,7 +29276,7 @@ impl<'de> serde::Deserialize<'de> for GetDataBlobRequest {
                             if request_id__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("requestId"));
                             }
-                            request_id__ = 
+                            request_id__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -28906,7 +29398,7 @@ impl<'de> serde::Deserialize<'de> for GetDataBlobResponse {
                             if request_id__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("requestId"));
                             }
-                            request_id__ = 
+                            request_id__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -30568,7 +31060,7 @@ impl<'de> serde::Deserialize<'de> for ImageOutput {
                             if capture_interval__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("captureInterval"));
                             }
-                            capture_interval__ = 
+                            capture_interval__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -30576,7 +31068,7 @@ impl<'de> serde::Deserialize<'de> for ImageOutput {
                             if width__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("width"));
                             }
-                            width__ = 
+                            width__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -30584,7 +31076,7 @@ impl<'de> serde::Deserialize<'de> for ImageOutput {
                             if height__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("height"));
                             }
-                            height__ = 
+                            height__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -30786,7 +31278,7 @@ impl<'de> serde::Deserialize<'de> for ImagesInfo {
                             if image_count__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("imageCount"));
                             }
-                            image_count__ = 
+                            image_count__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -30794,7 +31286,7 @@ impl<'de> serde::Deserialize<'de> for ImagesInfo {
                             if started_at__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("startedAt"));
                             }
-                            started_at__ = 
+                            started_at__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -30802,7 +31294,7 @@ impl<'de> serde::Deserialize<'de> for ImagesInfo {
                             if ended_at__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("endedAt"));
                             }
-                            ended_at__ = 
+                            ended_at__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -30942,7 +31434,7 @@ impl<'de> serde::Deserialize<'de> for IngressAudioEncodingOptions {
                             if bitrate__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("bitrate"));
                             }
-                            bitrate__ = 
+                            bitrate__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -30956,7 +31448,7 @@ impl<'de> serde::Deserialize<'de> for IngressAudioEncodingOptions {
                             if channels__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("channels"));
                             }
-                            channels__ = 
+                            channels__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -31845,7 +32337,7 @@ impl<'de> serde::Deserialize<'de> for IngressState {
                             if started_at__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("startedAt"));
                             }
-                            started_at__ = 
+                            started_at__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -31853,7 +32345,7 @@ impl<'de> serde::Deserialize<'de> for IngressState {
                             if ended_at__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("endedAt"));
                             }
-                            ended_at__ = 
+                            ended_at__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -31861,7 +32353,7 @@ impl<'de> serde::Deserialize<'de> for IngressState {
                             if updated_at__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("updatedAt"));
                             }
-                            updated_at__ = 
+                            updated_at__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -32089,7 +32581,7 @@ impl<'de> serde::Deserialize<'de> for IngressVideoEncodingOptions {
                             if frame_rate__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("frameRate"));
                             }
-                            frame_rate__ = 
+                            frame_rate__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -32478,7 +32970,7 @@ impl<'de> serde::Deserialize<'de> for InputAudioState {
                             if average_bitrate__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("averageBitrate"));
                             }
-                            average_bitrate__ = 
+                            average_bitrate__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -32486,7 +32978,7 @@ impl<'de> serde::Deserialize<'de> for InputAudioState {
                             if channels__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("channels"));
                             }
-                            channels__ = 
+                            channels__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -32494,7 +32986,7 @@ impl<'de> serde::Deserialize<'de> for InputAudioState {
                             if sample_rate__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("sampleRate"));
                             }
-                            sample_rate__ = 
+                            sample_rate__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -32642,7 +33134,7 @@ impl<'de> serde::Deserialize<'de> for InputVideoState {
                             if average_bitrate__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("averageBitrate"));
                             }
-                            average_bitrate__ = 
+                            average_bitrate__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -32650,7 +33142,7 @@ impl<'de> serde::Deserialize<'de> for InputVideoState {
                             if width__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("width"));
                             }
-                            width__ = 
+                            width__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -32658,7 +33150,7 @@ impl<'de> serde::Deserialize<'de> for InputVideoState {
                             if height__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("height"));
                             }
-                            height__ = 
+                            height__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -32666,7 +33158,7 @@ impl<'de> serde::Deserialize<'de> for InputVideoState {
                             if framerate__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("framerate"));
                             }
-                            framerate__ = 
+                            framerate__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -32737,6 +33229,9 @@ impl serde::Serialize for Job {
         if self.created_at != 0 {
             len += 1;
         }
+        if !self.thread_id.is_empty() {
+            len += 1;
+        }
         let mut struct_ser = serializer.serialize_struct("livekit.Job", len)?;
         if !self.id.is_empty() {
             struct_ser.serialize_field("id", &self.id)?;
@@ -32784,6 +33279,9 @@ impl serde::Serialize for Job {
             #[allow(clippy::needless_borrows_for_generic_args)]
             struct_ser.serialize_field("createdAt", ToString::to_string(&self.created_at).as_str())?;
         }
+        if !self.thread_id.is_empty() {
+            struct_ser.serialize_field("threadId", &self.thread_id)?;
+        }
         struct_ser.end()
     }
 }
@@ -32813,6 +33311,8 @@ impl<'de> serde::Deserialize<'de> for Job {
             "enableRedaction",
             "created_at",
             "createdAt",
+            "thread_id",
+            "threadId",
         ];
 
         #[allow(clippy::enum_variant_names)]
@@ -32831,6 +33331,7 @@ impl<'de> serde::Deserialize<'de> for Job {
             Attributes,
             EnableRedaction,
             CreatedAt,
+            ThreadId,
             __SkipField__,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
@@ -32867,6 +33368,7 @@ impl<'de> serde::Deserialize<'de> for Job {
                             "attributes" => Ok(GeneratedField::Attributes),
                             "enableRedaction" | "enable_redaction" => Ok(GeneratedField::EnableRedaction),
                             "createdAt" | "created_at" => Ok(GeneratedField::CreatedAt),
+                            "threadId" | "thread_id" => Ok(GeneratedField::ThreadId),
                             _ => Ok(GeneratedField::__SkipField__),
                         }
                     }
@@ -32900,6 +33402,7 @@ impl<'de> serde::Deserialize<'de> for Job {
                 let mut attributes__ = None;
                 let mut enable_redaction__ = None;
                 let mut created_at__ = None;
+                let mut thread_id__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
                         GeneratedField::Id => {
@@ -32986,9 +33489,15 @@ impl<'de> serde::Deserialize<'de> for Job {
                             if created_at__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("createdAt"));
                             }
-                            created_at__ = 
+                            created_at__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
+                        }
+                        GeneratedField::ThreadId => {
+                            if thread_id__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("threadId"));
+                            }
+                            thread_id__ = Some(map_.next_value()?);
                         }
                         GeneratedField::__SkipField__ => {
                             let _ = map_.next_value::<serde::de::IgnoredAny>()?;
@@ -33010,6 +33519,7 @@ impl<'de> serde::Deserialize<'de> for Job {
                     attributes: attributes__.unwrap_or_default(),
                     enable_redaction: enable_redaction__.unwrap_or_default(),
                     created_at: created_at__.unwrap_or_default(),
+                    thread_id: thread_id__.unwrap_or_default(),
                 })
             }
         }
@@ -33317,7 +33827,7 @@ impl<'de> serde::Deserialize<'de> for JobJoinTiming {
                             if offer_received_us__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("offerReceivedUs"));
                             }
-                            offer_received_us__ = 
+                            offer_received_us__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -33325,7 +33835,7 @@ impl<'de> serde::Deserialize<'de> for JobJoinTiming {
                             if accepted_us__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("acceptedUs"));
                             }
-                            accepted_us__ = 
+                            accepted_us__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -33333,7 +33843,7 @@ impl<'de> serde::Deserialize<'de> for JobJoinTiming {
                             if assignment_received_us__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("assignmentReceivedUs"));
                             }
-                            assignment_received_us__ = 
+                            assignment_received_us__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -33341,7 +33851,7 @@ impl<'de> serde::Deserialize<'de> for JobJoinTiming {
                             if launched_us__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("launchedUs"));
                             }
-                            launched_us__ = 
+                            launched_us__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -33355,7 +33865,7 @@ impl<'de> serde::Deserialize<'de> for JobJoinTiming {
                             if entrypoint_started_us__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("entrypointStartedUs"));
                             }
-                            entrypoint_started_us__ = 
+                            entrypoint_started_us__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -33363,7 +33873,7 @@ impl<'de> serde::Deserialize<'de> for JobJoinTiming {
                             if connect_called_us__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("connectCalledUs"));
                             }
-                            connect_called_us__ = 
+                            connect_called_us__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -33371,7 +33881,7 @@ impl<'de> serde::Deserialize<'de> for JobJoinTiming {
                             if connected_us__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("connectedUs"));
                             }
-                            connected_us__ = 
+                            connected_us__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -33727,7 +34237,7 @@ impl<'de> serde::Deserialize<'de> for JobState {
                             if started_at__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("startedAt"));
                             }
-                            started_at__ = 
+                            started_at__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -33735,7 +34245,7 @@ impl<'de> serde::Deserialize<'de> for JobState {
                             if ended_at__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("endedAt"));
                             }
-                            ended_at__ = 
+                            ended_at__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -33743,7 +34253,7 @@ impl<'de> serde::Deserialize<'de> for JobState {
                             if updated_at__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("updatedAt"));
                             }
-                            updated_at__ = 
+                            updated_at__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -33775,7 +34285,7 @@ impl<'de> serde::Deserialize<'de> for JobState {
                             if accepted_at__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("acceptedAt"));
                             }
-                            accepted_at__ = 
+                            accepted_at__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -33783,7 +34293,7 @@ impl<'de> serde::Deserialize<'de> for JobState {
                             if assigned_at__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("assignedAt"));
                             }
-                            assigned_at__ = 
+                            assigned_at__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -33791,7 +34301,7 @@ impl<'de> serde::Deserialize<'de> for JobState {
                             if attempts__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("attempts"));
                             }
-                            attempts__ = 
+                            attempts__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -33799,7 +34309,7 @@ impl<'de> serde::Deserialize<'de> for JobState {
                             if first_started_at__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("firstStartedAt"));
                             }
-                            first_started_at__ = 
+                            first_started_at__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -33807,7 +34317,7 @@ impl<'de> serde::Deserialize<'de> for JobState {
                             if agent_failed_attempts_ns__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("agentFailedAttemptsNs"));
                             }
-                            agent_failed_attempts_ns__ = 
+                            agent_failed_attempts_ns__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -33815,7 +34325,7 @@ impl<'de> serde::Deserialize<'de> for JobState {
                             if workers_asked__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("workersAsked"));
                             }
-                            workers_asked__ = 
+                            workers_asked__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -34725,7 +35235,7 @@ impl<'de> serde::Deserialize<'de> for JoinResponse {
                             if ping_timeout__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("pingTimeout"));
                             }
-                            ping_timeout__ = 
+                            ping_timeout__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -34733,7 +35243,7 @@ impl<'de> serde::Deserialize<'de> for JoinResponse {
                             if ping_interval__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("pingInterval"));
                             }
-                            ping_interval__ = 
+                            ping_interval__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -34747,7 +35257,7 @@ impl<'de> serde::Deserialize<'de> for JoinResponse {
                             if sif_trailer__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("sifTrailer"));
                             }
-                            sif_trailer__ = 
+                            sif_trailer__ =
                                 Some(map_.next_value::<::pbjson::private::BytesDeserialize<_>>()?.0)
                             ;
                         }
@@ -36664,7 +37174,7 @@ impl<'de> serde::Deserialize<'de> for ListPhoneNumbersRequest {
                             if limit__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("limit"));
                             }
-                            limit__ = 
+                            limit__ =
                                 map_.next_value::<::std::option::Option<::pbjson::private::NumberDeserialize<_>>>()?.map(|x| x.0)
                             ;
                         }
@@ -36827,7 +37337,7 @@ impl<'de> serde::Deserialize<'de> for ListPhoneNumbersResponse {
                             if total_count__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("totalCount"));
                             }
-                            total_count__ = 
+                            total_count__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -36835,7 +37345,7 @@ impl<'de> serde::Deserialize<'de> for ListPhoneNumbersResponse {
                             if offline_count__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("offlineCount"));
                             }
-                            offline_count__ = 
+                            offline_count__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -38543,7 +39053,7 @@ impl<'de> serde::Deserialize<'de> for MediaSectionsRequirement {
                             if num_audios__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("numAudios"));
                             }
-                            num_audios__ = 
+                            num_audios__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -38551,7 +39061,7 @@ impl<'de> serde::Deserialize<'de> for MediaSectionsRequirement {
                             if num_videos__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("numVideos"));
                             }
-                            num_videos__ = 
+                            num_videos__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -38962,7 +39472,7 @@ impl<'de> serde::Deserialize<'de> for MetricSample {
                             if timestamp_ms__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("timestampMs"));
                             }
-                            timestamp_ms__ = 
+                            timestamp_ms__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -38976,7 +39486,7 @@ impl<'de> serde::Deserialize<'de> for MetricSample {
                             if value__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("value"));
                             }
-                            value__ = 
+                            value__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -39121,7 +39631,7 @@ impl<'de> serde::Deserialize<'de> for MetricsBatch {
                             if timestamp_ms__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("timestampMs"));
                             }
-                            timestamp_ms__ = 
+                            timestamp_ms__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -39352,7 +39862,7 @@ impl<'de> serde::Deserialize<'de> for MetricsRecordingHeader {
                             if duration__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("duration"));
                             }
-                            duration__ = 
+                            duration__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -40331,7 +40841,7 @@ impl<'de> serde::Deserialize<'de> for Node {
                             if num_cpus__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("numCpus"));
                             }
-                            num_cpus__ = 
+                            num_cpus__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -41187,7 +41697,7 @@ impl<'de> serde::Deserialize<'de> for NodeStats {
                             if started_at__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("startedAt"));
                             }
-                            started_at__ = 
+                            started_at__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -41195,7 +41705,7 @@ impl<'de> serde::Deserialize<'de> for NodeStats {
                             if updated_at__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("updatedAt"));
                             }
-                            updated_at__ = 
+                            updated_at__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -41203,7 +41713,7 @@ impl<'de> serde::Deserialize<'de> for NodeStats {
                             if num_rooms__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("numRooms"));
                             }
-                            num_rooms__ = 
+                            num_rooms__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -41211,7 +41721,7 @@ impl<'de> serde::Deserialize<'de> for NodeStats {
                             if num_clients__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("numClients"));
                             }
-                            num_clients__ = 
+                            num_clients__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -41219,7 +41729,7 @@ impl<'de> serde::Deserialize<'de> for NodeStats {
                             if num_tracks_in__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("numTracksIn"));
                             }
-                            num_tracks_in__ = 
+                            num_tracks_in__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -41227,7 +41737,7 @@ impl<'de> serde::Deserialize<'de> for NodeStats {
                             if num_tracks_out__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("numTracksOut"));
                             }
-                            num_tracks_out__ = 
+                            num_tracks_out__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -41235,7 +41745,7 @@ impl<'de> serde::Deserialize<'de> for NodeStats {
                             if num_track_publish_attempts__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("numTrackPublishAttempts"));
                             }
-                            num_track_publish_attempts__ = 
+                            num_track_publish_attempts__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -41243,7 +41753,7 @@ impl<'de> serde::Deserialize<'de> for NodeStats {
                             if track_publish_attempts_per_sec__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("trackPublishAttemptsPerSec"));
                             }
-                            track_publish_attempts_per_sec__ = 
+                            track_publish_attempts_per_sec__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -41251,7 +41761,7 @@ impl<'de> serde::Deserialize<'de> for NodeStats {
                             if num_track_publish_success__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("numTrackPublishSuccess"));
                             }
-                            num_track_publish_success__ = 
+                            num_track_publish_success__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -41259,7 +41769,7 @@ impl<'de> serde::Deserialize<'de> for NodeStats {
                             if track_publish_success_per_sec__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("trackPublishSuccessPerSec"));
                             }
-                            track_publish_success_per_sec__ = 
+                            track_publish_success_per_sec__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -41267,7 +41777,7 @@ impl<'de> serde::Deserialize<'de> for NodeStats {
                             if num_track_publish_cancels__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("numTrackPublishCancels"));
                             }
-                            num_track_publish_cancels__ = 
+                            num_track_publish_cancels__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -41275,7 +41785,7 @@ impl<'de> serde::Deserialize<'de> for NodeStats {
                             if num_track_subscribe_attempts__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("numTrackSubscribeAttempts"));
                             }
-                            num_track_subscribe_attempts__ = 
+                            num_track_subscribe_attempts__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -41283,7 +41793,7 @@ impl<'de> serde::Deserialize<'de> for NodeStats {
                             if track_subscribe_attempts_per_sec__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("trackSubscribeAttemptsPerSec"));
                             }
-                            track_subscribe_attempts_per_sec__ = 
+                            track_subscribe_attempts_per_sec__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -41291,7 +41801,7 @@ impl<'de> serde::Deserialize<'de> for NodeStats {
                             if num_track_subscribe_success__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("numTrackSubscribeSuccess"));
                             }
-                            num_track_subscribe_success__ = 
+                            num_track_subscribe_success__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -41299,7 +41809,7 @@ impl<'de> serde::Deserialize<'de> for NodeStats {
                             if track_subscribe_success_per_sec__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("trackSubscribeSuccessPerSec"));
                             }
-                            track_subscribe_success_per_sec__ = 
+                            track_subscribe_success_per_sec__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -41307,7 +41817,7 @@ impl<'de> serde::Deserialize<'de> for NodeStats {
                             if num_track_subscribe_cancels__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("numTrackSubscribeCancels"));
                             }
-                            num_track_subscribe_cancels__ = 
+                            num_track_subscribe_cancels__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -41315,7 +41825,7 @@ impl<'de> serde::Deserialize<'de> for NodeStats {
                             if bytes_in__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("bytesIn"));
                             }
-                            bytes_in__ = 
+                            bytes_in__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -41323,7 +41833,7 @@ impl<'de> serde::Deserialize<'de> for NodeStats {
                             if bytes_out__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("bytesOut"));
                             }
-                            bytes_out__ = 
+                            bytes_out__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -41331,7 +41841,7 @@ impl<'de> serde::Deserialize<'de> for NodeStats {
                             if packets_in__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("packetsIn"));
                             }
-                            packets_in__ = 
+                            packets_in__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -41339,7 +41849,7 @@ impl<'de> serde::Deserialize<'de> for NodeStats {
                             if packets_out__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("packetsOut"));
                             }
-                            packets_out__ = 
+                            packets_out__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -41347,7 +41857,7 @@ impl<'de> serde::Deserialize<'de> for NodeStats {
                             if nack_total__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("nackTotal"));
                             }
-                            nack_total__ = 
+                            nack_total__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -41355,7 +41865,7 @@ impl<'de> serde::Deserialize<'de> for NodeStats {
                             if bytes_in_per_sec__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("bytesInPerSec"));
                             }
-                            bytes_in_per_sec__ = 
+                            bytes_in_per_sec__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -41363,7 +41873,7 @@ impl<'de> serde::Deserialize<'de> for NodeStats {
                             if bytes_out_per_sec__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("bytesOutPerSec"));
                             }
-                            bytes_out_per_sec__ = 
+                            bytes_out_per_sec__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -41371,7 +41881,7 @@ impl<'de> serde::Deserialize<'de> for NodeStats {
                             if packets_in_per_sec__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("packetsInPerSec"));
                             }
-                            packets_in_per_sec__ = 
+                            packets_in_per_sec__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -41379,7 +41889,7 @@ impl<'de> serde::Deserialize<'de> for NodeStats {
                             if packets_out_per_sec__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("packetsOutPerSec"));
                             }
-                            packets_out_per_sec__ = 
+                            packets_out_per_sec__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -41387,7 +41897,7 @@ impl<'de> serde::Deserialize<'de> for NodeStats {
                             if nack_per_sec__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("nackPerSec"));
                             }
-                            nack_per_sec__ = 
+                            nack_per_sec__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -41395,7 +41905,7 @@ impl<'de> serde::Deserialize<'de> for NodeStats {
                             if num_cpus__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("numCpus"));
                             }
-                            num_cpus__ = 
+                            num_cpus__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -41403,7 +41913,7 @@ impl<'de> serde::Deserialize<'de> for NodeStats {
                             if load_avg_last1min__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("loadAvgLast1min"));
                             }
-                            load_avg_last1min__ = 
+                            load_avg_last1min__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -41411,7 +41921,7 @@ impl<'de> serde::Deserialize<'de> for NodeStats {
                             if load_avg_last5min__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("loadAvgLast5min"));
                             }
-                            load_avg_last5min__ = 
+                            load_avg_last5min__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -41419,7 +41929,7 @@ impl<'de> serde::Deserialize<'de> for NodeStats {
                             if load_avg_last15min__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("loadAvgLast15min"));
                             }
-                            load_avg_last15min__ = 
+                            load_avg_last15min__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -41427,7 +41937,7 @@ impl<'de> serde::Deserialize<'de> for NodeStats {
                             if cpu_load__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("cpuLoad"));
                             }
-                            cpu_load__ = 
+                            cpu_load__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -41435,7 +41945,7 @@ impl<'de> serde::Deserialize<'de> for NodeStats {
                             if memory_load__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("memoryLoad"));
                             }
-                            memory_load__ = 
+                            memory_load__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -41443,7 +41953,7 @@ impl<'de> serde::Deserialize<'de> for NodeStats {
                             if memory_total__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("memoryTotal"));
                             }
-                            memory_total__ = 
+                            memory_total__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -41451,7 +41961,7 @@ impl<'de> serde::Deserialize<'de> for NodeStats {
                             if memory_used__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("memoryUsed"));
                             }
-                            memory_used__ = 
+                            memory_used__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -41459,7 +41969,7 @@ impl<'de> serde::Deserialize<'de> for NodeStats {
                             if sys_packets_out__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("sysPacketsOut"));
                             }
-                            sys_packets_out__ = 
+                            sys_packets_out__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -41467,7 +41977,7 @@ impl<'de> serde::Deserialize<'de> for NodeStats {
                             if sys_packets_dropped__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("sysPacketsDropped"));
                             }
-                            sys_packets_dropped__ = 
+                            sys_packets_dropped__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -41475,7 +41985,7 @@ impl<'de> serde::Deserialize<'de> for NodeStats {
                             if sys_packets_out_per_sec__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("sysPacketsOutPerSec"));
                             }
-                            sys_packets_out_per_sec__ = 
+                            sys_packets_out_per_sec__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -41483,7 +41993,7 @@ impl<'de> serde::Deserialize<'de> for NodeStats {
                             if sys_packets_dropped_per_sec__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("sysPacketsDroppedPerSec"));
                             }
-                            sys_packets_dropped_per_sec__ = 
+                            sys_packets_dropped_per_sec__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -41491,7 +42001,7 @@ impl<'de> serde::Deserialize<'de> for NodeStats {
                             if sys_packets_dropped_pct_per_sec__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("sysPacketsDroppedPctPerSec"));
                             }
-                            sys_packets_dropped_pct_per_sec__ = 
+                            sys_packets_dropped_pct_per_sec__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -41499,7 +42009,7 @@ impl<'de> serde::Deserialize<'de> for NodeStats {
                             if retransmit_bytes_out__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("retransmitBytesOut"));
                             }
-                            retransmit_bytes_out__ = 
+                            retransmit_bytes_out__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -41507,7 +42017,7 @@ impl<'de> serde::Deserialize<'de> for NodeStats {
                             if retransmit_packets_out__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("retransmitPacketsOut"));
                             }
-                            retransmit_packets_out__ = 
+                            retransmit_packets_out__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -41515,7 +42025,7 @@ impl<'de> serde::Deserialize<'de> for NodeStats {
                             if retransmit_bytes_out_per_sec__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("retransmitBytesOutPerSec"));
                             }
-                            retransmit_bytes_out_per_sec__ = 
+                            retransmit_bytes_out_per_sec__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -41523,7 +42033,7 @@ impl<'de> serde::Deserialize<'de> for NodeStats {
                             if retransmit_packets_out_per_sec__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("retransmitPacketsOutPerSec"));
                             }
-                            retransmit_packets_out_per_sec__ = 
+                            retransmit_packets_out_per_sec__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -41531,7 +42041,7 @@ impl<'de> serde::Deserialize<'de> for NodeStats {
                             if participant_signal_connected__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("participantSignalConnected"));
                             }
-                            participant_signal_connected__ = 
+                            participant_signal_connected__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -41539,7 +42049,7 @@ impl<'de> serde::Deserialize<'de> for NodeStats {
                             if participant_signal_connected_per_sec__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("participantSignalConnectedPerSec"));
                             }
-                            participant_signal_connected_per_sec__ = 
+                            participant_signal_connected_per_sec__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -41547,7 +42057,7 @@ impl<'de> serde::Deserialize<'de> for NodeStats {
                             if participant_signal_failed__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("participantSignalFailed"));
                             }
-                            participant_signal_failed__ = 
+                            participant_signal_failed__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -41555,7 +42065,7 @@ impl<'de> serde::Deserialize<'de> for NodeStats {
                             if participant_signal_validation_failed__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("participantSignalValidationFailed"));
                             }
-                            participant_signal_validation_failed__ = 
+                            participant_signal_validation_failed__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -41563,7 +42073,7 @@ impl<'de> serde::Deserialize<'de> for NodeStats {
                             if participant_rtc_connected__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("participantRtcConnected"));
                             }
-                            participant_rtc_connected__ = 
+                            participant_rtc_connected__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -41571,7 +42081,7 @@ impl<'de> serde::Deserialize<'de> for NodeStats {
                             if participant_rtc_connected_per_sec__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("participantRtcConnectedPerSec"));
                             }
-                            participant_rtc_connected_per_sec__ = 
+                            participant_rtc_connected_per_sec__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -41579,7 +42089,7 @@ impl<'de> serde::Deserialize<'de> for NodeStats {
                             if participant_rtc_init__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("participantRtcInit"));
                             }
-                            participant_rtc_init__ = 
+                            participant_rtc_init__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -41587,7 +42097,7 @@ impl<'de> serde::Deserialize<'de> for NodeStats {
                             if participant_rtc_init_per_sec__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("participantRtcInitPerSec"));
                             }
-                            participant_rtc_init_per_sec__ = 
+                            participant_rtc_init_per_sec__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -41595,7 +42105,7 @@ impl<'de> serde::Deserialize<'de> for NodeStats {
                             if participant_rtc_canceled__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("participantRtcCanceled"));
                             }
-                            participant_rtc_canceled__ = 
+                            participant_rtc_canceled__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -41603,7 +42113,7 @@ impl<'de> serde::Deserialize<'de> for NodeStats {
                             if participant_rtc_active__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("participantRtcActive"));
                             }
-                            participant_rtc_active__ = 
+                            participant_rtc_active__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -41611,7 +42121,7 @@ impl<'de> serde::Deserialize<'de> for NodeStats {
                             if forward_latency__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("forwardLatency"));
                             }
-                            forward_latency__ = 
+                            forward_latency__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -41619,7 +42129,7 @@ impl<'de> serde::Deserialize<'de> for NodeStats {
                             if forward_jitter__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("forwardJitter"));
                             }
-                            forward_jitter__ = 
+                            forward_jitter__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -41627,7 +42137,7 @@ impl<'de> serde::Deserialize<'de> for NodeStats {
                             if forward_processing_per_write__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("forwardProcessingPerWrite"));
                             }
-                            forward_processing_per_write__ = 
+                            forward_processing_per_write__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -42100,7 +42610,7 @@ impl<'de> serde::Deserialize<'de> for NodeStatsRate {
                             if started_at__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("startedAt"));
                             }
-                            started_at__ = 
+                            started_at__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -42108,7 +42618,7 @@ impl<'de> serde::Deserialize<'de> for NodeStatsRate {
                             if ended_at__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("endedAt"));
                             }
-                            ended_at__ = 
+                            ended_at__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -42116,7 +42626,7 @@ impl<'de> serde::Deserialize<'de> for NodeStatsRate {
                             if duration__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("duration"));
                             }
-                            duration__ = 
+                            duration__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -42124,7 +42634,7 @@ impl<'de> serde::Deserialize<'de> for NodeStatsRate {
                             if track_publish_attempts__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("trackPublishAttempts"));
                             }
-                            track_publish_attempts__ = 
+                            track_publish_attempts__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -42132,7 +42642,7 @@ impl<'de> serde::Deserialize<'de> for NodeStatsRate {
                             if track_publish_success__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("trackPublishSuccess"));
                             }
-                            track_publish_success__ = 
+                            track_publish_success__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -42140,7 +42650,7 @@ impl<'de> serde::Deserialize<'de> for NodeStatsRate {
                             if track_publish_cancels__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("trackPublishCancels"));
                             }
-                            track_publish_cancels__ = 
+                            track_publish_cancels__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -42148,7 +42658,7 @@ impl<'de> serde::Deserialize<'de> for NodeStatsRate {
                             if track_subscribe_attempts__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("trackSubscribeAttempts"));
                             }
-                            track_subscribe_attempts__ = 
+                            track_subscribe_attempts__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -42156,7 +42666,7 @@ impl<'de> serde::Deserialize<'de> for NodeStatsRate {
                             if track_subscribe_success__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("trackSubscribeSuccess"));
                             }
-                            track_subscribe_success__ = 
+                            track_subscribe_success__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -42164,7 +42674,7 @@ impl<'de> serde::Deserialize<'de> for NodeStatsRate {
                             if track_subscribe_cancels__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("trackSubscribeCancels"));
                             }
-                            track_subscribe_cancels__ = 
+                            track_subscribe_cancels__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -42172,7 +42682,7 @@ impl<'de> serde::Deserialize<'de> for NodeStatsRate {
                             if bytes_in__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("bytesIn"));
                             }
-                            bytes_in__ = 
+                            bytes_in__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -42180,7 +42690,7 @@ impl<'de> serde::Deserialize<'de> for NodeStatsRate {
                             if bytes_out__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("bytesOut"));
                             }
-                            bytes_out__ = 
+                            bytes_out__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -42188,7 +42698,7 @@ impl<'de> serde::Deserialize<'de> for NodeStatsRate {
                             if packets_in__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("packetsIn"));
                             }
-                            packets_in__ = 
+                            packets_in__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -42196,7 +42706,7 @@ impl<'de> serde::Deserialize<'de> for NodeStatsRate {
                             if packets_out__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("packetsOut"));
                             }
-                            packets_out__ = 
+                            packets_out__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -42204,7 +42714,7 @@ impl<'de> serde::Deserialize<'de> for NodeStatsRate {
                             if nack_total__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("nackTotal"));
                             }
-                            nack_total__ = 
+                            nack_total__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -42212,7 +42722,7 @@ impl<'de> serde::Deserialize<'de> for NodeStatsRate {
                             if sys_packets_out__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("sysPacketsOut"));
                             }
-                            sys_packets_out__ = 
+                            sys_packets_out__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -42220,7 +42730,7 @@ impl<'de> serde::Deserialize<'de> for NodeStatsRate {
                             if sys_packets_dropped__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("sysPacketsDropped"));
                             }
-                            sys_packets_dropped__ = 
+                            sys_packets_dropped__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -42228,7 +42738,7 @@ impl<'de> serde::Deserialize<'de> for NodeStatsRate {
                             if retransmit_bytes_out__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("retransmitBytesOut"));
                             }
-                            retransmit_bytes_out__ = 
+                            retransmit_bytes_out__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -42236,7 +42746,7 @@ impl<'de> serde::Deserialize<'de> for NodeStatsRate {
                             if retransmit_packets_out__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("retransmitPacketsOut"));
                             }
-                            retransmit_packets_out__ = 
+                            retransmit_packets_out__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -42244,7 +42754,7 @@ impl<'de> serde::Deserialize<'de> for NodeStatsRate {
                             if participant_signal_connected__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("participantSignalConnected"));
                             }
-                            participant_signal_connected__ = 
+                            participant_signal_connected__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -42252,7 +42762,7 @@ impl<'de> serde::Deserialize<'de> for NodeStatsRate {
                             if participant_signal_failed__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("participantSignalFailed"));
                             }
-                            participant_signal_failed__ = 
+                            participant_signal_failed__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -42260,7 +42770,7 @@ impl<'de> serde::Deserialize<'de> for NodeStatsRate {
                             if participant_signal_validation_failed__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("participantSignalValidationFailed"));
                             }
-                            participant_signal_validation_failed__ = 
+                            participant_signal_validation_failed__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -42268,7 +42778,7 @@ impl<'de> serde::Deserialize<'de> for NodeStatsRate {
                             if participant_rtc_connected__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("participantRtcConnected"));
                             }
-                            participant_rtc_connected__ = 
+                            participant_rtc_connected__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -42276,7 +42786,7 @@ impl<'de> serde::Deserialize<'de> for NodeStatsRate {
                             if participant_rtc_init__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("participantRtcInit"));
                             }
-                            participant_rtc_init__ = 
+                            participant_rtc_init__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -42284,7 +42794,7 @@ impl<'de> serde::Deserialize<'de> for NodeStatsRate {
                             if participant_rtc_canceled__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("participantRtcCanceled"));
                             }
-                            participant_rtc_canceled__ = 
+                            participant_rtc_canceled__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -42292,7 +42802,7 @@ impl<'de> serde::Deserialize<'de> for NodeStatsRate {
                             if participant_rtc_active__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("participantRtcActive"));
                             }
-                            participant_rtc_active__ = 
+                            participant_rtc_active__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -42300,7 +42810,7 @@ impl<'de> serde::Deserialize<'de> for NodeStatsRate {
                             if cpu_load__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("cpuLoad"));
                             }
-                            cpu_load__ = 
+                            cpu_load__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -42308,7 +42818,7 @@ impl<'de> serde::Deserialize<'de> for NodeStatsRate {
                             if memory_load__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("memoryLoad"));
                             }
-                            memory_load__ = 
+                            memory_load__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -42316,7 +42826,7 @@ impl<'de> serde::Deserialize<'de> for NodeStatsRate {
                             if memory_used__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("memoryUsed"));
                             }
-                            memory_used__ = 
+                            memory_used__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -42324,7 +42834,7 @@ impl<'de> serde::Deserialize<'de> for NodeStatsRate {
                             if memory_total__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("memoryTotal"));
                             }
-                            memory_total__ = 
+                            memory_total__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -42384,6 +42894,7 @@ impl serde::Serialize for NodeType {
             Self::Director => "DIRECTOR",
             Self::HostedAgent => "HOSTED_AGENT",
             Self::Settings => "SETTINGS",
+            Self::Signal => "SIGNAL",
         };
         serializer.serialize_str(variant)
     }
@@ -42403,6 +42914,7 @@ impl<'de> serde::Deserialize<'de> for NodeType {
             "DIRECTOR",
             "HOSTED_AGENT",
             "SETTINGS",
+            "SIGNAL",
         ];
 
         struct GeneratedVisitor;
@@ -42451,6 +42963,7 @@ impl<'de> serde::Deserialize<'de> for NodeType {
                     "DIRECTOR" => Ok(NodeType::Director),
                     "HOSTED_AGENT" => Ok(NodeType::HostedAgent),
                     "SETTINGS" => Ok(NodeType::Settings),
+                    "SIGNAL" => Ok(NodeType::Signal),
                     _ => Err(serde::de::Error::unknown_variant(value, FIELDS)),
                 }
             }
@@ -42785,7 +43298,7 @@ impl<'de> serde::Deserialize<'de> for Pagination {
                             if limit__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("limit"));
                             }
-                            limit__ = 
+                            limit__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -43374,7 +43887,7 @@ impl<'de> serde::Deserialize<'de> for ParticipantInfo {
                             if joined_at__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("joinedAt"));
                             }
-                            joined_at__ = 
+                            joined_at__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -43382,7 +43895,7 @@ impl<'de> serde::Deserialize<'de> for ParticipantInfo {
                             if joined_at_ms__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("joinedAtMs"));
                             }
-                            joined_at_ms__ = 
+                            joined_at_ms__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -43396,7 +43909,7 @@ impl<'de> serde::Deserialize<'de> for ParticipantInfo {
                             if version__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("version"));
                             }
-                            version__ = 
+                            version__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -43454,7 +43967,7 @@ impl<'de> serde::Deserialize<'de> for ParticipantInfo {
                             if client_protocol__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("clientProtocol"));
                             }
-                            client_protocol__ = 
+                            client_protocol__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -44468,7 +44981,7 @@ impl<'de> serde::Deserialize<'de> for PerformRpcRequest {
                             if response_timeout_ms__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("responseTimeoutMs"));
                             }
-                            response_timeout_ms__ = 
+                            response_timeout_ms__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -44913,7 +45426,7 @@ impl<'de> serde::Deserialize<'de> for PhoneNumber {
                             if spam_score__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("spamScore"));
                             }
-                            spam_score__ = 
+                            spam_score__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -45410,7 +45923,7 @@ impl<'de> serde::Deserialize<'de> for Ping {
                             if timestamp__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("timestamp"));
                             }
-                            timestamp__ = 
+                            timestamp__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -45418,7 +45931,7 @@ impl<'de> serde::Deserialize<'de> for Ping {
                             if rtt__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("rtt"));
                             }
-                            rtt__ = 
+                            rtt__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -45553,7 +46066,7 @@ impl<'de> serde::Deserialize<'de> for PlaybackRequest {
                             if seek_offset_ms__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("seekOffsetMs"));
                             }
-                            seek_offset_ms__ = 
+                            seek_offset_ms__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -45774,7 +46287,7 @@ impl<'de> serde::Deserialize<'de> for PlayoutDelay {
                             if min__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("min"));
                             }
-                            min__ = 
+                            min__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -45782,7 +46295,7 @@ impl<'de> serde::Deserialize<'de> for PlayoutDelay {
                             if max__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("max"));
                             }
-                            max__ = 
+                            max__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -45896,7 +46409,7 @@ impl<'de> serde::Deserialize<'de> for Pong {
                             if last_ping_timestamp__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("lastPingTimestamp"));
                             }
-                            last_ping_timestamp__ = 
+                            last_ping_timestamp__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -45904,7 +46417,7 @@ impl<'de> serde::Deserialize<'de> for Pong {
                             if timestamp__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("timestamp"));
                             }
-                            timestamp__ = 
+                            timestamp__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -46211,7 +46724,7 @@ impl<'de> serde::Deserialize<'de> for PrivateLink {
                             if port__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("port"));
                             }
-                            port__ = 
+                            port__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -47362,7 +47875,7 @@ impl<'de> serde::Deserialize<'de> for PublishDataTrackRequest {
                             if pub_handle__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("pubHandle"));
                             }
-                            pub_handle__ = 
+                            pub_handle__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -47866,7 +48379,7 @@ impl<'de> serde::Deserialize<'de> for RtcpSenderReportState {
                             if rtp_timestamp__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("rtpTimestamp"));
                             }
-                            rtp_timestamp__ = 
+                            rtp_timestamp__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -47874,7 +48387,7 @@ impl<'de> serde::Deserialize<'de> for RtcpSenderReportState {
                             if rtp_timestamp_ext__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("rtpTimestampExt"));
                             }
-                            rtp_timestamp_ext__ = 
+                            rtp_timestamp_ext__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -47882,7 +48395,7 @@ impl<'de> serde::Deserialize<'de> for RtcpSenderReportState {
                             if ntp_timestamp__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("ntpTimestamp"));
                             }
-                            ntp_timestamp__ = 
+                            ntp_timestamp__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -47890,7 +48403,7 @@ impl<'de> serde::Deserialize<'de> for RtcpSenderReportState {
                             if at__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("at"));
                             }
-                            at__ = 
+                            at__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -47898,7 +48411,7 @@ impl<'de> serde::Deserialize<'de> for RtcpSenderReportState {
                             if at_adjusted__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("atAdjusted"));
                             }
-                            at_adjusted__ = 
+                            at_adjusted__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -47906,7 +48419,7 @@ impl<'de> serde::Deserialize<'de> for RtcpSenderReportState {
                             if packets__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("packets"));
                             }
-                            packets__ = 
+                            packets__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -47914,7 +48427,7 @@ impl<'de> serde::Deserialize<'de> for RtcpSenderReportState {
                             if octets__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("octets"));
                             }
-                            octets__ = 
+                            octets__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -48125,7 +48638,7 @@ impl<'de> serde::Deserialize<'de> for RtpDrift {
                             if duration__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("duration"));
                             }
-                            duration__ = 
+                            duration__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -48133,7 +48646,7 @@ impl<'de> serde::Deserialize<'de> for RtpDrift {
                             if start_timestamp__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("startTimestamp"));
                             }
-                            start_timestamp__ = 
+                            start_timestamp__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -48141,7 +48654,7 @@ impl<'de> serde::Deserialize<'de> for RtpDrift {
                             if end_timestamp__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("endTimestamp"));
                             }
-                            end_timestamp__ = 
+                            end_timestamp__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -48149,7 +48662,7 @@ impl<'de> serde::Deserialize<'de> for RtpDrift {
                             if rtp_clock_ticks__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("rtpClockTicks"));
                             }
-                            rtp_clock_ticks__ = 
+                            rtp_clock_ticks__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -48157,7 +48670,7 @@ impl<'de> serde::Deserialize<'de> for RtpDrift {
                             if drift_samples__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("driftSamples"));
                             }
-                            drift_samples__ = 
+                            drift_samples__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -48165,7 +48678,7 @@ impl<'de> serde::Deserialize<'de> for RtpDrift {
                             if drift_ms__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("driftMs"));
                             }
-                            drift_ms__ = 
+                            drift_ms__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -48173,7 +48686,7 @@ impl<'de> serde::Deserialize<'de> for RtpDrift {
                             if clock_rate__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("clockRate"));
                             }
-                            clock_rate__ = 
+                            clock_rate__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -48382,7 +48895,7 @@ impl<'de> serde::Deserialize<'de> for RtpForwarderState {
                             if reference_layer_spatial__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("referenceLayerSpatial"));
                             }
-                            reference_layer_spatial__ = 
+                            reference_layer_spatial__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -48390,7 +48903,7 @@ impl<'de> serde::Deserialize<'de> for RtpForwarderState {
                             if pre_start_time__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("preStartTime"));
                             }
-                            pre_start_time__ = 
+                            pre_start_time__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -48398,7 +48911,7 @@ impl<'de> serde::Deserialize<'de> for RtpForwarderState {
                             if ext_first_timestamp__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("extFirstTimestamp"));
                             }
-                            ext_first_timestamp__ = 
+                            ext_first_timestamp__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -48406,7 +48919,7 @@ impl<'de> serde::Deserialize<'de> for RtpForwarderState {
                             if dummy_start_timestamp_offset__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("dummyStartTimestampOffset"));
                             }
-                            dummy_start_timestamp_offset__ = 
+                            dummy_start_timestamp_offset__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -48600,7 +49113,7 @@ impl<'de> serde::Deserialize<'de> for RtpMungerState {
                             if ext_last_sequence_number__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("extLastSequenceNumber"));
                             }
-                            ext_last_sequence_number__ = 
+                            ext_last_sequence_number__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -48608,7 +49121,7 @@ impl<'de> serde::Deserialize<'de> for RtpMungerState {
                             if ext_second_last_sequence_number__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("extSecondLastSequenceNumber"));
                             }
-                            ext_second_last_sequence_number__ = 
+                            ext_second_last_sequence_number__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -48616,7 +49129,7 @@ impl<'de> serde::Deserialize<'de> for RtpMungerState {
                             if ext_last_timestamp__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("extLastTimestamp"));
                             }
-                            ext_last_timestamp__ = 
+                            ext_last_timestamp__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -48624,7 +49137,7 @@ impl<'de> serde::Deserialize<'de> for RtpMungerState {
                             if ext_second_last_timestamp__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("extSecondLastTimestamp"));
                             }
-                            ext_second_last_timestamp__ = 
+                            ext_second_last_timestamp__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -49285,7 +49798,7 @@ impl<'de> serde::Deserialize<'de> for RtpStats {
                             if duration__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("duration"));
                             }
-                            duration__ = 
+                            duration__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -49293,7 +49806,7 @@ impl<'de> serde::Deserialize<'de> for RtpStats {
                             if packets__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("packets"));
                             }
-                            packets__ = 
+                            packets__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -49301,7 +49814,7 @@ impl<'de> serde::Deserialize<'de> for RtpStats {
                             if packet_rate__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("packetRate"));
                             }
-                            packet_rate__ = 
+                            packet_rate__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -49309,7 +49822,7 @@ impl<'de> serde::Deserialize<'de> for RtpStats {
                             if bytes__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("bytes"));
                             }
-                            bytes__ = 
+                            bytes__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -49317,7 +49830,7 @@ impl<'de> serde::Deserialize<'de> for RtpStats {
                             if header_bytes__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("headerBytes"));
                             }
-                            header_bytes__ = 
+                            header_bytes__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -49325,7 +49838,7 @@ impl<'de> serde::Deserialize<'de> for RtpStats {
                             if bitrate__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("bitrate"));
                             }
-                            bitrate__ = 
+                            bitrate__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -49333,7 +49846,7 @@ impl<'de> serde::Deserialize<'de> for RtpStats {
                             if packets_lost__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("packetsLost"));
                             }
-                            packets_lost__ = 
+                            packets_lost__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -49341,7 +49854,7 @@ impl<'de> serde::Deserialize<'de> for RtpStats {
                             if packet_loss_rate__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("packetLossRate"));
                             }
-                            packet_loss_rate__ = 
+                            packet_loss_rate__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -49349,7 +49862,7 @@ impl<'de> serde::Deserialize<'de> for RtpStats {
                             if packet_loss_percentage__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("packetLossPercentage"));
                             }
-                            packet_loss_percentage__ = 
+                            packet_loss_percentage__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -49357,7 +49870,7 @@ impl<'de> serde::Deserialize<'de> for RtpStats {
                             if packets_duplicate__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("packetsDuplicate"));
                             }
-                            packets_duplicate__ = 
+                            packets_duplicate__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -49365,7 +49878,7 @@ impl<'de> serde::Deserialize<'de> for RtpStats {
                             if packet_duplicate_rate__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("packetDuplicateRate"));
                             }
-                            packet_duplicate_rate__ = 
+                            packet_duplicate_rate__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -49373,7 +49886,7 @@ impl<'de> serde::Deserialize<'de> for RtpStats {
                             if bytes_duplicate__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("bytesDuplicate"));
                             }
-                            bytes_duplicate__ = 
+                            bytes_duplicate__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -49381,7 +49894,7 @@ impl<'de> serde::Deserialize<'de> for RtpStats {
                             if header_bytes_duplicate__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("headerBytesDuplicate"));
                             }
-                            header_bytes_duplicate__ = 
+                            header_bytes_duplicate__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -49389,7 +49902,7 @@ impl<'de> serde::Deserialize<'de> for RtpStats {
                             if bitrate_duplicate__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("bitrateDuplicate"));
                             }
-                            bitrate_duplicate__ = 
+                            bitrate_duplicate__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -49397,7 +49910,7 @@ impl<'de> serde::Deserialize<'de> for RtpStats {
                             if packets_padding__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("packetsPadding"));
                             }
-                            packets_padding__ = 
+                            packets_padding__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -49405,7 +49918,7 @@ impl<'de> serde::Deserialize<'de> for RtpStats {
                             if packet_padding_rate__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("packetPaddingRate"));
                             }
-                            packet_padding_rate__ = 
+                            packet_padding_rate__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -49413,7 +49926,7 @@ impl<'de> serde::Deserialize<'de> for RtpStats {
                             if bytes_padding__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("bytesPadding"));
                             }
-                            bytes_padding__ = 
+                            bytes_padding__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -49421,7 +49934,7 @@ impl<'de> serde::Deserialize<'de> for RtpStats {
                             if header_bytes_padding__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("headerBytesPadding"));
                             }
-                            header_bytes_padding__ = 
+                            header_bytes_padding__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -49429,7 +49942,7 @@ impl<'de> serde::Deserialize<'de> for RtpStats {
                             if bitrate_padding__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("bitratePadding"));
                             }
-                            bitrate_padding__ = 
+                            bitrate_padding__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -49437,7 +49950,7 @@ impl<'de> serde::Deserialize<'de> for RtpStats {
                             if packets_out_of_order__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("packetsOutOfOrder"));
                             }
-                            packets_out_of_order__ = 
+                            packets_out_of_order__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -49445,7 +49958,7 @@ impl<'de> serde::Deserialize<'de> for RtpStats {
                             if frames__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("frames"));
                             }
-                            frames__ = 
+                            frames__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -49453,7 +49966,7 @@ impl<'de> serde::Deserialize<'de> for RtpStats {
                             if frame_rate__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("frameRate"));
                             }
-                            frame_rate__ = 
+                            frame_rate__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -49461,7 +49974,7 @@ impl<'de> serde::Deserialize<'de> for RtpStats {
                             if jitter_current__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("jitterCurrent"));
                             }
-                            jitter_current__ = 
+                            jitter_current__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -49469,7 +49982,7 @@ impl<'de> serde::Deserialize<'de> for RtpStats {
                             if jitter_max__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("jitterMax"));
                             }
-                            jitter_max__ = 
+                            jitter_max__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -49486,7 +49999,7 @@ impl<'de> serde::Deserialize<'de> for RtpStats {
                             if nacks__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("nacks"));
                             }
-                            nacks__ = 
+                            nacks__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -49494,7 +50007,7 @@ impl<'de> serde::Deserialize<'de> for RtpStats {
                             if nack_acks__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("nackAcks"));
                             }
-                            nack_acks__ = 
+                            nack_acks__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -49502,7 +50015,7 @@ impl<'de> serde::Deserialize<'de> for RtpStats {
                             if nack_misses__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("nackMisses"));
                             }
-                            nack_misses__ = 
+                            nack_misses__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -49510,7 +50023,7 @@ impl<'de> serde::Deserialize<'de> for RtpStats {
                             if nack_repeated__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("nackRepeated"));
                             }
-                            nack_repeated__ = 
+                            nack_repeated__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -49518,7 +50031,7 @@ impl<'de> serde::Deserialize<'de> for RtpStats {
                             if plis__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("plis"));
                             }
-                            plis__ = 
+                            plis__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -49532,7 +50045,7 @@ impl<'de> serde::Deserialize<'de> for RtpStats {
                             if firs__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("firs"));
                             }
-                            firs__ = 
+                            firs__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -49546,7 +50059,7 @@ impl<'de> serde::Deserialize<'de> for RtpStats {
                             if rtt_current__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("rttCurrent"));
                             }
-                            rtt_current__ = 
+                            rtt_current__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -49554,7 +50067,7 @@ impl<'de> serde::Deserialize<'de> for RtpStats {
                             if rtt_max__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("rttMax"));
                             }
-                            rtt_max__ = 
+                            rtt_max__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -49562,7 +50075,7 @@ impl<'de> serde::Deserialize<'de> for RtpStats {
                             if key_frames__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("keyFrames"));
                             }
-                            key_frames__ = 
+                            key_frames__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -49576,7 +50089,7 @@ impl<'de> serde::Deserialize<'de> for RtpStats {
                             if layer_lock_plis__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("layerLockPlis"));
                             }
-                            layer_lock_plis__ = 
+                            layer_lock_plis__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -49614,7 +50127,7 @@ impl<'de> serde::Deserialize<'de> for RtpStats {
                             if fec_packets__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("fecPackets"));
                             }
-                            fec_packets__ = 
+                            fec_packets__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -49622,7 +50135,7 @@ impl<'de> serde::Deserialize<'de> for RtpStats {
                             if fec_bytes__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("fecBytes"));
                             }
-                            fec_bytes__ = 
+                            fec_bytes__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -49630,7 +50143,7 @@ impl<'de> serde::Deserialize<'de> for RtpStats {
                             if fec_packets_discarded__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("fecPacketsDiscarded"));
                             }
-                            fec_packets_discarded__ = 
+                            fec_packets_discarded__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -49638,7 +50151,7 @@ impl<'de> serde::Deserialize<'de> for RtpStats {
                             if fec_packets_recovered__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("fecPacketsRecovered"));
                             }
-                            fec_packets_recovered__ = 
+                            fec_packets_recovered__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -49915,7 +50428,7 @@ impl<'de> serde::Deserialize<'de> for ReconnectResponse {
                             if last_message_seq__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("lastMessageSeq"));
                             }
-                            last_message_seq__ = 
+                            last_message_seq__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -50049,7 +50562,7 @@ impl<'de> serde::Deserialize<'de> for RegionInfo {
                             if distance__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("distance"));
                             }
-                            distance__ = 
+                            distance__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -50358,7 +50871,7 @@ impl<'de> serde::Deserialize<'de> for RegisterWorkerRequest {
                             if ping_interval__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("pingInterval"));
                             }
-                            ping_interval__ = 
+                            ping_interval__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -50396,7 +50909,7 @@ impl<'de> serde::Deserialize<'de> for RegisterWorkerRequest {
                             if endpoint_protocol__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("endpointProtocol"));
                             }
-                            endpoint_protocol__ = 
+                            endpoint_protocol__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -50941,7 +51454,7 @@ impl<'de> serde::Deserialize<'de> for ReplayInfo {
                             if start_time__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("startTime"));
                             }
-                            start_time__ = 
+                            start_time__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -50949,7 +51462,7 @@ impl<'de> serde::Deserialize<'de> for ReplayInfo {
                             if duration_ms__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("durationMs"));
                             }
-                            duration_ms__ = 
+                            duration_ms__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -51235,7 +51748,7 @@ impl<'de> serde::Deserialize<'de> for RequestResponse {
                             if request_id__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("requestId"));
                             }
-                            request_id__ = 
+                            request_id__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -52111,7 +52624,7 @@ impl<'de> serde::Deserialize<'de> for Room {
                             if empty_timeout__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("emptyTimeout"));
                             }
-                            empty_timeout__ = 
+                            empty_timeout__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -52119,7 +52632,7 @@ impl<'de> serde::Deserialize<'de> for Room {
                             if departure_timeout__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("departureTimeout"));
                             }
-                            departure_timeout__ = 
+                            departure_timeout__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -52127,7 +52640,7 @@ impl<'de> serde::Deserialize<'de> for Room {
                             if max_participants__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("maxParticipants"));
                             }
-                            max_participants__ = 
+                            max_participants__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -52135,7 +52648,7 @@ impl<'de> serde::Deserialize<'de> for Room {
                             if creation_time__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("creationTime"));
                             }
-                            creation_time__ = 
+                            creation_time__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -52143,7 +52656,7 @@ impl<'de> serde::Deserialize<'de> for Room {
                             if creation_time_ms__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("creationTimeMs"));
                             }
-                            creation_time_ms__ = 
+                            creation_time_ms__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -52169,7 +52682,7 @@ impl<'de> serde::Deserialize<'de> for Room {
                             if num_participants__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("numParticipants"));
                             }
-                            num_participants__ = 
+                            num_participants__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -52177,7 +52690,7 @@ impl<'de> serde::Deserialize<'de> for Room {
                             if num_publishers__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("numPublishers"));
                             }
-                            num_publishers__ = 
+                            num_publishers__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -52337,6 +52850,9 @@ impl serde::Serialize for RoomAgentDispatch {
         if !self.attributes.is_empty() {
             len += 1;
         }
+        if !self.thread_id.is_empty() {
+            len += 1;
+        }
         let mut struct_ser = serializer.serialize_struct("livekit.RoomAgentDispatch", len)?;
         if !self.agent_name.is_empty() {
             struct_ser.serialize_field("agentName", &self.agent_name)?;
@@ -52355,6 +52871,9 @@ impl serde::Serialize for RoomAgentDispatch {
         if !self.attributes.is_empty() {
             struct_ser.serialize_field("attributes", &self.attributes)?;
         }
+        if !self.thread_id.is_empty() {
+            struct_ser.serialize_field("threadId", &self.thread_id)?;
+        }
         struct_ser.end()
     }
 }
@@ -52372,6 +52891,8 @@ impl<'de> serde::Deserialize<'de> for RoomAgentDispatch {
             "restartPolicy",
             "deployment",
             "attributes",
+            "thread_id",
+            "threadId",
         ];
 
         #[allow(clippy::enum_variant_names)]
@@ -52381,6 +52902,7 @@ impl<'de> serde::Deserialize<'de> for RoomAgentDispatch {
             RestartPolicy,
             Deployment,
             Attributes,
+            ThreadId,
             __SkipField__,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
@@ -52408,6 +52930,7 @@ impl<'de> serde::Deserialize<'de> for RoomAgentDispatch {
                             "restartPolicy" | "restart_policy" => Ok(GeneratedField::RestartPolicy),
                             "deployment" => Ok(GeneratedField::Deployment),
                             "attributes" => Ok(GeneratedField::Attributes),
+                            "threadId" | "thread_id" => Ok(GeneratedField::ThreadId),
                             _ => Ok(GeneratedField::__SkipField__),
                         }
                     }
@@ -52432,6 +52955,7 @@ impl<'de> serde::Deserialize<'de> for RoomAgentDispatch {
                 let mut restart_policy__ = None;
                 let mut deployment__ = None;
                 let mut attributes__ = None;
+                let mut thread_id__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
                         GeneratedField::AgentName => {
@@ -52466,6 +52990,12 @@ impl<'de> serde::Deserialize<'de> for RoomAgentDispatch {
                                 map_.next_value::<std::collections::HashMap<_, _>>()?
                             );
                         }
+                        GeneratedField::ThreadId => {
+                            if thread_id__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("threadId"));
+                            }
+                            thread_id__ = Some(map_.next_value()?);
+                        }
                         GeneratedField::__SkipField__ => {
                             let _ = map_.next_value::<serde::de::IgnoredAny>()?;
                         }
@@ -52477,6 +53007,7 @@ impl<'de> serde::Deserialize<'de> for RoomAgentDispatch {
                     restart_policy: restart_policy__.unwrap_or_default(),
                     deployment: deployment__.unwrap_or_default(),
                     attributes: attributes__.unwrap_or_default(),
+                    thread_id: thread_id__.unwrap_or_default(),
                 })
             }
         }
@@ -53035,7 +53566,7 @@ impl<'de> serde::Deserialize<'de> for RoomConfiguration {
                             if empty_timeout__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("emptyTimeout"));
                             }
-                            empty_timeout__ = 
+                            empty_timeout__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -53043,7 +53574,7 @@ impl<'de> serde::Deserialize<'de> for RoomConfiguration {
                             if departure_timeout__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("departureTimeout"));
                             }
-                            departure_timeout__ = 
+                            departure_timeout__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -53051,7 +53582,7 @@ impl<'de> serde::Deserialize<'de> for RoomConfiguration {
                             if max_participants__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("maxParticipants"));
                             }
-                            max_participants__ = 
+                            max_participants__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -53071,7 +53602,7 @@ impl<'de> serde::Deserialize<'de> for RoomConfiguration {
                             if min_playout_delay__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("minPlayoutDelay"));
                             }
-                            min_playout_delay__ = 
+                            min_playout_delay__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -53079,7 +53610,7 @@ impl<'de> serde::Deserialize<'de> for RoomConfiguration {
                             if max_playout_delay__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("maxPlayoutDelay"));
                             }
-                            max_playout_delay__ = 
+                            max_playout_delay__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -53823,7 +54354,7 @@ impl<'de> serde::Deserialize<'de> for RoomParticipantIdentity {
                             if revoke_token_ts__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("revokeTokenTs"));
                             }
-                            revoke_token_ts__ = 
+                            revoke_token_ts__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -54133,7 +54664,7 @@ impl<'de> serde::Deserialize<'de> for RpcError {
                             if code__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("code"));
                             }
-                            code__ = 
+                            code__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -54316,7 +54847,7 @@ impl<'de> serde::Deserialize<'de> for RpcRequest {
                             if response_timeout_ms__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("responseTimeoutMs"));
                             }
-                            response_timeout_ms__ = 
+                            response_timeout_ms__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -54324,7 +54855,7 @@ impl<'de> serde::Deserialize<'de> for RpcRequest {
                             if version__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("version"));
                             }
-                            version__ = 
+                            version__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -54332,7 +54863,7 @@ impl<'de> serde::Deserialize<'de> for RpcRequest {
                             if compressed_payload__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("compressedPayload"));
                             }
-                            compressed_payload__ = 
+                            compressed_payload__ =
                                 Some(map_.next_value::<::pbjson::private::BytesDeserialize<_>>()?.0)
                             ;
                         }
@@ -55340,7 +55871,7 @@ impl<'de> serde::Deserialize<'de> for SipCallInfo {
                             if created_at__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("createdAt"));
                             }
-                            created_at__ = 
+                            created_at__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -55348,7 +55879,7 @@ impl<'de> serde::Deserialize<'de> for SipCallInfo {
                             if started_at__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("startedAt"));
                             }
-                            started_at__ = 
+                            started_at__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -55356,7 +55887,7 @@ impl<'de> serde::Deserialize<'de> for SipCallInfo {
                             if ended_at__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("endedAt"));
                             }
-                            ended_at__ = 
+                            ended_at__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -55382,7 +55913,7 @@ impl<'de> serde::Deserialize<'de> for SipCallInfo {
                             if created_at_ns__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("createdAtNs"));
                             }
-                            created_at_ns__ = 
+                            created_at_ns__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -55390,7 +55921,7 @@ impl<'de> serde::Deserialize<'de> for SipCallInfo {
                             if started_at_ns__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("startedAtNs"));
                             }
-                            started_at_ns__ = 
+                            started_at_ns__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -55398,7 +55929,7 @@ impl<'de> serde::Deserialize<'de> for SipCallInfo {
                             if ended_at_ns__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("endedAtNs"));
                             }
-                            ended_at_ns__ = 
+                            ended_at_ns__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -55672,7 +56203,7 @@ impl<'de> serde::Deserialize<'de> for SipCodec {
                             if rate__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("rate"));
                             }
-                            rate__ = 
+                            rate__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -59984,7 +60515,7 @@ impl<'de> serde::Deserialize<'de> for SipTransferInfo {
                             if transfer_initiated_at_ns__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("transferInitiatedAtNs"));
                             }
-                            transfer_initiated_at_ns__ = 
+                            transfer_initiated_at_ns__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -59992,7 +60523,7 @@ impl<'de> serde::Deserialize<'de> for SipTransferInfo {
                             if transfer_completed_at_ns__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("transferCompletedAtNs"));
                             }
-                            transfer_completed_at_ns__ = 
+                            transfer_completed_at_ns__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -60822,7 +61353,7 @@ impl<'de> serde::Deserialize<'de> for SipUri {
                             if port__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("port"));
                             }
-                            port__ = 
+                            port__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -61584,7 +62115,7 @@ impl<'de> serde::Deserialize<'de> for SearchPhoneNumbersRequest {
                             if limit__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("limit"));
                             }
-                            limit__ = 
+                            limit__ =
                                 map_.next_value::<::std::option::Option<::pbjson::private::NumberDeserialize<_>>>()?.map(|x| x.0)
                             ;
                         }
@@ -61823,7 +62354,7 @@ impl<'de> serde::Deserialize<'de> for SeekRequest {
                             if seek_offset_ms__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("seekOffsetMs"));
                             }
-                            seek_offset_ms__ = 
+                            seek_offset_ms__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -62047,7 +62578,7 @@ impl<'de> serde::Deserialize<'de> for SegmentedFileOutput {
                             if segment_duration__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("segmentDuration"));
                             }
-                            segment_duration__ = 
+                            segment_duration__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -62445,7 +62976,7 @@ impl<'de> serde::Deserialize<'de> for SegmentsInfo {
                             if duration__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("duration"));
                             }
-                            duration__ = 
+                            duration__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -62453,7 +62984,7 @@ impl<'de> serde::Deserialize<'de> for SegmentsInfo {
                             if size__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("size"));
                             }
-                            size__ = 
+                            size__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -62473,7 +63004,7 @@ impl<'de> serde::Deserialize<'de> for SegmentsInfo {
                             if segment_count__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("segmentCount"));
                             }
-                            segment_count__ = 
+                            segment_count__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -62481,7 +63012,7 @@ impl<'de> serde::Deserialize<'de> for SegmentsInfo {
                             if started_at__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("startedAt"));
                             }
-                            started_at__ = 
+                            started_at__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -62489,7 +63020,7 @@ impl<'de> serde::Deserialize<'de> for SegmentsInfo {
                             if ended_at__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("endedAt"));
                             }
-                            ended_at__ = 
+                            ended_at__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -62668,7 +63199,7 @@ impl<'de> serde::Deserialize<'de> for SendDataRequest {
                             if data__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("data"));
                             }
-                            data__ = 
+                            data__ =
                                 Some(map_.next_value::<::pbjson::private::BytesDeserialize<_>>()?.0)
                             ;
                         }
@@ -62700,7 +63231,7 @@ impl<'de> serde::Deserialize<'de> for SendDataRequest {
                             if nonce__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("nonce"));
                             }
-                            nonce__ = 
+                            nonce__ =
                                 Some(map_.next_value::<::pbjson::private::BytesDeserialize<_>>()?.0)
                             ;
                         }
@@ -62952,7 +63483,7 @@ impl<'de> serde::Deserialize<'de> for ServerInfo {
                             if protocol__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("protocol"));
                             }
-                            protocol__ = 
+                            protocol__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -62978,7 +63509,7 @@ impl<'de> serde::Deserialize<'de> for ServerInfo {
                             if agent_protocol__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("agentProtocol"));
                             }
-                            agent_protocol__ = 
+                            agent_protocol__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -63104,6 +63635,9 @@ impl serde::Serialize for ServerMessage {
                 server_message::Message::GoAway(v) => {
                     struct_ser.serialize_field("goAway", v)?;
                 }
+                server_message::Message::CreateJobToken(v) => {
+                    struct_ser.serialize_field("createJobToken", v)?;
+                }
             }
         }
         struct_ser.end()
@@ -63123,6 +63657,8 @@ impl<'de> serde::Deserialize<'de> for ServerMessage {
             "pong",
             "go_away",
             "goAway",
+            "create_job_token",
+            "createJobToken",
         ];
 
         #[allow(clippy::enum_variant_names)]
@@ -63133,6 +63669,7 @@ impl<'de> serde::Deserialize<'de> for ServerMessage {
             Termination,
             Pong,
             GoAway,
+            CreateJobToken,
             __SkipField__,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
@@ -63161,6 +63698,7 @@ impl<'de> serde::Deserialize<'de> for ServerMessage {
                             "termination" => Ok(GeneratedField::Termination),
                             "pong" => Ok(GeneratedField::Pong),
                             "goAway" | "go_away" => Ok(GeneratedField::GoAway),
+                            "createJobToken" | "create_job_token" => Ok(GeneratedField::CreateJobToken),
                             _ => Ok(GeneratedField::__SkipField__),
                         }
                     }
@@ -63223,6 +63761,13 @@ impl<'de> serde::Deserialize<'de> for ServerMessage {
                                 return Err(serde::de::Error::duplicate_field("goAway"));
                             }
                             message__ = map_.next_value::<::std::option::Option<_>>()?.map(server_message::Message::GoAway)
+;
+                        }
+                        GeneratedField::CreateJobToken => {
+                            if message__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("createJobToken"));
+                            }
+                            message__ = map_.next_value::<::std::option::Option<_>>()?.map(server_message::Message::CreateJobToken)
 ;
                         }
                         GeneratedField::__SkipField__ => {
@@ -63361,7 +63906,7 @@ impl<'de> serde::Deserialize<'de> for SessionDescription {
                             if id__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("id"));
                             }
-                            id__ = 
+                            id__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -63989,6 +64534,9 @@ impl serde::Serialize for SignalResponse {
                 signal_response::Message::DataTrackSubscriberHandles(v) => {
                     struct_ser.serialize_field("dataTrackSubscriberHandles", v)?;
                 }
+                signal_response::Message::DataTrackDemandUpdate(v) => {
+                    struct_ser.serialize_field("dataTrackDemandUpdate", v)?;
+                }
                 signal_response::Message::StoreDataBlobResponse(v) => {
                     struct_ser.serialize_field("storeDataBlobResponse", v)?;
                 }
@@ -64054,6 +64602,8 @@ impl<'de> serde::Deserialize<'de> for SignalResponse {
             "unpublishDataTrackResponse",
             "data_track_subscriber_handles",
             "dataTrackSubscriberHandles",
+            "data_track_demand_update",
+            "dataTrackDemandUpdate",
             "store_data_blob_response",
             "storeDataBlobResponse",
             "get_data_blob_response",
@@ -64090,6 +64640,7 @@ impl<'de> serde::Deserialize<'de> for SignalResponse {
             PublishDataTrackResponse,
             UnpublishDataTrackResponse,
             DataTrackSubscriberHandles,
+            DataTrackDemandUpdate,
             StoreDataBlobResponse,
             GetDataBlobResponse,
             __SkipField__,
@@ -64142,6 +64693,7 @@ impl<'de> serde::Deserialize<'de> for SignalResponse {
                             "publishDataTrackResponse" | "publish_data_track_response" => Ok(GeneratedField::PublishDataTrackResponse),
                             "unpublishDataTrackResponse" | "unpublish_data_track_response" => Ok(GeneratedField::UnpublishDataTrackResponse),
                             "dataTrackSubscriberHandles" | "data_track_subscriber_handles" => Ok(GeneratedField::DataTrackSubscriberHandles),
+                            "dataTrackDemandUpdate" | "data_track_demand_update" => Ok(GeneratedField::DataTrackDemandUpdate),
                             "storeDataBlobResponse" | "store_data_blob_response" => Ok(GeneratedField::StoreDataBlobResponse),
                             "getDataBlobResponse" | "get_data_blob_response" => Ok(GeneratedField::GetDataBlobResponse),
                             _ => Ok(GeneratedField::__SkipField__),
@@ -64358,6 +64910,13 @@ impl<'de> serde::Deserialize<'de> for SignalResponse {
                                 return Err(serde::de::Error::duplicate_field("dataTrackSubscriberHandles"));
                             }
                             message__ = map_.next_value::<::std::option::Option<_>>()?.map(signal_response::Message::DataTrackSubscriberHandles)
+;
+                        }
+                        GeneratedField::DataTrackDemandUpdate => {
+                            if message__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("dataTrackDemandUpdate"));
+                            }
+                            message__ = map_.next_value::<::std::option::Option<_>>()?.map(signal_response::Message::DataTrackDemandUpdate)
 ;
                         }
                         GeneratedField::StoreDataBlobResponse => {
@@ -65226,6 +65785,9 @@ impl serde::Serialize for SimulationRun {
         if self.sampling.is_some() {
             len += 1;
         }
+        if !self.persona_model.is_empty() {
+            len += 1;
+        }
         let mut struct_ser = serializer.serialize_struct("livekit.SimulationRun", len)?;
         if !self.id.is_empty() {
             struct_ser.serialize_field("id", &self.id)?;
@@ -65299,6 +65861,9 @@ impl serde::Serialize for SimulationRun {
         if let Some(v) = self.sampling.as_ref() {
             struct_ser.serialize_field("sampling", v)?;
         }
+        if !self.persona_model.is_empty() {
+            struct_ser.serialize_field("personaModel", &self.persona_model)?;
+        }
         struct_ser.end()
     }
 }
@@ -65343,6 +65908,8 @@ impl<'de> serde::Deserialize<'de> for SimulationRun {
             "issueCount",
             "ci",
             "sampling",
+            "persona_model",
+            "personaModel",
         ];
 
         #[allow(clippy::enum_variant_names)]
@@ -65369,6 +65936,7 @@ impl<'de> serde::Deserialize<'de> for SimulationRun {
             IssueCount,
             Ci,
             Sampling,
+            PersonaModel,
             __SkipField__,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
@@ -65413,6 +65981,7 @@ impl<'de> serde::Deserialize<'de> for SimulationRun {
                             "issueCount" | "issue_count" => Ok(GeneratedField::IssueCount),
                             "ci" => Ok(GeneratedField::Ci),
                             "sampling" => Ok(GeneratedField::Sampling),
+                            "personaModel" | "persona_model" => Ok(GeneratedField::PersonaModel),
                             _ => Ok(GeneratedField::__SkipField__),
                         }
                     }
@@ -65454,6 +66023,7 @@ impl<'de> serde::Deserialize<'de> for SimulationRun {
                 let mut issue_count__ = None;
                 let mut ci__ = None;
                 let mut sampling__ = None;
+                let mut persona_model__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
                         GeneratedField::Id => {
@@ -65520,7 +66090,7 @@ impl<'de> serde::Deserialize<'de> for SimulationRun {
                             if job_count__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("jobCount"));
                             }
-                            job_count__ = 
+                            job_count__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -65528,7 +66098,7 @@ impl<'de> serde::Deserialize<'de> for SimulationRun {
                             if passed_count__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("passedCount"));
                             }
-                            passed_count__ = 
+                            passed_count__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -65536,7 +66106,7 @@ impl<'de> serde::Deserialize<'de> for SimulationRun {
                             if failed_count__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("failedCount"));
                             }
-                            failed_count__ = 
+                            failed_count__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -65544,7 +66114,7 @@ impl<'de> serde::Deserialize<'de> for SimulationRun {
                             if num_simulations__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("numSimulations"));
                             }
-                            num_simulations__ = 
+                            num_simulations__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -65558,7 +66128,7 @@ impl<'de> serde::Deserialize<'de> for SimulationRun {
                             if concurrency__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("concurrency"));
                             }
-                            concurrency__ = 
+                            concurrency__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -65578,7 +66148,7 @@ impl<'de> serde::Deserialize<'de> for SimulationRun {
                             if summary_zstd__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("summaryZstd"));
                             }
-                            summary_zstd__ = 
+                            summary_zstd__ =
                                 Some(map_.next_value::<::pbjson::private::BytesDeserialize<_>>()?.0)
                             ;
                         }
@@ -65586,7 +66156,7 @@ impl<'de> serde::Deserialize<'de> for SimulationRun {
                             if issue_count__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("issueCount"));
                             }
-                            issue_count__ = 
+                            issue_count__ =
                                 map_.next_value::<::std::option::Option<::pbjson::private::NumberDeserialize<_>>>()?.map(|x| x.0)
                             ;
                         }
@@ -65601,6 +66171,12 @@ impl<'de> serde::Deserialize<'de> for SimulationRun {
                                 return Err(serde::de::Error::duplicate_field("sampling"));
                             }
                             sampling__ = map_.next_value()?;
+                        }
+                        GeneratedField::PersonaModel => {
+                            if persona_model__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("personaModel"));
+                            }
+                            persona_model__ = Some(map_.next_value()?);
                         }
                         GeneratedField::__SkipField__ => {
                             let _ = map_.next_value::<serde::de::IgnoredAny>()?;
@@ -65630,6 +66206,7 @@ impl<'de> serde::Deserialize<'de> for SimulationRun {
                     issue_count: issue_count__,
                     ci: ci__,
                     sampling: sampling__,
+                    persona_model: persona_model__.unwrap_or_default(),
                 })
             }
         }
@@ -66524,7 +67101,7 @@ impl<'de> serde::Deserialize<'de> for simulation_run::counts::Bucket {
                             if count__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("count"));
                             }
-                            count__ = 
+                            count__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -66970,6 +67547,9 @@ impl serde::Serialize for simulation_run::create::Request {
         if !self.deployment.is_empty() {
             len += 1;
         }
+        if !self.persona_model.is_empty() {
+            len += 1;
+        }
         let mut struct_ser = serializer.serialize_struct("livekit.SimulationRun.Create.Request", len)?;
         if !self.project_id.is_empty() {
             struct_ser.serialize_field("projectId", &self.project_id)?;
@@ -67021,6 +67601,9 @@ impl serde::Serialize for simulation_run::create::Request {
         if !self.deployment.is_empty() {
             struct_ser.serialize_field("deployment", &self.deployment)?;
         }
+        if !self.persona_model.is_empty() {
+            struct_ser.serialize_field("personaModel", &self.persona_model)?;
+        }
         struct_ser.end()
     }
 }
@@ -67057,6 +67640,8 @@ impl<'de> serde::Deserialize<'de> for simulation_run::create::Request {
             "sip_number",
             "sipNumber",
             "deployment",
+            "persona_model",
+            "personaModel",
         ];
 
         #[allow(clippy::enum_variant_names)]
@@ -67077,6 +67662,7 @@ impl<'de> serde::Deserialize<'de> for simulation_run::create::Request {
             SipTrunkId,
             SipNumber,
             Deployment,
+            PersonaModel,
             __SkipField__,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
@@ -67115,6 +67701,7 @@ impl<'de> serde::Deserialize<'de> for simulation_run::create::Request {
                             "sipTrunkId" | "sip_trunk_id" => Ok(GeneratedField::SipTrunkId),
                             "sipNumber" | "sip_number" => Ok(GeneratedField::SipNumber),
                             "deployment" => Ok(GeneratedField::Deployment),
+                            "personaModel" | "persona_model" => Ok(GeneratedField::PersonaModel),
                             _ => Ok(GeneratedField::__SkipField__),
                         }
                     }
@@ -67150,6 +67737,7 @@ impl<'de> serde::Deserialize<'de> for simulation_run::create::Request {
                 let mut sip_trunk_id__ = None;
                 let mut sip_number__ = None;
                 let mut deployment__ = None;
+                let mut persona_model__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
                         GeneratedField::ProjectId => {
@@ -67168,7 +67756,7 @@ impl<'de> serde::Deserialize<'de> for simulation_run::create::Request {
                             if num_simulations__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("numSimulations"));
                             }
-                            num_simulations__ = 
+                            num_simulations__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -67188,7 +67776,7 @@ impl<'de> serde::Deserialize<'de> for simulation_run::create::Request {
                             if concurrency__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("concurrency"));
                             }
-                            concurrency__ = 
+                            concurrency__ =
                                 map_.next_value::<::std::option::Option<::pbjson::private::NumberDeserialize<_>>>()?.map(|x| x.0)
                             ;
                         }
@@ -67252,6 +67840,12 @@ impl<'de> serde::Deserialize<'de> for simulation_run::create::Request {
                             }
                             deployment__ = Some(map_.next_value()?);
                         }
+                        GeneratedField::PersonaModel => {
+                            if persona_model__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("personaModel"));
+                            }
+                            persona_model__ = Some(map_.next_value()?);
+                        }
                         GeneratedField::__SkipField__ => {
                             let _ = map_.next_value::<serde::de::IgnoredAny>()?;
                         }
@@ -67274,6 +67868,7 @@ impl<'de> serde::Deserialize<'de> for simulation_run::create::Request {
                     sip_trunk_id: sip_trunk_id__.unwrap_or_default(),
                     sip_number: sip_number__.unwrap_or_default(),
                     deployment: deployment__.unwrap_or_default(),
+                    persona_model: persona_model__.unwrap_or_default(),
                 })
             }
         }
@@ -68000,7 +68595,7 @@ impl<'de> serde::Deserialize<'de> for simulation_run::Job {
                             if sample__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("sample"));
                             }
-                            sample__ = 
+                            sample__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -68281,7 +68876,7 @@ impl<'de> serde::Deserialize<'de> for simulation_run::job::Usage {
                             if text_turns_count__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("textTurnsCount"));
                             }
-                            text_turns_count__ = 
+                            text_turns_count__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -68289,7 +68884,7 @@ impl<'de> serde::Deserialize<'de> for simulation_run::job::Usage {
                             if audio_turns_count__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("audioTurnsCount"));
                             }
-                            audio_turns_count__ = 
+                            audio_turns_count__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -68591,7 +69186,7 @@ impl<'de> serde::Deserialize<'de> for simulation_run::JobMetrics {
                             if task_completion__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("taskCompletion"));
                             }
-                            task_completion__ = 
+                            task_completion__ =
                                 map_.next_value::<::std::option::Option<::pbjson::private::NumberDeserialize<_>>>()?.map(|x| x.0)
                             ;
                         }
@@ -68599,7 +69194,7 @@ impl<'de> serde::Deserialize<'de> for simulation_run::JobMetrics {
                             if overall_score__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("overallScore"));
                             }
-                            overall_score__ = 
+                            overall_score__ =
                                 map_.next_value::<::std::option::Option<::pbjson::private::NumberDeserialize<_>>>()?.map(|x| x.0)
                             ;
                         }
@@ -68655,7 +69250,7 @@ impl<'de> serde::Deserialize<'de> for simulation_run::JobMetrics {
                             if conciseness__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("conciseness"));
                             }
-                            conciseness__ = 
+                            conciseness__ =
                                 map_.next_value::<::std::option::Option<::pbjson::private::NumberDeserialize<_>>>()?.map(|x| x.0)
                             ;
                         }
@@ -68687,7 +69282,7 @@ impl<'de> serde::Deserialize<'de> for simulation_run::JobMetrics {
                             if conversation_progression__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("conversationProgression"));
                             }
-                            conversation_progression__ = 
+                            conversation_progression__ =
                                 map_.next_value::<::std::option::Option<::pbjson::private::NumberDeserialize<_>>>()?.map(|x| x.0)
                             ;
                         }
@@ -68971,7 +69566,7 @@ impl<'de> serde::Deserialize<'de> for simulation_run::job_metrics::Conversation 
                             if turn_taking_score__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("turnTakingScore"));
                             }
-                            turn_taking_score__ = 
+                            turn_taking_score__ =
                                 map_.next_value::<::std::option::Option<::pbjson::private::NumberDeserialize<_>>>()?.map(|x| x.0)
                             ;
                         }
@@ -68979,7 +69574,7 @@ impl<'de> serde::Deserialize<'de> for simulation_run::job_metrics::Conversation 
                             if heard_e2e_latency_p50_ms__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("heardE2eLatencyP50Ms"));
                             }
-                            heard_e2e_latency_p50_ms__ = 
+                            heard_e2e_latency_p50_ms__ =
                                 map_.next_value::<::std::option::Option<::pbjson::private::NumberDeserialize<_>>>()?.map(|x| x.0)
                             ;
                         }
@@ -68987,7 +69582,7 @@ impl<'de> serde::Deserialize<'de> for simulation_run::job_metrics::Conversation 
                             if heard_e2e_latency_p95_ms__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("heardE2eLatencyP95Ms"));
                             }
-                            heard_e2e_latency_p95_ms__ = 
+                            heard_e2e_latency_p95_ms__ =
                                 map_.next_value::<::std::option::Option<::pbjson::private::NumberDeserialize<_>>>()?.map(|x| x.0)
                             ;
                         }
@@ -68995,7 +69590,7 @@ impl<'de> serde::Deserialize<'de> for simulation_run::job_metrics::Conversation 
                             if heard_e2e_latency_p99_ms__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("heardE2eLatencyP99Ms"));
                             }
-                            heard_e2e_latency_p99_ms__ = 
+                            heard_e2e_latency_p99_ms__ =
                                 map_.next_value::<::std::option::Option<::pbjson::private::NumberDeserialize<_>>>()?.map(|x| x.0)
                             ;
                         }
@@ -69003,7 +69598,7 @@ impl<'de> serde::Deserialize<'de> for simulation_run::job_metrics::Conversation 
                             if time_to_yield_ms__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("timeToYieldMs"));
                             }
-                            time_to_yield_ms__ = 
+                            time_to_yield_ms__ =
                                 map_.next_value::<::std::option::Option<::pbjson::private::NumberDeserialize<_>>>()?.map(|x| x.0)
                             ;
                         }
@@ -69011,7 +69606,7 @@ impl<'de> serde::Deserialize<'de> for simulation_run::job_metrics::Conversation 
                             if eot_misprediction_count__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("eotMispredictionCount"));
                             }
-                            eot_misprediction_count__ = 
+                            eot_misprediction_count__ =
                                 map_.next_value::<::std::option::Option<::pbjson::private::NumberDeserialize<_>>>()?.map(|x| x.0)
                             ;
                         }
@@ -69019,7 +69614,7 @@ impl<'de> serde::Deserialize<'de> for simulation_run::job_metrics::Conversation 
                             if overlap_ratio__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("overlapRatio"));
                             }
-                            overlap_ratio__ = 
+                            overlap_ratio__ =
                                 map_.next_value::<::std::option::Option<::pbjson::private::NumberDeserialize<_>>>()?.map(|x| x.0)
                             ;
                         }
@@ -69027,7 +69622,7 @@ impl<'de> serde::Deserialize<'de> for simulation_run::job_metrics::Conversation 
                             if overlap_speech_ms__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("overlapSpeechMs"));
                             }
-                            overlap_speech_ms__ = 
+                            overlap_speech_ms__ =
                                 map_.next_value::<::std::option::Option<::pbjson::private::NumberDeserialize<_>>>()?.map(|x| x.0)
                             ;
                         }
@@ -69035,7 +69630,7 @@ impl<'de> serde::Deserialize<'de> for simulation_run::job_metrics::Conversation 
                             if total_speech_ms__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("totalSpeechMs"));
                             }
-                            total_speech_ms__ = 
+                            total_speech_ms__ =
                                 map_.next_value::<::std::option::Option<::pbjson::private::NumberDeserialize<_>>>()?.map(|x| x.0)
                             ;
                         }
@@ -69043,7 +69638,7 @@ impl<'de> serde::Deserialize<'de> for simulation_run::job_metrics::Conversation 
                             if awkward_silence_count__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("awkwardSilenceCount"));
                             }
-                            awkward_silence_count__ = 
+                            awkward_silence_count__ =
                                 map_.next_value::<::std::option::Option<::pbjson::private::NumberDeserialize<_>>>()?.map(|x| x.0)
                             ;
                         }
@@ -69051,7 +69646,7 @@ impl<'de> serde::Deserialize<'de> for simulation_run::job_metrics::Conversation 
                             if unanswered_turns__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("unansweredTurns"));
                             }
-                            unanswered_turns__ = 
+                            unanswered_turns__ =
                                 map_.next_value::<::std::option::Option<::pbjson::private::NumberDeserialize<_>>>()?.map(|x| x.0)
                             ;
                         }
@@ -69059,7 +69654,7 @@ impl<'de> serde::Deserialize<'de> for simulation_run::job_metrics::Conversation 
                             if false_interruption_count__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("falseInterruptionCount"));
                             }
-                            false_interruption_count__ = 
+                            false_interruption_count__ =
                                 map_.next_value::<::std::option::Option<::pbjson::private::NumberDeserialize<_>>>()?.map(|x| x.0)
                             ;
                         }
@@ -69067,7 +69662,7 @@ impl<'de> serde::Deserialize<'de> for simulation_run::job_metrics::Conversation 
                             if e2e_latency_ms__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("e2eLatencyMs"));
                             }
-                            e2e_latency_ms__ = 
+                            e2e_latency_ms__ =
                                 map_.next_value::<::std::option::Option<::pbjson::private::NumberDeserialize<_>>>()?.map(|x| x.0)
                             ;
                         }
@@ -69075,7 +69670,7 @@ impl<'de> serde::Deserialize<'de> for simulation_run::job_metrics::Conversation 
                             if backchannel_count__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("backchannelCount"));
                             }
-                            backchannel_count__ = 
+                            backchannel_count__ =
                                 map_.next_value::<::std::option::Option<::pbjson::private::NumberDeserialize<_>>>()?.map(|x| x.0)
                             ;
                         }
@@ -69294,7 +69889,7 @@ impl<'de> serde::Deserialize<'de> for simulation_run::job_metrics::Llm {
                             if ttft_ms__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("ttftMs"));
                             }
-                            ttft_ms__ = 
+                            ttft_ms__ =
                                 map_.next_value::<::std::option::Option<::pbjson::private::NumberDeserialize<_>>>()?.map(|x| x.0)
                             ;
                         }
@@ -69302,7 +69897,7 @@ impl<'de> serde::Deserialize<'de> for simulation_run::job_metrics::Llm {
                             if ttfs_ms__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("ttfsMs"));
                             }
-                            ttfs_ms__ = 
+                            ttfs_ms__ =
                                 map_.next_value::<::std::option::Option<::pbjson::private::NumberDeserialize<_>>>()?.map(|x| x.0)
                             ;
                         }
@@ -69310,7 +69905,7 @@ impl<'de> serde::Deserialize<'de> for simulation_run::job_metrics::Llm {
                             if tokens_per_second__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("tokensPerSecond"));
                             }
-                            tokens_per_second__ = 
+                            tokens_per_second__ =
                                 map_.next_value::<::std::option::Option<::pbjson::private::NumberDeserialize<_>>>()?.map(|x| x.0)
                             ;
                         }
@@ -69538,7 +70133,7 @@ impl<'de> serde::Deserialize<'de> for simulation_run::job_metrics::Stt {
                             if wer__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("wer"));
                             }
-                            wer__ = 
+                            wer__ =
                                 map_.next_value::<::std::option::Option<::pbjson::private::NumberDeserialize<_>>>()?.map(|x| x.0)
                             ;
                         }
@@ -69546,7 +70141,7 @@ impl<'de> serde::Deserialize<'de> for simulation_run::job_metrics::Stt {
                             if words__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("words"));
                             }
-                            words__ = 
+                            words__ =
                                 map_.next_value::<::std::option::Option<::pbjson::private::NumberDeserialize<_>>>()?.map(|x| x.0)
                             ;
                         }
@@ -69554,7 +70149,7 @@ impl<'de> serde::Deserialize<'de> for simulation_run::job_metrics::Stt {
                             if word_errors__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("wordErrors"));
                             }
-                            word_errors__ = 
+                            word_errors__ =
                                 map_.next_value::<::std::option::Option<::pbjson::private::NumberDeserialize<_>>>()?.map(|x| x.0)
                             ;
                         }
@@ -69562,7 +70157,7 @@ impl<'de> serde::Deserialize<'de> for simulation_run::job_metrics::Stt {
                             if cer__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("cer"));
                             }
-                            cer__ = 
+                            cer__ =
                                 map_.next_value::<::std::option::Option<::pbjson::private::NumberDeserialize<_>>>()?.map(|x| x.0)
                             ;
                         }
@@ -69570,7 +70165,7 @@ impl<'de> serde::Deserialize<'de> for simulation_run::job_metrics::Stt {
                             if chars__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("chars"));
                             }
-                            chars__ = 
+                            chars__ =
                                 map_.next_value::<::std::option::Option<::pbjson::private::NumberDeserialize<_>>>()?.map(|x| x.0)
                             ;
                         }
@@ -69578,7 +70173,7 @@ impl<'de> serde::Deserialize<'de> for simulation_run::job_metrics::Stt {
                             if char_errors__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("charErrors"));
                             }
-                            char_errors__ = 
+                            char_errors__ =
                                 map_.next_value::<::std::option::Option<::pbjson::private::NumberDeserialize<_>>>()?.map(|x| x.0)
                             ;
                         }
@@ -69586,7 +70181,7 @@ impl<'de> serde::Deserialize<'de> for simulation_run::job_metrics::Stt {
                             if stt_delay_ms__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("sttDelayMs"));
                             }
-                            stt_delay_ms__ = 
+                            stt_delay_ms__ =
                                 map_.next_value::<::std::option::Option<::pbjson::private::NumberDeserialize<_>>>()?.map(|x| x.0)
                             ;
                         }
@@ -69594,7 +70189,7 @@ impl<'de> serde::Deserialize<'de> for simulation_run::job_metrics::Stt {
                             if entity_recognition__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("entityRecognition"));
                             }
-                            entity_recognition__ = 
+                            entity_recognition__ =
                                 map_.next_value::<::std::option::Option<::pbjson::private::NumberDeserialize<_>>>()?.map(|x| x.0)
                             ;
                         }
@@ -69602,7 +70197,7 @@ impl<'de> serde::Deserialize<'de> for simulation_run::job_metrics::Stt {
                             if entities_uttered__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("entitiesUttered"));
                             }
-                            entities_uttered__ = 
+                            entities_uttered__ =
                                 map_.next_value::<::std::option::Option<::pbjson::private::NumberDeserialize<_>>>()?.map(|x| x.0)
                             ;
                         }
@@ -69610,7 +70205,7 @@ impl<'de> serde::Deserialize<'de> for simulation_run::job_metrics::Stt {
                             if entities_recognized__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("entitiesRecognized"));
                             }
-                            entities_recognized__ = 
+                            entities_recognized__ =
                                 map_.next_value::<::std::option::Option<::pbjson::private::NumberDeserialize<_>>>()?.map(|x| x.0)
                             ;
                         }
@@ -69618,7 +70213,7 @@ impl<'de> serde::Deserialize<'de> for simulation_run::job_metrics::Stt {
                             if entity_recall__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("entityRecall"));
                             }
-                            entity_recall__ = 
+                            entity_recall__ =
                                 map_.next_value::<::std::option::Option<::pbjson::private::NumberDeserialize<_>>>()?.map(|x| x.0)
                             ;
                         }
@@ -69626,7 +70221,7 @@ impl<'de> serde::Deserialize<'de> for simulation_run::job_metrics::Stt {
                             if entities_acquired_uttered__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("entitiesAcquiredUttered"));
                             }
-                            entities_acquired_uttered__ = 
+                            entities_acquired_uttered__ =
                                 map_.next_value::<::std::option::Option<::pbjson::private::NumberDeserialize<_>>>()?.map(|x| x.0)
                             ;
                         }
@@ -69634,7 +70229,7 @@ impl<'de> serde::Deserialize<'de> for simulation_run::job_metrics::Stt {
                             if entities_acquired_recognized__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("entitiesAcquiredRecognized"));
                             }
-                            entities_acquired_recognized__ = 
+                            entities_acquired_recognized__ =
                                 map_.next_value::<::std::option::Option<::pbjson::private::NumberDeserialize<_>>>()?.map(|x| x.0)
                             ;
                         }
@@ -69872,7 +70467,7 @@ impl<'de> serde::Deserialize<'de> for simulation_run::job_metrics::Tts {
                             if ttfb_ms__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("ttfbMs"));
                             }
-                            ttfb_ms__ = 
+                            ttfb_ms__ =
                                 map_.next_value::<::std::option::Option<::pbjson::private::NumberDeserialize<_>>>()?.map(|x| x.0)
                             ;
                         }
@@ -69880,7 +70475,7 @@ impl<'de> serde::Deserialize<'de> for simulation_run::job_metrics::Tts {
                             if wer__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("wer"));
                             }
-                            wer__ = 
+                            wer__ =
                                 map_.next_value::<::std::option::Option<::pbjson::private::NumberDeserialize<_>>>()?.map(|x| x.0)
                             ;
                         }
@@ -69888,7 +70483,7 @@ impl<'de> serde::Deserialize<'de> for simulation_run::job_metrics::Tts {
                             if words__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("words"));
                             }
-                            words__ = 
+                            words__ =
                                 map_.next_value::<::std::option::Option<::pbjson::private::NumberDeserialize<_>>>()?.map(|x| x.0)
                             ;
                         }
@@ -69896,7 +70491,7 @@ impl<'de> serde::Deserialize<'de> for simulation_run::job_metrics::Tts {
                             if word_errors__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("wordErrors"));
                             }
-                            word_errors__ = 
+                            word_errors__ =
                                 map_.next_value::<::std::option::Option<::pbjson::private::NumberDeserialize<_>>>()?.map(|x| x.0)
                             ;
                         }
@@ -69904,7 +70499,7 @@ impl<'de> serde::Deserialize<'de> for simulation_run::job_metrics::Tts {
                             if cer__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("cer"));
                             }
-                            cer__ = 
+                            cer__ =
                                 map_.next_value::<::std::option::Option<::pbjson::private::NumberDeserialize<_>>>()?.map(|x| x.0)
                             ;
                         }
@@ -69912,7 +70507,7 @@ impl<'de> serde::Deserialize<'de> for simulation_run::job_metrics::Tts {
                             if chars__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("chars"));
                             }
-                            chars__ = 
+                            chars__ =
                                 map_.next_value::<::std::option::Option<::pbjson::private::NumberDeserialize<_>>>()?.map(|x| x.0)
                             ;
                         }
@@ -69920,7 +70515,7 @@ impl<'de> serde::Deserialize<'de> for simulation_run::job_metrics::Tts {
                             if char_errors__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("charErrors"));
                             }
-                            char_errors__ = 
+                            char_errors__ =
                                 map_.next_value::<::std::option::Option<::pbjson::private::NumberDeserialize<_>>>()?.map(|x| x.0)
                             ;
                         }
@@ -69928,7 +70523,7 @@ impl<'de> serde::Deserialize<'de> for simulation_run::job_metrics::Tts {
                             if entity_recognition__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("entityRecognition"));
                             }
-                            entity_recognition__ = 
+                            entity_recognition__ =
                                 map_.next_value::<::std::option::Option<::pbjson::private::NumberDeserialize<_>>>()?.map(|x| x.0)
                             ;
                         }
@@ -69936,7 +70531,7 @@ impl<'de> serde::Deserialize<'de> for simulation_run::job_metrics::Tts {
                             if entities_uttered__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("entitiesUttered"));
                             }
-                            entities_uttered__ = 
+                            entities_uttered__ =
                                 map_.next_value::<::std::option::Option<::pbjson::private::NumberDeserialize<_>>>()?.map(|x| x.0)
                             ;
                         }
@@ -69944,7 +70539,7 @@ impl<'de> serde::Deserialize<'de> for simulation_run::job_metrics::Tts {
                             if entities_recognized__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("entitiesRecognized"));
                             }
-                            entities_recognized__ = 
+                            entities_recognized__ =
                                 map_.next_value::<::std::option::Option<::pbjson::private::NumberDeserialize<_>>>()?.map(|x| x.0)
                             ;
                         }
@@ -69952,7 +70547,7 @@ impl<'de> serde::Deserialize<'de> for simulation_run::job_metrics::Tts {
                             if entity_recall__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("entityRecall"));
                             }
-                            entity_recall__ = 
+                            entity_recall__ =
                                 map_.next_value::<::std::option::Option<::pbjson::private::NumberDeserialize<_>>>()?.map(|x| x.0)
                             ;
                         }
@@ -69960,7 +70555,7 @@ impl<'de> serde::Deserialize<'de> for simulation_run::job_metrics::Tts {
                             if entities_acquired_uttered__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("entitiesAcquiredUttered"));
                             }
-                            entities_acquired_uttered__ = 
+                            entities_acquired_uttered__ =
                                 map_.next_value::<::std::option::Option<::pbjson::private::NumberDeserialize<_>>>()?.map(|x| x.0)
                             ;
                         }
@@ -69968,7 +70563,7 @@ impl<'de> serde::Deserialize<'de> for simulation_run::job_metrics::Tts {
                             if entities_acquired_recognized__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("entitiesAcquiredRecognized"));
                             }
-                            entities_acquired_recognized__ = 
+                            entities_acquired_recognized__ =
                                 map_.next_value::<::std::option::Option<::pbjson::private::NumberDeserialize<_>>>()?.map(|x| x.0)
                             ;
                         }
@@ -70283,7 +70878,7 @@ impl<'de> serde::Deserialize<'de> for simulation_run::job_metrics::Turn {
                             if index__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("index"));
                             }
-                            index__ = 
+                            index__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -70303,7 +70898,7 @@ impl<'de> serde::Deserialize<'de> for simulation_run::job_metrics::Turn {
                             if start_ms__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("startMs"));
                             }
-                            start_ms__ = 
+                            start_ms__ =
                                 map_.next_value::<::std::option::Option<::pbjson::private::NumberDeserialize<_>>>()?.map(|x| x.0)
                             ;
                         }
@@ -70311,7 +70906,7 @@ impl<'de> serde::Deserialize<'de> for simulation_run::job_metrics::Turn {
                             if end_ms__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("endMs"));
                             }
-                            end_ms__ = 
+                            end_ms__ =
                                 map_.next_value::<::std::option::Option<::pbjson::private::NumberDeserialize<_>>>()?.map(|x| x.0)
                             ;
                         }
@@ -70319,7 +70914,7 @@ impl<'de> serde::Deserialize<'de> for simulation_run::job_metrics::Turn {
                             if stt_delay_ms__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("sttDelayMs"));
                             }
-                            stt_delay_ms__ = 
+                            stt_delay_ms__ =
                                 map_.next_value::<::std::option::Option<::pbjson::private::NumberDeserialize<_>>>()?.map(|x| x.0)
                             ;
                         }
@@ -70327,7 +70922,7 @@ impl<'de> serde::Deserialize<'de> for simulation_run::job_metrics::Turn {
                             if llm_ttft_ms__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("llmTtftMs"));
                             }
-                            llm_ttft_ms__ = 
+                            llm_ttft_ms__ =
                                 map_.next_value::<::std::option::Option<::pbjson::private::NumberDeserialize<_>>>()?.map(|x| x.0)
                             ;
                         }
@@ -70335,7 +70930,7 @@ impl<'de> serde::Deserialize<'de> for simulation_run::job_metrics::Turn {
                             if llm_ttfs_ms__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("llmTtfsMs"));
                             }
-                            llm_ttfs_ms__ = 
+                            llm_ttfs_ms__ =
                                 map_.next_value::<::std::option::Option<::pbjson::private::NumberDeserialize<_>>>()?.map(|x| x.0)
                             ;
                         }
@@ -70343,7 +70938,7 @@ impl<'de> serde::Deserialize<'de> for simulation_run::job_metrics::Turn {
                             if llm_tps__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("llmTps"));
                             }
-                            llm_tps__ = 
+                            llm_tps__ =
                                 map_.next_value::<::std::option::Option<::pbjson::private::NumberDeserialize<_>>>()?.map(|x| x.0)
                             ;
                         }
@@ -70351,7 +70946,7 @@ impl<'de> serde::Deserialize<'de> for simulation_run::job_metrics::Turn {
                             if tts_ttfb_ms__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("ttsTtfbMs"));
                             }
-                            tts_ttfb_ms__ = 
+                            tts_ttfb_ms__ =
                                 map_.next_value::<::std::option::Option<::pbjson::private::NumberDeserialize<_>>>()?.map(|x| x.0)
                             ;
                         }
@@ -70359,7 +70954,7 @@ impl<'de> serde::Deserialize<'de> for simulation_run::job_metrics::Turn {
                             if e2e_latency_ms__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("e2eLatencyMs"));
                             }
-                            e2e_latency_ms__ = 
+                            e2e_latency_ms__ =
                                 map_.next_value::<::std::option::Option<::pbjson::private::NumberDeserialize<_>>>()?.map(|x| x.0)
                             ;
                         }
@@ -70367,7 +70962,7 @@ impl<'de> serde::Deserialize<'de> for simulation_run::job_metrics::Turn {
                             if heard_e2e_latency_ms__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("heardE2eLatencyMs"));
                             }
-                            heard_e2e_latency_ms__ = 
+                            heard_e2e_latency_ms__ =
                                 map_.next_value::<::std::option::Option<::pbjson::private::NumberDeserialize<_>>>()?.map(|x| x.0)
                             ;
                         }
@@ -70375,7 +70970,7 @@ impl<'de> serde::Deserialize<'de> for simulation_run::job_metrics::Turn {
                             if time_to_yield_ms__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("timeToYieldMs"));
                             }
-                            time_to_yield_ms__ = 
+                            time_to_yield_ms__ =
                                 map_.next_value::<::std::option::Option<::pbjson::private::NumberDeserialize<_>>>()?.map(|x| x.0)
                             ;
                         }
@@ -70383,7 +70978,7 @@ impl<'de> serde::Deserialize<'de> for simulation_run::job_metrics::Turn {
                             if turn_taking_score__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("turnTakingScore"));
                             }
-                            turn_taking_score__ = 
+                            turn_taking_score__ =
                                 map_.next_value::<::std::option::Option<::pbjson::private::NumberDeserialize<_>>>()?.map(|x| x.0)
                             ;
                         }
@@ -70391,7 +70986,7 @@ impl<'de> serde::Deserialize<'de> for simulation_run::job_metrics::Turn {
                             if conciseness__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("conciseness"));
                             }
-                            conciseness__ = 
+                            conciseness__ =
                                 map_.next_value::<::std::option::Option<::pbjson::private::NumberDeserialize<_>>>()?.map(|x| x.0)
                             ;
                         }
@@ -71130,7 +71725,7 @@ impl<'de> serde::Deserialize<'de> for simulation_run::RunMetrics {
                             if scenario_pass_rate__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("scenarioPassRate"));
                             }
-                            scenario_pass_rate__ = 
+                            scenario_pass_rate__ =
                                 map_.next_value::<::std::option::Option<::pbjson::private::NumberDeserialize<_>>>()?.map(|x| x.0)
                             ;
                         }
@@ -71138,7 +71733,7 @@ impl<'de> serde::Deserialize<'de> for simulation_run::RunMetrics {
                             if overall_score__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("overallScore"));
                             }
-                            overall_score__ = 
+                            overall_score__ =
                                 map_.next_value::<::std::option::Option<::pbjson::private::NumberDeserialize<_>>>()?.map(|x| x.0)
                             ;
                         }
@@ -71170,7 +71765,7 @@ impl<'de> serde::Deserialize<'de> for simulation_run::RunMetrics {
                             if conciseness__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("conciseness"));
                             }
-                            conciseness__ = 
+                            conciseness__ =
                                 map_.next_value::<::std::option::Option<::pbjson::private::NumberDeserialize<_>>>()?.map(|x| x.0)
                             ;
                         }
@@ -71178,7 +71773,7 @@ impl<'de> serde::Deserialize<'de> for simulation_run::RunMetrics {
                             if conversation_progression__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("conversationProgression"));
                             }
-                            conversation_progression__ = 
+                            conversation_progression__ =
                                 map_.next_value::<::std::option::Option<::pbjson::private::NumberDeserialize<_>>>()?.map(|x| x.0)
                             ;
                         }
@@ -71293,7 +71888,7 @@ impl<'de> serde::Deserialize<'de> for simulation_run::SamplingOptions {
                             if samples__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("samples"));
                             }
-                            samples__ = 
+                            samples__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -71301,7 +71896,7 @@ impl<'de> serde::Deserialize<'de> for simulation_run::SamplingOptions {
                             if pass_rate__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("passRate"));
                             }
-                            pass_rate__ = 
+                            pass_rate__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -71497,7 +72092,7 @@ impl<'de> serde::Deserialize<'de> for simulation_run::Usage {
                             if text_turns_count__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("textTurnsCount"));
                             }
-                            text_turns_count__ = 
+                            text_turns_count__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -71505,7 +72100,7 @@ impl<'de> serde::Deserialize<'de> for simulation_run::Usage {
                             if audio_turns_count__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("audioTurnsCount"));
                             }
-                            audio_turns_count__ = 
+                            audio_turns_count__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -71656,7 +72251,7 @@ impl<'de> serde::Deserialize<'de> for SimulationRunSummary {
                             if passed__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("passed"));
                             }
-                            passed__ = 
+                            passed__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -71664,7 +72259,7 @@ impl<'de> serde::Deserialize<'de> for SimulationRunSummary {
                             if failed__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("failed"));
                             }
-                            failed__ = 
+                            failed__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -72265,7 +72860,7 @@ impl<'de> serde::Deserialize<'de> for SipDtmf {
                             if code__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("code"));
                             }
-                            code__ = 
+                            code__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -72395,7 +72990,7 @@ impl<'de> serde::Deserialize<'de> for SpeakerInfo {
                             if level__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("level"));
                             }
-                            level__ = 
+                            level__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -72823,6 +73418,9 @@ impl serde::Serialize for StartSession {
         if !self.api_key.is_empty() {
             len += 1;
         }
+        if self.candidate_protocol != 0 {
+            len += 1;
+        }
         let mut struct_ser = serializer.serialize_struct("livekit.StartSession", len)?;
         if !self.room_name.is_empty() {
             struct_ser.serialize_field("roomName", &self.room_name)?;
@@ -72897,6 +73495,11 @@ impl serde::Serialize for StartSession {
         if !self.api_key.is_empty() {
             struct_ser.serialize_field("apiKey", &self.api_key)?;
         }
+        if self.candidate_protocol != 0 {
+            let v = CandidateProtocol::try_from(self.candidate_protocol)
+                .map_err(|_| serde::ser::Error::custom(format!("Invalid variant {}", self.candidate_protocol)))?;
+            struct_ser.serialize_field("candidateProtocol", &v)?;
+        }
         struct_ser.end()
     }
 }
@@ -72947,6 +73550,8 @@ impl<'de> serde::Deserialize<'de> for StartSession {
             "tokenExpiresAt",
             "api_key",
             "apiKey",
+            "candidate_protocol",
+            "candidateProtocol",
         ];
 
         #[allow(clippy::enum_variant_names)]
@@ -72974,6 +73579,7 @@ impl<'de> serde::Deserialize<'de> for StartSession {
             UseSinglePeerConnection,
             TokenExpiresAt,
             ApiKey,
+            CandidateProtocol,
             __SkipField__,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
@@ -73019,6 +73625,7 @@ impl<'de> serde::Deserialize<'de> for StartSession {
                             "useSinglePeerConnection" | "use_single_peer_connection" => Ok(GeneratedField::UseSinglePeerConnection),
                             "tokenExpiresAt" | "token_expires_at" => Ok(GeneratedField::TokenExpiresAt),
                             "apiKey" | "api_key" => Ok(GeneratedField::ApiKey),
+                            "candidateProtocol" | "candidate_protocol" => Ok(GeneratedField::CandidateProtocol),
                             _ => Ok(GeneratedField::__SkipField__),
                         }
                     }
@@ -73061,6 +73668,7 @@ impl<'de> serde::Deserialize<'de> for StartSession {
                 let mut use_single_peer_connection__ = None;
                 let mut token_expires_at__ = None;
                 let mut api_key__ = None;
+                let mut candidate_protocol__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
                         GeneratedField::RoomName => {
@@ -73193,7 +73801,7 @@ impl<'de> serde::Deserialize<'de> for StartSession {
                             if token_expires_at__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("tokenExpiresAt"));
                             }
-                            token_expires_at__ = 
+                            token_expires_at__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -73202,6 +73810,12 @@ impl<'de> serde::Deserialize<'de> for StartSession {
                                 return Err(serde::de::Error::duplicate_field("apiKey"));
                             }
                             api_key__ = Some(map_.next_value()?);
+                        }
+                        GeneratedField::CandidateProtocol => {
+                            if candidate_protocol__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("candidateProtocol"));
+                            }
+                            candidate_protocol__ = Some(map_.next_value::<CandidateProtocol>()? as i32);
                         }
                         GeneratedField::__SkipField__ => {
                             let _ = map_.next_value::<serde::de::IgnoredAny>()?;
@@ -73232,6 +73846,7 @@ impl<'de> serde::Deserialize<'de> for StartSession {
                     use_single_peer_connection: use_single_peer_connection__.unwrap_or_default(),
                     token_expires_at: token_expires_at__.unwrap_or_default(),
                     api_key: api_key__.unwrap_or_default(),
+                    candidate_protocol: candidate_protocol__.unwrap_or_default(),
                 })
             }
         }
@@ -73564,7 +74179,7 @@ impl<'de> serde::Deserialize<'de> for StoreDataBlobRequest {
                             if request_id__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("requestId"));
                             }
-                            request_id__ = 
+                            request_id__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -73679,7 +74294,7 @@ impl<'de> serde::Deserialize<'de> for StoreDataBlobResponse {
                             if request_id__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("requestId"));
                             }
-                            request_id__ = 
+                            request_id__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -73994,7 +74609,7 @@ impl<'de> serde::Deserialize<'de> for StreamInfo {
                             if started_at__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("startedAt"));
                             }
-                            started_at__ = 
+                            started_at__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -74002,7 +74617,7 @@ impl<'de> serde::Deserialize<'de> for StreamInfo {
                             if ended_at__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("endedAt"));
                             }
-                            ended_at__ = 
+                            ended_at__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -74010,7 +74625,7 @@ impl<'de> serde::Deserialize<'de> for StreamInfo {
                             if duration__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("duration"));
                             }
-                            duration__ = 
+                            duration__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -74030,7 +74645,7 @@ impl<'de> serde::Deserialize<'de> for StreamInfo {
                             if last_retry_at__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("lastRetryAt"));
                             }
-                            last_retry_at__ = 
+                            last_retry_at__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -74038,7 +74653,7 @@ impl<'de> serde::Deserialize<'de> for StreamInfo {
                             if retries__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("retries"));
                             }
-                            retries__ = 
+                            retries__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -76457,7 +77072,7 @@ impl<'de> serde::Deserialize<'de> for TimeSeriesMetric {
                             if label__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("label"));
                             }
-                            label__ = 
+                            label__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -76465,7 +77080,7 @@ impl<'de> serde::Deserialize<'de> for TimeSeriesMetric {
                             if participant_identity__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("participantIdentity"));
                             }
-                            participant_identity__ = 
+                            participant_identity__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -76473,7 +77088,7 @@ impl<'de> serde::Deserialize<'de> for TimeSeriesMetric {
                             if track_sid__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("trackSid"));
                             }
-                            track_sid__ = 
+                            track_sid__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -76487,7 +77102,7 @@ impl<'de> serde::Deserialize<'de> for TimeSeriesMetric {
                             if rid__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("rid"));
                             }
-                            rid__ = 
+                            rid__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -76601,7 +77216,7 @@ impl<'de> serde::Deserialize<'de> for TimedVersion {
                             if unix_micro__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("unixMicro"));
                             }
-                            unix_micro__ = 
+                            unix_micro__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -76609,7 +77224,7 @@ impl<'de> serde::Deserialize<'de> for TimedVersion {
                             if ticks__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("ticks"));
                             }
-                            ticks__ = 
+                            ticks__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -77821,7 +78436,7 @@ impl<'de> serde::Deserialize<'de> for TrackInfo {
                             if width__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("width"));
                             }
-                            width__ = 
+                            width__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -77829,7 +78444,7 @@ impl<'de> serde::Deserialize<'de> for TrackInfo {
                             if height__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("height"));
                             }
-                            height__ = 
+                            height__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -78843,7 +79458,7 @@ impl<'de> serde::Deserialize<'de> for TranscriptionSegment {
                             if start_time__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("startTime"));
                             }
-                            start_time__ = 
+                            start_time__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -78851,7 +79466,7 @@ impl<'de> serde::Deserialize<'de> for TranscriptionSegment {
                             if end_time__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("endTime"));
                             }
-                            end_time__ = 
+                            end_time__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -79455,7 +80070,7 @@ impl<'de> serde::Deserialize<'de> for UnpublishDataTrackRequest {
                             if pub_handle__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("pubHandle"));
                             }
-                            pub_handle__ = 
+                            pub_handle__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -79723,7 +80338,7 @@ impl<'de> serde::Deserialize<'de> for UpdateAgentRequest {
                             if replicas__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("replicas"));
                             }
-                            replicas__ = 
+                            replicas__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -79731,7 +80346,7 @@ impl<'de> serde::Deserialize<'de> for UpdateAgentRequest {
                             if max_replicas__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("maxReplicas"));
                             }
-                            max_replicas__ = 
+                            max_replicas__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -81145,7 +81760,7 @@ impl<'de> serde::Deserialize<'de> for UpdateLocalVideoTrack {
                             if width__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("width"));
                             }
-                            width__ = 
+                            width__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -81153,7 +81768,7 @@ impl<'de> serde::Deserialize<'de> for UpdateLocalVideoTrack {
                             if height__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("height"));
                             }
-                            height__ = 
+                            height__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -81303,7 +81918,7 @@ impl<'de> serde::Deserialize<'de> for UpdateParticipantMetadata {
                             if request_id__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("requestId"));
                             }
-                            request_id__ = 
+                            request_id__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -82943,7 +83558,7 @@ impl<'de> serde::Deserialize<'de> for UpdateTrackSettings {
                             if width__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("width"));
                             }
-                            width__ = 
+                            width__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -82951,7 +83566,7 @@ impl<'de> serde::Deserialize<'de> for UpdateTrackSettings {
                             if height__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("height"));
                             }
-                            height__ = 
+                            height__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -82959,7 +83574,7 @@ impl<'de> serde::Deserialize<'de> for UpdateTrackSettings {
                             if fps__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("fps"));
                             }
-                            fps__ = 
+                            fps__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -82967,7 +83582,7 @@ impl<'de> serde::Deserialize<'de> for UpdateTrackSettings {
                             if priority__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("priority"));
                             }
-                            priority__ = 
+                            priority__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -83241,7 +83856,7 @@ impl<'de> serde::Deserialize<'de> for UpdateWorkerStatus {
                             if load__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("load"));
                             }
-                            load__ = 
+                            load__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -83249,7 +83864,7 @@ impl<'de> serde::Deserialize<'de> for UpdateWorkerStatus {
                             if job_count__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("jobCount"));
                             }
-                            job_count__ = 
+                            job_count__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -83263,7 +83878,7 @@ impl<'de> serde::Deserialize<'de> for UpdateWorkerStatus {
                             if seq__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("seq"));
                             }
-                            seq__ = 
+                            seq__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -83480,7 +84095,7 @@ impl<'de> serde::Deserialize<'de> for UserPacket {
                             if payload__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("payload"));
                             }
-                            payload__ = 
+                            payload__ =
                                 Some(map_.next_value::<::pbjson::private::BytesDeserialize<_>>()?.0)
                             ;
                         }
@@ -83512,7 +84127,7 @@ impl<'de> serde::Deserialize<'de> for UserPacket {
                             if start_time__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("startTime"));
                             }
-                            start_time__ = 
+                            start_time__ =
                                 map_.next_value::<::std::option::Option<::pbjson::private::NumberDeserialize<_>>>()?.map(|x| x.0)
                             ;
                         }
@@ -83520,7 +84135,7 @@ impl<'de> serde::Deserialize<'de> for UserPacket {
                             if end_time__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("endTime"));
                             }
-                            end_time__ = 
+                            end_time__ =
                                 map_.next_value::<::std::option::Option<::pbjson::private::NumberDeserialize<_>>>()?.map(|x| x.0)
                             ;
                         }
@@ -83528,7 +84143,7 @@ impl<'de> serde::Deserialize<'de> for UserPacket {
                             if nonce__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("nonce"));
                             }
-                            nonce__ = 
+                            nonce__ =
                                 Some(map_.next_value::<::pbjson::private::BytesDeserialize<_>>()?.0)
                             ;
                         }
@@ -83701,7 +84316,7 @@ impl<'de> serde::Deserialize<'de> for Vp8MungerState {
                             if ext_last_picture_id__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("extLastPictureId"));
                             }
-                            ext_last_picture_id__ = 
+                            ext_last_picture_id__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -83715,7 +84330,7 @@ impl<'de> serde::Deserialize<'de> for Vp8MungerState {
                             if last_tl0_pic_idx__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("lastTl0PicIdx"));
                             }
-                            last_tl0_pic_idx__ = 
+                            last_tl0_pic_idx__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -83735,7 +84350,7 @@ impl<'de> serde::Deserialize<'de> for Vp8MungerState {
                             if last_key_idx__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("lastKeyIdx"));
                             }
-                            last_key_idx__ = 
+                            last_key_idx__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -84215,7 +84830,7 @@ impl<'de> serde::Deserialize<'de> for VideoLayer {
                             if width__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("width"));
                             }
-                            width__ = 
+                            width__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -84223,7 +84838,7 @@ impl<'de> serde::Deserialize<'de> for VideoLayer {
                             if height__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("height"));
                             }
-                            height__ = 
+                            height__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -84231,7 +84846,7 @@ impl<'de> serde::Deserialize<'de> for VideoLayer {
                             if bitrate__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("bitrate"));
                             }
-                            bitrate__ = 
+                            bitrate__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -84239,7 +84854,7 @@ impl<'de> serde::Deserialize<'de> for VideoLayer {
                             if ssrc__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("ssrc"));
                             }
-                            ssrc__ = 
+                            ssrc__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -84247,7 +84862,7 @@ impl<'de> serde::Deserialize<'de> for VideoLayer {
                             if spatial_layer__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("spatialLayer"));
                             }
-                            spatial_layer__ = 
+                            spatial_layer__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -84261,7 +84876,7 @@ impl<'de> serde::Deserialize<'de> for VideoLayer {
                             if repair_ssrc__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("repairSsrc"));
                             }
-                            repair_ssrc__ = 
+                            repair_ssrc__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -85426,7 +86041,7 @@ impl<'de> serde::Deserialize<'de> for WebhookEvent {
                             if created_at__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("createdAt"));
                             }
-                            created_at__ = 
+                            created_at__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -85434,7 +86049,7 @@ impl<'de> serde::Deserialize<'de> for WebhookEvent {
                             if num_dropped__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("numDropped"));
                             }
-                            num_dropped__ = 
+                            num_dropped__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -85864,7 +86479,7 @@ impl<'de> serde::Deserialize<'de> for WebhookInfo {
                             if queue_duration_ns__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("queueDurationNs"));
                             }
-                            queue_duration_ns__ = 
+                            queue_duration_ns__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -85878,7 +86493,7 @@ impl<'de> serde::Deserialize<'de> for WebhookInfo {
                             if send_duration_ns__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("sendDurationNs"));
                             }
-                            send_duration_ns__ = 
+                            send_duration_ns__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -85892,7 +86507,7 @@ impl<'de> serde::Deserialize<'de> for WebhookInfo {
                             if num_dropped__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("numDropped"));
                             }
-                            num_dropped__ = 
+                            num_dropped__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -85912,7 +86527,7 @@ impl<'de> serde::Deserialize<'de> for WebhookInfo {
                             if service_error_code__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("serviceErrorCode"));
                             }
-                            service_error_code__ = 
+                            service_error_code__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -85932,7 +86547,7 @@ impl<'de> serde::Deserialize<'de> for WebhookInfo {
                             if http_status_code__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("httpStatusCode"));
                             }
-                            http_status_code__ = 
+                            http_status_code__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -86305,7 +86920,7 @@ impl<'de> serde::Deserialize<'de> for WorkerInfo {
                             if active_jobs__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("activeJobs"));
                             }
-                            active_jobs__ = 
+                            active_jobs__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -86319,7 +86934,7 @@ impl<'de> serde::Deserialize<'de> for WorkerInfo {
                             if worker_load__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("workerLoad"));
                             }
-                            worker_load__ = 
+                            worker_load__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -86327,7 +86942,7 @@ impl<'de> serde::Deserialize<'de> for WorkerInfo {
                             if protocol_version__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("protocolVersion"));
                             }
-                            protocol_version__ = 
+                            protocol_version__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -86384,6 +86999,9 @@ impl serde::Serialize for WorkerMessage {
                 worker_message::Message::MigrateJob(v) => {
                     struct_ser.serialize_field("migrateJob", v)?;
                 }
+                worker_message::Message::CreateJobToken(v) => {
+                    struct_ser.serialize_field("createJobToken", v)?;
+                }
             }
         }
         struct_ser.end()
@@ -86407,6 +87025,8 @@ impl<'de> serde::Deserialize<'de> for WorkerMessage {
             "simulateJob",
             "migrate_job",
             "migrateJob",
+            "create_job_token",
+            "createJobToken",
         ];
 
         #[allow(clippy::enum_variant_names)]
@@ -86418,6 +87038,7 @@ impl<'de> serde::Deserialize<'de> for WorkerMessage {
             Ping,
             SimulateJob,
             MigrateJob,
+            CreateJobToken,
             __SkipField__,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
@@ -86447,6 +87068,7 @@ impl<'de> serde::Deserialize<'de> for WorkerMessage {
                             "ping" => Ok(GeneratedField::Ping),
                             "simulateJob" | "simulate_job" => Ok(GeneratedField::SimulateJob),
                             "migrateJob" | "migrate_job" => Ok(GeneratedField::MigrateJob),
+                            "createJobToken" | "create_job_token" => Ok(GeneratedField::CreateJobToken),
                             _ => Ok(GeneratedField::__SkipField__),
                         }
                     }
@@ -86516,6 +87138,13 @@ impl<'de> serde::Deserialize<'de> for WorkerMessage {
                                 return Err(serde::de::Error::duplicate_field("migrateJob"));
                             }
                             message__ = map_.next_value::<::std::option::Option<_>>()?.map(worker_message::Message::MigrateJob)
+;
+                        }
+                        GeneratedField::CreateJobToken => {
+                            if message__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("createJobToken"));
+                            }
+                            message__ = map_.next_value::<::std::option::Option<_>>()?.map(worker_message::Message::CreateJobToken)
 ;
                         }
                         GeneratedField::__SkipField__ => {
@@ -86613,7 +87242,7 @@ impl<'de> serde::Deserialize<'de> for WorkerPing {
                             if timestamp__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("timestamp"));
                             }
-                            timestamp__ = 
+                            timestamp__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -86725,7 +87354,7 @@ impl<'de> serde::Deserialize<'de> for WorkerPong {
                             if last_timestamp__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("lastTimestamp"));
                             }
-                            last_timestamp__ = 
+                            last_timestamp__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -86733,7 +87362,7 @@ impl<'de> serde::Deserialize<'de> for WorkerPong {
                             if timestamp__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("timestamp"));
                             }
-                            timestamp__ = 
+                            timestamp__ =
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -86923,7 +87552,7 @@ impl<'de> serde::Deserialize<'de> for WrappedJoinRequest {
                             if join_request__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("joinRequest"));
                             }
-                            join_request__ = 
+                            join_request__ =
                                 Some(map_.next_value::<::pbjson::private::BytesDeserialize<_>>()?.0)
                             ;
                         }
