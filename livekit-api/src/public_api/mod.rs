@@ -125,12 +125,6 @@ pub(crate) fn thread_scope_grants(scope: &str, action: fn(&mut AgentThreadGrants
     TokenGrants { agent_thread, ..Default::default() }
 }
 
-/// The grants to update a thread. The server lets only a project-wide grant do this.
-pub(crate) fn thread_update_grants() -> TokenGrants {
-    let agent_thread = AgentThreadGrants { all: true, write: true, ..Default::default() };
-    TokenGrants { agent_thread, ..Default::default() }
-}
-
 /// The grants of a database call. A call on one database names it in `database_ids`.
 pub(crate) fn database_grants(agent_database: AgentDatabaseGrants) -> TokenGrants {
     TokenGrants { agent_database, ..Default::default() }
@@ -237,10 +231,7 @@ pub(crate) fn next_cursor(page: Option<types::LivekitPublicapiCommonV1PageInfo>)
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        database_read_grants, public_api_url, thread_grants, thread_scope_grants,
-        thread_update_grants,
-    };
+    use super::{database_read_grants, public_api_url, thread_grants, thread_scope_grants};
 
     #[test]
     fn database_reads_carry_only_their_grant() {
@@ -266,8 +257,8 @@ mod tests {
         let t = thread_scope_grants("", |g| g.create = true).agent_thread;
         assert!(t.all && t.can_create("") && !t.can_list(""));
 
-        let t = thread_update_grants().agent_thread;
-        assert!(t.can_update() && !t.can_delete("AT_1") && !t.can_read("AT_1"));
+        let t = thread_grants("AT_1", |g| g.write = true).agent_thread;
+        assert!(t.can_write("AT_1") && !t.can_write("AT_2") && !t.all && !t.can_read("AT_1"));
     }
 
     #[test]

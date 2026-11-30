@@ -19,8 +19,8 @@ use livekit_token::get_env_keys;
 
 use super::{ServiceBase, ServiceResult};
 use crate::public_api::{
-    call, next_cursor, opt, page_size, thread_grants, thread_scope_grants, thread_update_grants,
-    types, PublicApi, PROJECT,
+    call, next_cursor, opt, page_size, thread_grants, thread_scope_grants, types, PublicApi,
+    PROJECT,
 };
 
 /// Agent threads of the project: conversations whose chat items, tasks and
@@ -111,7 +111,7 @@ impl ThreadClient {
             attributes: req.attributes,
             idle_ttl: req.idle_ttl,
         };
-        let client = self.api.client(thread_update_grants()).await?;
+        let client = self.api.client(thread_grants(&req.thread_id, |g| g.write = true)).await?;
         let res = call(client.thread_service_update_thread(PROJECT, &req.thread_id, &body)).await?;
         Ok(res.thread.unwrap_or_default())
     }

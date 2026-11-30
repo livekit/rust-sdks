@@ -116,8 +116,8 @@ impl LiveKitApi {
     ///   need `sip.admin`. Calls that need only `sip.call`, such as
     ///   `create_sip_participant`, work.
     /// - Databases: `create` and `list`. Calls on one database work.
-    /// - Threads: `update`, and `create` or `list` with no scope. They need
-    ///   `agentThread.all`. Calls on one thread, and `create` or `list` with a scope, work.
+    /// - Threads: `create` or `list` with no scope. They need `agentThread.all`. Calls on
+    ///   one thread, and `create` or `list` with a scope, work.
     pub fn with_token_provider(host: &str, provider: impl TokenProvider + 'static) -> Self {
         // One HTTP client shared across every service (see `with_api_key`).
         Self::with_token_provider_and_client(host, provider, http_client::client())
