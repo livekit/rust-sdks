@@ -3854,7 +3854,7 @@ pub mod signal_request {
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct SignalResponse {
-    #[prost(oneof = "signal_response::Message", tags = "1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31")]
+    #[prost(oneof = "signal_response::Message", tags = "1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 32, 30, 31")]
     pub message: ::core::option::Option<signal_response::Message>,
 }
 /// Nested message and enum types in `SignalResponse`.
@@ -3948,6 +3948,9 @@ pub mod signal_response {
         /// Sent to data track subscribers to provide mapping from track SIDs to handles.
         #[prost(message, tag = "29")]
         DataTrackSubscriberHandles(super::DataTrackSubscriberHandles),
+        /// Sent to data track publisher to indicate a change in demand.
+        #[prost(message, tag = "32")]
+        DataTrackDemandUpdate(super::DataTrackDemandUpdate),
         /// Sent in response to `StoreDataBlobRequest`.
         #[prost(message, tag = "30")]
         StoreDataBlobResponse(super::StoreDataBlobResponse),
@@ -4074,6 +4077,15 @@ pub mod data_track_subscriber_handles {
         #[prost(string, tag = "3")]
         pub track_sid: ::prost::alloc::string::String,
     }
+}
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct DataTrackDemandUpdate {
+    /// Publisher handle of the track.
+    #[prost(uint32, tag = "1")]
+    pub pub_handle: u32,
+    /// Whether or not the track currently has any subscribers.
+    #[prost(bool, tag = "2")]
+    pub has_subscribers: bool,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct TrickleRequest {
@@ -4709,6 +4721,9 @@ pub struct ConnectionSettings {
     pub disable_ice_lite: bool,
     #[prost(bool, optional, tag = "5")]
     pub auto_subscribe_data_track: ::core::option::Option<bool>,
+    /// preferred ICE candidate protocol, UDP means no preference
+    #[prost(enumeration = "CandidateProtocol", tag = "6")]
+    pub candidate_protocol: i32,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct JoinRequest {
@@ -5002,6 +5017,10 @@ pub struct Job {
     /// when the server created the job, in Unix nanoseconds
     #[prost(int64, tag = "14")]
     pub created_at: i64,
+    /// The agent thread (an AT_ id, see agent/livekit_agent_thread.proto) the dispatched job's
+    /// call reads and writes. Empty means the call keeps no durable thread.
+    #[prost(string, tag = "15")]
+    pub thread_id: ::prost::alloc::string::String,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct JobState {
@@ -5048,7 +5067,7 @@ pub struct JobState {
 /// from Worker to Server
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct WorkerMessage {
-    #[prost(oneof = "worker_message::Message", tags = "1, 2, 3, 4, 5, 6, 7")]
+    #[prost(oneof = "worker_message::Message", tags = "1, 2, 3, 4, 5, 6, 7, 8")]
     pub message: ::core::option::Option<worker_message::Message>,
 }
 /// Nested message and enum types in `WorkerMessage`.
@@ -5073,12 +5092,15 @@ pub mod worker_message {
         SimulateJob(super::SimulateJobRequest),
         #[prost(message, tag = "7")]
         MigrateJob(super::MigrateJobRequest),
+        /// a running job asks the server to sign an access token for it
+        #[prost(message, tag = "8")]
+        CreateJobToken(super::CreateJobTokenRequest),
     }
 }
 /// from Server to Worker
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ServerMessage {
-    #[prost(oneof = "server_message::Message", tags = "1, 2, 3, 5, 4, 6")]
+    #[prost(oneof = "server_message::Message", tags = "1, 2, 3, 5, 4, 6, 7")]
     pub message: ::core::option::Option<server_message::Message>,
 }
 /// Nested message and enum types in `ServerMessage`.
@@ -5101,6 +5123,8 @@ pub mod server_message {
         /// in-flight agent HTTP streams run to completion
         #[prost(message, tag = "6")]
         GoAway(super::agent_http::GoAway),
+        #[prost(message, tag = "7")]
+        CreateJobToken(super::CreateJobTokenResponse),
     }
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -5274,6 +5298,31 @@ pub struct JobAssignment {
 pub struct JobTermination {
     #[prost(string, tag = "1")]
     pub job_id: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct CreateJobTokenRequest {
+    /// echoed in the response
+    #[prost(string, tag = "1")]
+    pub request_id: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub job_id: ::prost::alloc::string::String,
+    /// The claims of the token the job wants, as JSON, in the same shape as an
+    /// access token's payload: identity, name, attributes, video, sip, and so on.
+    #[prost(string, tag = "3")]
+    pub claims: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct CreateJobTokenResponse {
+    #[prost(string, tag = "1")]
+    pub request_id: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub token: ::prost::alloc::string::String,
+    /// Unix seconds
+    #[prost(int64, tag = "3")]
+    pub expires_at: i64,
+    /// empty on success; otherwise why the token was refused, naming any refused claim
+    #[prost(string, tag = "4")]
+    pub error: ::prost::alloc::string::String,
 }
 /// ----- agent HTTP endpoints data plane -----
 ///
@@ -5611,6 +5660,10 @@ pub struct CreateAgentDispatchRequest {
     pub deployment: ::prost::alloc::string::String,
     #[prost(map = "string, string", tag = "6")]
     pub attributes: ::std::collections::HashMap<::prost::alloc::string::String, ::prost::alloc::string::String>,
+    /// The agent thread (an AT_ id, see agent/livekit_agent_thread.proto) the dispatched job's
+    /// call reads and writes. Empty means the call keeps no durable thread.
+    #[prost(string, tag = "7")]
+    pub thread_id: ::prost::alloc::string::String,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct RoomAgentDispatch {
@@ -5625,6 +5678,10 @@ pub struct RoomAgentDispatch {
     pub deployment: ::prost::alloc::string::String,
     #[prost(map = "string, string", tag = "5")]
     pub attributes: ::std::collections::HashMap<::prost::alloc::string::String, ::prost::alloc::string::String>,
+    /// The agent thread (an AT_ id, see agent/livekit_agent_thread.proto) the dispatched job's
+    /// call reads and writes. Empty means the call keeps no durable thread.
+    #[prost(string, tag = "6")]
+    pub thread_id: ::prost::alloc::string::String,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct DeleteAgentDispatchRequest {
@@ -5666,6 +5723,10 @@ pub struct AgentDispatch {
     pub deployment: ::prost::alloc::string::String,
     #[prost(map = "string, string", tag = "8")]
     pub attributes: ::std::collections::HashMap<::prost::alloc::string::String, ::prost::alloc::string::String>,
+    /// The agent thread (an AT_ id, see agent/livekit_agent_thread.proto) the dispatched job's
+    /// call reads and writes. Empty means the call keeps no durable thread.
+    #[prost(string, tag = "9")]
+    pub thread_id: ::prost::alloc::string::String,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct AgentDispatchState {
@@ -6052,7 +6113,7 @@ pub struct CreateIngressRequest {
     #[deprecated]
     #[prost(bool, tag = "8")]
     pub bypass_transcoding: bool,
-    /// Whether to transcode the ingested media. Only WHIP supports disabling transcoding currently. WHIP will default to transcoding disabled. Replaces `bypass_transcoding. 
+    /// Whether to transcode the ingested media. Only WHIP supports disabling transcoding currently. WHIP will default to transcoding disabled. Replaces `bypass_transcoding.
     #[prost(bool, optional, tag = "11")]
     pub enable_transcoding: ::core::option::Option<bool>,
     #[prost(message, optional, tag = "6")]
@@ -8985,7 +9046,7 @@ pub mod agent_db {
     }
     #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
     pub struct CreateResponse {
-        /// "DB_..."
+        /// "DB_..." for a standalone database, the thread id ("AT_...") for a thread's
         #[prost(string, tag = "1")]
         pub database_id: ::prost::alloc::string::String,
         #[prost(message, optional, tag = "2")]
@@ -9053,7 +9114,8 @@ pub mod agent_db {
     }
     /// Data plane: one WebSocket per database, one message per frame, correlated
     /// by a client-chosen request_id. Result batches are paced by Credit, so the
-    /// server never sends more un-consumed batches than granted.
+    /// server never sends more un-consumed batches than granted. A frame is at
+    /// most 16 MiB, both ways.
     #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
     pub struct Wire {
     }
@@ -9167,6 +9229,8 @@ pub mod agent_db {
             #[prost(message, repeated, tag = "1")]
             pub statements: ::prost::alloc::vec::Vec<Statement>,
         }
+        /// Unsupported: a request is one transaction and none spans requests, so
+        /// these are refused. Send the statements as one Batch.
         #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
         pub struct Begin {
         }
@@ -9203,6 +9267,8 @@ pub mod agent_db {
             pub token: ::prost::alloc::string::String,
             #[prost(string, tag = "2")]
             pub database_id: ::prost::alloc::string::String,
+            #[prost(string, tag = "4")]
+            pub client_version: ::prost::alloc::string::String,
         }
         #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
         pub struct HelloOk {
@@ -9275,13 +9341,17 @@ pub mod agent_db {
             #[prost(uint64, tag = "2")]
             pub total_rows: u64,
         }
+        /// A failed request. The server's table of codes says, for each, whether
+        /// the request may have applied and whether it may be sent again: a client
+        /// branches on code alone. Name and description are for people.
         #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
         pub struct Error {
-            /// stable, machine-readable
+            #[prost(uint32, tag = "3")]
+            pub code: u32,
             #[prost(string, tag = "1")]
-            pub code: ::prost::alloc::string::String,
+            pub name: ::prost::alloc::string::String,
             #[prost(string, tag = "2")]
-            pub message: ::prost::alloc::string::String,
+            pub description: ::prost::alloc::string::String,
         }
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
         #[repr(i32)]
@@ -10091,6 +10161,8 @@ pub struct SimulationRun {
     /// Absent when the run ran each scenario once and required it to pass.
     #[prost(message, optional, tag = "23")]
     pub sampling: ::core::option::Option<simulation_run::SamplingOptions>,
+    #[prost(string, tag = "24")]
+    pub persona_model: ::prost::alloc::string::String,
 }
 /// Nested message and enum types in `SimulationRun`.
 pub mod simulation_run {
@@ -10651,6 +10723,8 @@ pub mod simulation_run {
             /// Named deployment of agent_name to dispatch to; empty is production.
             #[prost(string, tag = "18")]
             pub deployment: ::prost::alloc::string::String,
+            #[prost(string, tag = "19")]
+            pub persona_model: ::prost::alloc::string::String,
         }
         #[derive(Clone, PartialEq, ::prost::Message)]
         pub struct Response {
@@ -11252,6 +11326,9 @@ pub struct StartSession {
     /// API key that issued the join token, for correlating sessions with the key
     #[prost(string, tag = "27")]
     pub api_key: ::prost::alloc::string::String,
+    /// client preferred ICE candidate protocol, UDP means no preference
+    #[prost(enumeration = "CandidateProtocol", tag = "28")]
+    pub candidate_protocol: i32,
 }
 /// room info that should not be returned to clients
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -11291,6 +11368,7 @@ pub enum NodeType {
     Director = 6,
     HostedAgent = 7,
     Settings = 8,
+    Signal = 9,
 }
 impl NodeType {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -11307,6 +11385,7 @@ impl NodeType {
             Self::Director => "DIRECTOR",
             Self::HostedAgent => "HOSTED_AGENT",
             Self::Settings => "SETTINGS",
+            Self::Signal => "SIGNAL",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -11320,6 +11399,7 @@ impl NodeType {
             "DIRECTOR" => Some(Self::Director),
             "HOSTED_AGENT" => Some(Self::HostedAgent),
             "SETTINGS" => Some(Self::Settings),
+            "SIGNAL" => Some(Self::Signal),
             _ => None,
         }
     }
