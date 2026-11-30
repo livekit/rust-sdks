@@ -203,8 +203,8 @@ impl AgentThreadGrants {
         self.list && self.in_scope(scope)
     }
 
-    pub fn can_update(&self) -> bool {
-        self.all && self.write
+    pub fn can_update(&self, thread_id: &str) -> bool {
+        self.write && self.includes(thread_id)
     }
 
     pub fn can_read(&self, thread_id: &str) -> bool {

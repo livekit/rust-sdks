@@ -258,7 +258,7 @@ mod tests {
         assert!(t.all && t.can_create("") && !t.can_list(""));
 
         let t = thread_grants("AT_1", |g| g.write = true).agent_thread;
-        assert!(t.can_write("AT_1") && !t.can_write("AT_2") && !t.all && !t.can_read("AT_1"));
+        assert!(t.can_update("AT_1") && !t.can_update("AT_2") && !t.all && !t.can_read("AT_1"));
     }
 
     #[test]
