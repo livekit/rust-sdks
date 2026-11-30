@@ -13,8 +13,8 @@
 // limitations under the License.
 
 use std::collections::{hash_map::Entry, HashMap};
+use std::time::SystemTime;
 
-use chrono::{DateTime, Utc};
 use livekit::prelude::ParticipantIdentity;
 
 use crate::constants::{ATTRIBUTE_SEGMENT_ID, ATTRIBUTE_TRANSCRIPTION_FINAL};
@@ -36,7 +36,7 @@ pub struct Message {
     /// from the sender's clock.
     pub seq: u64,
     /// When the sender started the message, by the sender's clock.
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: SystemTime,
     /// Where the message came from.
     pub origin: MessageOrigin,
     /// The participant who sent or spoke the message.
@@ -55,12 +55,12 @@ impl Message {
     /// assigns it.
     ///
     /// ```
-    /// # use chrono::{TimeZone, Utc};
+    /// # use std::time::{Duration, UNIX_EPOCH};
     /// # use livekit::prelude::ParticipantIdentity;
     /// use livekit_session::{Message, MessageOrigin};
     ///
     /// # let identity = ParticipantIdentity::from("user".to_owned());
-    /// # let saved_at = Utc.timestamp_opt(1_800_000_000, 0).unwrap();
+    /// # let saved_at = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
     /// let message = Message::new("msg-1", MessageOrigin::UserInput, identity, "hello")
     ///     .with_timestamp(saved_at);
     ///
@@ -76,7 +76,7 @@ impl Message {
         Self {
             id: id.into(),
             seq: 0,
-            timestamp: Utc::now(),
+            timestamp: SystemTime::now(),
             origin,
             participant_identity,
             text: text.into(),
@@ -86,7 +86,7 @@ impl Message {
 
     /// Sets [`timestamp`](Self::timestamp), which defaults to the time of
     /// creation.
-    pub fn with_timestamp(mut self, timestamp: DateTime<Utc>) -> Self {
+    pub fn with_timestamp(mut self, timestamp: SystemTime) -> Self {
         self.timestamp = timestamp;
         self
     }
@@ -116,7 +116,7 @@ pub enum MessageOrigin {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct MessageUpdate {
     pub id: String,
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: SystemTime,
     pub origin: MessageOrigin,
     pub participant_identity: ParticipantIdentity,
     pub text: String,
@@ -128,7 +128,7 @@ pub(crate) struct MessageUpdate {
 #[derive(Clone, Debug)]
 pub(crate) struct TranscriptStream {
     pub id: String,
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: SystemTime,
     pub participant_identity: ParticipantIdentity,
     /// Whether the transcript is of the local user, i.e. the agent sent it on
     /// the local participant's behalf.
@@ -169,7 +169,7 @@ fn parse_final(attributes: &HashMap<String, String>) -> Option<bool> {
 struct Partial {
     text: String,
     /// The timestamp of the segment's first stream, kept as the segment grows.
-    timestamp: DateTime<Utc>,
+    timestamp: SystemTime,
     /// The stream that last wrote the segment.
     stream_id: String,
 }
@@ -338,13 +338,13 @@ impl MessageStore {
 mod tests {
     use super::*;
 
-    use chrono::TimeZone;
+    use std::time::{Duration, UNIX_EPOCH};
 
-    fn at(seconds: i64) -> DateTime<Utc> {
-        Utc.timestamp_opt(1_800_000_000 + seconds, 0).unwrap()
+    fn at(seconds: u64) -> SystemTime {
+        UNIX_EPOCH + Duration::from_secs(1_800_000_000 + seconds)
     }
 
-    fn stream(id: &str, participant: &str, seconds: i64) -> TranscriptStream {
+    fn stream(id: &str, participant: &str, seconds: u64) -> TranscriptStream {
         TranscriptStream {
             id: id.into(),
             timestamp: at(seconds),
@@ -486,7 +486,7 @@ mod tests {
         assert_eq!(keys, [("one", "user"), ("two", "agent")]);
     }
 
-    fn update(id: &str, seconds: i64, text: &str) -> MessageUpdate {
+    fn update(id: &str, seconds: u64, text: &str) -> MessageUpdate {
         MessageUpdate {
             id: id.into(),
             timestamp: at(seconds),

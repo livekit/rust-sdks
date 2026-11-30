@@ -422,7 +422,7 @@ impl SessionActor {
         let transcript = Arc::new(Transcript {
             stream: TranscriptStream {
                 id: info.id.clone(),
-                timestamp: info.timestamp,
+                timestamp: info.timestamp.into(),
                 participant_identity,
                 is_local,
             },
@@ -449,7 +449,7 @@ impl SessionActor {
             ReaderEvent::Chat { info, participant_identity, text: Ok(text) } => {
                 Some(MessageUpdate {
                     id: info.id,
-                    timestamp: info.timestamp,
+                    timestamp: info.timestamp.into(),
                     origin: MessageOrigin::Chat,
                     participant_identity,
                     text,

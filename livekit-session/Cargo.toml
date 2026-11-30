@@ -46,7 +46,6 @@ check = [
 ]
 
 [dependencies]
-chrono = { workspace = true }
 futures-util = { workspace = true, features = ["std"] }
 livekit = { workspace = true }
 livekit-token-source = { workspace = true }

@@ -503,7 +503,7 @@ impl Session {
             local_participant.send_text(text, SendTextOptions::new_with_topic(TOPIC_CHAT)).await?;
         Ok(self.inner.shared.upsert(MessageUpdate {
             id: info.id,
-            timestamp: info.timestamp,
+            timestamp: info.timestamp.into(),
             origin: MessageOrigin::UserInput,
             participant_identity: local_participant.identity(),
             text: text.to_owned(),
@@ -664,7 +664,7 @@ mod tests {
     fn update(id: &str, text: &str) -> MessageUpdate {
         MessageUpdate {
             id: id.into(),
-            timestamp: chrono::DateTime::UNIX_EPOCH,
+            timestamp: std::time::UNIX_EPOCH,
             origin: MessageOrigin::Chat,
             participant_identity: "remote".to_owned().into(),
             text: text.into(),
