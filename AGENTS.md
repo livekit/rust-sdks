@@ -155,6 +155,7 @@ A crate with no such table is not feature-checked at all. Today eleven crates ar
 ## Documenting changes
 
 - Releases are managed by [_verwalter_](https://github.com/livekit/verwalter), configured in `verwalter.toml`
+- The release steps and the recovery commands are in [`RELEASING.md`](RELEASING.md)
 - Every PR that changes a crate needs a changeset; a PR that needs no release takes the `internal` label instead
 - Write the changeset with `verwalter changeset --level <patch|minor|major>` or create it manually in `/.changeset`
 - List only the crates whose own behavior changed
