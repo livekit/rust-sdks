@@ -1128,6 +1128,8 @@ impl LocalParticipant {
     /// A schema can only be defined once. Attempting to redefine an existing
     /// schema returns an error.
     ///
+    /// Requires the `can_update_own_metadata` grant in the participant's token.
+    ///
     /// # Arguments
     ///
     /// * `id` - Identifies the schema; the same ID is provided when publishing a
