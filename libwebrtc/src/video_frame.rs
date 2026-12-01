@@ -689,3 +689,86 @@ mod tests {
         assert!(data_v.iter().all(|&px| px == 128));
     }
 }
+
+#[cfg(all(test, any(target_os = "macos", target_os = "ios")))]
+mod cv_pixel_buffer_tests {
+    use std::{
+        ffi::c_void,
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        },
+    };
+
+    use super::native::NativeBuffer;
+
+    type ReleaseBytesCallback = extern "C" fn(release_ref_con: *mut c_void, base: *const c_void);
+
+    #[link(name = "CoreVideo", kind = "framework")]
+    extern "C" {
+        fn CVPixelBufferCreateWithBytes(
+            allocator: *const c_void,
+            width: usize,
+            height: usize,
+            pixel_format: u32,
+            base_address: *mut c_void,
+            bytes_per_row: usize,
+            release_callback: ReleaseBytesCallback,
+            release_ref_con: *mut c_void,
+            attributes: *const c_void,
+            pixel_buffer_out: *mut *mut c_void,
+        ) -> i32;
+    }
+
+    struct Backing {
+        bytes: Vec<u8>,
+        destroyed: Arc<AtomicUsize>,
+    }
+
+    extern "C" fn release_bytes(release_ref_con: *mut c_void, _base: *const c_void) {
+        // SAFETY: the ref con is the `Backing` leaked in `bgra_buffer`, and CoreVideo calls this
+        // once, when the pixel buffer is destroyed.
+        let backing = unsafe { Box::from_raw(release_ref_con as *mut Backing) };
+        backing.destroyed.fetch_add(1, Ordering::SeqCst);
+        drop(backing.bytes);
+    }
+
+    /// A BGRA pixel buffer that the caller owns one reference to, and a counter of how many times
+    /// CoreVideo destroyed it.
+    fn bgra_buffer(width: usize, height: usize) -> (*mut c_void, Arc<AtomicUsize>) {
+        let destroyed = Arc::new(AtomicUsize::new(0));
+        let mut backing =
+            Box::new(Backing { bytes: vec![0; width * height * 4], destroyed: destroyed.clone() });
+        let base = backing.bytes.as_mut_ptr() as *mut c_void;
+        let ref_con = Box::into_raw(backing) as *mut c_void;
+        let mut buffer = std::ptr::null_mut();
+        // SAFETY: `base` points to `width * height * 4` bytes that live until `release_bytes`.
+        let status = unsafe {
+            CVPixelBufferCreateWithBytes(
+                std::ptr::null(),
+                width,
+                height,
+                u32::from_be_bytes(*b"BGRA"),
+                base,
+                width * 4,
+                release_bytes,
+                ref_con,
+                std::ptr::null(),
+                &mut buffer,
+            )
+        };
+        assert_eq!(status, 0, "CVPixelBufferCreateWithBytes failed");
+        (buffer, destroyed)
+    }
+
+    #[test]
+    fn get_cv_pixel_buffer_keeps_no_reference() {
+        let (buffer, destroyed) = bgra_buffer(16, 8);
+        // SAFETY: `buffer` is a valid pixel buffer whose reference `from_cv_pixel_buffer` takes.
+        let native = unsafe { NativeBuffer::from_cv_pixel_buffer(buffer) };
+        assert_eq!(native.get_cv_pixel_buffer(), buffer);
+        assert_eq!(destroyed.load(Ordering::SeqCst), 0);
+        drop(native);
+        assert_eq!(destroyed.load(Ordering::SeqCst), 1, "the pixel buffer outlived its frame");
+    }
+}
