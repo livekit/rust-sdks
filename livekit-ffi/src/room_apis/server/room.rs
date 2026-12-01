@@ -1176,12 +1176,13 @@ async fn forward_event(
             let _ = send_event(proto::LocalTrackPublished { track_sid: sid.to_string() }.into());
         }
         RoomEvent::LocalTrackUnpublished { publication, participant: _ } => {
+            if publication.was_unpublished_for_republish() {
+                // Keep the publication handle for LocalTrackRepublished.
+                return;
+            }
             let sid = publication.sid();
             let event_forwarded =
                 inner.pending_unpublish_requests.lock().get_mut(&sid).and_then(Option::take);
-            // During a reconnect, the unpublish is the SDK's internal
-            // bookkeeping for the auto-republish flow unless an explicit FFI
-            // request initiated it.
             if present_state.lock().reconnecting && event_forwarded.is_none() {
                 return;
             }
