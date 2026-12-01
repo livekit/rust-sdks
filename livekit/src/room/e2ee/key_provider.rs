@@ -13,12 +13,11 @@
 // limitations under the License.
 
 use libwebrtc::native::frame_cryptor as fc;
-use parking_lot::Mutex;
 use std::{
     collections::HashMap,
     sync::{
         atomic::{AtomicI32, Ordering},
-        Arc, Weak,
+        Arc, Mutex, MutexGuard, PoisonError, Weak,
     },
 };
 
@@ -74,6 +73,8 @@ struct KeyIndices {
 pub struct KeyProvider {
     pub(crate) handle: fc::KeyProvider,
     latest_key_index: Arc<AtomicI32>,
+    /// The `Mutex` of std, not of parking_lot: that one is not `RefUnwindSafe`, and with it
+    /// `KeyProvider` would no longer be `UnwindSafe` and `RefUnwindSafe`.
     key_indices: Arc<Mutex<KeyIndices>>,
 }
 
@@ -119,7 +120,7 @@ impl KeyProvider {
     pub fn set_shared_key(&self, shared_key: Vec<u8>, key_index: i32) -> bool {
         let set = {
             // Held over both steps, so that the index kept is that of the key set last.
-            let mut key_indices = self.key_indices.lock();
+            let mut key_indices = self.key_indices();
             let set = self.handle.set_shared_key(key_index, shared_key);
             if set {
                 self.latest_key_index.store(key_index, Ordering::Relaxed);
@@ -152,7 +153,7 @@ impl KeyProvider {
     pub fn set_key(&self, identity: &ParticipantIdentity, key_index: i32, key: Vec<u8>) -> bool {
         let set = {
             // Held over both steps, so that the index kept is that of the key set last.
-            let mut key_indices = self.key_indices.lock();
+            let mut key_indices = self.key_indices();
             let set = self.handle.set_key(identity.to_string(), key_index, key);
             if set {
                 self.latest_key_index.store(key_index, Ordering::Relaxed);
@@ -188,27 +189,32 @@ impl KeyProvider {
     /// last set for it, or of the shared key last set if it has none of its own or a shared
     /// key was set since. A key set for another participant makes no difference.
     pub(crate) fn latest_key_index_for(&self, identity: &ParticipantIdentity) -> i32 {
-        let key_indices = self.key_indices.lock();
+        let key_indices = self.key_indices();
         key_indices.latest.get(identity).copied().unwrap_or(key_indices.shared)
     }
 
     /// Has `listener` called whenever a key is set, for as long as the caller keeps it alive.
     pub(crate) fn subscribe_key_set(&self, listener: &Arc<KeySetListener>) {
-        self.key_indices.lock().listeners.push(Arc::downgrade(listener));
+        self.key_indices().listeners.push(Arc::downgrade(listener));
     }
 
     /// Stops calling `listener`. Without this it would only be forgotten at the next key.
     pub(crate) fn unsubscribe_key_set(&self, listener: &Arc<KeySetListener>) {
         let listener = Arc::downgrade(listener);
-        self.key_indices
-            .lock()
+        self.key_indices()
             .listeners
             .retain(|other| other.strong_count() > 0 && !other.ptr_eq(&listener));
     }
 
+    /// Nothing done under the lock leaves the indices half-changed when it panics, so the lock
+    /// is used on after a panic, as parking_lot's would be.
+    fn key_indices(&self) -> MutexGuard<'_, KeyIndices> {
+        self.key_indices.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn notify_key_set(&self, identity: Option<&ParticipantIdentity>) {
         let listeners: Vec<_> = {
-            let mut key_indices = self.key_indices.lock();
+            let mut key_indices = self.key_indices();
             key_indices.listeners.retain(|listener| listener.strong_count() > 0);
             key_indices.listeners.iter().filter_map(Weak::upgrade).collect()
         };
@@ -274,27 +280,39 @@ mod tests {
             // A listener may ask the provider for the current index.
             let (seen, provider, local) = (seen.clone(), provider.clone(), local.clone());
             move |identity: Option<&ParticipantIdentity>| {
-                seen.lock().push((identity.cloned(), provider.latest_key_index_for(&local)));
+                seen.lock()
+                    .unwrap()
+                    .push((identity.cloned(), provider.latest_key_index_for(&local)));
             }
         });
         provider.subscribe_key_set(&listener);
 
         assert!(provider.set_key(&local, 2, vec![1; 32]));
         assert!(!provider.set_key(&local, -1, vec![1; 32]));
-        assert_eq!(*seen.lock(), [(Some(local.clone()), 2)]);
+        assert_eq!(*seen.lock().unwrap(), [(Some(local.clone()), 2)]);
 
         // One that unsubscribes is forgotten at once, others stay.
         let other: Arc<KeySetListener> = Arc::new(|_| {});
         provider.subscribe_key_set(&other);
         provider.unsubscribe_key_set(&other);
-        assert_eq!(provider.key_indices.lock().listeners.len(), 1);
+        assert_eq!(provider.key_indices().listeners.len(), 1);
 
         // The provider does not keep a listener alive, nor call one that is gone.
         let weak = Arc::downgrade(&listener);
         drop(listener);
         assert!(weak.upgrade().is_none());
         assert!(provider.set_key(&local, 3, vec![1; 32]));
-        assert_eq!(seen.lock().len(), 1);
-        assert!(provider.key_indices.lock().listeners.is_empty());
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        assert!(provider.key_indices().listeners.is_empty());
+    }
+
+    #[test]
+    fn key_provider_keeps_its_auto_traits() {
+        // Part of the public API: `cargo semver-checks` counts losing one as a breaking change.
+        fn auto_traits<
+            T: Send + Sync + Unpin + std::panic::UnwindSafe + std::panic::RefUnwindSafe,
+        >() {
+        }
+        auto_traits::<KeyProvider>();
     }
 }
