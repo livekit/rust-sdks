@@ -593,9 +593,12 @@ pub mod native {
     impl NativeBuffer {
         /// Creates a `NativeBuffer` from a `CVPixelBufferRef` pointer.
         ///
-        /// This function does not bump the reference count of the pixel buffer.
+        /// This function takes over one reference that the caller owns: the pixel buffer is
+        /// released when the `NativeBuffer` and every frame made from it are gone. Retain the
+        /// buffer first to keep using the pointer afterwards.
         ///
-        /// Safety: The given pointer must be a valid `CVPixelBufferRef`.
+        /// Safety: The given pointer must be a valid `CVPixelBufferRef` that the caller owns one
+        /// reference to.
         #[cfg(any(target_os = "macos", target_os = "ios"))]
         pub unsafe fn from_cv_pixel_buffer(cv_pixel_buffer: *mut std::ffi::c_void) -> Self {
             vf_imp::NativeBuffer::from_cv_pixel_buffer(cv_pixel_buffer)
