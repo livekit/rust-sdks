@@ -608,6 +608,8 @@ pub mod native {
         /// this buffer is not currently backed by a `CVPixelBufferRef`.
         ///
         /// This function does not bump the reference count of the pixel buffer.
+        /// The pointer is valid while this buffer, or any frame sharing it, is
+        /// alive. Retain it with `CVPixelBufferRetain` to use it longer.
         #[cfg(any(target_os = "macos", target_os = "ios"))]
         pub fn get_cv_pixel_buffer(&self) -> *mut std::ffi::c_void {
             self.handle.get_cv_pixel_buffer()
