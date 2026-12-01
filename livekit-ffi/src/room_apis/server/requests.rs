@@ -984,12 +984,9 @@ fn on_new_apm(
     server: &'static FfiServer,
     new_apm: proto::NewApmRequest,
 ) -> FfiResult<proto::NewApmResponse> {
-    let apm = apm::AudioProcessingModule::new(
-        new_apm.echo_canceller_enabled,
-        new_apm.gain_controller_enabled,
-        new_apm.high_pass_filter_enabled,
-        new_apm.noise_suppression_enabled,
-    );
+    let config = apm::AudioProcessingConfig::try_from(&new_apm)?;
+    let apm = apm::AudioProcessingModule::with_config(config)
+        .map_err(|e| FfiError::InvalidRequest(e.to_string().into()))?;
 
     let apm = Arc::new(Mutex::new(apm));
     let handle_id = server.next_id();
