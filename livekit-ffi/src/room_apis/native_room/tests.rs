@@ -40,7 +40,6 @@ use livekit_token::{AccessToken, VideoGrants};
 
 use super::{
     core_objects::{ParticipantView, PublicationView},
-    events::EventQueue,
     *,
 };
 
@@ -79,17 +78,17 @@ fn block_on<T>(future: impl Future<Output = T>) -> T {
 
 impl FfiRoom {
     async fn state_changed(&self, after: u64) -> Result<FfiRoomState, FfiRoomError> {
-        wait_for(&self.shared.changed, || {
-            let inner = self.shared.inner.lock();
-            if inner.revision > after {
-                Some(Ok(inner.snapshot()))
-            } else if inner.terminal == Some(FfiRoomError::Cancelled) || inner.finished {
-                inner.terminal.clone().map(Err)
-            } else {
-                None
-            }
-        })
-        .await
+        let ended = |inner: &Inner| {
+            inner.terminal == Some(FfiRoomError::Cancelled)
+                || (inner.finished && inner.terminal.is_some())
+        };
+        let inner =
+            self.shared.inner.wait(|inner| ready_if(inner.revision > after || ended(inner))).await;
+        if inner.revision > after {
+            Ok(inner.snapshot())
+        } else {
+            Err(inner.terminal.clone().expect("an ended room has a cause"))
+        }
     }
 }
 
@@ -142,8 +141,34 @@ fn data_event(kind: DataPacketKind, size: usize) -> NativeRoomEvent {
     }
 }
 
-fn cursor_over(queue: &Arc<EventQueue>) -> Arc<NativeRoomEventCursor> {
-    NativeRoomEventCursor::new(queue.clone(), FfiRoom::new().state())
+/// A backlog as the room driver holds it, and the cursor that reads it.
+fn backlog(limits: NativeEventCursorOptions) -> (kio::Shared<Backlog>, Arc<NativeRoomEventCursor>) {
+    let backlog = kio::Shared::new(Backlog::new(limits));
+    let cursor = NativeRoomEventCursor::new(backlog.clone(), FfiRoom::new().state());
+    (backlog, cursor)
+}
+
+/// Counts the wakes of a future that a test polls by hand.
+#[derive(Default)]
+struct WakeCount(std::sync::atomic::AtomicUsize);
+
+impl Wake for WakeCount {
+    fn wake(self: Arc<Self>) {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl WakeCount {
+    fn count(&self) -> usize {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+fn token_of(update: Option<NativeRoomUpdate>) -> Option<String> {
+    match update?.event {
+        NativeRoomEvent::TokenRefreshed { token } => Some(token),
+        _ => None,
+    }
 }
 
 fn next(cursor: &NativeRoomEventCursor) -> Result<Option<NativeRoomEvent>, FfiRoomError> {
@@ -152,50 +177,51 @@ fn next(cursor: &NativeRoomEventCursor) -> Result<Option<NativeRoomEvent>, FfiRo
 
 #[test]
 fn item_overflow_fails_the_cursor() {
-    let queue = Arc::new(EventQueue::new(limits(2, 1024)));
-    let cursor = cursor_over(&queue);
+    let (queue, cursor) = backlog(limits(2, 1024));
     for name in ["a", "b", "c"] {
-        queue.push(update(1, token_event(name)));
+        queue.lock().push(update(1, token_event(name)));
     }
 
     // The failure replaces the backlog, so the consumer cannot read a
     // sequence with a hole in it.
     let overflow = FfiRoomError::Overflow { items: 2, bytes: 0 };
+    assert_eq!(queue.read().retained(), (0, 0), "the failure released the events");
     assert_eq!(next(&cursor).unwrap_err(), overflow.clone());
-    queue.push(update(2, token_event("d")));
+    queue.lock().push(update(2, token_event("d")));
+    assert_eq!(queue.read().retained(), (0, 0), "a failed backlog keeps nothing");
     assert_eq!(next(&cursor).unwrap_err(), overflow.clone());
     assert!(!ffi_room_error_is_shutdown(overflow));
 }
 
 #[test]
 fn byte_overflow_fails_for_reliable_and_drops_lossy() {
-    let queue = Arc::new(EventQueue::new(limits(100, 10)));
-    let cursor = cursor_over(&queue);
-    queue.push(update(1, data_event(DataPacketKind::Reliable, 8)));
+    let (queue, cursor) = backlog(limits(100, 10));
+    queue.lock().push(update(1, data_event(DataPacketKind::Reliable, 8)));
 
-    queue.push(update(1, data_event(DataPacketKind::Lossy, 8)));
+    queue.lock().push(update(1, data_event(DataPacketKind::Lossy, 8)));
     assert_eq!(cursor.dropped_lossy_packets(), 1);
+    assert_eq!(queue.read().retained(), (1, 8), "the dropped packet is not retained");
     assert!(
         matches!(next(&cursor).unwrap(), Some(NativeRoomEvent::DataReceived { packet }) if packet.kind == DataPacketKind::Reliable && packet.payload == vec![0; 8] && packet.topic.is_none() && packet.participant.is_none())
     );
 
     // The read released the bytes.
-    queue.push(update(1, data_event(DataPacketKind::Reliable, 8)));
-    queue.push(update(1, data_event(DataPacketKind::Reliable, 8)));
+    assert_eq!(queue.read().retained(), (0, 0));
+    queue.lock().push(update(1, data_event(DataPacketKind::Reliable, 8)));
+    queue.lock().push(update(1, data_event(DataPacketKind::Reliable, 8)));
     assert_eq!(next(&cursor).unwrap_err(), FfiRoomError::Overflow { items: 1, bytes: 8 });
 }
 
 #[test]
 fn coalesce_keeps_the_newest_value_and_the_order() {
-    let queue = Arc::new(EventQueue::new(limits(3, 1024)));
-    let cursor = cursor_over(&queue);
-    queue.push(update(1, room_event("one")));
-    queue.push(update(2, room_event("two")));
-    queue.push(update(2, token_event("ordered")));
+    let (queue, cursor) = backlog(limits(3, 1024));
+    queue.lock().push(update(1, room_event("one")));
+    queue.lock().push(update(2, room_event("two")));
+    queue.lock().push(update(2, token_event("ordered")));
     // An ordered event is between the two values, so this one is not merged.
-    queue.push(update(3, room_event("three")));
-    queue.push(update(4, room_event("four")));
-    queue.finish();
+    queue.lock().push(update(3, room_event("three")));
+    queue.lock().push(update(4, room_event("four")));
+    queue.lock().finish();
 
     let actual = block_on(cursor.next()).unwrap().unwrap();
     assert_eq!(actual.revision, 2);
@@ -216,15 +242,14 @@ fn coalesce_keeps_the_newest_value_and_the_order() {
 
 #[test]
 fn coalesce_never_moves_a_revision_back() {
-    let queue = Arc::new(EventQueue::new(limits(8, 1024)));
-    let cursor = cursor_over(&queue);
+    let (queue, cursor) = backlog(limits(8, 1024));
     let speakers = NativeRoomEvent::ActiveSpeakersChanged { speakers: Vec::new() };
-    queue.push(update(1, room_event("old")));
-    queue.push(update(2, speakers.clone()));
+    queue.lock().push(update(1, room_event("old")));
+    queue.lock().push(update(2, speakers.clone()));
     // Regression: the newer room value took the first position and the
     // consumer read revision 3 before revision 2.
-    queue.push(update(3, room_event("new")));
-    queue.finish();
+    queue.lock().push(update(3, room_event("new")));
+    queue.lock().finish();
 
     let actual = block_on(cursor.next()).unwrap().unwrap();
     assert_eq!(actual.revision, 2);
@@ -241,8 +266,7 @@ fn coalesce_never_moves_a_revision_back() {
 
 #[test]
 fn cancel_wakes_a_pending_next() {
-    let queue = Arc::new(EventQueue::new(cursor_options()));
-    let cursor = cursor_over(&queue);
+    let (queue, cursor) = backlog(cursor_options());
     let waiter = {
         let cursor = cursor.clone();
         thread::spawn(move || next(&cursor))
@@ -255,8 +279,137 @@ fn cancel_wakes_a_pending_next() {
     assert_eq!(waiter.join().expect("waiter").unwrap_err(), FfiRoomError::Cancelled);
     assert!(started.elapsed() < Duration::from_secs(1));
 
-    queue.push(update(1, token_event("late")));
+    queue.lock().push(update(1, token_event("late")));
     assert_eq!(next(&cursor).unwrap_err(), FfiRoomError::Cancelled);
+}
+
+#[test]
+fn next_parks_then_a_push_wakes_it_and_an_earlier_push_needs_no_wake() {
+    let (queue, cursor) = backlog(cursor_options());
+    let wakes = Arc::new(WakeCount::default());
+    let waker = Waker::from(wakes.clone());
+    let mut context = Context::from_waker(&waker);
+
+    // Parked first: the push must wake the registered call.
+    let mut parked = Box::pin(cursor.next());
+    assert!(parked.as_mut().poll(&mut context).is_pending());
+    assert_eq!(wakes.count(), 0);
+    queue.lock().push(update(1, token_event("after park")));
+    assert!(wakes.count() > 0, "the push did not wake the parked call");
+    let Poll::Ready(Ok(first)) = parked.as_mut().poll(&mut context) else {
+        panic!("the woken call found no event")
+    };
+    assert_eq!(token_of(first).as_deref(), Some("after park"));
+
+    // Pushed between the creation of the call and its first poll: the call
+    // reads the backlog before it parks, so it needs no wake.
+    let wakes_before = wakes.count();
+    let mut late = Box::pin(cursor.next());
+    queue.lock().push(update(2, token_event("before poll")));
+    let Poll::Ready(Ok(second)) = late.as_mut().poll(&mut context) else {
+        panic!("the call missed an event that was already there")
+    };
+    assert_eq!(token_of(second).as_deref(), Some("before poll"));
+    assert_eq!(wakes.count(), wakes_before, "an empty wait list has nothing to wake");
+
+    // A call that the caller released must not keep the next one from its wake.
+    let mut released = Box::pin(cursor.next());
+    let mut kept = Box::pin(cursor.next());
+    assert!(released.as_mut().poll(&mut context).is_pending());
+    assert!(kept.as_mut().poll(&mut context).is_pending());
+    drop(released);
+    queue.lock().finish();
+    assert!(matches!(kept.as_mut().poll(&mut context), Poll::Ready(Ok(None))));
+}
+
+#[test]
+fn a_push_never_loses_the_race_with_a_reader_that_parks() {
+    // Each round races one push against one call that is about to park. A lost
+    // wake leaves the reader parked, and `block_on` then fails the test.
+    let (queue, cursor) = backlog(cursor_options());
+    let reader = {
+        let cursor = cursor.clone();
+        thread::spawn(move || {
+            let mut seen = Vec::new();
+            while let Some(token) = token_of(block_on(cursor.next()).expect("open cursor")) {
+                seen.push(token.parse::<u32>().expect("index"));
+            }
+            seen
+        })
+    };
+    for index in 0..2000u32 {
+        queue.lock().push(update(u64::from(index), token_event(&index.to_string())));
+        // Let the reader empty the backlog and park again in most rounds.
+        if index % 4 != 0 {
+            thread::yield_now();
+        }
+    }
+    queue.lock().finish();
+    assert_eq!(reader.join().expect("reader"), (0..2000).collect::<Vec<_>>());
+}
+
+#[test]
+fn competing_readers_get_each_event_one_time_and_in_order() {
+    let (queue, cursor) = backlog(cursor_options());
+    let readers: Vec<_> = (0..3)
+        .map(|_| {
+            let cursor = cursor.clone();
+            thread::spawn(move || {
+                let mut seen = Vec::new();
+                while let Some(token) = token_of(block_on(cursor.next()).expect("open cursor")) {
+                    seen.push(token.parse::<u32>().expect("index"));
+                }
+                seen
+            })
+        })
+        .collect();
+    for index in 0..600u32 {
+        queue.lock().push(update(u64::from(index), token_event(&index.to_string())));
+    }
+    queue.lock().finish();
+
+    let mut all = Vec::new();
+    for reader in readers {
+        let seen = reader.join().expect("reader");
+        assert!(seen.is_sorted(), "one reader saw events out of order");
+        all.extend(seen);
+    }
+    all.sort_unstable();
+    assert_eq!(all, (0..600).collect::<Vec<_>>(), "an event was lost or delivered twice");
+}
+
+#[test]
+fn finish_drains_and_cancel_releases() {
+    // A finish keeps what is there. The end comes after the last event, and stays.
+    let (queue, cursor) = backlog(cursor_options());
+    queue.lock().push(update(1, token_event("a")));
+    queue.lock().push(update(2, data_event(DataPacketKind::Reliable, 8)));
+    queue.lock().finish();
+    queue.lock().push(update(3, token_event("after the end")));
+    assert_eq!(queue.read().retained(), (2, 8));
+    assert_eq!(token_of(block_on(cursor.next()).unwrap()).as_deref(), Some("a"));
+    // The first end stays: a cancel after a finish does not discard the rest.
+    cursor.cancel();
+    assert!(matches!(next(&cursor).unwrap(), Some(NativeRoomEvent::DataReceived { .. })));
+    assert!(next(&cursor).unwrap().is_none());
+    assert!(next(&cursor).unwrap().is_none());
+    assert_eq!(queue.read().retained(), (0, 0));
+
+    // A cancel releases the events at once, before a read and before a release.
+    let (queue, cursor) = backlog(cursor_options());
+    queue.lock().push(update(1, data_event(DataPacketKind::Reliable, 8)));
+    cursor.cancel();
+    assert_eq!(queue.read().retained(), (0, 0));
+    queue.lock().finish();
+    assert_eq!(next(&cursor).unwrap_err(), FfiRoomError::Cancelled);
+
+    // To release the cursor is a cancel: the driver side then keeps nothing.
+    let (queue, cursor) = backlog(cursor_options());
+    queue.lock().push(update(1, data_event(DataPacketKind::Reliable, 8)));
+    drop(cursor);
+    assert_eq!(queue.read().retained(), (0, 0));
+    queue.lock().push(update(2, data_event(DataPacketKind::Reliable, 8)));
+    assert_eq!(queue.read().retained(), (0, 0));
 }
 
 #[test]
@@ -2168,65 +2321,125 @@ async fn late_connect_success_is_closed_without_installing_or_emitting_connected
 }
 
 #[test]
-fn state_observers_are_independent_and_terminal_without_a_runtime() {
+fn state_waits_are_independent_and_terminal_without_a_runtime() {
     let first_room = FfiRoom::new();
     let second_room = FfiRoom::new();
-    let first = first_room.clone().observe_state();
-    let sibling = first_room.clone().observe_state();
-    let other = second_room.clone().observe_state();
-    let other_sibling = second_room.clone().observe_state();
-    let initial = block_on(first.state_did_change(None)).unwrap();
-    let other_initial = block_on(other.state_did_change(None)).unwrap();
+    let (first, sibling, other, other_sibling) = (
+        NativeStateWait::new(),
+        NativeStateWait::new(),
+        NativeStateWait::new(),
+        NativeStateWait::new(),
+    );
+    let initial = block_on(first.room_did_change(first_room.clone(), None)).unwrap();
+    let other_initial = block_on(other.room_did_change(second_room.clone(), None)).unwrap();
     assert_eq!(initial.values.connection, NativeConnectionState::Idle);
-    assert!(poll_for(Duration::from_millis(10), sibling.state_did_change(Some(initial.revision)))
-        .is_none());
-    first.cancel();
-    assert!(block_on(first.state_did_change(Some(initial.revision))).is_none());
-    assert_eq!(first_room.state().connection, NativeConnectionState::Idle);
-    first_room.cancel();
-    let terminal = block_on(sibling.state_did_change(Some(initial.revision))).unwrap();
-    assert!(terminal.terminal);
-    assert_eq!(terminal.values.connection, NativeConnectionState::Disconnected);
-    assert!(block_on(sibling.state_did_change(Some(terminal.revision))).is_none());
+    assert_eq!(first_room.observation().revision, initial.revision);
     assert!(poll_for(
         Duration::from_millis(10),
-        other.state_did_change(Some(other_initial.revision))
+        sibling.room_did_change(first_room.clone(), Some(initial.revision))
+    )
+    .is_none());
+    first.cancel();
+    assert!(block_on(first.room_did_change(first_room.clone(), Some(initial.revision))).is_none());
+    assert_eq!(first_room.state().connection, NativeConnectionState::Idle);
+    first_room.cancel();
+    let terminal =
+        block_on(sibling.room_did_change(first_room.clone(), Some(initial.revision))).unwrap();
+    assert!(terminal.terminal);
+    assert_eq!(terminal.values.connection, NativeConnectionState::Disconnected);
+    assert!(
+        block_on(sibling.room_did_change(first_room.clone(), Some(terminal.revision))).is_none()
+    );
+    assert!(poll_for(
+        Duration::from_millis(10),
+        other.room_did_change(second_room.clone(), Some(other_initial.revision))
     )
     .is_none());
     second_room.cancel();
-    assert!(block_on(other.state_did_change(Some(other_initial.revision))).unwrap().terminal);
-    assert!(
-        block_on(other_sibling.state_did_change(Some(other_initial.revision))).unwrap().terminal
-    );
-    drop(first);
-    drop(sibling);
-    drop(other);
-    drop(other_sibling);
+    for wait in [&other, &other_sibling] {
+        let state =
+            block_on(wait.room_did_change(second_room.clone(), Some(other_initial.revision)));
+        assert!(state.unwrap().terminal);
+    }
+    // A wait holds its room only while it is pending.
     assert_eq!(Arc::strong_count(&first_room), 1);
     assert_eq!(Arc::strong_count(&second_room), 1);
 }
 
 #[test]
-fn track_state_is_immutable_coalesces_and_observer_cancel_is_local() {
+fn room_state_wait_parks_wakes_skips_and_cancels() {
+    let room = FfiRoom::new();
+    let wait = NativeStateWait::new();
+    let wakes = Arc::new(WakeCount::default());
+    let waker = Waker::from(wakes.clone());
+    let mut context = Context::from_waker(&waker);
+    let seen = room.observation().revision;
+
+    // Parked first: a change must wake the registered wait.
+    let mut parked = Box::pin(wait.room_did_change(room.clone(), Some(seen)));
+    assert!(parked.as_mut().poll(&mut context).is_pending());
+    room.shared.update(|inner| {
+        inner.connection = NativeConnectionState::Connecting;
+        inner.revision += 1;
+    });
+    assert!(wakes.count() > 0, "the change did not wake the parked wait");
+    // State is the latest value: two more changes before the read are one result.
+    room.shared.update(|inner| inner.revision += 2);
+    let Poll::Ready(Some(latest)) = parked.as_mut().poll(&mut context) else {
+        panic!("the woken wait found no newer state")
+    };
+    assert_eq!(latest.revision, seen + 3);
+    assert_eq!(latest.values.connection, NativeConnectionState::Connecting);
+
+    // Changed between the creation of the wait and its first poll: the wait
+    // compares revisions before it parks, so it needs no wake.
+    let mut late = Box::pin(wait.room_did_change(room.clone(), Some(latest.revision)));
+    room.shared.update(|inner| inner.revision += 1);
+    assert!(matches!(late.as_mut().poll(&mut context), Poll::Ready(Some(_))));
+
+    // A cancel wakes a parked wait and releases its room. Other waits continue.
+    let current = room.observation().revision;
+    let other = NativeStateWait::new();
+    let mut cancelled = Box::pin(wait.room_did_change(room.clone(), Some(current)));
+    let mut kept = Box::pin(other.room_did_change(room.clone(), Some(current)));
+    assert!(cancelled.as_mut().poll(&mut context).is_pending());
+    assert!(kept.as_mut().poll(&mut context).is_pending());
+    let wakes_before = wakes.count();
+    wait.cancel();
+    assert!(wakes.count() > wakes_before, "the cancel did not wake the parked wait");
+    assert!(matches!(cancelled.as_mut().poll(&mut context), Poll::Ready(None)));
+    assert!(kept.as_mut().poll(&mut context).is_pending());
+    drop(cancelled);
+    drop(kept);
+    assert_eq!(Arc::strong_count(&room), 1, "a finished or released wait kept its room");
+    // The cancel is final for the object, and does not end the room.
+    assert!(block_on(wait.room_did_change(room.clone(), None)).is_none());
+    assert_eq!(room.state().connection, NativeConnectionState::Connecting);
+    room.cancel();
+}
+
+#[test]
+fn track_state_is_immutable_coalesces_and_wait_cancel_is_local() {
     use super::core_objects::TrackView;
     let room = FfiRoom::new();
     let audio = block_on(room.create_audio_track("observed".into(), 1)).unwrap();
-    let track = audio.info().unwrap();
-    let first = track.observe_state();
-    let sibling = track.observe_state();
-    let initial = block_on(first.state_did_change(None)).unwrap();
+    let track = Arc::new(audio.info().unwrap());
+    let first = NativeStateWait::new();
+    let sibling = NativeStateWait::new();
+    let initial = block_on(first.track_did_change(track.clone(), None)).unwrap();
     assert!(!initial.values.muted);
     block_on(audio.set_muted(true)).unwrap();
     block_on(audio.set_muted(false)).unwrap();
     block_on(audio.set_muted(true)).unwrap();
-    let latest = block_on(first.state_did_change(Some(initial.revision))).unwrap();
+    let latest = block_on(first.track_did_change(track.clone(), Some(initial.revision))).unwrap();
     assert!(latest.values.muted);
     assert!(!initial.values.muted);
     assert!(latest.revision > initial.revision);
     first.cancel();
-    assert!(block_on(first.state_did_change(Some(latest.revision))).is_none());
-    assert!(block_on(sibling.state_did_change(Some(initial.revision))).unwrap().values.muted);
+    assert!(block_on(first.track_did_change(track.clone(), Some(latest.revision))).is_none());
+    let seen = block_on(sibling.track_did_change(track.clone(), Some(initial.revision))).unwrap();
+    assert!(seen.values.muted);
     room.cancel();
     // A local track is reusable, not terminal merely because its creating room ended.
-    assert!(!sibling.state().terminal);
+    assert!(!track.observation().terminal);
 }

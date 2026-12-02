@@ -31,6 +31,7 @@ room-apis = [
   "dep:downcast-rs",
   "dep:env_logger",
   "dep:from_variants",
+  "dep:kio",
   "dep:lazy_static",
   "dep:parking_lot",
   "dep:prost-build",
@@ -125,6 +126,8 @@ tokio-util = { workspace = true, features = ["rt"] }
 # `room-apis-host-transport` leaves it off. No version is necessary, because
 # this crate is not published.
 livekit = { path = "../livekit", default-features = false, optional = true }
+# The same crate and features as `livekit`: its state and waits for the typed room surface.
+kio = { version = "0.7.0", default-features = false, features = ["async"], optional = true }
 livekit-capture = { workspace = true, optional = true, default-features = false }
 
 # Both surfaces: access tokens.

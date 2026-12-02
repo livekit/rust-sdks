@@ -3939,6 +3939,7 @@ dependencies = [
  "futures-util",
  "imgproc",
  "jni 0.21.1",
+ "kio",
  "lazy_static",
  "link-cplusplus",
  "livekit",

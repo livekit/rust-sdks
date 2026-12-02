@@ -3,4 +3,4 @@ livekit: patch
 livekit-ffi: patch
 ---
 
-Add coherent core-owned per-object snapshots and independent revision waits for room, participant, publication, and track state, with cancellable typed UniFFI observers and explicit live child/native-query boundaries.
+Add coherent core-owned snapshots of room, participant, publication, and track state, each with an independent revision wait. UniFFI exports a direct typed read for each object and one cancellable typed wait, with explicit live child and native-query boundaries.

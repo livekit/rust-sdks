@@ -21,22 +21,23 @@
 
 use std::{
     collections::VecDeque,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        LazyLock,
+    },
 };
 
 use log::{Level, LevelFilter};
-use parking_lot::Mutex;
-use tokio::sync::Notify;
 
-use super::events::wait_for;
+use super::events::ready_if;
 
 /// Largest number of entries that wait for the consumer.
 // ponytail: fixed bound, the oldest entry goes first. Make it an argument if a host needs more.
 const MAX_ENTRIES: usize = 1024;
 
 static FILTER: AtomicUsize = AtomicUsize::new(LevelFilter::Off as usize);
-static ENTRIES: Mutex<VecDeque<LogForwardEntry>> = Mutex::new(VecDeque::new());
-static CHANGED: Notify = Notify::const_new();
+/// kio wakes the consumer after each new entry.
+static ENTRIES: LazyLock<kio::Shared<VecDeque<LogForwardEntry>>> = LazyLock::new(Default::default);
 
 /// Returns `true` when a record of `level` is forwarded.
 pub(crate) fn enabled(level: Level) -> bool {
@@ -60,8 +61,6 @@ pub(crate) fn observe(record: &log::Record) {
         entries.pop_front();
     }
     entries.push_back(entry);
-    drop(entries);
-    CHANGED.notify_waiters();
 }
 
 /// Starts log forwarding, or changes its level.
@@ -81,7 +80,7 @@ pub(crate) fn log_forward_bootstrap(level: LevelFilter) {
 /// surface never returns `None`.
 #[uniffi::export]
 pub(crate) async fn log_forward_receive() -> Option<LogForwardEntry> {
-    Some(wait_for(&CHANGED, || ENTRIES.lock().pop_front()).await)
+    ENTRIES.wait(|entries| ready_if(!entries.is_empty())).await.pop_front()
 }
 
 #[uniffi::remote(Enum)]

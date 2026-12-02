@@ -20,19 +20,21 @@
 //! One driver task owns the event receiver that [`Room::connect`] returns. It
 //! retains core handles for ordered membership and feeds the bounded backlog
 //! of [`NativeRoomEventCursor`]. Membership snapshots carry core-backed handles.
-//! `observe_state` returns typed, independently cancellable core observations.
-//! Values are owned, while child handles remain live and independently observed.
+//!
+//! There are two pull paths, and both wait in kio:
+//! - State: `observation` returns the latest owned values of one object, and
+//!   [`NativeStateWait`] waits for a newer revision. Intermediate values can be
+//!   skipped. Child handles remain live and independently observed.
+//! - Events: the cursor delivers each retained occurrence in order, within its
+//!   limits. It remains the transition/transient path for v2 delegates.
+//!
 //! Native WebRTC properties stay Rust-mediated live queries outside revisions.
-//! The event cursor remains the ordered transition/transient path for v2 delegates.
 
 use std::{collections::HashMap, future::Future, sync::Arc, time::Duration};
 
 use livekit::prelude::*;
 use parking_lot::Mutex;
-use tokio::{
-    sync::{mpsc::UnboundedReceiver, Notify},
-    task::JoinHandle,
-};
+use tokio::{sync::mpsc::UnboundedReceiver, task::JoinHandle};
 
 pub(crate) mod core_objects;
 pub use core_objects::{FfiParticipant, FfiTrack, FfiTrackPublication};
@@ -58,7 +60,7 @@ mod records;
 mod tests;
 
 pub use events::NativeRoomEventCursor;
-use events::{wait_for, EventQueue};
+use events::{ready_if, Backlog};
 pub use records::*;
 
 /// Longest foreign wait for shutdown; the owned driver continues after this deadline.
@@ -84,7 +86,7 @@ struct Inner {
     /// A driver unwind ended local cleanup without proving core shutdown.
     shutdown_error: Option<FfiRoomError>,
     room: Option<Arc<Room>>,
-    events: Option<Arc<EventQueue>>,
+    events: Option<kio::Shared<Backlog>>,
     connect_result: Option<Result<FfiRoomState, FfiRoomError>>,
 }
 
@@ -118,8 +120,8 @@ impl Inner {
     }
 
     fn emit(&self, event: NativeRoomEvent) {
-        if let Some(queue) = &self.events {
-            queue.push(NativeRoomUpdate { revision: self.revision, event });
+        if let Some(events) = &self.events {
+            events.lock().push(NativeRoomUpdate { revision: self.revision, event });
         }
     }
 
@@ -183,8 +185,8 @@ impl Inner {
             self.final_room_info = Some(final_state.value.info);
         }
         self.revision += 1;
-        if let Some(queue) = self.events.take() {
-            queue.finish();
+        if let Some(events) = self.events.take() {
+            events.lock().finish();
         }
         self.finished = true;
     }
@@ -435,9 +437,8 @@ where
 struct Shared {
     rpc_slots: Arc<tokio::sync::Semaphore>,
     media: Mutex<media::Media>,
-    inner: Mutex<Inner>,
-    /// Fires after each change to `inner`.
-    changed: Notify,
+    /// kio wakes every wait on this state after each change.
+    inner: kio::Shared<Inner>,
     /// The connect and driver task. [`FfiRoom::disconnect`] joins it.
     task: Mutex<Option<JoinHandle<()>>>,
 }
@@ -462,9 +463,7 @@ impl Drop for Finish {
 
 impl Shared {
     fn update<R>(&self, change: impl FnOnce(&mut Inner) -> R) -> R {
-        let result = change(&mut self.inner.lock());
-        self.changed.notify_waiters();
-        result
+        change(&mut self.inner.lock())
     }
 
     /// Ends the room. Never blocks. The task of the room does the
@@ -480,8 +479,8 @@ impl Shared {
                 inner.terminal.get_or_insert(error);
             }
             if cancelled {
-                if let Some(queue) = inner.events.take() {
-                    queue.fail(FfiRoomError::Cancelled);
+                if let Some(events) = inner.events.take() {
+                    events.lock().fail(FfiRoomError::Cancelled);
                 }
                 inner.disconnected(DisconnectReason::ClientInitiated);
             } else if inner.room.is_none() {
@@ -510,8 +509,8 @@ impl Shared {
         })
     }
 
-    fn terminated(&self) -> impl Future<Output = ()> + '_ {
-        wait_for(&self.changed, || self.inner.lock().terminal.is_some().then_some(()))
+    async fn terminated(&self) {
+        self.inner.wait(|inner| ready_if(inner.terminal.is_some())).await;
     }
 
     /// Stores the first snapshot. Does nothing when the room ended while
@@ -607,7 +606,7 @@ impl Shared {
 
     async fn wait_finished(&self, timeout: Duration) -> Result<(), FfiRoomError> {
         tokio::time::timeout(timeout, async {
-            wait_for(&self.changed, || self.inner.lock().finished.then_some(())).await;
+            self.inner.wait(|inner| ready_if(inner.finished)).await;
             let task = self.task.lock().take();
             if let Some(task) = task {
                 let _ = task.await;
@@ -725,8 +724,7 @@ impl FfiRoom {
             shared: Arc::new(Shared {
                 rpc_slots: Arc::new(tokio::sync::Semaphore::new(64)),
                 media: Mutex::default(),
-                inner: Mutex::new(inner),
-                changed: Notify::new(),
+                inner: kio::Shared::new(inner),
                 task: Mutex::default(),
             }),
         })
@@ -762,11 +760,15 @@ impl FfiRoom {
             Ok(())
         })?;
 
-        wait_for(&shared.changed, || {
-            let mut inner = shared.inner.lock();
-            inner.connect_result.take().or_else(|| inner.terminal.clone().map(Err))
-        })
-        .await
+        // kio returns the lock with the answer, so the result is taken one time.
+        let mut inner = shared
+            .inner
+            .wait(|inner| ready_if(inner.connect_result.is_some() || inner.terminal.is_some()))
+            .await;
+        match inner.connect_result.take() {
+            Some(result) => result,
+            None => Err(inner.terminal.clone().unwrap_or(FfiRoomError::Closed)),
+        }
     }
 
     /// Requests shutdown and waits up to ten seconds for the owned driver to finish.
@@ -812,21 +814,21 @@ impl FfiRoom {
     /// [`NativeRoomEventCursor::start_state`].
     pub fn events(&self, options: NativeEventCursorOptions) -> Arc<NativeRoomEventCursor> {
         let invalid_limits = options.max_items == 0 || options.max_bytes == 0;
-        let queue = Arc::new(EventQueue::new(options));
+        let backlog = kio::Shared::new(Backlog::new(options));
         if invalid_limits {
-            return NativeRoomEventCursor::new(queue, self.state());
+            return NativeRoomEventCursor::new(backlog, self.state());
         }
         let start = self.shared.update(|inner| {
             if inner.terminal == Some(FfiRoomError::Cancelled) {
-                queue.fail(FfiRoomError::Cancelled);
+                backlog.lock().fail(FfiRoomError::Cancelled);
             } else if inner.finished {
-                queue.finish();
-            } else if let Some(previous) = inner.events.replace(queue.clone()) {
-                previous.fail(FfiRoomError::Cancelled);
+                backlog.lock().finish();
+            } else if let Some(previous) = inner.events.replace(backlog.clone()) {
+                previous.lock().fail(FfiRoomError::Cancelled);
             }
             inner.snapshot()
         });
-        NativeRoomEventCursor::new(queue, start)
+        NativeRoomEventCursor::new(backlog, start)
     }
 
     /// Sends a data packet to the room.

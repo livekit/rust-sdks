@@ -14,6 +14,9 @@
 
 //! Concrete UniFFI observations over core-owned values. Native WebRTC queries
 //! remain on the Rust objects, outside revision/equality; Swift does not own them.
+//!
+//! State is pulled, not queued: `observation` copies the current values, and a
+//! [`NativeStateWait`] waits in kio for a revision that the caller did not see.
 use super::*;
 use livekit::{
     observation::StateSnapshot,
@@ -148,50 +151,6 @@ impl From<StateSnapshot<TrackValues>> for NativeTrackState {
     }
 }
 
-// UniFFI cannot export generic objects. The only per-observer resource is a
-// cancellation token: no task, state cache, baseline, channel or event queue.
-macro_rules! observer {
-    ($name:ident, $core:ty, $value:ty) => {
-        /// Independent cancellable observation; retaining it retains its source object.
-        #[derive(uniffi::Object)]
-        pub struct $name {
-            source: Arc<$core>,
-            cancelled: CancellationToken,
-        }
-        impl $name {
-            pub(super) fn new(source: Arc<$core>) -> Arc<Self> {
-                Arc::new(Self { source, cancelled: CancellationToken::new() })
-            }
-        }
-        #[uniffi::export]
-        impl $name {
-            /// Copies current core values; live children are separately observed.
-            pub fn state(&self) -> $value {
-                self.source.observed_state().into()
-            }
-            /// `None` starts immediately; unseen terminal state precedes EOF.
-            pub async fn state_did_change(&self, since: Option<u64>) -> Option<$value> {
-                tokio::select! { biased;
-                    _ = self.cancelled.cancelled() => None,
-                    state = self.source.state_did_change(since) => state.map(Into::into),
-                }
-            }
-            /// Ends only this observer. Swift must defer this outside its cancellation handler.
-            pub fn cancel(&self) {
-                self.cancelled.cancel();
-            }
-        }
-        impl Drop for $name {
-            fn drop(&mut self) {
-                self.cancelled.cancel();
-            }
-        }
-    };
-}
-observer!(NativeParticipantObserver, FfiParticipant, NativeParticipantState);
-observer!(NativePublicationObserver, FfiTrackPublication, NativePublicationState);
-observer!(NativeTrackObserver, FfiTrack, NativeTrackState);
-
 /// FfiRoom owns preconnect/terminal lifecycle; RoomInfo is the original core value.
 #[derive(Clone, uniffi::Record)]
 pub struct NativeRoomValues {
@@ -256,36 +215,35 @@ impl Inner {
     }
 }
 
-/// A cancellable room observation, independent from event cursors and other observers.
-#[derive(uniffi::Object)]
-pub struct NativeRoomObserver {
-    source: Arc<FfiRoom>,
-    cancelled: CancellationToken,
-}
 #[uniffi::export]
-impl NativeRoomObserver {
-    /// Captures values plus live membership. Child objects carry their own revisions.
-    pub fn state(&self) -> NativeRoomObservation {
-        self.source.shared.inner.lock().observation().0
+impl FfiRoom {
+    /// Captures room values plus live membership. Child objects carry their own revisions.
+    pub fn observation(&self) -> NativeRoomObservation {
+        self.shared.inner.read().observation().0
     }
+}
 
-    /// Returns initial/latest state; after its final revision, returns EOF.
-    pub async fn state_did_change(&self, since: Option<u64>) -> Option<NativeRoomObservation> {
+impl FfiRoom {
+    /// Returns the state when its revision is not `since`. Returns `None`
+    /// after the terminal state, which has the last revision.
+    async fn observation_did_change(&self, since: Option<u64>) -> Option<NativeRoomObservation> {
         loop {
-            // Register before either snapshot read, including before a core Room exists.
-            let changed = self.source.shared.changed.notified();
-            tokio::pin!(changed);
-            changed.as_mut().enable();
-            if self.cancelled.is_cancelled() {
-                return None;
-            }
-            let (state, core) = self.source.shared.inner.lock().observation();
+            let (state, core, own_revision) = {
+                let inner = self.shared.inner.read();
+                let (state, core) = inner.observation();
+                (state, core, inner.revision)
+            };
             if since != Some(state.revision) {
                 return Some(state);
             }
             if state.terminal {
                 return None;
             }
+            // Each wait compares with the revision that was read above, so a
+            // change between the read and the wait ends the wait at once.
+            let own_changed = async {
+                self.shared.inner.wait(|inner| ready_if(inner.revision != own_revision)).await;
+            };
             let core_changed = async {
                 if let Some((room, revision)) = core {
                     if room.state_did_change(Some(revision)).await.is_some() {
@@ -295,29 +253,77 @@ impl NativeRoomObserver {
                 // Core EOF is followed by the FFI driver's final lifecycle commit.
                 std::future::pending::<()>().await;
             };
-            tokio::select! { biased;
-                _ = self.cancelled.cancelled() => return None,
-                _ = changed => (),
+            tokio::select! {
+                _ = own_changed => (),
                 _ = core_changed => (),
             }
         }
     }
+}
 
-    /// Ends only this observer; defer from Swift's cancellation handler (UniFFI 0.31).
-    pub fn cancel(&self) {
-        self.cancelled.cancel();
-    }
-}
-impl Drop for NativeRoomObserver {
-    fn drop(&mut self) {
-        self.cancelled.cancel();
-    }
-}
+/// The cancellation of one state wait. It holds no source, state or queue.
+///
+/// UniFFI 0.31 does not forward the cancellation of a foreign task, so a
+/// pending wait needs this explicit wake. Use one for each observer: a cancel
+/// ends every wait that uses it, and no other wait.
+///
+/// Each wait returns the state when its revision is not `since`, so `None`
+/// returns the current state at once and a wait can skip intermediate states.
+/// It returns `None` after the terminal state, and after a cancel.
+#[derive(uniffi::Object, Default)]
+pub struct NativeStateWait(CancellationToken);
 
 #[uniffi::export]
-impl FfiRoom {
-    /// Creates an independent pull observer; no subscriber task or state queue is allocated.
-    pub fn observe_state(self: Arc<Self>) -> Arc<NativeRoomObserver> {
-        Arc::new(NativeRoomObserver { source: self, cancelled: CancellationToken::new() })
+impl NativeStateWait {
+    #[uniffi::constructor]
+    pub fn new() -> Arc<Self> {
+        Arc::default()
+    }
+
+    /// Waits for room values or membership that differ from `since`.
+    pub async fn room_did_change(
+        &self,
+        room: Arc<FfiRoom>,
+        since: Option<u64>,
+    ) -> Option<NativeRoomObservation> {
+        self.0.run_until_cancelled(room.observation_did_change(since)).await.flatten()
+    }
+
+    /// Waits for participant values or publications that differ from `since`.
+    pub async fn participant_did_change(
+        &self,
+        participant: Arc<FfiParticipant>,
+        since: Option<u64>,
+    ) -> Option<NativeParticipantState> {
+        let state = self.0.run_until_cancelled(participant.state_did_change(since)).await;
+        state.flatten().map(Into::into)
+    }
+
+    /// Waits for publication values or a track that differ from `since`.
+    pub async fn publication_did_change(
+        &self,
+        publication: Arc<FfiTrackPublication>,
+        since: Option<u64>,
+    ) -> Option<NativePublicationState> {
+        let state = self.0.run_until_cancelled(publication.state_did_change(since)).await;
+        state.flatten().map(Into::into)
+    }
+
+    /// Waits for track values that differ from `since`.
+    pub async fn track_did_change(
+        &self,
+        track: Arc<FfiTrack>,
+        since: Option<u64>,
+    ) -> Option<NativeTrackState> {
+        let state = self.0.run_until_cancelled(track.state_did_change(since)).await;
+        state.flatten().map(Into::into)
+    }
+
+    /// Ends the waits that use this object. Safe to call more than once.
+    ///
+    /// With UniFFI 0.31, do not call this from a Swift `onCancel` handler.
+    /// The call wakes a pending future, and that can deadlock in the handler.
+    pub fn cancel(&self) {
+        self.0.cancel();
     }
 }

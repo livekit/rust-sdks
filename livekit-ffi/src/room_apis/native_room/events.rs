@@ -13,32 +13,25 @@
 // limitations under the License.
 
 //! The bounded event backlog between the room driver and the foreign consumer.
+//!
+//! The backlog is plain state in a [`kio::Shared`]. kio owns the lock and wakes a
+//! pending [`NativeRoomEventCursor::next`] after each change, so this module has
+//! no notification code. `kio::Queue` does not fit: it bounds only the number of
+//! items, and it cannot coalesce, count bytes or release its items on a failure.
 
-use std::{collections::VecDeque, future::Future, sync::Arc};
-
-use parking_lot::Mutex;
-use tokio::sync::Notify;
+use std::{collections::VecDeque, sync::Arc, task::Poll};
 
 use super::records::{
     DataPacketKind, FfiRoomError, FfiRoomState, NativeEventCursorOptions, NativeRoomEvent,
     NativeRoomUpdate,
 };
 
-/// Waits until `check` returns a value. `notify` must fire after each change
-/// that `check` can observe.
-///
-/// The wait registers before it checks, so a change between the check and the
-/// sleep is not lost. It needs no runtime, so a foreign executor polls it in
-/// place.
-pub(super) async fn wait_for<T>(notify: &Notify, mut check: impl FnMut() -> Option<T>) -> T {
-    loop {
-        let notified = notify.notified();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
-        if let Some(value) = check() {
-            return value;
-        }
-        notified.await;
+/// Converts a condition into the answer of a kio wait predicate.
+pub(super) fn ready_if(condition: bool) -> Poll<()> {
+    if condition {
+        Poll::Ready(())
+    } else {
+        Poll::Pending
     }
 }
 
@@ -83,49 +76,41 @@ enum End {
     Failed(FfiRoomError),
 }
 
-#[derive(Default)]
-struct Backlog {
+/// A bounded, ordered backlog of room events. The room driver and the cursor
+/// share one in a [`kio::Shared`], and each change is one lock of that value.
+pub(super) struct Backlog {
+    limits: NativeEventCursorOptions,
     items: VecDeque<NativeRoomUpdate>,
     bytes: usize,
     end: Option<End>,
     dropped_lossy: u64,
 }
 
-/// A bounded, ordered backlog of room events.
-pub(super) struct EventQueue {
-    backlog: Mutex<Backlog>,
-    changed: Notify,
-    limits: NativeEventCursorOptions,
-}
-
-impl EventQueue {
+impl Backlog {
     pub(super) fn new(limits: NativeEventCursorOptions) -> Self {
-        let queue = Self { backlog: Mutex::default(), changed: Notify::new(), limits };
-        if limits.max_items == 0 || limits.max_bytes == 0 {
-            queue.fail(FfiRoomError::InvalidState {
+        let invalid = limits.max_items == 0 || limits.max_bytes == 0;
+        let end = invalid.then(|| {
+            End::Failed(FfiRoomError::InvalidState {
                 reason: "event cursor limits must both be greater than zero".into(),
-            });
-        }
-        queue
+            })
+        });
+        Self { limits, items: VecDeque::new(), bytes: 0, end, dropped_lossy: 0 }
     }
 
     /// Adds an event. Never waits for the consumer.
     ///
     /// When the backlog is full, a lossy data packet is dropped and counted.
-    /// Any other event fails the queue with
-    /// [`FfiRoomError::Overflow`], because a silent drop would corrupt
-    /// the consumer's view of the room.
-    pub(super) fn push(&self, update: NativeRoomUpdate) {
-        let mut backlog = self.backlog.lock();
-        if backlog.end.is_some() {
+    /// Any other event fails the backlog with [`FfiRoomError::Overflow`],
+    /// because a silent drop would corrupt the consumer's view of the room.
+    pub(super) fn push(&mut self, update: NativeRoomUpdate) {
+        if self.end.is_some() {
             return;
         }
         // Search only the trailing run of coalescable events, so the newer
         // value never moves across an ordered event.
         // ponytail: linear scan, bounded by max_items; index by key if it shows in a profile.
         let from_back = update.event.coalesce_key().and_then(|key| {
-            backlog
-                .items
+            self.items
                 .iter()
                 .rev()
                 .map(|item| item.event.coalesce_key())
@@ -135,94 +120,87 @@ impl EventQueue {
         if let Some(from_back) = from_back {
             // The newer value goes to the back, not into the old position, so
             // the revisions of the backlog never go back.
-            let index = backlog.items.len() - 1 - from_back;
-            backlog.items.remove(index);
-            backlog.items.push_back(update);
+            let index = self.items.len() - 1 - from_back;
+            self.items.remove(index);
+            self.items.push_back(update);
             return;
         }
         let cost = update.event.cost();
-        let full = backlog.items.len() >= self.limits.max_items as usize
-            || (backlog.bytes + cost) as u64 > self.limits.max_bytes;
+        let full = self.items.len() >= self.limits.max_items as usize
+            || (self.bytes + cost) as u64 > self.limits.max_bytes;
         if full && update.event.is_lossy() {
-            backlog.dropped_lossy += 1;
-            return;
-        }
-        if full {
-            let error = FfiRoomError::Overflow {
-                items: backlog.items.len() as u32,
-                bytes: backlog.bytes as u64,
-            };
+            self.dropped_lossy += 1;
+        } else if full {
+            let error =
+                FfiRoomError::Overflow { items: self.items.len() as u32, bytes: self.bytes as u64 };
             log::error!("room event cursor failed: {error}");
-            backlog.items = VecDeque::new();
-            backlog.bytes = 0;
-            backlog.end = Some(End::Failed(error));
+            self.fail(error);
         } else {
-            backlog.bytes += cost;
-            backlog.items.push_back(update);
+            self.bytes += cost;
+            self.items.push_back(update);
         }
-        drop(backlog);
-        self.changed.notify_waiters();
     }
 
     /// Marks the end of the room. Items that remain are still delivered.
-    pub(super) fn finish(&self) {
-        self.end(End::Finished);
+    pub(super) fn finish(&mut self) {
+        self.end.get_or_insert(End::Finished);
     }
 
-    /// Releases the backlog and fails every current and later `next` call.
-    pub(super) fn fail(&self, error: FfiRoomError) {
-        self.end(End::Failed(error));
-    }
-
-    fn end(&self, end: End) {
-        let mut backlog = self.backlog.lock();
-        if backlog.end.is_some() {
-            return;
+    /// Releases the items and fails every current and later `next` call.
+    /// The first end stays: a failure does not replace an earlier end.
+    pub(super) fn fail(&mut self, error: FfiRoomError) {
+        if self.end.is_none() {
+            self.items = VecDeque::new();
+            self.bytes = 0;
+            self.end = Some(End::Failed(error));
         }
-        if matches!(end, End::Failed(_)) {
-            backlog.items = VecDeque::new();
-            backlog.bytes = 0;
-        }
-        backlog.end = Some(end);
-        drop(backlog);
-        self.changed.notify_waiters();
     }
 
-    fn next(&self) -> impl Future<Output = Result<Option<NativeRoomUpdate>, FfiRoomError>> + '_ {
-        wait_for(&self.changed, || {
-            let mut backlog = self.backlog.lock();
-            if let Some(End::Failed(error)) = &backlog.end {
-                return Some(Err(error.clone()));
-            }
-            if let Some(update) = backlog.items.pop_front() {
-                backlog.bytes -= update.event.cost();
-                return Some(Ok(Some(update)));
-            }
-            backlog.end.is_some().then_some(Ok(None))
-        })
+    /// Number of events and payload bytes that wait for the consumer.
+    #[cfg(test)]
+    pub(super) fn retained(&self) -> (usize, usize) {
+        (self.items.len(), self.bytes)
+    }
+
+    /// Returns `true` when [`take`](Self::take) has an answer.
+    fn is_ready(&self) -> bool {
+        !self.items.is_empty() || self.end.is_some()
+    }
+
+    /// Removes the oldest event. Call it only when [`is_ready`](Self::is_ready)
+    /// holds: `None` then means that the room ended and nothing remains.
+    fn take(&mut self) -> Result<Option<NativeRoomUpdate>, FfiRoomError> {
+        if let Some(End::Failed(error)) = &self.end {
+            return Err(error.clone());
+        }
+        let update = self.items.pop_front();
+        if let Some(update) = &update {
+            self.bytes -= update.event.cost();
+        }
+        Ok(update)
     }
 }
 
-/// An ordered cursor over the events of one room room.
+/// An ordered cursor over the events of one room.
 ///
 /// Get it from [`FfiRoom::events`](super::FfiRoom::events).
 /// To release the cursor without a call to [`cancel`](Self::cancel) has the
 /// same effect as the call.
 #[derive(uniffi::Object)]
 pub struct NativeRoomEventCursor {
-    queue: Arc<EventQueue>,
+    backlog: kio::Shared<Backlog>,
     start: FfiRoomState,
 }
 
 impl NativeRoomEventCursor {
-    pub(super) fn new(queue: Arc<EventQueue>, start: FfiRoomState) -> Arc<Self> {
-        Arc::new(Self { queue, start })
+    pub(super) fn new(backlog: kio::Shared<Backlog>, start: FfiRoomState) -> Arc<Self> {
+        Arc::new(Self { backlog, start })
     }
 
     /// Returns `false` after the backlog finished or failed. Does not read.
     #[cfg(test)]
     pub(super) fn is_open(&self) -> bool {
-        self.queue.backlog.lock().end.is_none()
+        self.backlog.read().end.is_none()
     }
 }
 
@@ -235,8 +213,11 @@ impl NativeRoomEventCursor {
     /// are final for this cursor. The room stays usable after an overflow:
     /// get a new cursor and start again from its
     /// [`start_state`](Self::start_state).
+    ///
+    /// Concurrent calls compete: each event goes to one of them.
     pub async fn next(&self) -> Result<Option<NativeRoomUpdate>, FfiRoomError> {
-        self.queue.next().await
+        // kio returns the lock with the answer, so no other call can take it first.
+        self.backlog.wait(|backlog| ready_if(backlog.is_ready())).await.take()
     }
 
     /// Returns the snapshot from the moment the cursor was created.
@@ -254,12 +235,12 @@ impl NativeRoomEventCursor {
     /// With UniFFI 0.31, do not call this from a Swift `onCancel` handler.
     /// The call wakes a pending future, and that can deadlock in the handler.
     pub fn cancel(&self) {
-        self.queue.fail(FfiRoomError::Cancelled);
+        self.backlog.lock().fail(FfiRoomError::Cancelled);
     }
 
     /// Number of lossy data packets that were dropped because the backlog was full.
     pub fn dropped_lossy_packets(&self) -> u64 {
-        self.queue.backlog.lock().dropped_lossy
+        self.backlog.read().dropped_lossy
     }
 }
 

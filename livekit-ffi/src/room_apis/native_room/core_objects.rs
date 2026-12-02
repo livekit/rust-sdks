@@ -26,14 +26,15 @@ use livekit_common::ClientCapability;
 use std::{collections::HashMap, sync::Arc};
 
 pub(crate) trait ParticipantView {
-    fn observe_state(&self) -> Arc<super::NativeParticipantObserver>;
+    /// Copies current core values; live children are separately observed.
+    fn observation(&self) -> super::NativeParticipantState;
     fn is_local(&self) -> bool;
     fn capabilities(&self) -> Option<Vec<ClientCapability>>;
     fn publications(&self) -> HashMap<String, Arc<FfiTrackPublication>>;
 }
 impl ParticipantView for FfiParticipant {
-    fn observe_state(&self) -> Arc<super::NativeParticipantObserver> {
-        super::NativeParticipantObserver::new(Arc::new(self.clone()))
+    fn observation(&self) -> super::NativeParticipantState {
+        self.observed_state().into()
     }
     fn is_local(&self) -> bool {
         matches!(self, Self::Local(_))
@@ -50,15 +51,16 @@ impl ParticipantView for FfiParticipant {
 }
 
 pub(crate) trait PublicationView {
-    fn observe_state(&self) -> Arc<super::NativePublicationObserver>;
+    /// Copies current core values; live children are separately observed.
+    fn observation(&self) -> super::NativePublicationState;
     fn dimensions(&self) -> Arc<FfiTrackDimension>;
     fn media_track(&self) -> Option<Arc<FfiTrack>>;
     fn remote(&self) -> Option<Arc<FfiRemoteTrackPublication>>;
     fn local(&self) -> Option<Arc<FfiLocalTrackPublication>>;
 }
 impl PublicationView for FfiTrackPublication {
-    fn observe_state(&self) -> Arc<super::NativePublicationObserver> {
-        super::NativePublicationObserver::new(Arc::new(self.clone()))
+    fn observation(&self) -> super::NativePublicationState {
+        self.observed_state().into()
     }
     fn dimensions(&self) -> Arc<FfiTrackDimension> {
         Arc::new(self.dimension())
@@ -103,10 +105,11 @@ impl RemotePublicationView for FfiRemoteTrackPublication {
 }
 
 pub(crate) trait TrackView {
-    fn observe_state(&self) -> Arc<super::NativeTrackObserver>;
+    /// Copies current core values; live children are separately observed.
+    fn observation(&self) -> super::NativeTrackState;
 }
 impl TrackView for FfiTrack {
-    fn observe_state(&self) -> Arc<super::NativeTrackObserver> {
-        super::NativeTrackObserver::new(Arc::new(self.clone()))
+    fn observation(&self) -> super::NativeTrackState {
+        self.observed_state().into()
     }
 }
