@@ -22,6 +22,8 @@
 //! `LK_TEST_URL`, `LK_TEST_API_KEY` and `LK_TEST_API_SECRET`, the names that
 //! the other server tests of this crate use. The defaults are the values of
 //! the development server.
+//! For local cancellation tests, use `livekit-ffi/tests/native-room-server.yaml`
+//! as described in its README: loopback signaling alone does not constrain ICE.
 
 use std::{
     collections::HashMap,
@@ -100,6 +102,7 @@ fn cursor_options() -> NativeEventCursorOptions {
 }
 
 fn connect_options() -> Arc<FfiRoomOptions> {
+    // This bounds signaling, not the core's separate ICE establishment wait.
     Arc::new(
         FfiRoomOptions::new().with_join_retries(0).with_connect_timeout(Duration::from_secs(2)),
     )
