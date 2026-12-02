@@ -168,9 +168,7 @@ impl Participant {
         let changed = inner.revision.mark_finished();
         drop(info);
         drop(publications);
-        if changed {
-            inner.revision.notify();
-        }
+        drop(changed);
     }
 
     pub fn track_publications(&self) -> HashMap<TrackSid, TrackPublication> {

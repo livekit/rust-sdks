@@ -1376,9 +1376,9 @@ dependencies = [
 
 [[package]]
 name = "crossbeam-epoch"
-version = "0.9.20"
+version = "0.9.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2d6914041f254d6e9176c01941b21115dcfb7089e55135a35411081bd106ef3f"
+checksum = "dc74980687109a3b14c72fd458107bf0baa1da1a1a805e178d15501ba9b86d9d"
 dependencies = [
  "crossbeam-utils",
 ]
@@ -3550,6 +3550,28 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e2db585e1d738fc771bf08a151420d3ed193d9d895a36df7f6f8a9456b911ddc"
 
 [[package]]
+name = "kio"
+version = "0.6.2"
+source = "git+https://github.com/moq-dev/moq?rev=177034362fef5fb8e23b70d8519f024149b625ec#177034362fef5fb8e23b70d8519f024149b625ec"
+dependencies = [
+ "crossbeam-epoch",
+ "kio-macros",
+ "libc",
+ "rand 0.10.2",
+ "smallvec",
+]
+
+[[package]]
+name = "kio-macros"
+version = "0.1.0"
+source = "git+https://github.com/moq-dev/moq?rev=177034362fef5fb8e23b70d8519f024149b625ec#177034362fef5fb8e23b70d8519f024149b625ec"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "kstring"
 version = "2.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3771,6 +3793,7 @@ dependencies = [
  "chrono",
  "futures-util",
  "http 1.4.2",
+ "kio",
  "lazy_static",
  "libloading 0.8.9",
  "libwebrtc",

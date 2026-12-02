@@ -1451,9 +1451,7 @@ impl RoomSession {
         drop(speakers);
         drop(participants);
         drop(info);
-        if changed {
-            self.revision.notify();
-        }
+        drop(changed);
         self.dispatcher.clear();
         Ok(())
     }

@@ -122,9 +122,7 @@ impl TrackPublication {
         let info = inner.info.read();
         let changed = inner.revision.mark_finished();
         drop(info);
-        if changed {
-            inner.revision.notify();
-        }
+        drop(changed);
     }
 
     #[allow(dead_code)]
