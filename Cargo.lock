@@ -3551,8 +3551,9 @@ checksum = "e2db585e1d738fc771bf08a151420d3ed193d9d895a36df7f6f8a9456b911ddc"
 
 [[package]]
 name = "kio"
-version = "0.6.2"
-source = "git+https://github.com/moq-dev/moq?rev=177034362fef5fb8e23b70d8519f024149b625ec#177034362fef5fb8e23b70d8519f024149b625ec"
+version = "0.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "160f8bb992df2bb176b539d8984d98775cc74305912970f4c5408c81c006c567"
 dependencies = [
  "crossbeam-epoch",
  "kio-macros",
@@ -3564,11 +3565,12 @@ dependencies = [
 [[package]]
 name = "kio-macros"
 version = "0.1.0"
-source = "git+https://github.com/moq-dev/moq?rev=177034362fef5fb8e23b70d8519f024149b625ec#177034362fef5fb8e23b70d8519f024149b625ec"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "43eca7a46723330d3acd8ce9b0715e0125cadbc55e334645f1296d78dbf5a0c4"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 2.0.119",
+ "syn 3.0.3",
 ]
 
 [[package]]

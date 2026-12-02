@@ -58,7 +58,7 @@ check = [
 
 [dependencies]
 # MoQ shared state/predicate waits; no runtime, clock or simulator features.
-kio = { git = "https://github.com/moq-dev/moq", rev = "177034362fef5fb8e23b70d8519f024149b625ec", default-features = false, features = ["async"] }
+kio = { version = "0.7.0", default-features = false, features = ["async"] }
 uniffi = { workspace = true, optional = true }
 livekit-signaling = { workspace = true }
 libwebrtc = { workspace = true }
