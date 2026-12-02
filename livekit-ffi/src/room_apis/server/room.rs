@@ -597,7 +597,9 @@ impl RoomInner {
         let handle = server.async_runtime.spawn(async move {
             let sid: TrackSid = unpublish.track_sid.try_into().unwrap();
             let (event_forwarded, forwarded) = oneshot::channel();
-            // Register first so an immediate room event can acknowledge forwarding.
+            // Store a waiter for this SID before calling unpublish_track. The room can
+            // forward LocalTrackUnpublished before that call returns, and this waiter
+            // lets the request observe that forwarding before sending its callback.
             let registered = {
                 let mut pending = inner.pending_unpublish_requests.lock();
                 if let Entry::Vacant(entry) = pending.entry(sid.clone()) {
