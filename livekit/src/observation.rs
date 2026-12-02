@@ -138,6 +138,105 @@ impl<T> Drop for Write<'_, T> {
     }
 }
 
+/// One authoritative value and its public cursor, protected by kio's mutex.
+/// Child objects and operation/callback locks remain outside this state.
+pub(crate) struct Owned<T>(kio::Shared<StateSnapshot<T>>);
+
+impl<T> Owned<T> {
+    pub(crate) fn new(value: T) -> Self {
+        Self(kio::Shared::new(StateSnapshot { revision: 0, terminal: false, value }))
+    }
+
+    pub(crate) fn read(&self) -> kio::Ref<'_, StateSnapshot<T>> {
+        self.0.read()
+    }
+
+    pub(crate) fn write(&self) -> Commit<'_, T> {
+        Commit { guard: self.0.lock(), dirty: false }
+    }
+
+    pub(crate) fn snapshot<U>(&self, capture: impl FnOnce(&T) -> U) -> StateSnapshot<U> {
+        self.read().capture(capture)
+    }
+
+    pub(crate) async fn wait<U>(
+        &self,
+        since: Option<u64>,
+        capture: impl FnOnce(&T) -> U,
+    ) -> Option<StateSnapshot<U>> {
+        let state = self
+            .0
+            .wait(|state| {
+                if since != Some(state.revision) || state.terminal {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            })
+            .await;
+        (since != Some(state.revision)).then(|| state.capture(capture))
+    }
+
+    pub(crate) fn finish(&self) {
+        let mut state = self.0.lock();
+        if !state.terminal {
+            state.revision = state.revision.checked_add(1).expect("state revision exhausted");
+            state.terminal = true;
+        }
+    }
+}
+
+impl<T> StateSnapshot<T> {
+    fn capture<U>(&self, capture: impl FnOnce(&T) -> U) -> StateSnapshot<U> {
+        StateSnapshot {
+            revision: self.revision,
+            terminal: self.terminal,
+            value: capture(&self.value),
+        }
+    }
+}
+
+/// Advances the public cursor once per mutable guard, including equal writes.
+/// kio releases the state mutex before notifying observers on guard drop.
+pub(crate) struct Commit<'a, T> {
+    guard: kio::Mut<'a, StateSnapshot<T>>,
+    dirty: bool,
+}
+
+impl<T> Commit<'_, T> {
+    pub(crate) fn is_terminal(&self) -> bool {
+        self.guard.terminal
+    }
+
+    /// Internal bookkeeping may change without committing observable values.
+    pub(crate) fn internal_mut(&mut self) -> &mut T {
+        &mut self.guard.value
+    }
+}
+
+impl<T> Deref for Commit<'_, T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.guard.value
+    }
+}
+
+impl<T> DerefMut for Commit<'_, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        self.dirty = true;
+        &mut self.guard.value
+    }
+}
+
+impl<T> Drop for Commit<'_, T> {
+    fn drop(&mut self) {
+        if self.dirty {
+            self.guard.revision =
+                self.guard.revision.checked_add(1).expect("state revision exhausted");
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -277,5 +376,89 @@ mod tests {
         assert!(result.is_err());
         let value = value.read();
         assert_eq!(revision.snapshot(*value).revision, 2);
+    }
+    #[test]
+    fn owned_waiters_snapshot_on_wake_and_cancel_independently() {
+        struct SnapshotOnWake(Arc<Owned<u64>>, AtomicUsize);
+        impl Wake for SnapshotOnWake {
+            fn wake(self: Arc<Self>) {
+                let snapshot = self.0.snapshot(|v| *v);
+                assert_eq!(snapshot.revision, snapshot.value + u64::from(snapshot.terminal));
+                self.1.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let state = Arc::new(Owned::new(0));
+        let wake = Arc::new(SnapshotOnWake(state.clone(), AtomicUsize::new(0)));
+        let waker = Waker::from(wake.clone());
+        let mut cx = Context::from_waker(&waker);
+        let mut cancelled = Box::pin(state.wait(Some(0), |v| *v));
+        let mut sibling = Box::pin(state.wait(Some(0), |v| *v));
+        assert!(cancelled.as_mut().poll(&mut cx).is_pending());
+        assert!(sibling.as_mut().poll(&mut cx).is_pending());
+        drop(cancelled);
+        drop(state.read());
+        drop(state.write());
+        assert_eq!(wake.1.load(Ordering::SeqCst), 0);
+        *state.write() = 1;
+        assert!(wake.1.load(Ordering::SeqCst) > 0);
+        let Poll::Ready(Some(snapshot)) = sibling.as_mut().poll(&mut cx) else {
+            panic!("lost wake")
+        };
+        assert_eq!((snapshot.revision, snapshot.value), (1, 1));
+        state.finish();
+        let mut terminal = Box::pin(state.wait(Some(1), |v| *v));
+        let Poll::Ready(Some(snapshot)) = terminal.as_mut().poll(&mut cx) else {
+            panic!("terminal lost")
+        };
+        assert!(snapshot.terminal);
+        let mut eof = Box::pin(state.wait(Some(snapshot.revision), |v| *v));
+        assert!(matches!(eof.as_mut().poll(&mut cx), Poll::Ready(None)));
+        state.finish();
+        assert_eq!(state.read().revision, snapshot.revision);
+    }
+
+    #[test]
+    fn owned_commits_equal_aba_and_unwinding_writes() {
+        let state = Owned::new(0);
+        *state.write() = 0;
+        *state.write() = 1;
+        *state.write() = 0;
+        assert_eq!(state.snapshot(|v| *v).revision, 3);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut guard = state.write();
+            *guard = 2;
+            panic!("interrupted write");
+        }));
+        assert!(result.is_err());
+        let snapshot = state.snapshot(|v| *v);
+        assert_eq!((snapshot.revision, snapshot.value), (4, 2));
+    }
+
+    #[tokio::test]
+    async fn owned_registration_and_concurrent_fields_are_coherent() {
+        let state = Owned::new((0u64, 0u64));
+        // A commit before the first poll must be visible without waiting for another write.
+        let initial = state.wait(Some(0), |v| *v);
+        state.write().0 += 1;
+        assert_eq!(initial.await.unwrap().revision, 1);
+        std::thread::scope(|scope| {
+            for field in 0..2 {
+                let state = &state;
+                scope.spawn(move || {
+                    for _ in 0..2000 {
+                        if field == 0 {
+                            state.write().0 += 1;
+                        } else {
+                            state.write().1 += 1;
+                        }
+                    }
+                });
+            }
+            for _ in 0..2000 {
+                let snapshot = state.snapshot(|v| *v);
+                assert_eq!(snapshot.revision, snapshot.value.0 + snapshot.value.1);
+            }
+        });
+        assert_eq!(state.read().revision, 4001);
     }
 }
