@@ -147,6 +147,12 @@ pub(crate) fn configure_sender(
     let resolution = video_track.rtc_source().video_resolution();
     let degradation_pref = options::get_default_degradation_preference(options, resolution.height);
     let mut params = sender.parameters();
+    if params.encodings.len() > 1 && options.fec.mode != options::FecProtectionMode::Disabled {
+        log::warn!(
+            "FEC protection {:?} has no effect on a simulcast track; publish with simulcast disabled to send FlexFEC",
+            options.fec
+        );
+    }
     params.set_degradation_preference(degradation_pref);
     params.set_fec_protection(Some(options.fec.into()));
     if let Err(e) = sender.set_parameters(params) {
