@@ -29,7 +29,7 @@ use std::{
 
 use log::{Level, LevelFilter};
 
-use super::events::ready_if;
+use super::ready_if;
 
 /// Largest number of entries that wait for the consumer.
 // ponytail: fixed bound, the oldest entry goes first. Make it an argument if a host needs more.

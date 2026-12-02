@@ -273,6 +273,18 @@ impl FfiRoom {
 #[derive(uniffi::Object, Default)]
 pub struct NativeStateWait(CancellationToken);
 
+impl NativeStateWait {
+    /// Runs one wait. Each poll tests the cancel first, so a cancel wins over
+    /// a state that became ready before that poll.
+    async fn until_cancelled<T>(&self, wait: impl Future<Output = Option<T>>) -> Option<T> {
+        tokio::select! {
+            biased;
+            () = self.0.cancelled() => None,
+            state = wait => state,
+        }
+    }
+}
+
 #[uniffi::export]
 impl NativeStateWait {
     #[uniffi::constructor]
@@ -286,7 +298,7 @@ impl NativeStateWait {
         room: Arc<FfiRoom>,
         since: Option<u64>,
     ) -> Option<NativeRoomObservation> {
-        self.0.run_until_cancelled(room.observation_did_change(since)).await.flatten()
+        self.until_cancelled(room.observation_did_change(since)).await
     }
 
     /// Waits for participant values or publications that differ from `since`.
@@ -295,8 +307,7 @@ impl NativeStateWait {
         participant: Arc<FfiParticipant>,
         since: Option<u64>,
     ) -> Option<NativeParticipantState> {
-        let state = self.0.run_until_cancelled(participant.state_did_change(since)).await;
-        state.flatten().map(Into::into)
+        self.until_cancelled(participant.state_did_change(since)).await.map(Into::into)
     }
 
     /// Waits for publication values or a track that differ from `since`.
@@ -305,8 +316,7 @@ impl NativeStateWait {
         publication: Arc<FfiTrackPublication>,
         since: Option<u64>,
     ) -> Option<NativePublicationState> {
-        let state = self.0.run_until_cancelled(publication.state_did_change(since)).await;
-        state.flatten().map(Into::into)
+        self.until_cancelled(publication.state_did_change(since)).await.map(Into::into)
     }
 
     /// Waits for track values that differ from `since`.
@@ -315,8 +325,7 @@ impl NativeStateWait {
         track: Arc<FfiTrack>,
         since: Option<u64>,
     ) -> Option<NativeTrackState> {
-        let state = self.0.run_until_cancelled(track.state_did_change(since)).await;
-        state.flatten().map(Into::into)
+        self.until_cancelled(track.state_did_change(since)).await.map(Into::into)
     }
 
     /// Ends the waits that use this object. Safe to call more than once.

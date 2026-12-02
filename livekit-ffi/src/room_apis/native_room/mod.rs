@@ -60,8 +60,17 @@ mod records;
 mod tests;
 
 pub use events::NativeRoomEventCursor;
-use events::{ready_if, Backlog};
+use events::{Backlog, End};
 pub use records::*;
+
+/// Converts a condition into the answer of a kio wait predicate.
+fn ready_if(condition: bool) -> std::task::Poll<()> {
+    if condition {
+        std::task::Poll::Ready(())
+    } else {
+        std::task::Poll::Pending
+    }
+}
 
 /// Longest foreign wait for shutdown; the owned driver continues after this deadline.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -186,7 +195,7 @@ impl Inner {
         }
         self.revision += 1;
         if let Some(events) = self.events.take() {
-            events.lock().finish();
+            events.lock().end(End::Finished);
         }
         self.finished = true;
     }
@@ -480,7 +489,7 @@ impl Shared {
             }
             if cancelled {
                 if let Some(events) = inner.events.take() {
-                    events.lock().fail(FfiRoomError::Cancelled);
+                    events.lock().end(End::Failed(FfiRoomError::Cancelled));
                 }
                 inner.disconnected(DisconnectReason::ClientInitiated);
             } else if inner.room.is_none() {
@@ -820,11 +829,11 @@ impl FfiRoom {
         }
         let start = self.shared.update(|inner| {
             if inner.terminal == Some(FfiRoomError::Cancelled) {
-                backlog.lock().fail(FfiRoomError::Cancelled);
+                backlog.lock().end(End::Failed(FfiRoomError::Cancelled));
             } else if inner.finished {
-                backlog.lock().finish();
+                backlog.lock().end(End::Finished);
             } else if let Some(previous) = inner.events.replace(backlog.clone()) {
-                previous.lock().fail(FfiRoomError::Cancelled);
+                previous.lock().end(End::Failed(FfiRoomError::Cancelled));
             }
             inner.snapshot()
         });

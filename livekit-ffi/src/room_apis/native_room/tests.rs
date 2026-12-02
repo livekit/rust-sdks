@@ -221,7 +221,7 @@ fn coalesce_keeps_the_newest_value_and_the_order() {
     // An ordered event is between the two values, so this one is not merged.
     queue.lock().push(update(3, room_event("three")));
     queue.lock().push(update(4, room_event("four")));
-    queue.lock().finish();
+    queue.lock().end(End::Finished);
 
     let actual = block_on(cursor.next()).unwrap().unwrap();
     assert_eq!(actual.revision, 2);
@@ -249,7 +249,7 @@ fn coalesce_never_moves_a_revision_back() {
     // Regression: the newer room value took the first position and the
     // consumer read revision 3 before revision 2.
     queue.lock().push(update(3, room_event("new")));
-    queue.lock().finish();
+    queue.lock().end(End::Finished);
 
     let actual = block_on(cursor.next()).unwrap().unwrap();
     assert_eq!(actual.revision, 2);
@@ -284,68 +284,56 @@ fn cancel_wakes_a_pending_next() {
 }
 
 #[test]
-fn next_parks_then_a_push_wakes_it_and_an_earlier_push_needs_no_wake() {
+fn event_wait_wakes_after_unlock_and_abandoned_calls_do_not_cancel() {
+    struct ReadOnWake(Weak<NativeRoomEventCursor>, std::sync::atomic::AtomicUsize);
+    impl Wake for ReadOnWake {
+        fn wake(self: Arc<Self>) {
+            // Reenter the backlog synchronously: notification must release its lock.
+            assert_eq!(self.0.upgrade().unwrap().dropped_lossy_packets(), 0);
+            self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
     let (queue, cursor) = backlog(cursor_options());
-    let wakes = Arc::new(WakeCount::default());
-    let waker = Waker::from(wakes.clone());
-    let mut context = Context::from_waker(&waker);
-
-    // Parked first: the push must wake the registered call.
-    let mut parked = Box::pin(cursor.next());
-    assert!(parked.as_mut().poll(&mut context).is_pending());
-    assert_eq!(wakes.count(), 0);
-    queue.lock().push(update(1, token_event("after park")));
-    assert!(wakes.count() > 0, "the push did not wake the parked call");
-    let Poll::Ready(Ok(first)) = parked.as_mut().poll(&mut context) else {
-        panic!("the woken call found no event")
-    };
-    assert_eq!(token_of(first).as_deref(), Some("after park"));
-
-    // Pushed between the creation of the call and its first poll: the call
-    // reads the backlog before it parks, so it needs no wake.
-    let wakes_before = wakes.count();
-    let mut late = Box::pin(cursor.next());
-    queue.lock().push(update(2, token_event("before poll")));
-    let Poll::Ready(Ok(second)) = late.as_mut().poll(&mut context) else {
-        panic!("the call missed an event that was already there")
-    };
-    assert_eq!(token_of(second).as_deref(), Some("before poll"));
-    assert_eq!(wakes.count(), wakes_before, "an empty wait list has nothing to wake");
-
-    // A call that the caller released must not keep the next one from its wake.
-    let mut released = Box::pin(cursor.next());
-    let mut kept = Box::pin(cursor.next());
-    assert!(released.as_mut().poll(&mut context).is_pending());
-    assert!(kept.as_mut().poll(&mut context).is_pending());
-    drop(released);
-    queue.lock().finish();
-    assert!(matches!(kept.as_mut().poll(&mut context), Poll::Ready(Ok(None))));
+    let wake = Arc::new(ReadOnWake(Arc::downgrade(&cursor), 0.into()));
+    let waker = Waker::from(wake.clone());
+    let mut cx = Context::from_waker(&waker);
+    let mut abandoned = Box::pin(cursor.next());
+    let mut first = Box::pin(cursor.next());
+    let mut second = Box::pin(cursor.next());
+    for wait in [&mut abandoned, &mut first, &mut second] {
+        assert!(wait.as_mut().poll(&mut cx).is_pending());
+    }
+    drop(abandoned);
+    queue.lock().push(update(1, token_event("first")));
+    queue.lock().push(update(2, token_event("second")));
+    assert!(wake.1.load(std::sync::atomic::Ordering::SeqCst) > 0);
+    // Concurrent calls compete for this one cursor; they do not broadcast.
+    assert_eq!(block_on(first).unwrap().unwrap().revision, 1);
+    assert_eq!(block_on(second).unwrap().unwrap().revision, 2);
+    let mut terminal = Box::pin(cursor.next());
+    assert!(terminal.as_mut().poll(&mut cx).is_pending());
+    cursor.cancel();
+    assert_eq!(block_on(terminal).unwrap_err(), FfiRoomError::Cancelled);
 }
 
 #[test]
-fn a_push_never_loses_the_race_with_a_reader_that_parks() {
-    // Each round races one push against one call that is about to park. A lost
-    // wake leaves the reader parked, and `block_on` then fails the test.
+fn event_enqueue_racing_first_poll_cannot_lose_wakeup() {
     let (queue, cursor) = backlog(cursor_options());
-    let reader = {
-        let cursor = cursor.clone();
-        thread::spawn(move || {
-            let mut seen = Vec::new();
-            while let Some(token) = token_of(block_on(cursor.next()).expect("open cursor")) {
-                seen.push(token.parse::<u32>().expect("index"));
+    let (start, ready) = std::sync::mpsc::sync_channel(0);
+    thread::scope(|scope| {
+        let queue = &queue;
+        scope.spawn(move || {
+            for revision in 0..256 {
+                // Bound the writer's wait too, so a failed read cannot hang scope teardown.
+                ready.recv_timeout(LIMIT).unwrap();
+                queue.lock().push(update(revision, token_event("racing")));
             }
-            seen
-        })
-    };
-    for index in 0..2000u32 {
-        queue.lock().push(update(u64::from(index), token_event(&index.to_string())));
-        // Let the reader empty the backlog and park again in most rounds.
-        if index % 4 != 0 {
-            thread::yield_now();
+        });
+        for revision in 0..256 {
+            start.send(()).unwrap();
+            assert_eq!(block_on(cursor.next()).unwrap().unwrap().revision, revision);
         }
-    }
-    queue.lock().finish();
-    assert_eq!(reader.join().expect("reader"), (0..2000).collect::<Vec<_>>());
+    });
 }
 
 #[test]
@@ -366,7 +354,7 @@ fn competing_readers_get_each_event_one_time_and_in_order() {
     for index in 0..600u32 {
         queue.lock().push(update(u64::from(index), token_event(&index.to_string())));
     }
-    queue.lock().finish();
+    queue.lock().end(End::Finished);
 
     let mut all = Vec::new();
     for reader in readers {
@@ -384,7 +372,7 @@ fn finish_drains_and_cancel_releases() {
     let (queue, cursor) = backlog(cursor_options());
     queue.lock().push(update(1, token_event("a")));
     queue.lock().push(update(2, data_event(DataPacketKind::Reliable, 8)));
-    queue.lock().finish();
+    queue.lock().end(End::Finished);
     queue.lock().push(update(3, token_event("after the end")));
     assert_eq!(queue.read().retained(), (2, 8));
     assert_eq!(token_of(block_on(cursor.next()).unwrap()).as_deref(), Some("a"));
@@ -400,7 +388,7 @@ fn finish_drains_and_cancel_releases() {
     queue.lock().push(update(1, data_event(DataPacketKind::Reliable, 8)));
     cursor.cancel();
     assert_eq!(queue.read().retained(), (0, 0));
-    queue.lock().finish();
+    queue.lock().end(End::Finished);
     assert_eq!(next(&cursor).unwrap_err(), FfiRoomError::Cancelled);
 
     // To release the cursor is a cancel: the driver side then keeps nothing.
@@ -2415,6 +2403,53 @@ fn room_state_wait_parks_wakes_skips_and_cancels() {
     // The cancel is final for the object, and does not end the room.
     assert!(block_on(wait.room_did_change(room.clone(), None)).is_none());
     assert_eq!(room.state().connection, NativeConnectionState::Connecting);
+    room.cancel();
+}
+
+#[test]
+fn a_cancel_wins_over_a_state_that_changed_before_the_next_poll() {
+    use super::core_objects::TrackView;
+    let waker = Waker::from(Arc::new(WakeCount::default()));
+    let mut context = Context::from_waker(&waker);
+    let room = FfiRoom::new();
+    let audio = block_on(room.create_audio_track("cancelled".into(), 1)).unwrap();
+    let track = Arc::new(audio.info().unwrap());
+
+    // Both orders of the two changes: the parked wait is polled again only
+    // after both happened, and the cancel must decide the result.
+    for cancel_first in [true, false] {
+        // FfiRoom state: the wait in kio and the core wait are both ready.
+        let wait = NativeStateWait::new();
+        let seen = room.observation().revision;
+        let mut parked = Box::pin(wait.room_did_change(room.clone(), Some(seen)));
+        assert!(parked.as_mut().poll(&mut context).is_pending());
+        if cancel_first {
+            wait.cancel();
+        }
+        room.shared.update(|inner| inner.revision += 1);
+        wait.cancel();
+        assert_ne!(room.observation().revision, seen, "a newer state is ready");
+        assert!(
+            matches!(parked.as_mut().poll(&mut context), Poll::Ready(None)),
+            "a cancelled room wait returned a state"
+        );
+
+        // A core object: the same rule for the waits that core owns.
+        let wait = NativeStateWait::new();
+        let seen = track.observation();
+        let mut parked = Box::pin(wait.track_did_change(track.clone(), Some(seen.revision)));
+        assert!(parked.as_mut().poll(&mut context).is_pending());
+        if cancel_first {
+            wait.cancel();
+        }
+        block_on(audio.set_muted(!seen.values.muted)).unwrap();
+        wait.cancel();
+        assert_ne!(track.observation().revision, seen.revision, "a newer state is ready");
+        assert!(
+            matches!(parked.as_mut().poll(&mut context), Poll::Ready(None)),
+            "a cancelled track wait returned a state"
+        );
+    }
     room.cancel();
 }
 
