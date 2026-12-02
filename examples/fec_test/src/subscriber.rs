@@ -18,12 +18,13 @@
 
 mod common;
 
-use std::{fs::File, io::Write as _, sync::Arc, time::Duration};
+use std::{collections::HashMap, fs::File, io::Write as _, sync::Arc, time::Duration};
 
 use anyhow::Result;
 use clap::Parser;
 use futures::StreamExt;
 use livekit::{
+    id::TrackSid,
     options::{FecProtection, FecProtectionLevel},
     track::RemoteTrack,
     webrtc::{stats::RtcStats, video_stream::native::NativeVideoStream},
@@ -126,11 +127,20 @@ async fn main() -> Result<()> {
     };
     tokio::pin!(deadline);
 
+    // FEC schedule tasks by track, aborted when their track is unsubscribed or the run ends.
+    let mut fec_schedules = HashMap::<TrackSid, tokio::task::JoinHandle<()>>::new();
+
     loop {
         tokio::select! {
             _ = &mut deadline => break,
             event = events.recv() => {
                 let Some(event) = event else { break };
+                if let RoomEvent::TrackUnsubscribed { publication, .. } = &event {
+                    if let Some(task) = fec_schedules.remove(&publication.sid()) {
+                        task.abort();
+                    }
+                    continue;
+                }
                 if let RoomEvent::TrackSubscribed { track, publication, participant } = event {
                     if let RemoteTrack::Video(video_track) = track {
                         let publisher = participant.identity().to_string();
@@ -140,7 +150,8 @@ async fn main() -> Result<()> {
                         let fec_level = Arc::new(std::sync::Mutex::new(FecProtection::DISABLED));
                         let schedule = args.fec_schedule.clone();
                         let level = fec_level.clone();
-                        tokio::spawn(async move {
+                        let track_sid = publication.sid();
+                        let schedule_task = tokio::spawn(async move {
                             let subscribed_at = tokio::time::Instant::now();
                             for (secs, protection) in schedule {
                                 tokio::time::sleep_until(subscribed_at + Duration::from_secs(secs))
@@ -150,6 +161,9 @@ async fn main() -> Result<()> {
                                 *level.lock().unwrap() = protection;
                             }
                         });
+                        if let Some(previous) = fec_schedules.insert(track_sid, schedule_task) {
+                            previous.abort();
+                        }
 
                         // drain decoded frames, decoding is required for
                         // frame/freeze statistics and counts as the
@@ -247,6 +261,9 @@ async fn main() -> Result<()> {
     }
 
     log::info!("ran for {:?}, closing", started.elapsed());
+    for task in fec_schedules.into_values() {
+        task.abort();
+    }
     room.close().await?;
     Ok(())
 }
