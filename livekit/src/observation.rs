@@ -140,6 +140,8 @@ impl<T> Drop for Write<'_, T> {
 
 /// One authoritative value and its public cursor, protected by kio's mutex.
 /// Child objects and operation/callback locks remain outside this state.
+/// Lock order is Room state -> Participant state -> publication state. Release
+/// state guards before callbacks, awaits, or child teardown.
 pub(crate) struct Owned<T>(kio::Shared<StateSnapshot<T>>);
 
 impl<T> Owned<T> {
@@ -208,7 +210,8 @@ impl<T> Commit<'_, T> {
         self.guard.terminal
     }
 
-    /// Internal bookkeeping may change without committing observable values.
+    /// Internal bookkeeping may wake kio waiters to recheck their predicates,
+    /// but does not advance the public revision or commit observable values.
     pub(crate) fn internal_mut(&mut self) -> &mut T {
         &mut self.guard.value
     }
@@ -223,17 +226,12 @@ impl<T> Deref for Commit<'_, T> {
 
 impl<T> DerefMut for Commit<'_, T> {
     fn deref_mut(&mut self) -> &mut T {
-        self.dirty = true;
-        &mut self.guard.value
-    }
-}
-
-impl<T> Drop for Commit<'_, T> {
-    fn drop(&mut self) {
-        if self.dirty {
+        if !self.dirty {
             self.guard.revision =
                 self.guard.revision.checked_add(1).expect("state revision exhausted");
+            self.dirty = true;
         }
+        &mut self.guard.value
     }
 }
 
@@ -432,12 +430,35 @@ mod tests {
         assert!(result.is_err());
         let snapshot = state.snapshot(|v| *v);
         assert_eq!((snapshot.revision, snapshot.value), (4, 2));
+
+        let fields = Owned::new((0, 0));
+        fields.write().internal_mut().1 = 10;
+        assert_eq!(fields.read().revision, 0);
+        {
+            let mut guard = fields.write();
+            guard.0 = 1;
+            guard.0 = 2;
+            guard.internal_mut().1 = 20;
+        }
+        let snapshot = fields.snapshot(|v| *v);
+        assert_eq!((snapshot.revision, snapshot.value), (1, (2, 20)));
+
+        // Overflow must fail before returning mutable access to domain state.
+        fields.0.lock().revision = u64::MAX;
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            fields.write().0 = 3;
+        }));
+        assert!(result.is_err());
+        let snapshot = fields.snapshot(|v| *v);
+        assert_eq!((snapshot.revision, snapshot.value), (u64::MAX, (2, 20)));
     }
 
     #[tokio::test]
     async fn owned_registration_and_concurrent_fields_are_coherent() {
         let state = Owned::new((0u64, 0u64));
-        // A commit before the first poll must be visible without waiting for another write.
+        // This covers mutation before the first poll, not the registration race.
+        // kio's version-aware park_value handles that race; the parked-waiter test
+        // above covers mutation after registration.
         let initial = state.wait(Some(0), |v| *v);
         state.write().0 += 1;
         assert_eq!(initial.await.unwrap().revision, 1);

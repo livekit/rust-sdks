@@ -214,8 +214,20 @@ pub struct NativeRoomObservation {
 
 impl Inner {
     fn observation(&self) -> (NativeRoomObservation, Option<(Arc<Room>, u64)>) {
-        let core = self.room.as_ref().map(|room| (room.clone(), room.observed_state()));
-        let core_revision = core.as_ref().map_or(self.retired_core_revision, |(_, s)| s.revision);
+        let (room_info, remote_participants, active_speakers, core) = if let Some(room) = &self.room
+        {
+            let snapshot = room.observed_state();
+            (
+                Some(snapshot.value.info),
+                snapshot.value.remote_participants,
+                snapshot.value.active_speakers,
+                Some((room.clone(), snapshot.revision)),
+            )
+        } else {
+            (self.final_room_info.clone(), Vec::new(), Vec::new(), None)
+        };
+        let core_revision =
+            core.as_ref().map_or(self.retired_core_revision, |(_, revision)| *revision);
         let mut data_tracks: Vec<_> = self.data_tracks.iter().collect();
         data_tracks.sort_by(|a, b| a.0.cmp(b.0));
         let result = NativeRoomObservation {
@@ -227,32 +239,20 @@ impl Inner {
             values: NativeRoomValues {
                 connection: self.connection,
                 disconnect_reason: self.disconnect_reason,
-                room: core
-                    .as_ref()
-                    .map(|(_, s)| s.value.info.clone())
-                    .or_else(|| self.final_room_info.clone()),
+                room: room_info,
             },
             local_participant: self
                 .room
                 .as_ref()
                 .map(|room| Arc::new(Participant::Local(room.local_participant()))),
-            remote_participants: core
-                .as_ref()
-                .map(|(_, s)| {
-                    s.value
-                        .remote_participants
-                        .iter()
-                        .map(|(_, p)| Arc::new(Participant::Remote(p.clone())))
-                        .collect()
-                })
-                .unwrap_or_default(),
-            active_speakers: core
-                .as_ref()
-                .map(|(_, s)| s.value.active_speakers.iter().cloned().map(Arc::new).collect())
-                .unwrap_or_default(),
+            remote_participants: remote_participants
+                .into_iter()
+                .map(|(_, p)| Arc::new(Participant::Remote(p)))
+                .collect(),
+            active_speakers: active_speakers.into_iter().map(Arc::new).collect(),
             data_tracks: data_tracks.into_iter().map(|(_, track)| track.clone()).collect(),
         };
-        (result, core.map(|(room, snapshot)| (room, snapshot.revision)))
+        (result, core)
     }
 }
 
