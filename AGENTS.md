@@ -104,7 +104,8 @@ Several crates export items to Swift/Kotlin/Python through UniFFI — `livekit-f
 - The protobuf generation workflows remain standalone because they write generated changes back to pull request branches. Release and package-publishing workflows are also outside the review aggregate.
 - When adding or renaming files that affect a filtered stage, update the corresponding filter in `ci.yml` in the same change.
 - The `core` filter of `ci.yml` lists the files that no build, test or feature-combination job reads. Add a file there only if that holds: a file that is not listed runs these jobs.
-- Do not cache `target/` with `actions/cache`. One run of the build matrix saves more than the 10 GB that a repository can keep, and GitHub then evicts every cache, the sccache objects too. Use sccache.
+- Do not cache `target/` with `actions/cache`. One run of the build matrix saves more than the 10 GB that a repository can keep, and GitHub then evicts every cache. Use sccache.
+- Keep sccache on its local folder, which `actions/cache` saves as one file for each job, only on `main`. Do not set `SCCACHE_GHA_ENABLED`: that backend uploads one cache entry for each compiled crate, and GitHub allows 200 uploads per minute for a repository.
 - When adding a new pull request validation workflow, make it reusable, call it from `ci.yml`, and add it to the final `CI` job's `needs` list. Retain `workflow_dispatch` when standalone diagnostics are useful.
 
 ## Feature combinations
