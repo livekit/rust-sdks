@@ -550,16 +550,21 @@ impl RemoteParticipant {
                 let rtc_engine = rtc_engine.clone();
                 tokio::spawn(async move {
                     // The SFU replaces every setting but FEC on each update, so
-                    // repeat the current state alongside the new protection.
-                    let TrackDimension(width, height) = publication.dimension();
-                    let update_track_settings = proto::UpdateTrackSettings {
+                    // repeat the current state alongside the new protection: the
+                    // requested quality if the app set one, else the dimensions.
+                    let mut update_track_settings = proto::UpdateTrackSettings {
                         track_sids: vec![publication.sid().into()],
                         disabled: !publication.is_enabled(),
-                        width,
-                        height,
                         fec: Some(protection.into()),
                         ..Default::default()
                     };
+                    if let Some(quality) = publication.requested_video_quality() {
+                        update_track_settings.quality = proto::VideoQuality::from(quality).into();
+                    } else {
+                        let TrackDimension(width, height) = publication.dimension();
+                        update_track_settings.width = width;
+                        update_track_settings.height = height;
+                    }
 
                     rtc_engine
                         .send_request(proto::signal_request::Message::TrackSetting(
