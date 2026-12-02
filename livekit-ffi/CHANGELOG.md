@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.17.0
+
+### Minor Changes
+
+- Add `Room::prepare_connection` and the FFI `PrepareConnectionRequest`, which pick the best region of a LiveKit Cloud project before connecting and keep the region list fresh until then, so that the next connect to the same URL dials that region directly; `Room::cancel_prepared_connection` undoes it, and `livekit-signaling` adds `RegionUrlProvider::prepare` and `RegionUrlProvider::cancel_prepared` for the same purpose. - [#1711](https://github.com/livekit/rust-sdks/pull/1711) ([@lukasIO](https://github.com/lukasIO))
+
+### Patch Changes
+
+- Complete explicit track unpublish requests during reconnect and skip automatic republish for publications the application has already removed. - [#1629](https://github.com/livekit/rust-sdks/pull/1629) ([@alan-george-lk](https://github.com/alan-george-lk))
+- Updated dependencies: livekit@0.12.2, livekit-capture@0.3.2, livekit-common@0.2.1, livekit-data-stream@0.3.1, livekit-datatrack@0.3.1, livekit-protocol@0.10.0, livekit-signaling@0.4.0, livekit-telemetry@0.3.1, livekit-token@0.6.0
+
 ## 0.16.0
 
 ### Minor Changes
