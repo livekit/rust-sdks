@@ -14,6 +14,7 @@
 
 mod connection;
 mod proxy;
+mod tcp_connect;
 
 use crate::{
     Header, HttpClient, HttpMethod, HttpResponse, TransportError, WsClient, WsConnectResult,

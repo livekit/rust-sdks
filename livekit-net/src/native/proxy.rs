@@ -35,7 +35,7 @@ use tokio::{
     net::TcpStream as TokioTcpStream,
 };
 
-use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 use tokio::net::TcpStream;
 
@@ -215,14 +215,35 @@ pub(super) async fn connect_ws(
             ws_stream
         } else {
             // Proxy var is empty, connect directly
-            let (ws_stream, _) = connect_async(request).await.map_err(map_ws_err)?;
-            ws_stream
+            connect_direct(request, url).await?
         }
     } else {
         // No proxy env var set, connect directly
-        let (ws_stream, _) = connect_async(request).await.map_err(map_ws_err)?;
-        ws_stream
+        connect_direct(request, url).await?
     };
+
+    Ok(ws_stream)
+}
+
+/// Connect without a proxy: race TCP connects across the resolved addresses,
+/// then run TLS and the websocket upgrade once, on the winning socket.
+pub(super) async fn connect_direct(
+    request: http::Request<()>,
+    url: &url::Url,
+) -> Result<WebSocketStream<MaybeTlsStream<TcpStream>>, TransportError> {
+    let socket = super::tcp_connect::connect_tcp(url).await?;
+
+    #[cfg(any(feature = "native-tls", feature = "__rustls-tls"))]
+    let (ws_stream, _) =
+        tokio_tungstenite::client_async_tls_with_config(request, socket, None, None)
+            .await
+            .map_err(map_ws_err)?;
+
+    #[cfg(not(any(feature = "native-tls", feature = "__rustls-tls")))]
+    let (ws_stream, _) =
+        tokio_tungstenite::client_async_with_config(request, MaybeTlsStream::Plain(socket), None)
+            .await
+            .map_err(map_ws_err)?;
 
     Ok(ws_stream)
 }
