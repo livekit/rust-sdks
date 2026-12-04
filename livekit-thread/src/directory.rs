@@ -34,6 +34,9 @@ const PAGE_SIZE: i32 = 100;
 /// The deployment segment of an endpoint URL for an agent that registered
 /// without a deployment name, such as one shipped with `lk agent deploy`.
 const NO_DEPLOYMENT: &str = "_";
+/// The name LiveKit Cloud shows for an agent deployed without a deployment
+/// name; its endpoint is at [`NO_DEPLOYMENT`].
+const PRODUCTION: &str = "production";
 
 /// Where the threads of a [`ThreadDirectory`] live and who owns them.
 #[derive(Clone, Debug)]
@@ -48,10 +51,16 @@ pub struct ThreadDirectoryOptions {
     pub scope: String,
     /// The agent deployment: the worker's `LIVEKIT_AGENT_DEPLOYMENT`. `None`
     /// reaches a worker that registered without a deployment name, such as
-    /// one shipped with `lk agent deploy`. Do not pass a name such as
-    /// `production` for it: no worker registered under that name. An empty
-    /// name means the same as `None`.
+    /// one shipped with `lk agent deploy`. An empty name and `production`
+    /// mean the same as `None`.
     pub deployment: Option<String>,
+}
+
+impl ThreadDirectoryOptions {
+    /// The named deployment to reach, `None` for a worker without one.
+    pub(crate) fn named_deployment(&self) -> Option<&str> {
+        self.deployment.as_deref().filter(|name| !name.is_empty() && *name != PRODUCTION)
+    }
 }
 
 /// The platform's record of a thread, as [`ThreadDirectory::list`] and
@@ -340,8 +349,7 @@ fn endpoint_url(server_url: &str, options: &ThreadDirectoryOptions) -> String {
     } else {
         base.to_owned()
     };
-    let deployment =
-        options.deployment.as_deref().filter(|name| !name.is_empty()).unwrap_or(NO_DEPLOYMENT);
+    let deployment = options.named_deployment().unwrap_or(NO_DEPLOYMENT);
     format!("{base}/agents/{}/{deployment}/{}/v1", options.agent_name, options.endpoint)
 }
 
@@ -432,6 +440,10 @@ mod tests {
         );
         assert_eq!(
             endpoint_url("wss://p.livekit.cloud/", &options(Some(""))),
+            "https://p.livekit.cloud/agents/dentist/_/frontend/v1"
+        );
+        assert_eq!(
+            endpoint_url("wss://p.livekit.cloud/", &options(Some("production"))),
             "https://p.livekit.cloud/agents/dentist/_/frontend/v1"
         );
         assert_eq!(

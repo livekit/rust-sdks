@@ -102,7 +102,7 @@ impl ApiKeyTokens {
             server_url: server_url.to_owned(),
             scope: options.scope.clone(),
             agent_name: options.agent_name.clone(),
-            deployment: options.deployment.clone(),
+            deployment: options.named_deployment().map(str::to_owned),
         }
     }
 
@@ -236,7 +236,7 @@ impl RoomTokens {
                     .with_agent_name(&options.agent_name)
                     .with_participant_identity(&options.scope)
                     .with_thread_id(thread_id);
-                if let Some(deployment) = options.deployment.as_deref().filter(|d| !d.is_empty()) {
+                if let Some(deployment) = options.named_deployment() {
                     fetch_options = fetch_options.with_deployment(deployment);
                 }
                 SessionOptions::new_configurable_source(
