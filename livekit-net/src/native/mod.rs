@@ -19,9 +19,7 @@ mod tcp_connect;
 use crate::{
     Header, HttpClient, HttpMethod, HttpResponse, TransportError, WsClient, WsConnectResult,
 };
-use std::{sync::Arc, time::Duration};
-
-const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+use std::sync::Arc;
 
 fn error_chain(e: &dyn std::error::Error) -> String {
     let mut msg = e.to_string();
@@ -45,12 +43,8 @@ pub struct NativeTransport {
 
 impl NativeTransport {
     pub(crate) fn new() -> Self {
-        // The connect timeout is split evenly across a host's resolved addresses, so a
-        // backend that drops the SYN costs part of it before the next address is tried,
-        // instead of pinning the request to that address until the caller gives up.
         let http = reqwest::Client::builder()
             .redirect(redirect_policy())
-            .connect_timeout(HTTP_CONNECT_TIMEOUT)
             .build()
             // `reqwest::Client::new` panics the same way.
             .expect("the TLS backend initializes");
