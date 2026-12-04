@@ -20,7 +20,7 @@
 //! the existing `CreateVideoTrack`/`PublishTrack` requests work unchanged.
 
 use livekit_capture::{
-    audio::{AudioPump, PcmAudioSource},
+    audio::{primitive::PcmAudioSource, AudioPump},
     pump::{PumpError, PumpExit, PumpStats, PumpStop, RunningPump},
     video::encoded::{EncodedVideoPump, EncodedVideoSource},
     video::pixel::{PixelVideoPump, PixelVideoSource},
@@ -202,8 +202,8 @@ fn register_audio_capture_source(
     proto::OwnedAudioCaptureSource {
         handle: proto::FfiOwnedHandle { id: capture_handle },
         info: proto::AudioCaptureSourceInfo {
-            sample_rate: format.sample_rate,
-            num_channels: format.num_channels,
+            sample_rate: format.sample_rate(),
+            num_channels: format.num_channels(),
             samples_per_channel: format.samples_per_channel(),
             audio_source: proto::OwnedAudioSource {
                 handle: proto::FfiOwnedHandle { id: source_handle },
