@@ -8,7 +8,7 @@
 
 //! Pumps PCM frames into a native RTC audio source.
 
-use super::PcmAudioSource;
+use crate::audio::primitive::{AudioFormat, PcmAudioSource};
 use crate::pump::{spawn_pump, PumpError, PumpExit, PumpStats, PumpStop, RunningPump};
 use livekit::{
     options::TrackPublishOptions,
@@ -40,8 +40,8 @@ impl<S: PcmAudioSource> AudioPump<S> {
         let format = source.format();
         let rtc_source = NativeAudioSource::new(
             AudioSourceOptions::default(),
-            format.sample_rate,
-            format.num_channels,
+            format.sample_rate(),
+            format.num_channels(),
             queue_size_ms,
         );
         Self { source, rtc_source, stop: PumpStop::new() }
@@ -58,7 +58,7 @@ impl<S: PcmAudioSource> AudioPump<S> {
     }
 
     /// Returns the immutable stream format.
-    pub fn format(&self) -> super::AudioFormat {
+    pub fn format(&self) -> AudioFormat {
         self.source.format()
     }
 
@@ -73,7 +73,15 @@ impl<S: PcmAudioSource> AudioPump<S> {
     }
 
     /// Runs capture on the calling thread until stop, EOS, or failure.
+    ///
+    /// # Panics
+    ///
+    /// Panics when called from a Tokio async context. Use [`Self::spawn`] to
+    /// run the pump on a dedicated thread from async code.
     pub fn run(mut self) -> Result<PumpStats, PumpError> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .map_err(crate::error::SourceError::new)?;
         let format = self.source.format();
         let mut stats = PumpStats { frames_captured: 0, exit: PumpExit::EndOfStream };
 
@@ -96,14 +104,14 @@ impl<S: PcmAudioSource> AudioPump<S> {
 
             let rtc_frame = AudioFrame {
                 data: Cow::Borrowed(frame.data.as_ref()),
-                sample_rate: format.sample_rate,
-                num_channels: format.num_channels,
+                sample_rate: format.sample_rate(),
+                num_channels: format.num_channels(),
                 samples_per_channel: format.samples_per_channel(),
             };
-            pollster::block_on(self.rtc_source.capture_frame(&rtc_frame))
+            runtime
+                .block_on(self.rtc_source.capture_frame(&rtc_frame))
                 .map_err(|_| PumpError::CaptureFailed)?;
-
-            stats.frames_captured += 1;
+            stats.frames_captured = stats.frames_captured.saturating_add(1);
         }
         Ok(stats)
     }
@@ -137,7 +145,7 @@ struct InvalidAudioFrame {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::audio::{AudioFormat, PcmAudioFrame};
+    use crate::audio::primitive::{AudioFormat, PcmAudioFrame, PcmAudioSource};
     use std::collections::VecDeque;
 
     struct FakeSource(VecDeque<PcmAudioFrame<'static>>);
@@ -159,13 +167,14 @@ mod tests {
     async fn pump_counts_ten_ms_frames() {
         let frames = [0, 10_000_000, 20_000_000]
             .map(|timestamp_ns| PcmAudioFrame { data: vec![1; 480].into(), timestamp_ns });
-        let stats = AudioPump::with_queue_size(FakeSource(frames.into()), 0).run().unwrap();
+        let pump = AudioPump::with_queue_size(FakeSource(frames.into()), 0).spawn().unwrap();
+        let stats = pump.join().await.unwrap();
         assert_eq!(stats.frames_captured, 3);
         assert_eq!(stats.exit, PumpExit::EndOfStream);
     }
 
-    #[tokio::test]
-    async fn pump_rejects_twenty_ms_frames() {
+    #[test]
+    fn pump_rejects_twenty_ms_frames() {
         let frame = PcmAudioFrame { data: vec![1; 960].into(), timestamp_ns: 0 };
         let result = AudioPump::with_queue_size(FakeSource([frame].into()), 0).run();
         assert!(matches!(result, Err(PumpError::Source(_))));

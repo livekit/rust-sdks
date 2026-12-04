@@ -64,7 +64,7 @@ pub enum PumpExit {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct PumpStats {
-    /// Number of frames accepted by the RTC source.
+    /// Number of frames accepted by the RTC source, capped at [`u64::MAX`].
     ///
     /// An audio frame contains 10 ms of PCM; a video frame is a pixel frame
     /// or one encoded access unit.

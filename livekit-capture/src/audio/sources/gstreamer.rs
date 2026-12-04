@@ -6,7 +6,7 @@
 //! PCM S16LE audio capture from a GStreamer appsink.
 
 use crate::{
-    audio::{AudioFormat, PcmAudioFrame, PcmAudioSource},
+    audio::primitive::{AudioFormat, PcmAudioFrame, PcmAudioSource},
     error::SourceError,
     pump::PumpStop,
 };
@@ -70,7 +70,8 @@ impl GStreamerAudioSource {
             .map_err(|_| GStreamerAudioSourceError::NotAnAppSink)?;
         let caps: gst::Caps = format!(
             "audio/x-raw,format=S16LE,layout=interleaved,rate={},channels={}",
-            format.sample_rate, format.num_channels
+            format.sample_rate(),
+            format.num_channels()
         )
         .parse()
         .map_err(|error| GStreamerAudioSourceError::Pipeline(format!("invalid caps: {error}")))?;
@@ -158,7 +159,8 @@ impl PcmAudioSource for GStreamerAudioSource {
 
         let data = self.queued_samples.drain(..self.format.samples_per_frame()).collect::<Vec<_>>();
         let timestamp_ns = self.next_timestamp_ns.unwrap_or(0);
-        self.next_timestamp_ns = Some(timestamp_ns.saturating_add(self.format.frame_duration_ns()));
+        let frame_duration_ns = self.format.frame_duration().as_nanos() as u64;
+        self.next_timestamp_ns = Some(timestamp_ns.saturating_add(frame_duration_ns));
         Ok(Some(PcmAudioFrame { data: Cow::Owned(data), timestamp_ns }))
     }
 }
