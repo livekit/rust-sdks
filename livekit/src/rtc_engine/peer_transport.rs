@@ -35,16 +35,16 @@ struct TransportInner {
     renegotiate: bool,
     restarting_ice: bool,
     single_pc_mode: bool,
-    // Publish-side target bitrate (bps) for offer munging
+    // Publish-side target bitrate (bps), the basis of the start bitrate
     max_send_bitrate_bps: Option<u64>,
     // Whether the target above belongs to a screen share, which is exempt from the
     // start bitrate cap.
     max_send_bitrate_is_screen_share: bool,
     // How long this peer connection took to set up, set once the initial connect succeeds.
-    // `compute_start_bitrate_kbps` lowers the hint for slow connections.
+    // `compute_start_bitrate_kbps` lowers the start bitrate for slow connections.
     connection_setup_time: Option<Duration>,
-    // Whether an offer carrying `x-google-start-bitrate` has been accepted locally. The
-    // hint is written once per peer connection; see `compute_start_bitrate_kbps`.
+    // Whether the bandwidth estimator has been given its start bitrate. That happens once per
+    // peer connection, see `apply_start_bitrate`.
     start_bitrate_applied: bool,
     pending_initial_offer: Option<MungedOffer>,
 }
@@ -52,8 +52,8 @@ struct TransportInner {
 /// An offer after local SDP munging, see [`PeerTransport::munge_offer`].
 struct MungedOffer {
     offer: SessionDescription,
-    /// Whether the offer carries the one-shot `x-google-start-bitrate` hint.
-    has_start_bitrate: bool,
+    /// The start bitrate to give the bandwidth estimator once the offer is accepted locally.
+    start_bitrate_kbps: Option<u32>,
 }
 
 pub struct PeerTransport {
@@ -171,9 +171,8 @@ impl PeerTransport {
 
         if let Some(pending) = inner.pending_initial_offer.take() {
             self.peer_connection.set_local_description(pending.offer).await?;
-            // Only consume the one-shot hint once the offer carrying it is accepted locally.
-            if pending.has_start_bitrate {
-                inner.start_bitrate_applied = true;
+            if let Some(start_kbps) = pending.start_bitrate_kbps {
+                self.apply_start_bitrate(&mut inner, start_kbps);
             }
         }
 
@@ -231,10 +230,10 @@ impl PeerTransport {
     /// Create an initial offer without setting it as local description.
     /// The offer is stored as pending and will be applied when the server's answer arrives.
     ///
-    /// It gets the same munging as [`Self::create_and_send_offer`], including the
-    /// `x-google-start-bitrate` hint when join-time video tracks are present. That hint is
-    /// computed without a connection setup time, since the connection does not exist yet, so it
-    /// stays capped at [`Self::MAX_START_BITRATE_KBPS`].
+    /// It gets the same munging as [`Self::create_and_send_offer`], and join-time video tracks
+    /// give it a start bitrate, applied with the offer. That start is computed without a
+    /// connection setup time, since the connection does not exist yet, so it stays capped at
+    /// [`Self::MAX_START_BITRATE_KBPS`].
     pub async fn create_initial_offer(&self) -> EngineResult<Option<SessionDescription>> {
         let inner = self.inner.lock().await;
         if !inner.single_pc_mode {
@@ -260,17 +259,17 @@ impl PeerTransport {
         inner.max_send_bitrate_is_screen_share = is_screen_share;
     }
 
-    /// Maximum x-google-start-bitrate (kbps).
+    /// Maximum start bitrate (kbps).
     /// 1 Mbps is a reasonable ceiling that prevents BWE from starting too aggressively.
     const MAX_START_BITRATE_KBPS: u32 = 1000;
 
-    /// Minimum x-google-start-bitrate (kbps): libwebrtc's own default starting estimate. A
-    /// target below this gets no hint, since seeding above the real capacity costs more than
-    /// the ramp it saves, and a slow connection is seeded no higher than this.
+    /// Minimum start bitrate (kbps): libwebrtc's own default starting estimate. A target below
+    /// this gets no start bitrate, since seeding above the real capacity costs more than the
+    /// ramp it saves, and a slow connection is seeded no higher than this.
     const MIN_TARGET_BITRATE_KBPS: u32 = 300;
 
     /// Connection setup times bounding the ramp in [`Self::compute_start_bitrate_kbps`]: at
-    /// or below the first the hint is capped at [`Self::MAX_START_BITRATE_KBPS`], at or above
+    /// or below the first the start is capped at [`Self::MAX_START_BITRATE_KBPS`], at or above
     /// the second at [`Self::MIN_TARGET_BITRATE_KBPS`]. Measured on shaped links (CLT-3380):
     /// healthy links set up in under 860 ms, a 1 Mbps link with 150 ms RTT took 1.1–1.7 s,
     /// a 500 kbps link ~2.3 s at the median, and a 300 kbps link never under 3 s. The first
@@ -285,7 +284,7 @@ impl PeerTransport {
         self.inner.lock().await.connection_setup_time = Some(setup);
     }
 
-    /// Compute the x-google-start-bitrate value for SDP munging.
+    /// Compute the start bitrate for the bandwidth estimator.
     ///
     /// 90% of the target leaves ~10% headroom for the estimator to settle. The same
     /// multiplier is used for every codec because the target already reflects the codec's
@@ -453,113 +452,37 @@ impl PeerTransport {
         })
     }
 
-    /// Check if a codec string represents a video codec that should get start bitrate hint.
-    fn is_video_codec(codec: &str) -> bool {
-        codec.starts_with("VP8/90000")
-            || codec.starts_with("VP9/90000")
-            || codec.starts_with("AV1/90000")
-            || codec.starts_with("H264/90000")
-            || codec.starts_with("H265/90000")
-    }
-
-    fn munge_x_google_start_bitrate(sdp: &str, start_bitrate_kbps: u32) -> String {
-        // Detect what line ending the original SDP uses
-        let uses_crlf = sdp.contains("\r\n");
-        let eol = if uses_crlf { "\r\n" } else { "\n" };
-
-        // Split preserving the intended line ending style
-        let lines: Vec<&str> =
-            if uses_crlf { sdp.split("\r\n").collect() } else { sdp.split('\n').collect() };
-
-        // 1) Find all video codec payload types (VP8, VP9, AV1, H264, H265)
-        let mut target_pts: Vec<&str> = Vec::new();
-        for line in &lines {
-            let l = line.trim();
-            if let Some(rest) = l.strip_prefix("a=rtpmap:") {
-                let mut it = rest.split_whitespace();
-                let pt = it.next().unwrap_or("");
-                let codec = it.next().unwrap_or("");
-                if Self::is_video_codec(codec) && !pt.is_empty() {
-                    target_pts.push(pt);
-                }
+    /// Gives the bandwidth estimator its start bitrate, once per peer connection.
+    ///
+    /// The estimator belongs to the whole connection. libwebrtc keeps this start and reuses it
+    /// when a network route change restarts the estimator, so setting it again later is at best
+    /// a no-op and at worst restarts a converged estimate. A full reconnect builds a new peer
+    /// connection and seeds its estimator again.
+    ///
+    /// The start used to be a codec parameter in the offer's SDP. A codec parameter belongs to a
+    /// payload type, which must read the same in every bundled m-section, but in single PC mode
+    /// the server's answer leaves it off the sections it sends on. libwebrtc reports that as a
+    /// bundled payload type collision, and rejects the answer where that check is enforced.
+    ///
+    /// Only the start is set. A connection-wide max would cap the total send rate and starve
+    /// concurrent tracks, so per-track and per-layer caps stay in the encodings' max_bitrate.
+    fn apply_start_bitrate(&self, inner: &mut TransportInner, start_kbps: u32) {
+        let settings = BitrateSettings {
+            start_bitrate_bps: Some(u64::from(start_kbps) * 1000),
+            ..Default::default()
+        };
+        match self.peer_connection.set_bitrate(settings) {
+            Ok(()) => {
+                log::info!(
+                    "Applied start bitrate {} kbps (target_bps={:?}, connection_setup_ms={:?})",
+                    start_kbps,
+                    inner.max_send_bitrate_bps,
+                    inner.connection_setup_time.map(|t| t.as_millis())
+                );
+                inner.start_bitrate_applied = true;
             }
+            Err(e) => log::warn!("Failed to apply start bitrate {start_kbps} kbps: {e:?}"),
         }
-        if target_pts.is_empty() {
-            return sdp.to_string();
-        }
-
-        // 2) Rewrite fmtp lines (minimal mutation)
-        let mut out: Vec<String> = Vec::with_capacity(lines.len());
-        for line in lines {
-            let mut rewritten = line.to_string();
-
-            for pt in &target_pts {
-                let prefix = format!("a=fmtp:{pt} ");
-                if rewritten.starts_with(&prefix) {
-                    // Replace if present; append if not present
-                    if let Some(pos) = rewritten.find("x-google-start-bitrate=") {
-                        // replace existing value up to next ';' or end
-                        let after = &rewritten[pos..];
-                        let end =
-                            after.find(';').map(|i| pos + i).unwrap_or_else(|| rewritten.len());
-                        rewritten.replace_range(
-                            pos..end,
-                            &format!("x-google-start-bitrate={start_bitrate_kbps}"),
-                        );
-                    } else {
-                        rewritten
-                            .push_str(&format!(";x-google-start-bitrate={start_bitrate_kbps}"));
-                    }
-                    break;
-                }
-            }
-
-            out.push(rewritten);
-        }
-
-        // 3) For video codecs that don't already have fmtp lines, create new ones
-        // with x-google-start-bitrate. This handles cases where the browser/WebRTC
-        // didn't generate an fmtp line for a particular payload type (e.g., VP8
-        // typically has no fmtp, while H.264/VP9-SVC/AV1 usually do).
-        let pts_with_fmtp: std::collections::HashSet<String> = out
-            .iter()
-            .filter_map(|line| {
-                let l = line.trim();
-                if let Some(rest) = l.strip_prefix("a=fmtp:") {
-                    rest.split_whitespace().next().map(|s| s.to_string())
-                } else {
-                    None
-                }
-            })
-            .collect();
-
-        // Find rtpmap lines and insert fmtp after them for video codecs without existing fmtp
-        let mut final_out: Vec<String> = Vec::with_capacity(out.len() + target_pts.len());
-        for line in out.iter() {
-            final_out.push(line.clone());
-
-            // Check if this is an rtpmap line for a video codec without an existing fmtp line
-            let l = line.trim();
-            if let Some(rest) = l.strip_prefix("a=rtpmap:") {
-                let mut it = rest.split_whitespace();
-                let pt = it.next().unwrap_or("");
-                let codec = it.next().unwrap_or("");
-                if Self::is_video_codec(codec) && !pt.is_empty() && !pts_with_fmtp.contains(pt) {
-                    // Create fmtp line with x-google-start-bitrate
-                    let fmtp_line =
-                        format!("a=fmtp:{pt} x-google-start-bitrate={start_bitrate_kbps}");
-                    log::debug!("Creating fmtp line for {} (pt={}): {}", codec, pt, fmtp_line);
-                    final_out.push(fmtp_line);
-                }
-            }
-        }
-
-        // Re-join using same EOL, and ensure trailing EOL (some parsers are picky)
-        let mut munged = final_out.join(eol);
-        if !munged.ends_with(eol) {
-            munged.push_str(eol);
-        }
-        munged
     }
 
     /// Leaves libwebrtc's legacy `offer_to_receive_*` options unset. The publisher receives
@@ -571,71 +494,32 @@ impl PeerTransport {
 
     /// Applies the local SDP munging to a freshly created offer.
     fn munge_offer(inner: &TransportInner, mut offer: SessionDescription) -> MungedOffer {
-        let mut sdp = offer.to_string();
-
         if inner.single_pc_mode {
             // Apply stereo and Opus NACK munging for single PC mode
+            let sdp = offer.to_string();
             let stereo = Self::munge_stereo_for_audio(&sdp);
             let munged = Self::munge_opus_nack_for_offer(&stereo).unwrap_or(stereo);
             if munged != sdp {
                 if let Some(parsed) = Self::parse_munged(&munged, offer.sdp_type()) {
                     offer = parsed;
-                    sdp = munged;
                 }
             }
         }
 
-        // Apply x-google-start-bitrate for all video codecs to improve initial quality.
-        //
-        // The same value goes on every video codec, and only on the first offer that carries
-        // local video. libwebrtc reads this fmtp parameter per m-section but applies it to the
-        // shared Call (`WebRtcVideoSendChannel::ApplyChangedParams` -> `SetSdpBitrateParameters`),
-        // where `RtpBitrateConfigurator` keeps one config for the whole peer connection: it
-        // retains `start_bitrate_bps` and re-applies it on network route changes, so rewriting
-        // it later is at best a no-op and at worst restarts a converged bandwidth estimator. A
-        // full reconnect builds a new peer connection and seeds the new estimator again.
-        //
-        // x-google-max-bitrate is deliberately never written: the same Call-level promotion
-        // would turn a per-track cap into a ceiling on total send bandwidth, starving concurrent
-        // tracks. Per-track and per-layer caps belong in the encodings' max_bitrate.
-        let mut has_start_bitrate = false;
-        let has_video = sdp.contains(" VP8/90000")
-            || sdp.contains(" VP9/90000")
-            || sdp.contains(" AV1/90000")
-            || sdp.contains(" H264/90000")
-            || sdp.contains(" H265/90000");
-        if has_video && !inner.start_bitrate_applied {
-            if let Some(start_kbps) = Self::compute_start_bitrate_kbps(
+        // The start bitrate is applied to the connection once the offer is accepted, never
+        // written into the SDP, see `apply_start_bitrate`. A target exists only once a video
+        // sender has been created on this connection.
+        let start_bitrate_kbps = if inner.start_bitrate_applied {
+            None
+        } else {
+            Self::compute_start_bitrate_kbps(
                 inner.max_send_bitrate_bps,
                 inner.max_send_bitrate_is_screen_share,
                 inner.connection_setup_time,
-            ) {
-                log::info!(
-                    "Applying x-google-start-bitrate={} kbps (target_bps={:?}, connection_setup_ms={:?})",
-                    start_kbps,
-                    inner.max_send_bitrate_bps,
-                    inner.connection_setup_time.map(|t| t.as_millis())
-                );
+            )
+        };
 
-                let munged = Self::munge_x_google_start_bitrate(&sdp, start_kbps);
-                if munged != sdp {
-                    log::debug!("SDP munged successfully for video codec");
-                    match SessionDescription::parse(&munged, offer.sdp_type()) {
-                        Ok(parsed) => {
-                            offer = parsed;
-                            has_start_bitrate = true;
-                        }
-                        Err(e) => log::warn!(
-                            "Failed to parse munged SDP, falling back to original offer: {e}"
-                        ),
-                    }
-                } else {
-                    log::debug!("SDP munging produced no changes");
-                }
-            }
-        }
-
-        MungedOffer { offer, has_start_bitrate }
+        MungedOffer { offer, start_bitrate_kbps }
     }
 
     pub async fn create_and_send_offer(&self, options: OfferOptions) -> EngineResult<()> {
@@ -669,13 +553,11 @@ impl PeerTransport {
         let options =
             if inner.single_pc_mode { Self::single_pc_offer_options(options) } else { options };
         let offer = self.peer_connection.create_offer(options).await?;
-        let MungedOffer { offer, has_start_bitrate } = Self::munge_offer(&inner, offer);
+        let MungedOffer { offer, start_bitrate_kbps } = Self::munge_offer(&inner, offer);
 
         self.peer_connection.set_local_description(offer.clone()).await?;
-
-        // Only consume the one-shot hint once the offer carrying it is accepted locally.
-        if has_start_bitrate {
-            inner.start_bitrate_applied = true;
+        if let Some(start_kbps) = start_bitrate_kbps {
+            self.apply_start_bitrate(&mut inner, start_kbps);
         }
 
         if let Some(handler) = self.on_offer_handler.lock().as_mut() {
@@ -744,7 +626,11 @@ fn opus_pt(line: &str) -> Option<&str> {
 mod tests {
     use std::{sync::Arc, time::Duration};
 
-    use libwebrtc::prelude::{PeerConnection, PeerConnectionFactory, RtpTransceiverDirection};
+    use libwebrtc::prelude::{
+        AnswerOptions, MediaType, OfferOptions, PeerConnection, PeerConnectionFactory,
+        RtcConfiguration, RtpTransceiverDirection, RtpTransceiverInit, SessionDescription,
+    };
+    use livekit_protocol as proto;
     use parking_lot::Mutex;
 
     use super::PeerTransport;
@@ -845,41 +731,108 @@ mod tests {
         assert_eq!(transport.peer_connection().signaling_state(), SignalingState::HaveLocalOffer);
     }
 
-    /// Join-time video makes the initial offer carry the start bitrate hint, which is consumed
-    /// only once the server's answer applies the offer as the local description.
-    #[tokio::test]
-    async fn initial_offer_carries_start_bitrate_hint() {
-        use libwebrtc::prelude::*;
-        use livekit_protocol as proto;
+    /// Payload types whose `a=fmtp` differs between two m-sections of `sdp`. Bundled
+    /// m-sections must describe a payload type identically.
+    fn fmtp_collisions(sdp: &str) -> Vec<String> {
+        let mut fmtp: std::collections::HashMap<&str, &str> = Default::default();
+        let mut collisions = Vec::new();
+        for line in sdp.lines() {
+            let Some((pt, params)) = line.strip_prefix("a=fmtp:").and_then(|l| l.split_once(' '))
+            else {
+                continue;
+            };
+            if *fmtp.entry(pt).or_insert(params) != params {
+                collisions.push(pt.to_string());
+            }
+        }
+        collisions
+    }
 
-        let factory = PeerConnectionFactory::default();
+    /// A single PC publisher that sends video and receives it on the same connection, as
+    /// after a join with another participant's video.
+    async fn single_pc_publisher_with_video(
+        factory: &PeerConnectionFactory,
+    ) -> (PeerTransport, PeerConnection) {
         let alice_pc = factory.create_peer_connection(RtcConfiguration::default()).unwrap();
         let bob_pc = factory.create_peer_connection(RtcConfiguration::default()).unwrap();
-
-        let init = RtpTransceiverInit {
-            direction: RtpTransceiverDirection::SendOnly,
-            stream_ids: Vec::new(),
-            send_encodings: Vec::new(),
-        };
-        alice_pc.add_transceiver_for_media(MediaType::Video, init).unwrap();
-
+        for direction in [RtpTransceiverDirection::SendOnly, RtpTransceiverDirection::RecvOnly] {
+            let init = RtpTransceiverInit {
+                direction,
+                stream_ids: Vec::new(),
+                send_encodings: Vec::new(),
+            };
+            alice_pc.add_transceiver_for_media(MediaType::Video, init).unwrap();
+        }
         let transport = PeerTransport::new(
             alice_pc,
             proto::SignalTarget::Publisher,
             /* single_pc_mode= */ true,
         );
         transport.set_max_send_bitrate_bps(Some(2_000_000), false).await;
+        (transport, bob_pc)
+    }
 
-        let offer = transport.create_initial_offer().await.unwrap().expect("single PC mode");
-        // 90% of the 2 Mbps target, capped at 1 Mbps without a connection setup time.
-        assert!(offer.to_string().contains("x-google-start-bitrate=1000"));
-        assert!(!transport.inner.lock().await.start_bitrate_applied);
-
+    async fn answer(bob_pc: &PeerConnection, offer: SessionDescription) -> SessionDescription {
         bob_pc.set_remote_description(offer).await.unwrap();
         let answer = bob_pc.create_answer(AnswerOptions::default()).await.unwrap();
         bob_pc.set_local_description(answer.clone()).await.unwrap();
+        answer
+    }
 
+    /// Join-time video gives the initial offer a start bitrate, applied only once the server's
+    /// answer applies the offer as the local description. The SDP itself is left alone.
+    #[tokio::test]
+    async fn initial_offer_applies_start_bitrate_when_accepted() {
+        let factory = PeerConnectionFactory::default();
+        let (transport, bob_pc) = single_pc_publisher_with_video(&factory).await;
+
+        let offer = transport.create_initial_offer().await.unwrap().expect("single PC mode");
+        let pending =
+            transport.inner.lock().await.pending_initial_offer.as_ref().unwrap().start_bitrate_kbps;
+        // 90% of the 2 Mbps target, capped at 1 Mbps without a connection setup time.
+        assert_eq!(pending, Some(1000));
+        assert!(!transport.inner.lock().await.start_bitrate_applied);
+
+        let answer = answer(&bob_pc, offer).await;
         transport.set_remote_description(answer).await.unwrap();
+        assert!(transport.inner.lock().await.start_bitrate_applied);
+    }
+
+    /// The start bitrate is applied with the first offer carrying video, and never again on
+    /// the same connection.
+    #[tokio::test]
+    async fn start_bitrate_is_applied_once_per_connection() {
+        let factory = PeerConnectionFactory::default();
+        let (transport, bob_pc) = single_pc_publisher_with_video(&factory).await;
+        let offers = Arc::new(Mutex::new(Vec::new()));
+        let emitted = offers.clone();
+        transport.on_offer(Some(Box::new(move |offer| emitted.lock().push(offer))));
+
+        transport.create_and_send_offer(OfferOptions::default()).await.unwrap();
+        assert!(transport.inner.lock().await.start_bitrate_applied);
+
+        let offer = offers.lock().last().cloned().unwrap();
+        transport.set_remote_description(answer(&bob_pc, offer).await).await.unwrap();
+        let inner = transport.inner.lock().await;
+        let again = PeerTransport::munge_offer(&inner, offers.lock()[0].clone());
+        assert_eq!(again.start_bitrate_kbps, None, "a later offer must not restart the estimate");
+    }
+
+    /// The offer keeps libwebrtc's codec parameters. A start bitrate parameter on a payload
+    /// type that the server's answer leaves off its own sending sections collided across the
+    /// bundled m-sections of a publisher that also receives video.
+    #[tokio::test]
+    async fn single_pc_offer_leaves_codec_parameters_alone() {
+        let factory = PeerConnectionFactory::default();
+        let (transport, bob_pc) = single_pc_publisher_with_video(&factory).await;
+
+        let offer = transport.create_initial_offer().await.unwrap().expect("single PC mode");
+        let sdp = offer.to_string();
+        assert!(sdp.matches("m=video").count() >= 2);
+        assert!(!sdp.contains("start-bitrate"), "the start bitrate stays out of the SDP");
+        assert_eq!(fmtp_collisions(&sdp), Vec::<String>::new());
+
+        transport.set_remote_description(answer(&bob_pc, offer).await).await.unwrap();
         assert!(transport.inner.lock().await.start_bitrate_applied);
     }
 
@@ -920,20 +873,6 @@ mod tests {
 
         transport.note_connection_state(PeerConnectionState::Failed);
         assert_eq!(counters(), (2, 3));
-    }
-
-    #[test]
-    fn no_video_codec_is_noop() {
-        // Audio-only SDP should not be modified
-        let sdp = "v=0\n\
-o=- 0 0 IN IP4 127.0.0.1\n\
-s=-\n\
-t=0 0\n\
-m=audio 9 UDP/TLS/RTP/SAVPF 111\n\
-a=rtpmap:111 opus/48000/2\n\
-a=fmtp:111 minptime=10;useinbandfec=1\n";
-        let out = PeerTransport::munge_x_google_start_bitrate(sdp, 3200);
-        assert_eq!(out, sdp, "should not change SDP if no video codec present");
     }
 
     #[test]
@@ -1032,215 +971,6 @@ a=fmtp:111 minptime=10;useinbandfec=1\n";
         assert_eq!(screen_share(1273), Some(2700), "a fast setup");
         assert_eq!(screen_share(2500), Some(2700), "mid-ramp");
         assert_eq!(screen_share(4061), Some(2700), "past the slow anchor");
-    }
-
-    #[test]
-    fn vp8_with_fmtp_appends_start_bitrate() {
-        let sdp = "v=0\n\
-o=- 0 0 IN IP4 127.0.0.1\n\
-s=-\n\
-t=0 0\n\
-m=video 9 UDP/TLS/RTP/SAVPF 96\n\
-a=rtpmap:96 VP8/90000\n\
-a=fmtp:96 some=param\n";
-        let out = PeerTransport::munge_x_google_start_bitrate(sdp, 3200);
-        assert!(
-            out.contains("a=fmtp:96 some=param;x-google-start-bitrate=3200\n"),
-            "VP8 fmtp should get x-google-start-bitrate appended"
-        );
-    }
-
-    #[test]
-    fn h264_with_fmtp_appends_start_bitrate() {
-        let sdp = "v=0\n\
-o=- 0 0 IN IP4 127.0.0.1\n\
-s=-\n\
-t=0 0\n\
-m=video 9 UDP/TLS/RTP/SAVPF 102\n\
-a=rtpmap:102 H264/90000\n\
-a=fmtp:102 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42001f\n";
-        let out = PeerTransport::munge_x_google_start_bitrate(sdp, 4000);
-        assert!(
-            out.contains("a=fmtp:102 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42001f;x-google-start-bitrate=4000\n"),
-            "H264 fmtp should get x-google-start-bitrate appended"
-        );
-    }
-
-    #[test]
-    fn vp9_with_fmtp_appends_start_bitrate_and_preserves_lf_and_trailing_eol() {
-        // LF-only SDP, ends with \n already
-        let sdp = "v=0\n\
-o=- 0 0 IN IP4 127.0.0.1\n\
-s=-\n\
-t=0 0\n\
-m=video 9 UDP/TLS/RTP/SAVPF 98\n\
-a=rtpmap:98 VP9/90000\n\
-a=fmtp:98 profile-id=0\n";
-        let out = PeerTransport::munge_x_google_start_bitrate(sdp, 3200);
-
-        assert!(out.contains("a=fmtp:98 profile-id=0;x-google-start-bitrate=3200\n"));
-        assert!(!out.contains("\r\n"), "should preserve LF-only line endings");
-        assert!(out.ends_with('\n'), "should end with a trailing LF");
-    }
-
-    #[test]
-    fn av1_with_fmtp_replaces_existing_start_bitrate_value() {
-        let sdp = "v=0\n\
-o=- 0 0 IN IP4 127.0.0.1\n\
-s=-\n\
-t=0 0\n\
-m=video 9 UDP/TLS/RTP/SAVPF 104\n\
-a=rtpmap:104 AV1/90000\n\
-a=fmtp:104 x-google-start-bitrate=1000;foo=bar\n";
-        let out = PeerTransport::munge_x_google_start_bitrate(sdp, 2500);
-        assert!(
-            out.contains("a=fmtp:104 x-google-start-bitrate=2500;foo=bar\n"),
-            "should replace existing x-google-start-bitrate value and keep other params"
-        );
-        assert!(!out.contains("x-google-start-bitrate=1000"), "old bitrate value should be gone");
-    }
-
-    #[test]
-    fn vp9_without_fmtp_line_creates_one() {
-        // VP9 rtpmap exists, but no fmtp: function creates a new fmtp line with x-google-start-bitrate.
-        // This ensures all video codecs (including those like VP8 that typically lack fmtp) get the hint.
-        let sdp = "v=0\n\
-o=- 0 0 IN IP4 127.0.0.1\n\
-s=-\n\
-t=0 0\n\
-m=video 9 UDP/TLS/RTP/SAVPF 98\n\
-a=rtpmap:98 VP9/90000\n";
-        let out = PeerTransport::munge_x_google_start_bitrate(sdp, 3200);
-        let expected = "v=0\n\
-o=- 0 0 IN IP4 127.0.0.1\n\
-s=-\n\
-t=0 0\n\
-m=video 9 UDP/TLS/RTP/SAVPF 98\n\
-a=rtpmap:98 VP9/90000\n\
-a=fmtp:98 x-google-start-bitrate=3200\n";
-        assert_eq!(
-            out, expected,
-            "should create fmtp line with x-google-start-bitrate for video codec without fmtp"
-        );
-    }
-
-    #[test]
-    fn preserves_crlf_and_adds_trailing_crlf_if_missing() {
-        // CRLF SDP without trailing CRLF at the end (common edge)
-        let sdp = "v=0\r\n\
-o=- 0 0 IN IP4 127.0.0.1\r\n\
-s=-\r\n\
-t=0 0\r\n\
-m=video 9 UDP/TLS/RTP/SAVPF 98\r\n\
-a=rtpmap:98 VP9/90000\r\n\
-a=fmtp:98 profile-id=0"; // <- no final \r\n
-        let out = PeerTransport::munge_x_google_start_bitrate(sdp, 3200);
-        assert!(out.contains("a=fmtp:98 profile-id=0;x-google-start-bitrate=3200\r\n"));
-        assert!(out.contains("\r\n"), "should keep CRLF line endings");
-        assert!(out.ends_with("\r\n"), "should ensure trailing CRLF");
-        assert!(!out.contains("\n") || out.contains("\r\n"), "should not introduce lone LF");
-    }
-
-    #[test]
-    fn multiple_video_codecs_all_get_munged() {
-        let sdp = "v=0\n\
-o=- 0 0 IN IP4 127.0.0.1\n\
-s=-\n\
-t=0 0\n\
-m=video 9 UDP/TLS/RTP/SAVPF 96 98 104\n\
-a=rtpmap:96 VP8/90000\n\
-a=rtpmap:98 VP9/90000\n\
-a=rtpmap:104 AV1/90000\n\
-a=fmtp:96 foo=bar\n\
-a=fmtp:98 profile-id=0\n\
-a=fmtp:104 x-google-start-bitrate=1111;baz=qux\n";
-        let out = PeerTransport::munge_x_google_start_bitrate(sdp, 2222);
-        // VP8 fmtp should get appended
-        assert!(out.contains("a=fmtp:96 foo=bar;x-google-start-bitrate=2222\n"));
-        // VP9 fmtp should get appended
-        assert!(out.contains("a=fmtp:98 profile-id=0;x-google-start-bitrate=2222\n"));
-        // AV1 fmtp should get replaced
-        assert!(out.contains("a=fmtp:104 x-google-start-bitrate=2222;baz=qux\n"));
-        assert!(!out.contains("a=fmtp:104 x-google-start-bitrate=1111"));
-    }
-
-    #[test]
-    fn all_video_codecs_get_fmtp_with_start_bitrate() {
-        // Mixed scenario: some codecs have fmtp, some don't
-        // All video codecs should end up with exactly one fmtp line containing x-google-start-bitrate
-        let sdp = "v=0\n\
-o=- 0 0 IN IP4 127.0.0.1\n\
-s=-\n\
-t=0 0\n\
-m=video 9 UDP/TLS/RTP/SAVPF 96 97 98 99 100\n\
-a=rtpmap:96 VP8/90000\n\
-a=rtpmap:97 VP9/90000\n\
-a=fmtp:97 profile-id=0\n\
-a=rtpmap:98 H264/90000\n\
-a=fmtp:98 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f\n\
-a=rtpmap:99 AV1/90000\n\
-a=rtpmap:100 H265/90000\n\
-a=fmtp:100 profile-id=1\n";
-        let out = PeerTransport::munge_x_google_start_bitrate(sdp, 900);
-
-        // VP8 (96): had no fmtp, should get new one
-        assert!(
-            out.contains("a=fmtp:96 x-google-start-bitrate=900\n"),
-            "VP8 should get new fmtp line"
-        );
-        assert_eq!(out.matches("a=fmtp:96 ").count(), 1, "VP8 should have exactly one fmtp line");
-
-        // VP9 (97): had fmtp, should get bitrate appended
-        assert!(
-            out.contains("a=fmtp:97 profile-id=0;x-google-start-bitrate=900\n"),
-            "VP9 should have bitrate appended to existing fmtp"
-        );
-        assert_eq!(out.matches("a=fmtp:97 ").count(), 1, "VP9 should have exactly one fmtp line");
-
-        // H264 (98): had fmtp, should get bitrate appended
-        assert!(
-            out.contains("a=fmtp:98 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f;x-google-start-bitrate=900\n"),
-            "H264 should have bitrate appended to existing fmtp"
-        );
-        assert_eq!(out.matches("a=fmtp:98 ").count(), 1, "H264 should have exactly one fmtp line");
-
-        // AV1 (99): had no fmtp, should get new one
-        assert!(
-            out.contains("a=fmtp:99 x-google-start-bitrate=900\n"),
-            "AV1 should get new fmtp line"
-        );
-        assert_eq!(out.matches("a=fmtp:99 ").count(), 1, "AV1 should have exactly one fmtp line");
-
-        // H265 (100): had fmtp, should get bitrate appended
-        assert!(
-            out.contains("a=fmtp:100 profile-id=1;x-google-start-bitrate=900\n"),
-            "H265 should have bitrate appended to existing fmtp"
-        );
-        assert_eq!(out.matches("a=fmtp:100 ").count(), 1, "H265 should have exactly one fmtp line");
-
-        // Total: 5 video codecs, 5 fmtp lines with x-google-start-bitrate
-        assert_eq!(
-            out.matches("x-google-start-bitrate=900").count(),
-            5,
-            "all 5 video codecs should have x-google-start-bitrate"
-        );
-    }
-
-    #[test]
-    fn does_not_duplicate_start_bitrate_when_already_present_no_semicolon_following() {
-        // Existing x-google-start-bitrate at end of line (no trailing ';')
-        let sdp = "v=0\n\
-o=- 0 0 IN IP4 127.0.0.1\n\
-s=-\n\
-t=0 0\n\
-m=video 9 UDP/TLS/RTP/SAVPF 98\n\
-a=rtpmap:98 VP9/90000\n\
-a=fmtp:98 profile-id=0;x-google-start-bitrate=1000\n";
-        let out = PeerTransport::munge_x_google_start_bitrate(sdp, 3000);
-        assert!(out.contains("a=fmtp:98 profile-id=0;x-google-start-bitrate=3000\n"));
-        assert!(!out.contains("x-google-start-bitrate=1000"));
-        // ensure only one occurrence
-        assert_eq!(out.matches("x-google-start-bitrate=").count(), 1);
     }
 
     #[test]
