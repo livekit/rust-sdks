@@ -55,18 +55,38 @@ pub(super) async fn connect_direct(
         .ok_or_else(|| TransportError::Connection("URL has no port".into()))?;
     let socket = connect_tcp(host, port).await?;
 
-    #[cfg(any(feature = "native-tls", feature = "__rustls-tls"))]
-    let (ws_stream, _) =
-        tokio_tungstenite::client_async_tls_with_config(request, socket, None, None)
-            .await
-            .map_err(map_ws_err)?;
+    // Every TLS feature of this crate is listed: each one enables a TLS backend in
+    // `tokio-tungstenite`, and a feature missing here would take the plaintext branch.
+    #[cfg(any(
+        feature = "native-tls",
+        feature = "native-tls-vendored",
+        feature = "rustls-tls-native-roots",
+        feature = "rustls-tls-webpki-roots",
+        feature = "__rustls-tls"
+    ))]
+    let upgraded =
+        tokio_tungstenite::client_async_tls_with_config(request, socket, None, None).await;
 
-    #[cfg(not(any(feature = "native-tls", feature = "__rustls-tls")))]
-    let (ws_stream, _) =
+    #[cfg(not(any(
+        feature = "native-tls",
+        feature = "native-tls-vendored",
+        feature = "rustls-tls-native-roots",
+        feature = "rustls-tls-webpki-roots",
+        feature = "__rustls-tls"
+    )))]
+    let upgraded = {
+        // The request carries the access token, so a `wss` URL must never go out in plaintext.
+        if url.scheme() != "ws" {
+            return Err(TransportError::Connection(format!(
+                "{} needs a TLS feature of livekit-net",
+                url.scheme()
+            )));
+        }
         tokio_tungstenite::client_async_with_config(request, MaybeTlsStream::Plain(socket), None)
             .await
-            .map_err(map_ws_err)?;
+    };
 
+    let (ws_stream, _) = upgraded.map_err(map_ws_err)?;
     Ok(ws_stream)
 }
 
@@ -223,6 +243,28 @@ mod tests {
                 resolve(url.host_str().unwrap(), url.port_or_known_default().unwrap()).await;
             assert_eq!(addrs.unwrap(), [expected.parse::<SocketAddr>().unwrap()]);
         }
+    }
+
+    /// The upgrade request carries the access token. With a TLS backend the first record on
+    /// the wire is a TLS handshake (`0x16`); without one nothing is sent.
+    #[tokio::test]
+    async fn a_wss_url_never_sends_the_upgrade_in_plaintext() {
+        use tokio::io::AsyncReadExt;
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url =
+            url::Url::parse(&format!("wss://{}/rtc", listener.local_addr().unwrap())).unwrap();
+        let request = url.as_str().into_client_request().unwrap();
+        let client = tokio::spawn(async move { connect_direct(request, &url).await.map(|_| ()) });
+
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut first = [0u8; 1];
+        let read = socket.read(&mut first).await.unwrap();
+        drop(socket);
+
+        assert!(read == 0 || first[0] == 0x16, "the client sent {first:?} in plaintext");
+        assert!(client.await.unwrap().is_err());
     }
 
     /// The websocket upgrade runs on the socket that won the race.
