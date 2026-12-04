@@ -61,7 +61,7 @@ mod turn;
 
 pub use directory::{PageToken, ThreadDirectory, ThreadDirectoryOptions, ThreadInfo, ThreadPage};
 pub use error::{DirectoryError, SendError};
-pub use thread::{Thread, ThreadEvent, ThreadState, TurnOutcome, TurnState};
+pub use thread::{Thread, ThreadEvent, ThreadEventStream, ThreadState, TurnOutcome, TurnState};
 
 pub use livekit_session::{
     AgentActivity, AgentFailure, AgentState, Message, MessageOrigin, Session,

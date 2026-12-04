@@ -20,6 +20,7 @@ use std::error::Error;
 use std::io::Write;
 
 use chrono::DateTime;
+use futures_util::StreamExt;
 use livekit_api::access_token::get_env_keys;
 use livekit_api::services::threads::ThreadClient;
 use livekit_protocol::agent::agent_thread::{
@@ -30,10 +31,10 @@ use livekit_protocol::agent::chat_message::chat_content::Payload;
 use livekit_protocol::agent::{ChatMessage, ChatRole};
 use livekit_thread::{
     Message, MessageOrigin, SessionState, ThreadDirectory, ThreadDirectoryOptions, ThreadEvent,
-    TurnOutcome,
+    ThreadEventStream, TurnOutcome,
 };
 use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::watch;
 
 const PAGE_SIZE: i32 = 50;
 const DEFAULT_SCOPE: &str = "demo-user";
@@ -262,11 +263,11 @@ async fn print_call_state(mut state: watch::Receiver<SessionState>) {
 
 /// Prints the feed: the agent's text answer as it streams in, other messages
 /// when they are complete, and a prompt after each turn.
-async fn print_feed(mut events: mpsc::UnboundedReceiver<ThreadEvent>) {
+async fn print_feed(mut events: ThreadEventStream) {
     // How much of each streaming answer is already printed, by `seq`, which
     // identifies a message in the feed and survives its updates.
     let mut printed: HashMap<u64, usize> = HashMap::new();
-    while let Some(event) = events.recv().await {
+    while let Some(event) = events.next().await {
         match event {
             ThreadEvent::MessageUpserted(message) if message.origin == MessageOrigin::AgentText => {
                 let done = printed.get(&message.seq).copied();

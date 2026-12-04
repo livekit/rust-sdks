@@ -56,11 +56,13 @@ livekit-protocol = { workspace = true }
 livekit-session = { workspace = true }
 livekit-token = { workspace = true }
 livekit-token-source = { workspace = true }
+log = { workspace = true }
 rand = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt", "sync"] }
+tokio-stream = { workspace = true, features = ["sync"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt"] }

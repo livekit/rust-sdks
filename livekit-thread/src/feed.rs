@@ -21,9 +21,13 @@ use std::time::SystemTime;
 
 use livekit::prelude::ParticipantIdentity;
 use livekit_session::{Message, MessageOrigin};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{broadcast, watch};
 
 use crate::thread::{ThreadEvent, ThreadState, TurnOutcome, TurnState};
+
+/// How many feed events the thread keeps for a subscriber that falls behind,
+/// the same as a session's default. Documented on `Thread::subscribe`.
+pub(crate) const EVENT_BUFFER_SIZE: usize = 256;
 
 /// A message as a source reports it, before the feed assigns its `seq`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -82,30 +86,33 @@ impl Store {
     }
 }
 
-#[derive(Default)]
 struct Feed {
     store: Store,
-    /// Unbounded: the thread must never block on a slow
-    /// subscriber, and the rate is bounded by the conversation.
-    subscribers: Vec<mpsc::UnboundedSender<ThreadEvent>>,
-    closed: bool,
+    /// Bounded: the thread never blocks on a slow subscriber, which loses
+    /// the oldest events instead. `None` once the feed is closed, which ends
+    /// every receiver.
+    events: Option<broadcast::Sender<ThreadEvent>>,
 }
 
 impl Feed {
-    /// Sends `event` to every subscriber, and removes those that dropped
-    /// their receiver.
-    fn dispatch(&mut self, event: &ThreadEvent) {
-        self.subscribers.retain(|subscriber| subscriber.send(event.clone()).is_ok());
+    fn new(store: Store) -> Self {
+        Self { store, events: Some(broadcast::channel(EVENT_BUFFER_SIZE).0) }
     }
 
-    /// Adds a subscriber. After close, the sender drops here and the
-    /// receiver ends at once.
-    fn subscribe(&mut self) -> mpsc::UnboundedReceiver<ThreadEvent> {
-        let (sender, receiver) = mpsc::unbounded_channel();
-        if !self.closed {
-            self.subscribers.push(sender);
+    fn dispatch(&self, event: ThreadEvent) {
+        if let Some(events) = &self.events {
+            // Fails only when there is no subscriber.
+            _ = events.send(event);
         }
-        receiver
+    }
+
+    /// Adds a subscriber. After close, the receiver ends at once.
+    fn subscribe(&self) -> broadcast::Receiver<ThreadEvent> {
+        match &self.events {
+            Some(events) => events.subscribe(),
+            // The sender drops here.
+            None => broadcast::channel(1).1,
+        }
     }
 }
 
@@ -128,7 +135,7 @@ impl Shared {
             store.upsert(update);
         }
         Self {
-            feed: Mutex::new(Feed { store, ..Default::default() }),
+            feed: Mutex::new(Feed::new(store)),
             turns: Mutex::default(),
             state: watch::Sender::new(ThreadState::default()),
         }
@@ -139,7 +146,7 @@ impl Shared {
     pub(crate) fn upsert(&self, update: Update) -> Message {
         let mut feed = lock(&self.feed);
         let message = feed.store.upsert(update);
-        feed.dispatch(&ThreadEvent::MessageUpserted(message.clone()));
+        feed.dispatch(ThreadEvent::MessageUpserted(message.clone()));
         message
     }
 
@@ -147,7 +154,7 @@ impl Shared {
         lock(&self.feed).store.messages.clone()
     }
 
-    pub(crate) fn subscribe(&self) -> mpsc::UnboundedReceiver<ThreadEvent> {
+    pub(crate) fn subscribe(&self) -> broadcast::Receiver<ThreadEvent> {
         lock(&self.feed).subscribe()
     }
 
@@ -156,8 +163,8 @@ impl Shared {
     /// messages reaches the subscriber.
     pub(crate) fn subscribe_with_messages(
         &self,
-    ) -> (Vec<Message>, mpsc::UnboundedReceiver<ThreadEvent>) {
-        let mut feed = lock(&self.feed);
+    ) -> (Vec<Message>, broadcast::Receiver<ThreadEvent>) {
+        let feed = lock(&self.feed);
         let messages = feed.store.messages.clone();
         (messages, feed.subscribe())
     }
@@ -183,16 +190,12 @@ impl Shared {
                 self.set_turn(TurnState::Idle);
             }
         }
-        lock(&self.feed).dispatch(&ThreadEvent::TurnEnded(outcome));
+        lock(&self.feed).dispatch(ThreadEvent::TurnEnded(outcome));
     }
 
     /// Ends the feed: subscribers' receivers end, and the state is idle.
     pub(crate) fn close(&self) {
-        {
-            let mut feed = lock(&self.feed);
-            feed.closed = true;
-            feed.subscribers.clear();
-        }
+        lock(&self.feed).events = None;
         *lock(&self.turns) = Turns::default();
         self.state.send_if_modified(|state| {
             let changed = *state != ThreadState::default();
@@ -277,11 +280,13 @@ mod tests {
 
     #[test]
     fn close_ends_every_receiver() {
+        use broadcast::error::TryRecvError;
+
         let shared = Shared::new(Vec::new());
         let mut before = shared.subscribe();
         shared.close();
         let mut after = shared.subscribe();
-        assert!(before.try_recv().is_err() && before.is_closed());
-        assert!(after.try_recv().is_err() && after.is_closed());
+        assert_eq!(before.try_recv(), Err(TryRecvError::Closed));
+        assert_eq!(after.try_recv(), Err(TryRecvError::Closed));
     }
 }

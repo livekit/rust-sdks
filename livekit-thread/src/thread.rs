@@ -13,15 +13,19 @@
 // limitations under the License.
 
 use std::mem;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::task::{ready, Context, Poll};
 
 use std::time::SystemTime;
 
-use futures_util::StreamExt;
+use futures_util::{Stream, StreamExt};
 use livekit::prelude::ParticipantIdentity;
 use livekit_session::{Message, MessageOrigin, Session, SessionEvent, SessionEventStream};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{broadcast, mpsc, watch};
 use tokio::task::JoinSet;
+use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
+use tokio_stream::wrappers::BroadcastStream;
 
 use crate::a2a_client::{A2aClient, ClientEvent};
 use crate::directory::{Directory, ThreadInfo};
@@ -38,6 +42,38 @@ pub enum ThreadEvent {
     MessageUpserted(Message),
     /// A turn of the agent ended.
     TurnEnded(TurnOutcome),
+}
+
+/// A stream of [`ThreadEvent`]s from a [`Thread`], created by
+/// [`Thread::subscribe`].
+///
+/// Ends when the thread ends. Drop the stream to unsubscribe.
+#[derive(Debug)]
+pub struct ThreadEventStream {
+    inner: BroadcastStream<ThreadEvent>,
+}
+
+impl ThreadEventStream {
+    fn new(events: broadcast::Receiver<ThreadEvent>) -> Self {
+        Self { inner: BroadcastStream::new(events) }
+    }
+}
+
+impl Stream for ThreadEventStream {
+    type Item = ThreadEvent;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        loop {
+            match ready!(Pin::new(&mut this.inner).poll_next(cx)) {
+                Some(Ok(event)) => return Poll::Ready(Some(event)),
+                Some(Err(BroadcastStreamRecvError::Lagged(missed))) => {
+                    log::warn!("a thread event subscriber lagged and missed {missed} events");
+                }
+                None => return Poll::Ready(None),
+            }
+        }
+    }
 }
 
 /// How a turn of the agent ended.
@@ -158,25 +194,29 @@ impl Thread {
         self.shared.messages()
     }
 
-    /// A receiver of changes to the feed and of ended turns.
+    /// Subscribes to changes to the feed and to ended turns. The stream
+    /// yields the events after this call, and ends when the thread ends.
     ///
-    /// Unbounded: the thread never blocks on a slow subscriber, and the
-    /// rate is bounded by the conversation. Drop the receiver to
-    /// unsubscribe. The receiver ends when the thread ends.
+    /// The thread never blocks on a slow subscriber. It keeps the last 256
+    /// events: a subscriber that falls further behind loses the oldest ones,
+    /// and a warning is logged. [`messages`](Self::messages) always returns
+    /// the complete feed, and [`state`](Self::state) the current turn state.
+    /// Drop the stream to unsubscribe.
     ///
     /// To show the feed and then follow it, use
     /// [`subscribe_with_messages`](Self::subscribe_with_messages), which
     /// takes both at once.
-    pub fn subscribe(&self) -> mpsc::UnboundedReceiver<ThreadEvent> {
-        self.shared.subscribe()
+    pub fn subscribe(&self) -> ThreadEventStream {
+        ThreadEventStream::new(self.shared.subscribe())
     }
 
-    /// The feed and a receiver of its later changes, taken together: no
-    /// change falls between the two, so the receiver does not replay what
+    /// The feed and a stream of its later changes, taken together: no
+    /// change falls between the two, so the stream does not replay what
     /// the messages already hold. Like [`messages`](Self::messages) and
     /// [`subscribe`](Self::subscribe) otherwise.
-    pub fn subscribe_with_messages(&self) -> (Vec<Message>, mpsc::UnboundedReceiver<ThreadEvent>) {
-        self.shared.subscribe_with_messages()
+    pub fn subscribe_with_messages(&self) -> (Vec<Message>, ThreadEventStream) {
+        let (messages, events) = self.shared.subscribe_with_messages();
+        (messages, ThreadEventStream::new(events))
     }
 
     /// A receiver of the thread's state. [`borrow`](watch::Receiver::borrow)
@@ -310,6 +350,8 @@ mod tests {
 
     use livekit_protocol::agent::agent_thread;
 
+    use crate::feed::EVENT_BUFFER_SIZE;
+
     use crate::{ThreadDirectory, ThreadDirectoryOptions};
 
     fn thread() -> Thread {
@@ -336,6 +378,33 @@ mod tests {
         assert_eq!(thread.info().title, None);
     }
 
+    #[tokio::test]
+    async fn lagging_subscriber_continues_with_the_oldest_kept_event() {
+        let shared = Shared::new(Vec::new());
+        let mut events = ThreadEventStream::new(shared.subscribe());
+        let chunks = EVENT_BUFFER_SIZE + 2;
+        for chunk in 0..chunks {
+            shared.upsert(Update {
+                id: "answer".into(),
+                timestamp: SystemTime::UNIX_EPOCH,
+                origin: MessageOrigin::AgentText,
+                participant_identity: ParticipantIdentity("agent".into()),
+                text: format!("chunk {chunk}"),
+                is_final: false,
+            });
+        }
+
+        // The two oldest events are lost. The rest arrive, then live events.
+        for chunk in 2..chunks {
+            let Some(ThreadEvent::MessageUpserted(message)) = events.next().await else {
+                panic!("expected an upsert");
+            };
+            assert_eq!(message.text, format!("chunk {chunk}"));
+        }
+        shared.end_turn(TurnOutcome::Canceled);
+        assert_eq!(events.next().await, Some(ThreadEvent::TurnEnded(TurnOutcome::Canceled)));
+    }
+
     /// Lets aborted tasks drop their futures.
     async fn settle() {
         for _ in 0..10 {
@@ -353,7 +422,7 @@ mod tests {
         drop(thread);
         settle().await;
 
-        assert!(events.recv().await.is_none());
+        assert!(events.next().await.is_none());
         // The forwarding task held the other strong reference to the feed: it
         // is gone with the thread, and the session and the A2A client with it.
         assert!(shared.upgrade().is_none());
@@ -367,7 +436,7 @@ mod tests {
 
         thread.end().await;
 
-        assert!(events.recv().await.is_none());
+        assert!(events.next().await.is_none());
         assert!(matches!(thread.send_text("Hi").await, Err(SendError::Ended)));
         assert_eq!(*thread.state().borrow(), ThreadState::default());
         // The forwarding task released the feed: only the thread holds it.
