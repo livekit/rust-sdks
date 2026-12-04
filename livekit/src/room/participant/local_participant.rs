@@ -227,7 +227,7 @@ struct LocalInfo {
 
 #[derive(Clone)]
 pub struct LocalParticipant {
-    inner: Arc<ParticipantInner>,
+    pub(super) inner: Arc<ParticipantInner>,
     local: Arc<LocalInfo>,
 }
 
@@ -294,7 +294,7 @@ impl LocalParticipant {
     }
 
     pub(crate) fn internal_track_publications(&self) -> HashMap<TrackSid, TrackPublication> {
-        self.inner.track_publications.read().clone()
+        self.inner.state.read().value.track_publications.clone()
     }
 
     pub(crate) fn update_info(&self, info: proto::ParticipantInfo) {
@@ -734,7 +734,19 @@ impl LocalParticipant {
         // _stop_on_unpublish: bool,
     ) -> RoomResult<LocalTrackPublication> {
         let (publication, track) = self
-            .take_local_publication(sid)
+            .take_local_publication(sid, None)
+            .ok_or_else(|| RoomError::Internal("track not found".to_string()))?;
+        self.finish_unpublish(&publication, &track)?;
+        Ok(publication)
+    }
+
+    /// Removes only the expected instance, leaving a replacement with the same SID intact.
+    pub async fn unpublish_publication(
+        &self,
+        expected: &LocalTrackPublication,
+    ) -> RoomResult<LocalTrackPublication> {
+        let (publication, track) = self
+            .take_local_publication(&expected.sid(), Some(expected))
             .ok_or_else(|| RoomError::Internal("track not found".to_string()))?;
         self.finish_unpublish(&publication, &track)?;
         Ok(publication)
@@ -745,7 +757,7 @@ impl LocalParticipant {
         sid: &TrackSid,
     ) -> Option<(LocalTrack, TrackPublishOptions)> {
         // An explicit unpublish can remove the publication after reconnect snapshots the SIDs.
-        let (publication, track) = self.take_local_publication(sid)?;
+        let (publication, track) = self.take_local_publication(sid, None)?;
         publication.mark_unpublished_for_republish();
 
         // The sender belongs to the old peer connection. Republish even if removing it fails.
@@ -756,11 +768,22 @@ impl LocalParticipant {
     fn take_local_publication(
         &self,
         sid: &TrackSid,
+        expected: Option<&LocalTrackPublication>,
     ) -> Option<(LocalTrackPublication, LocalTrack)> {
-        let TrackPublication::Local(publication) = self.remove_publication(sid)? else {
+        let expected = expected.cloned().map(TrackPublication::Local);
+        let TrackPublication::Local(publication) = super::remove_publication_if(
+            &self.inner,
+            &Participant::Local(self.clone()),
+            sid,
+            expected.as_ref(),
+        )?
+        else {
             return None;
         };
-        let track = publication.track()?;
+        let Some(track) = publication.track() else {
+            TrackPublication::Local(publication).finish_observation();
+            return None;
+        };
         Some((publication, track))
     }
 
@@ -781,6 +804,7 @@ impl LocalParticipant {
         }
 
         publication.set_track(None);
+        TrackPublication::Local(publication.clone()).finish_observation();
         if remove_result.is_ok() {
             self.inner.rtc_engine.publisher_negotiation_needed();
         }
@@ -921,7 +945,7 @@ impl LocalParticipant {
     }
 
     pub fn get_track_publication(&self, sid: &TrackSid) -> Option<LocalTrackPublication> {
-        self.inner.track_publications.read().get(sid).map(|track| {
+        self.inner.state.read().value.track_publications.get(sid).map(|track| {
             if let TrackPublication::Local(local) = track {
                 return local.clone();
             }
@@ -931,37 +955,39 @@ impl LocalParticipant {
     }
 
     pub fn sid(&self) -> ParticipantSid {
-        self.inner.info.read().sid.clone()
+        self.inner.state.read().value.info.sid.clone()
     }
 
     pub fn identity(&self) -> ParticipantIdentity {
-        self.inner.info.read().identity.clone()
+        self.inner.state.read().value.info.identity.clone()
     }
 
     pub fn name(&self) -> String {
-        self.inner.info.read().name.clone()
+        self.inner.state.read().value.info.name.clone()
     }
 
     pub fn state(&self) -> ParticipantState {
-        self.inner.info.read().state
+        self.inner.state.read().value.info.state
     }
 
     pub fn metadata(&self) -> String {
-        self.inner.info.read().metadata.clone()
+        self.inner.state.read().value.info.metadata.clone()
     }
 
     pub fn attributes(&self) -> HashMap<String, String> {
-        self.inner.info.read().attributes.clone()
+        self.inner.state.read().value.info.attributes.clone()
     }
 
     pub fn is_speaking(&self) -> bool {
-        self.inner.info.read().speaking
+        self.inner.state.read().value.info.speaking
     }
 
     pub fn track_publications(&self) -> HashMap<TrackSid, LocalTrackPublication> {
         self.inner
-            .track_publications
+            .state
             .read()
+            .value
+            .track_publications
             .clone()
             .into_iter()
             .map(|(sid, track)| {
@@ -975,35 +1001,35 @@ impl LocalParticipant {
     }
 
     pub fn audio_level(&self) -> f32 {
-        self.inner.info.read().audio_level
+        self.inner.state.read().value.info.audio_level
     }
 
     pub fn connection_quality(&self) -> ConnectionQuality {
-        self.inner.info.read().connection_quality
+        self.inner.state.read().value.info.connection_quality
     }
 
     pub fn kind(&self) -> ParticipantKind {
-        self.inner.info.read().kind
+        self.inner.state.read().value.info.kind
     }
 
     pub fn kind_details(&self) -> Vec<ParticipantKindDetail> {
-        self.inner.info.read().kind_details.clone()
+        self.inner.state.read().value.info.kind_details.clone()
     }
 
     pub fn disconnect_reason(&self) -> DisconnectReason {
-        self.inner.info.read().disconnect_reason
+        self.inner.state.read().value.info.disconnect_reason
     }
 
     pub fn joined_at(&self) -> i64 {
-        self.inner.info.read().joined_at
+        self.inner.state.read().value.info.joined_at
     }
 
     pub fn permission(&self) -> Option<proto::ParticipantPermission> {
-        self.inner.info.read().permission.clone()
+        self.inner.state.read().value.info.permission.clone()
     }
 
     pub fn client_protocol(&self) -> i32 {
-        self.inner.info.read().client_protocol
+        self.inner.state.read().value.info.client_protocol
     }
 
     pub async fn perform_rpc(&self, data: PerformRpcData) -> Result<String, RpcError> {
@@ -1132,7 +1158,7 @@ impl LocalParticipant {
     }
 
     pub fn is_encrypted(&self) -> bool {
-        *self.inner.is_encrypted.read()
+        self.inner.state.read().value.info.is_encrypted
     }
 
     #[doc(hidden)]
