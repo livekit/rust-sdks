@@ -17,8 +17,8 @@
 
 use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::SystemTime;
 
-use chrono::{DateTime, Utc};
 use livekit::prelude::ParticipantIdentity;
 use livekit_session::{Message, MessageOrigin};
 use tokio::sync::{mpsc, watch};
@@ -29,7 +29,7 @@ use crate::thread::{ThreadEvent, ThreadState, TurnOutcome, TurnState};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Update {
     pub id: String,
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: SystemTime,
     pub origin: MessageOrigin,
     pub participant_identity: ParticipantIdentity,
     pub text: String,
@@ -71,15 +71,10 @@ impl Store {
         }
 
         let (id, participant_identity) = key.clone();
-        let message = Message {
-            id,
-            seq: self.next_seq,
-            timestamp: update.timestamp,
-            origin: update.origin,
-            participant_identity,
-            text: update.text,
-            is_final: update.is_final,
-        };
+        let mut message = Message::new(id, update.origin, participant_identity, update.text)
+            .with_timestamp(update.timestamp)
+            .with_is_final(update.is_final);
+        message.seq = self.next_seq;
         self.next_seq += 1;
         self.index.insert(key, self.messages.len());
         self.messages.push(message.clone());
@@ -90,7 +85,7 @@ impl Store {
 #[derive(Default)]
 struct Feed {
     store: Store,
-    /// Unbounded, like a session's: the thread must never block on a slow
+    /// Unbounded: the thread must never block on a slow
     /// subscriber, and the rate is bounded by the conversation.
     subscribers: Vec<mpsc::UnboundedSender<ThreadEvent>>,
     closed: bool,
@@ -226,7 +221,7 @@ mod tests {
     fn update(id: &str, text: &str, is_final: bool) -> Update {
         Update {
             id: id.into(),
-            timestamp: DateTime::default(),
+            timestamp: SystemTime::UNIX_EPOCH,
             origin: MessageOrigin::AgentText,
             participant_identity: ParticipantIdentity("agent".into()),
             text: text.into(),

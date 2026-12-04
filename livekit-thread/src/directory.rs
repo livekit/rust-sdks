@@ -14,15 +14,15 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use chrono::{DateTime, Utc};
 use livekit::prelude::ParticipantIdentity;
 use livekit_api::services::threads::ThreadClient;
 use livekit_protocol::agent::agent_thread::{self, CreateRequest, GetItemsRequest, ListRequest};
 use livekit_protocol::agent::chat_context::chat_item;
 use livekit_protocol::agent::chat_message::chat_content::Payload;
 use livekit_protocol::agent::ChatRole;
-use livekit_session::{MessageOrigin, SessionOptions};
+use livekit_session::{MessageOrigin, Session, SessionOptions};
 use livekit_token_source::TokenSourceConfigurable;
 
 use crate::credentials::{A2aTokenSource, ApiKeyTokens, DirectoryTokenSource, RoomTokens};
@@ -52,9 +52,6 @@ pub struct ThreadDirectoryOptions {
     /// `production` for it: no worker registered under that name. An empty
     /// name means the same as `None`.
     pub deployment: Option<String>,
-    /// Options for the [`Session`](livekit_session::Session) of every thread,
-    /// such as whether it uses the platform's audio devices.
-    pub session_options: SessionOptions,
 }
 
 /// The platform's record of a thread, as [`ThreadDirectory::list`] and
@@ -70,7 +67,7 @@ pub struct ThreadInfo {
     /// key `title`. The client does not set attributes.
     pub title: Option<String>,
     /// When the thread was last active.
-    pub last_active: Option<DateTime<Utc>>,
+    pub last_active: Option<SystemTime>,
     /// The thread's attributes, as the application set them.
     pub attributes: HashMap<String, String>,
 }
@@ -119,6 +116,10 @@ pub struct ThreadDirectory {
     pub(crate) inner: Arc<Directory>,
 }
 
+/// Changes the [`SessionOptions`] of a thread's session, after the thread set
+/// its token source.
+type ConfigureSession = Arc<dyn Fn(SessionOptions) -> SessionOptions + Send + Sync>;
+
 #[derive(Clone)]
 pub(crate) struct Directory {
     pub(crate) options: ThreadDirectoryOptions,
@@ -127,10 +128,21 @@ pub(crate) struct Directory {
     pub(crate) endpoint_url: String,
     directory_tokens: Arc<dyn DirectoryTokenSource>,
     pub(crate) a2a_tokens: Arc<dyn A2aTokenSource>,
-    pub(crate) room_tokens: RoomTokens,
+    room_tokens: RoomTokens,
+    configure_session: Option<ConfigureSession>,
 }
 
 impl Directory {
+    /// A new session for the thread `thread_id`.
+    pub(crate) fn session(&self, thread_id: &str) -> Session {
+        let options = self.room_tokens.session_options(&self.options, thread_id);
+        let options = match &self.configure_session {
+            Some(configure) => configure(options),
+            None => options,
+        };
+        Session::new(options)
+    }
+
     /// A threads service client for one operation, with a token that is fresh
     /// when the operation starts.
     ///
@@ -166,6 +178,7 @@ impl ThreadDirectory {
                 directory_tokens: tokens.clone(),
                 a2a_tokens: tokens.clone(),
                 room_tokens: RoomTokens::Local(tokens),
+                configure_session: None,
             }),
         }
     }
@@ -190,6 +203,29 @@ impl ThreadDirectory {
     ) -> Self {
         let mut directory = (*self.inner).clone();
         directory.room_tokens = RoomTokens::Remote(Arc::new(token_source));
+        Self { inner: Arc::new(directory) }
+    }
+
+    /// Changes the options of every thread's [`Session`], such as whether it
+    /// uses the platform's audio devices. `configure` gets the options with
+    /// the thread's token source already set, and its result creates the
+    /// session. A later call replaces `configure`.
+    ///
+    /// Applies to threads created or opened afterwards.
+    ///
+    /// ```no_run
+    /// # use livekit_thread::{ThreadDirectory, ThreadDirectoryOptions};
+    /// # fn run(options: ThreadDirectoryOptions) {
+    /// let directory = ThreadDirectory::with_api_key("wss://example", "key", "secret", options)
+    ///     .with_session_options(|options| options.with_platform_audio(false));
+    /// # }
+    /// ```
+    pub fn with_session_options(
+        self,
+        configure: impl Fn(SessionOptions) -> SessionOptions + Send + Sync + 'static,
+    ) -> Self {
+        let mut directory = (*self.inner).clone();
+        directory.configure_session = Some(Arc::new(configure));
         Self { inner: Arc::new(directory) }
     }
 
@@ -340,7 +376,7 @@ fn history_update(
     let timestamp = message.created_at.as_ref().and_then(|t| timestamp(t.seconds, t.nanos));
     Some(Update {
         id,
-        timestamp: timestamp.unwrap_or_default(),
+        timestamp: timestamp.unwrap_or(UNIX_EPOCH),
         origin,
         participant_identity: participant_identity.clone(),
         text,
@@ -348,8 +384,11 @@ fn history_update(
     })
 }
 
-fn timestamp(seconds: i64, nanos: i32) -> Option<DateTime<Utc>> {
-    DateTime::from_timestamp(seconds, u32::try_from(nanos).unwrap_or(0))
+/// A protobuf timestamp, or `None` before the Unix epoch or out of range.
+fn timestamp(seconds: i64, nanos: i32) -> Option<SystemTime> {
+    let seconds = u64::try_from(seconds).ok()?;
+    let nanos = u64::try_from(nanos).unwrap_or(0);
+    UNIX_EPOCH.checked_add(Duration::from_secs(seconds))?.checked_add(Duration::from_nanos(nanos))
 }
 
 #[cfg(test)]
@@ -362,7 +401,6 @@ mod tests {
             endpoint: "frontend".into(),
             scope: "demo-user".into(),
             deployment: deployment.map(str::to_owned),
-            session_options: SessionOptions::default(),
         }
     }
 

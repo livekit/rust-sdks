@@ -16,8 +16,8 @@
 //! events as one growing answer.
 
 use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
 
-use chrono::{DateTime, Utc};
 use livekit::prelude::ParticipantIdentity;
 use livekit_session::MessageOrigin;
 use tokio::sync::mpsc;
@@ -39,7 +39,7 @@ pub(crate) struct Turn {
     /// Set when the turn ends with a question for the user.
     input_task: Arc<Mutex<Option<String>>>,
     agent: ParticipantIdentity,
-    started: DateTime<Utc>,
+    started: SystemTime,
     /// The task of the turn. The answer message has this id.
     task_id: Option<String>,
     answer: String,
@@ -55,7 +55,7 @@ impl Turn {
             events,
             input_task,
             agent,
-            started: Utc::now(),
+            started: SystemTime::now(),
             task_id: None,
             answer: String::new(),
         }

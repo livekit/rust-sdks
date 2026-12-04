@@ -15,9 +15,11 @@
 use std::mem;
 use std::sync::{Arc, Mutex};
 
-use chrono::Utc;
+use std::time::SystemTime;
+
+use futures_util::StreamExt;
 use livekit::prelude::ParticipantIdentity;
-use livekit_session::{Message, MessageOrigin, Session, SessionEvent};
+use livekit_session::{Message, MessageOrigin, Session, SessionEvent, SessionEventStream};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 
@@ -113,7 +115,7 @@ impl Thread {
     /// Must be called within a Tokio runtime.
     pub(crate) fn new(directory: Arc<Directory>, info: ThreadInfo, history: Vec<Update>) -> Self {
         let shared = Arc::new(Shared::new(history));
-        let session = directory.room_tokens.session(&directory.options, &info.id);
+        let session = directory.session(&info.id);
         let (a2a, a2a_events) = A2aClient::new(
             Arc::clone(&directory.a2a_tokens),
             &directory.endpoint_url,
@@ -158,7 +160,8 @@ impl Thread {
 
     /// A receiver of changes to the feed and of ended turns.
     ///
-    /// Unbounded, like [`Session::subscribe`]. Drop the receiver to
+    /// Unbounded: the thread never blocks on a slow subscriber, and the
+    /// rate is bounded by the conversation. Drop the receiver to
     /// unsubscribe. The receiver ends when the thread ends.
     ///
     /// To show the feed and then follow it, use
@@ -218,7 +221,7 @@ impl Thread {
         // turn reaches the feed: the turn runs only after `start`.
         let message = self.shared.upsert(Update {
             id: accepted.message_id().to_owned(),
-            timestamp: Utc::now(),
+            timestamp: SystemTime::now(),
             origin: MessageOrigin::UserInput,
             participant_identity: self.user.clone(),
             text: text.to_owned(),
@@ -275,13 +278,13 @@ impl Drop for Thread {
 /// Copies the session's messages and the A2A client's events into the
 /// thread's feed and state, until the thread aborts this task.
 async fn forward(
-    mut session: mpsc::UnboundedReceiver<SessionEvent>,
+    mut session: SessionEventStream,
     mut text: mpsc::UnboundedReceiver<ClientEvent>,
     shared: Arc<Shared>,
 ) {
     loop {
         tokio::select! {
-            event = session.recv() => match event {
+            event = session.next() => match event {
                 Some(SessionEvent::MessageUpserted(message)) => {
                     shared.upsert(Update::from(message));
                 }
@@ -307,7 +310,7 @@ mod tests {
 
     use livekit_protocol::agent::agent_thread;
 
-    use crate::{SessionOptions, ThreadDirectory, ThreadDirectoryOptions};
+    use crate::{ThreadDirectory, ThreadDirectoryOptions};
 
     fn thread() -> Thread {
         let directory = ThreadDirectory::with_api_key(
@@ -319,7 +322,6 @@ mod tests {
                 endpoint: "chat".into(),
                 scope: "user".into(),
                 deployment: None,
-                session_options: SessionOptions::default(),
             },
         );
         let info = agent_thread::Thread { thread_id: "AT_test".into(), ..Default::default() };

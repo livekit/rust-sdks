@@ -25,7 +25,7 @@
 //! Tokio.
 //!
 //! ```no_run
-//! use livekit_thread::{SessionOptions, ThreadDirectory, ThreadDirectoryOptions};
+//! use livekit_thread::{ThreadDirectory, ThreadDirectoryOptions};
 //!
 //! # async fn run() -> Result<(), Box<dyn std::error::Error>> {
 //! let directory = ThreadDirectory::with_api_key(
@@ -37,7 +37,6 @@
 //!         endpoint: "chat".into(),
 //!         scope: "user-123".into(),
 //!         deployment: None,
-//!         session_options: SessionOptions::default(),
 //!     },
 //! );
 //!

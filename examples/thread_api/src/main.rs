@@ -29,8 +29,8 @@ use livekit_protocol::agent::chat_context::chat_item;
 use livekit_protocol::agent::chat_message::chat_content::Payload;
 use livekit_protocol::agent::{ChatMessage, ChatRole};
 use livekit_thread::{
-    Message, MessageOrigin, SessionOptions, SessionState, ThreadDirectory, ThreadDirectoryOptions,
-    ThreadEvent, TurnOutcome,
+    Message, MessageOrigin, SessionState, ThreadDirectory, ThreadDirectoryOptions, ThreadEvent,
+    TurnOutcome,
 };
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::{mpsc, watch};
@@ -193,13 +193,7 @@ async fn chat(
         url,
         api_key,
         api_secret,
-        ThreadDirectoryOptions {
-            agent_name,
-            endpoint,
-            scope: scope.to_owned(),
-            deployment,
-            session_options: SessionOptions::default(),
-        },
+        ThreadDirectoryOptions { agent_name, endpoint, scope: scope.to_owned(), deployment },
     );
     let thread = match env::var("THREAD_ID") {
         Ok(id) => directory.open(&id).await?,
@@ -256,9 +250,9 @@ async fn chat(
 
 /// Prints the call's connection and agent state when they change.
 async fn print_call_state(mut state: watch::Receiver<SessionState>) {
-    let mut call = *state.borrow_and_update();
+    let mut call = state.borrow_and_update().clone();
     while state.changed().await.is_ok() {
-        let current = *state.borrow_and_update();
+        let current = state.borrow_and_update().clone();
         if current != call {
             call = current;
             println!("(call: {:?}, agent: {:?})", call.connection, call.agent);

@@ -23,9 +23,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use livekit_protocol::{RoomAgentDispatch, RoomConfiguration};
-use livekit_session::Session;
+use livekit_session::SessionOptions;
 use livekit_token::{
-    AccessToken, AccessTokenError, AgentEndpointGrants, AgentGrants, AgentThreadGrants, VideoGrants,
+    AccessToken, AccessTokenError, AgentEndpointGrants, AgentThreadGrants, VideoGrants,
 };
 use livekit_token_source::{
     TokenSourceConfigurable, TokenSourceError, TokenSourceFetchOptions, TokenSourceFixed,
@@ -135,7 +135,6 @@ impl DirectoryTokenSource for ApiKeyTokens {
     async fn fetch_directory_token(&self) -> Result<String, TokenError> {
         Ok(AccessToken::with_api_key(&self.api_key, &self.api_secret)
             .with_ttl(DIRECTORY_TOKEN_TTL)
-            .with_agent_grants(AgentGrants { database_admin: true, ..Default::default() })
             .with_agent_thread_grants(AgentThreadGrants {
                 all: true,
                 list: true,
@@ -220,13 +219,18 @@ pub(crate) enum RoomTokens {
 }
 
 impl RoomTokens {
-    /// The session of the thread `thread_id`.
-    pub(crate) fn session(&self, options: &ThreadDirectoryOptions, thread_id: &str) -> Session {
-        let session_options = options.session_options.clone();
+    /// The options of the session of the thread `thread_id`, with its token
+    /// source set.
+    pub(crate) fn session_options(
+        &self,
+        options: &ThreadDirectoryOptions,
+        thread_id: &str,
+    ) -> SessionOptions {
         match self {
-            Self::Local(tokens) => {
-                Session::new(RoomTokenSource::new(Arc::clone(tokens), thread_id), session_options)
-            }
+            Self::Local(tokens) => SessionOptions::new_fixed_source(RoomTokenSource::new(
+                Arc::clone(tokens),
+                thread_id,
+            )),
             Self::Remote(source) => {
                 let mut fetch_options = TokenSourceFetchOptions::new()
                     .with_agent_name(&options.agent_name)
@@ -235,10 +239,9 @@ impl RoomTokens {
                 if let Some(deployment) = options.deployment.as_deref().filter(|d| !d.is_empty()) {
                     fetch_options = fetch_options.with_deployment(deployment);
                 }
-                Session::with_fetch_options(
+                SessionOptions::new_configurable_source(
                     SharedSource(Arc::clone(source)),
                     fetch_options,
-                    session_options,
                 )
             }
         }
@@ -260,7 +263,7 @@ impl TokenSourceConfigurable for SharedSource {
 
 #[cfg(test)]
 mod tests {
-    use livekit_session::SessionOptions;
+    use livekit_session::Session;
     use livekit_token::TokenVerifier;
 
     use super::*;
@@ -271,7 +274,6 @@ mod tests {
             endpoint: "chat".into(),
             scope: "user".into(),
             deployment: None,
-            session_options: SessionOptions::default(),
         };
         ApiKeyTokens::new("key", "secret", "wss://example.invalid", &options)
     }
@@ -321,10 +323,10 @@ mod tests {
             endpoint: "chat".into(),
             scope: "user".into(),
             deployment: Some("staging".into()),
-            session_options: SessionOptions::default().with_platform_audio(false),
         };
 
-        let session = source.session(&options, "AT_1");
+        let session =
+            Session::new(source.session_options(&options, "AT_1").with_platform_audio(false));
         assert!(session.start().await.is_err());
 
         let expected = TokenSourceFetchOptions::new()

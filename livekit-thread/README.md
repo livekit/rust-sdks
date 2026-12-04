@@ -10,7 +10,7 @@ A `ThreadDirectory` lists the threads of one scope (usually one user), creates n
 opens existing ones.
 
 ```rust
-use livekit_thread::{SessionOptions, ThreadDirectory, ThreadDirectoryOptions};
+use livekit_thread::{ThreadDirectory, ThreadDirectoryOptions};
 
 let directory = ThreadDirectory::with_api_key(
     "wss://my-project.livekit.cloud",
@@ -21,7 +21,6 @@ let directory = ThreadDirectory::with_api_key(
         endpoint: "chat".into(),
         scope: "user-123".into(),
         deployment: None,
-        session_options: SessionOptions::default(),
     },
 );
 
