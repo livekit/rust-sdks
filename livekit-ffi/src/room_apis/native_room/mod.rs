@@ -53,6 +53,8 @@ mod rpc;
 pub use rpc::*;
 pub(crate) mod log_forward;
 mod records;
+#[cfg(test)]
+mod tests;
 
 pub use events::NativeRoomEventCursor;
 use events::{Backlog, End};
