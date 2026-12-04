@@ -636,7 +636,7 @@ name = "bindgens"
 version = "0.1.0"
 dependencies = [
  "camino",
- "uniffi",
+ "uniffi 0.31.1",
  "uniffi-dart",
 ]
 
@@ -1376,9 +1376,9 @@ dependencies = [
 
 [[package]]
 name = "crossbeam-epoch"
-version = "0.9.20"
+version = "0.9.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2d6914041f254d6e9176c01941b21115dcfb7089e55135a35411081bd106ef3f"
+checksum = "dc74980687109a3b14c72fd458107bf0baa1da1a1a805e178d15501ba9b86d9d"
 dependencies = [
  "crossbeam-utils",
 ]
@@ -3550,6 +3550,30 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e2db585e1d738fc771bf08a151420d3ed193d9d895a36df7f6f8a9456b911ddc"
 
 [[package]]
+name = "kio"
+version = "0.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "160f8bb992df2bb176b539d8984d98775cc74305912970f4c5408c81c006c567"
+dependencies = [
+ "crossbeam-epoch",
+ "kio-macros",
+ "libc",
+ "rand 0.10.2",
+ "smallvec",
+]
+
+[[package]]
+name = "kio-macros"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "43eca7a46723330d3acd8ce9b0715e0125cadbc55e334645f1296d78dbf5a0c4"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.3",
+]
+
+[[package]]
 name = "kstring"
 version = "2.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3661,6 +3685,7 @@ dependencies = [
  "thiserror 2.0.19",
  "tokio",
  "tokio-stream",
+ "uniffi 0.31.1",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
@@ -3770,6 +3795,7 @@ dependencies = [
  "chrono",
  "futures-util",
  "http 1.4.2",
+ "kio",
  "lazy_static",
  "libloading 0.8.9",
  "libwebrtc",
@@ -3793,6 +3819,7 @@ dependencies = [
  "thiserror 1.0.69",
  "tokio",
  "tokio-stream",
+ "uniffi 0.31.1",
 ]
 
 [[package]]
@@ -3849,7 +3876,7 @@ version = "0.2.1"
 dependencies = [
  "bytes",
  "livekit-protocol",
- "uniffi",
+ "uniffi 0.31.1",
 ]
 
 [[package]]
@@ -3894,7 +3921,7 @@ dependencies = [
  "thiserror 2.0.19",
  "tokio",
  "tokio-stream",
- "uniffi",
+ "uniffi 0.31.1",
 ]
 
 [[package]]
@@ -3913,6 +3940,7 @@ dependencies = [
  "futures-util",
  "imgproc",
  "jni 0.21.1",
+ "kio",
  "lazy_static",
  "link-cplusplus",
  "livekit",
@@ -3935,7 +3963,8 @@ dependencies = [
  "thiserror 2.0.19",
  "tokio",
  "tokio-util",
- "uniffi",
+ "uniffi 0.31.1",
+ "uniffi_build 0.31.1",
  "webrtc-sys",
  "webrtc-sys-build",
 ]
@@ -3956,7 +3985,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tokio-tungstenite",
- "uniffi",
+ "uniffi 0.31.1",
  "url",
 ]
 
@@ -4054,7 +4083,7 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.19",
  "tokio",
- "uniffi",
+ "uniffi 0.31.1",
  "url",
 ]
 
@@ -8140,19 +8169,32 @@ checksum = "b4ac048d71ede7ee76d585517add45da530660ef4390e49b098733c6e897f254"
 
 [[package]]
 name = "uniffi"
-version = "0.31.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "46eefd5468602930da46b1f49d3448c6dfc2e81295f93120f23f8174fd70267f"
+version = "0.31.1"
+source = "git+https://github.com/mozilla/uniffi-rs?rev=ec08cf9db85e938c37e2ecb4a5dec5ad4a68f95a#ec08cf9db85e938c37e2ecb4a5dec5ad4a68f95a"
 dependencies = [
  "anyhow",
  "camino",
  "cargo_metadata 0.19.2",
  "clap",
- "uniffi_bindgen",
- "uniffi_build",
- "uniffi_core",
- "uniffi_macros",
- "uniffi_pipeline",
+ "uniffi_bindgen 0.31.1",
+ "uniffi_core 0.31.1",
+ "uniffi_macros 0.31.1",
+ "uniffi_pipeline 0.31.1",
+]
+
+[[package]]
+name = "uniffi"
+version = "0.31.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "46eefd5468602930da46b1f49d3448c6dfc2e81295f93120f23f8174fd70267f"
+dependencies = [
+ "anyhow",
+ "cargo_metadata 0.19.2",
+ "uniffi_bindgen 0.31.2",
+ "uniffi_build 0.31.2",
+ "uniffi_core 0.31.2",
+ "uniffi_macros 0.31.2",
+ "uniffi_pipeline 0.31.2",
 ]
 
 [[package]]
@@ -8171,9 +8213,34 @@ dependencies = [
  "serde",
  "stringcase 0.4.0",
  "toml 0.9.12+spec-1.1.0",
- "uniffi",
- "uniffi_bindgen",
+ "uniffi 0.31.2",
+ "uniffi_bindgen 0.31.2",
  "uniffi_dart_macro",
+]
+
+[[package]]
+name = "uniffi_bindgen"
+version = "0.31.1"
+source = "git+https://github.com/mozilla/uniffi-rs?rev=ec08cf9db85e938c37e2ecb4a5dec5ad4a68f95a#ec08cf9db85e938c37e2ecb4a5dec5ad4a68f95a"
+dependencies = [
+ "anyhow",
+ "askama",
+ "camino",
+ "cargo_metadata 0.19.2",
+ "fs-err",
+ "glob",
+ "goblin",
+ "heck",
+ "indexmap 2.14.0",
+ "once_cell",
+ "serde",
+ "tempfile",
+ "textwrap",
+ "toml 0.9.12+spec-1.1.0",
+ "uniffi_internal_macros 0.31.1",
+ "uniffi_meta 0.31.1",
+ "uniffi_pipeline 0.31.1",
+ "uniffi_udl 0.31.1",
 ]
 
 [[package]]
@@ -8196,10 +8263,20 @@ dependencies = [
  "tempfile",
  "textwrap",
  "toml 0.9.12+spec-1.1.0",
- "uniffi_internal_macros",
- "uniffi_meta",
- "uniffi_pipeline",
- "uniffi_udl",
+ "uniffi_internal_macros 0.31.2",
+ "uniffi_meta 0.31.2",
+ "uniffi_pipeline 0.31.2",
+ "uniffi_udl 0.31.2",
+]
+
+[[package]]
+name = "uniffi_build"
+version = "0.31.1"
+source = "git+https://github.com/mozilla/uniffi-rs?rev=ec08cf9db85e938c37e2ecb4a5dec5ad4a68f95a#ec08cf9db85e938c37e2ecb4a5dec5ad4a68f95a"
+dependencies = [
+ "anyhow",
+ "camino",
+ "uniffi_bindgen 0.31.1",
 ]
 
 [[package]]
@@ -8210,7 +8287,19 @@ checksum = "744fe15bcd3e2b1712a4573a45ce749af19cf28d69027ca5789619014955668c"
 dependencies = [
  "anyhow",
  "camino",
- "uniffi_bindgen",
+ "uniffi_bindgen 0.31.2",
+]
+
+[[package]]
+name = "uniffi_core"
+version = "0.31.1"
+source = "git+https://github.com/mozilla/uniffi-rs?rev=ec08cf9db85e938c37e2ecb4a5dec5ad4a68f95a#ec08cf9db85e938c37e2ecb4a5dec5ad4a68f95a"
+dependencies = [
+ "anyhow",
+ "async-compat",
+ "bytes",
+ "once_cell",
+ "static_assertions",
 ]
 
 [[package]]
@@ -8236,7 +8325,19 @@ dependencies = [
  "quote",
  "stringcase 0.3.0",
  "syn 1.0.109",
- "uniffi",
+ "uniffi 0.31.2",
+]
+
+[[package]]
+name = "uniffi_internal_macros"
+version = "0.31.1"
+source = "git+https://github.com/mozilla/uniffi-rs?rev=ec08cf9db85e938c37e2ecb4a5dec5ad4a68f95a#ec08cf9db85e938c37e2ecb4a5dec5ad4a68f95a"
+dependencies = [
+ "anyhow",
+ "indexmap 2.14.0",
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -8254,6 +8355,22 @@ dependencies = [
 
 [[package]]
 name = "uniffi_macros"
+version = "0.31.1"
+source = "git+https://github.com/mozilla/uniffi-rs?rev=ec08cf9db85e938c37e2ecb4a5dec5ad4a68f95a#ec08cf9db85e938c37e2ecb4a5dec5ad4a68f95a"
+dependencies = [
+ "camino",
+ "fs-err",
+ "once_cell",
+ "proc-macro2",
+ "quote",
+ "serde",
+ "syn 2.0.119",
+ "toml 0.9.12+spec-1.1.0",
+ "uniffi_meta 0.31.1",
+]
+
+[[package]]
+name = "uniffi_macros"
 version = "0.31.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "eeb8617ee814de22caf7417bf514715ba0b3f46bd9d5a5d794413fd8282cb737"
@@ -8266,7 +8383,18 @@ dependencies = [
  "serde",
  "syn 2.0.119",
  "toml 0.9.12+spec-1.1.0",
- "uniffi_meta",
+ "uniffi_meta 0.31.2",
+]
+
+[[package]]
+name = "uniffi_meta"
+version = "0.31.1"
+source = "git+https://github.com/mozilla/uniffi-rs?rev=ec08cf9db85e938c37e2ecb4a5dec5ad4a68f95a#ec08cf9db85e938c37e2ecb4a5dec5ad4a68f95a"
+dependencies = [
+ "anyhow",
+ "siphasher",
+ "uniffi_internal_macros 0.31.1",
+ "uniffi_pipeline 0.31.1",
 ]
 
 [[package]]
@@ -8277,8 +8405,20 @@ checksum = "58d5b94fc92803d21b2928bd15c6f06e57609b95caf98ea561c99cda1b6d2a25"
 dependencies = [
  "anyhow",
  "siphasher",
- "uniffi_internal_macros",
- "uniffi_pipeline",
+ "uniffi_internal_macros 0.31.2",
+ "uniffi_pipeline 0.31.2",
+]
+
+[[package]]
+name = "uniffi_pipeline"
+version = "0.31.1"
+source = "git+https://github.com/mozilla/uniffi-rs?rev=ec08cf9db85e938c37e2ecb4a5dec5ad4a68f95a#ec08cf9db85e938c37e2ecb4a5dec5ad4a68f95a"
+dependencies = [
+ "anyhow",
+ "heck",
+ "indexmap 2.14.0",
+ "tempfile",
+ "uniffi_internal_macros 0.31.1",
 ]
 
 [[package]]
@@ -8291,7 +8431,18 @@ dependencies = [
  "heck",
  "indexmap 2.14.0",
  "tempfile",
- "uniffi_internal_macros",
+ "uniffi_internal_macros 0.31.2",
+]
+
+[[package]]
+name = "uniffi_udl"
+version = "0.31.1"
+source = "git+https://github.com/mozilla/uniffi-rs?rev=ec08cf9db85e938c37e2ecb4a5dec5ad4a68f95a#ec08cf9db85e938c37e2ecb4a5dec5ad4a68f95a"
+dependencies = [
+ "anyhow",
+ "textwrap",
+ "uniffi_meta 0.31.1",
+ "weedle2 5.0.0 (git+https://github.com/mozilla/uniffi-rs?rev=ec08cf9db85e938c37e2ecb4a5dec5ad4a68f95a)",
 ]
 
 [[package]]
@@ -8302,8 +8453,8 @@ checksum = "fc0a1d0a0252ce1af9e8ce78ba67ac0d8937fb2bedaf10cbddd43d3614d06ec6"
 dependencies = [
  "anyhow",
  "textwrap",
- "uniffi_meta",
- "weedle2",
+ "uniffi_meta 0.31.2",
+ "weedle2 5.0.0 (registry+https://github.com/rust-lang/crates.io-index)",
 ]
 
 [[package]]
@@ -8771,6 +8922,14 @@ name = "weedle2"
 version = "5.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "998d2c24ec099a87daf9467808859f9d82b61f1d9c9701251aea037f514eae0e"
+dependencies = [
+ "nom 7.1.3",
+]
+
+[[package]]
+name = "weedle2"
+version = "5.0.0"
+source = "git+https://github.com/mozilla/uniffi-rs?rev=ec08cf9db85e938c37e2ecb4a5dec5ad4a68f95a#ec08cf9db85e938c37e2ecb4a5dec5ad4a68f95a"
 dependencies = [
  "nom 7.1.3",
 ]
