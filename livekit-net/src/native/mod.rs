@@ -13,8 +13,8 @@
 // limitations under the License.
 
 mod connection;
+mod direct;
 mod proxy;
-mod tcp_connect;
 
 use crate::{
     Header, HttpClient, HttpMethod, HttpResponse, TransportError, WsClient, WsConnectResult,
