@@ -130,6 +130,7 @@ impl From<EncryptionType> for i32 {
 /// enum.
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 #[non_exhaustive]
+#[cfg_attr(feature = "room-uniffi", derive(uniffi::Enum))]
 pub enum ClientCapability {
     Unused,
     PacketTrailer,

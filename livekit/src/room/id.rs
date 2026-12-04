@@ -76,3 +76,14 @@ macro_rules! impl_from_prefix {
 impl_from_prefix!(RoomSid, ROOM_PREFIX);
 impl_from_prefix!(ParticipantSid, PARTICIPANT_PREFIX);
 impl_from_prefix!(TrackSid, TRACK_PREFIX);
+
+#[cfg(feature = "uniffi")]
+uniffi::custom_type!(RoomSid, String, {
+    lower: |sid| sid.into(),
+    try_lift: |sid| RoomSid::try_from(sid).map_err(uniffi::deps::anyhow::Error::msg),
+});
+#[cfg(feature = "uniffi")]
+uniffi::custom_type!(TrackSid, String, {
+    lower: |sid| sid.into(),
+    try_lift: |sid| TrackSid::try_from(sid).map_err(uniffi::deps::anyhow::Error::msg),
+});

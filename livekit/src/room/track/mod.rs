@@ -49,6 +49,7 @@ pub enum TrackError {
 
 /// Identifies the core audio/video domain without exposing native buffers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 pub enum TrackKind {
     Audio,
     Video,
@@ -56,6 +57,7 @@ pub enum TrackKind {
 
 /// Preserves the server-controlled active/paused state in track observations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 pub enum StreamState {
     Active,
     Paused,
@@ -63,6 +65,7 @@ pub enum StreamState {
 
 /// Preserves source intent as domain metadata, independent of host capture adapters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 pub enum TrackSource {
     Unknown,
     Camera,
@@ -311,6 +314,7 @@ pub(super) fn update_info(inner: &Arc<TrackInner>, _track: &Track, new_info: pro
 
 /// Immutable core track values; native media state is deliberately queried separately.
 #[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct TrackValues {
     pub sid: TrackSid,
     pub name: String,
@@ -321,3 +325,18 @@ pub struct TrackValues {
     pub audio_features: Vec<proto::AudioTrackFeature>,
 }
 
+/// UniFFI converters for the protocol enum that [`TrackValues`] carries.
+///
+/// The derive on [`TrackValues`] needs them in this crate. A higher crate shares them with
+/// `uniffi::use_remote_type!`.
+#[cfg(feature = "uniffi")]
+#[uniffi::remote(Enum)]
+pub enum AudioTrackFeature {
+    TfStereo,
+    TfNoDtx,
+    TfAutoGainControl,
+    TfEchoCancellation,
+    TfNoiseSuppression,
+    TfEnhancedNoiseCancellation,
+    TfPreconnectBuffer,
+}

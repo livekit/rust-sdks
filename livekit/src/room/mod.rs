@@ -290,6 +290,7 @@ pub enum RoomEvent {
 
 /// Core connection progress, independent of a foreign pre-connect operation owner.
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 pub enum ConnectionState {
     Disconnected,
     Connected,
@@ -510,6 +511,7 @@ impl Debug for Room {
 
 /// Owned room values captured under the authoritative Room lock; child objects keep separate revisions.
 #[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct RoomInfo {
     pub sid: Option<RoomSid>,
     pub name: String,
@@ -528,6 +530,7 @@ pub struct RoomInfo {
 
 /// Core channel limits and low-watermark configuration, preserved for flow-control inspection.
 #[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct DataChannelOptions {
     pub buffered_amount_low_threshold: u64,
 }
