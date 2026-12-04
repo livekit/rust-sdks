@@ -155,8 +155,9 @@ jobs:
             echo "HACK_CMD=cargo hack --target ${{ matrix.target }}"   >> "$GITHUB_ENV"
           fi
 
-      - name: Cache cargo registry
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      - name: Restore cargo registry
+        id: registry-restore
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: |
             ~/.cargo/registry/index/
@@ -343,3 +344,14 @@ jobs:
             echo "| Curated skipped (unsupported on target) | ${CURATED_SKIPPED:-n/a} |"
             echo "| Curated failures | ${CURATED_FAILED:-n/a} |"
           } >> "$GITHUB_STEP_SUMMARY"
+
+      # Only main saves, so a PR adds no copy for its own Cargo.lock.
+      - name: Save cargo registry
+        if: ${{ !cancelled() && github.ref == 'refs/heads/main' && steps.registry-restore.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+          key: ${{ steps.registry-restore.outputs.cache-primary-key }}
