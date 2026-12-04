@@ -16,9 +16,11 @@
 //! source.
 
 use crate::{
-    encoded::{EncodedFrameType, EncodedVideoCodec, EncodedVideoSource, OwnedEncodedAccessUnit},
     error::SourceError,
     pump::{spawn_pump, PumpError, PumpExit, PumpStats, PumpStop, RunningPump},
+    video::encoded::{
+        EncodedFrameType, EncodedVideoCodec, EncodedVideoSource, OwnedEncodedAccessUnit,
+    },
 };
 use livekit::{
     options::{TrackPublishOptions, VideoEncoderBackend},
@@ -105,7 +107,7 @@ impl<S: EncodedVideoSource> EncodedVideoPump<S> {
     /// this only to run the pump on a thread they create themselves.
     pub fn run(mut self) -> Result<PumpStats, PumpError> {
         let codec = self.source.codec();
-        let mut frames_captured = 0;
+        let mut frames_captured: u64 = 0;
         let mut awaiting_initial_keyframe = true;
         let mut initial_keyframe_requested = false;
         let exit = loop {
@@ -143,7 +145,7 @@ impl<S: EncodedVideoSource> EncodedVideoPump<S> {
 
             let metadata = self.frame_metadata.as_mut().and_then(|callback| callback(&access_unit));
             capture_access_unit(&self.rtc_source, &access_unit, codec, metadata)?;
-            frames_captured += 1;
+            frames_captured = frames_captured.saturating_add(1);
         };
         Ok(PumpStats { frames_captured, exit })
     }
@@ -222,7 +224,9 @@ mod tests {
     use bytes::Bytes;
 
     use super::*;
-    use crate::{encoded::EncodedVideoCodec, error::SourceError, primitive::VideoResolution};
+    use crate::{
+        error::SourceError, video::encoded::EncodedVideoCodec, video::primitive::VideoResolution,
+    };
 
     const RESOLUTION: VideoResolution = VideoResolution { width: 64, height: 36 };
 

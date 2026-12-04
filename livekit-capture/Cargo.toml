@@ -31,9 +31,17 @@ default = []
 serde = ["dep:serde"]
 schemars = ["dep:schemars", "serde"]
 
+# Video sources
+
 # Pixel sources
 source-clock = ["dep:chrono", "dep:pollster", "dep:wgpu", "dep:yuv-sys"]
 source-pattern = ["dep:pollster", "dep:wgpu", "dep:yuv-sys"]
 
-# Encoded sources
+# Audio sources
+
+# <list audio-only sources here>
+
+# Dual sources
+
+# Encoded video and PCM audio capture
 source-gstreamer = ["dep:gstreamer", "dep:gstreamer-app"]
