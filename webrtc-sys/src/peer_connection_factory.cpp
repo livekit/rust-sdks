@@ -17,6 +17,7 @@
 #include "livekit/peer_connection_factory.h"
 
 #include <memory>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -315,5 +316,20 @@ create_peer_connection_factory_with_options(bool zero_playout_delay,
                                                  zero_playout_delay,
                                                  enable_warp);
 }
+
+#ifdef LIVEKIT_TEST
+size_t media_stream_track_count_for_test(uint32_t dropped_tracks) {
+  std::shared_ptr<PeerConnectionFactory> factory =
+      create_peer_connection_factory();
+  std::shared_ptr<AudioTrackSource> source =
+      new_audio_track_source(AudioSourceOptions{}, 48000, 1, 0);
+  std::shared_ptr<AudioTrack> live_track =
+      factory->create_audio_track("live", source);
+  for (uint32_t i = 0; i < dropped_tracks; ++i) {
+    factory->create_audio_track("dropped-" + std::to_string(i), source);
+  }
+  return factory->rtc_runtime()->media_stream_track_count_for_test();
+}
+#endif
 
 }  // namespace livekit_ffi
