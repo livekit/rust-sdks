@@ -316,4 +316,10 @@ create_peer_connection_factory_with_options(bool zero_playout_delay,
                                                  enable_warp);
 }
 
+#ifdef LIVEKIT_TEST
+size_t media_stream_track_count_for_test(const PeerConnectionFactory& factory) {
+  return factory.rtc_runtime()->media_stream_track_count_for_test();
+}
+#endif
+
 }  // namespace livekit_ffi

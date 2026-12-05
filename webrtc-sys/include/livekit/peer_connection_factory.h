@@ -104,4 +104,8 @@ create_peer_connection_factory_with_zero_playout_delay();
 std::shared_ptr<PeerConnectionFactory>
 create_peer_connection_factory_with_options(bool zero_playout_delay,
                                             bool enable_warp);
+
+#ifdef LIVEKIT_TEST
+size_t media_stream_track_count_for_test(const PeerConnectionFactory& factory);
+#endif
 }  // namespace livekit_ffi
