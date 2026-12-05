@@ -101,6 +101,26 @@ impl PeerConnectionFactory {
         }
     }
 
+    /// Same as [`PeerConnectionFactory::with_options`], with an echo canceller
+    /// that runs `model` to estimate the echo left after linear cancellation.
+    ///
+    /// The model only has an effect while software echo cancellation runs.
+    /// Fails if an estimator can't be created from the model.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn with_neural_residual_echo_model(
+        zero_playout_delay: bool,
+        enable_warp: bool,
+        model: &crate::native::neural_residual_echo_model::NeuralResidualEchoModel,
+    ) -> Result<Self, RtcError> {
+        Ok(Self {
+            handle: imp_pcf::PeerConnectionFactory::with_neural_residual_echo_model(
+                zero_playout_delay,
+                enable_warp,
+                model,
+            )?,
+        })
+    }
+
     pub fn create_peer_connection(
         &self,
         config: RtcConfiguration,
