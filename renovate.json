@@ -38,6 +38,14 @@
       "matchUpdateTypes": ["minor", "patch", "digest", "pin"],
       "matchFileNames": ["Cargo.toml"],
       "groupName": "cargo workspace dependencies"
+    },
+    {
+      "description": "verwalter is our own release tool: take each release weekly, without the quarantine",
+      "matchManagers": ["github-actions"],
+      "matchPackageNames": ["livekit/verwalter"],
+      "groupName": "verwalter",
+      "minimumReleaseAge": null,
+      "schedule": ["before 9am on monday"]
     }
   ]
 }
