@@ -134,7 +134,7 @@ pub(crate) fn prepare_publish(
 }
 
 /// Applies the video sender settings that must be in place before media flows: the degradation
-/// preference and, when needed, the frame transformer.
+/// preference, FEC protection and, when needed, the frame transformer.
 pub(crate) fn configure_sender(
     track: &LocalTrack,
     options: &TrackPublishOptions,
@@ -147,13 +147,21 @@ pub(crate) fn configure_sender(
     let resolution = video_track.rtc_source().video_resolution();
     let degradation_pref = options::get_default_degradation_preference(options, resolution.height);
     let mut params = sender.parameters();
+    if params.encodings.len() > 1 && options.fec.mode != options::FecProtectionMode::Disabled {
+        log::warn!(
+            "FEC protection {:?} has no effect on a simulcast track; publish with simulcast disabled to send FlexFEC",
+            options.fec
+        );
+    }
     params.set_degradation_preference(degradation_pref);
+    params.set_fec_protection(Some(options.fec.into()));
     if let Err(e) = sender.set_parameters(params) {
-        log::warn!("Failed to set degradation preference: {:?}", e);
+        log::warn!("Failed to set video sender parameters: {:?}", e);
     } else {
         log::debug!(
-            "Set degradation preference to {:?} for video track (height={})",
+            "Set degradation preference to {:?} and FEC protection to {:?} for video track (height={})",
             degradation_pref,
+            options.fec,
             resolution.height
         );
     }
