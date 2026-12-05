@@ -2777,12 +2777,16 @@ impl SessionInner {
         log::debug!("publisher_negotiation_needed: fast_publish={}", fast_publish);
 
         if fast_publish {
-            if self.negotiation_queue.waiting_for_answer.load(Ordering::Acquire) {
-                log::debug!("already waiting for answer, marking for retry");
-                let mut state = self.negotiation_queue.state.lock();
+            // Decide under the state lock: the negotiation task clears `task_running` under the
+            // same lock when it stops, so a request can never be parked in `PendingRetry` after
+            // the task has already decided to stop.
+            let mut state = self.negotiation_queue.state.lock();
+            if self.negotiation_queue.task_running.load(Ordering::Acquire) {
+                log::debug!("negotiation running, marking for retry");
                 *state = NegotiationState::PendingRetry;
                 return;
             }
+            drop(state);
             self.queue_negotiation();
         } else {
             self.debounce_negotiation();
@@ -2815,14 +2819,16 @@ impl SessionInner {
                         cancel_on_close(&mut close_rx, session.execute_negotiation_with_retry())
                             .await
                             .is_some();
+                    // On completion the loop clears `task_running` itself, under the state lock.
                     if !completed {
                         session
                             .negotiation_queue
                             .waiting_for_answer
                             .store(false, Ordering::Release);
-                        *session.negotiation_queue.state.lock() = NegotiationState::Idle;
+                        let mut state = session.negotiation_queue.state.lock();
+                        *state = NegotiationState::Idle;
+                        session.negotiation_queue.task_running.store(false, Ordering::Release);
                     }
-                    session.negotiation_queue.task_running.store(false, Ordering::Release);
                 }));
             }
             NegotiationState::InProgress => {
@@ -2873,6 +2879,7 @@ impl SessionInner {
                 _ => {
                     log::debug!("negotiation completed");
                     *state = NegotiationState::Idle;
+                    self.negotiation_queue.task_running.store(false, Ordering::Release);
                     break;
                 }
             }
