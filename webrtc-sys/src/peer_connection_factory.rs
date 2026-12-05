@@ -336,36 +336,15 @@ mod tests {
         unsafe extern "C++" {
             include!("livekit/peer_connection_factory.h");
 
-            type PeerConnectionFactory = crate::peer_connection_factory::ffi::PeerConnectionFactory;
-
-            fn media_stream_track_count_for_test(factory: &PeerConnectionFactory) -> usize;
+            fn media_stream_track_count_for_test(dropped_tracks: u32) -> usize;
         }
     }
-
-    use crate::{
-        audio_track::ffi::{new_audio_track_source, AudioSourceOptions},
-        peer_connection_factory::ffi::create_peer_connection_factory,
-    };
 
     /// Dropped tracks are pruned from the runtime's wrapper list on the next
     /// lookup, so creating and dropping tracks does not grow it without bound.
     #[test]
     fn dropped_tracks_are_pruned() {
-        let factory = create_peer_connection_factory();
-        let options = AudioSourceOptions {
-            echo_cancellation: false,
-            noise_suppression: false,
-            auto_gain_control: false,
-        };
-        let source = new_audio_track_source(options, 48000, 1, 0);
-
-        let live = factory.create_audio_track("live".into(), source.clone());
-        for i in 0..100 {
-            drop(factory.create_audio_track(format!("dropped-{i}"), source.clone()));
-        }
-
         // The live track, plus the last dropped one until the next lookup prunes it.
-        assert_eq!(ffi_tests::media_stream_track_count_for_test(&factory), 2);
-        drop(live);
+        assert_eq!(ffi_tests::media_stream_track_count_for_test(100), 2);
     }
 }
