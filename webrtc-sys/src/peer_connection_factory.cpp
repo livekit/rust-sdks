@@ -86,9 +86,24 @@ class EnableWarpFieldTrials final : public webrtc::FieldTrialsView {
   }
 };
 
+// Offers the hybrid post-quantum X25519MLKEM768 group first in the DTLS 1.3
+// key exchange, via the WebRTC-EnableDtlsPqc field trial. A peer that lacks it
+// negotiates X25519 instead (or DTLS 1.2, which never offers it), so it is
+// always on, as in the LiveKit server (livekit/livekit#5310).
+class DtlsPqcFieldTrials final : public webrtc::FieldTrialsView {
+ public:
+  std::string Lookup(absl::string_view key) const override {
+    return key == "WebRTC-EnableDtlsPqc" ? "Enabled" : "";
+  }
+
+  std::unique_ptr<webrtc::FieldTrialsView> CreateCopy() const override {
+    return std::make_unique<DtlsPqcFieldTrials>();
+  }
+};
+
 // An Environment accepts a single FieldTrialsView, so to enable several
-// independent trial groups (e.g. zero-playout-delay AND WARP) we combine their
-// views into one: Lookup delegates to each sub-view and returns the first
+// independent trial groups (zero-playout-delay, WARP, DTLS PQC) we combine
+// their views into one: Lookup delegates to each sub-view and returns the first
 // non-empty result. The groups' keys are disjoint, so ordering is irrelevant.
 class CompositeFieldTrials final : public webrtc::FieldTrialsView {
  public:
@@ -120,10 +135,11 @@ class CompositeFieldTrials final : public webrtc::FieldTrialsView {
 };
 
 // zero_playout_delay and enable_warp are independent and may both be enabled;
-// their field-trial views are composed into one.
+// their field-trial views are composed into one, with DTLS PQC always on.
 webrtc::Environment CreateEnvironment(bool zero_playout_delay,
                                       bool enable_warp) {
   std::vector<std::unique_ptr<webrtc::FieldTrialsView>> views;
+  views.push_back(std::make_unique<DtlsPqcFieldTrials>());
   if (zero_playout_delay) {
     views.push_back(std::make_unique<ZeroPlayoutDelayFieldTrials>());
   }
@@ -131,9 +147,6 @@ webrtc::Environment CreateEnvironment(bool zero_playout_delay,
     views.push_back(std::make_unique<EnableWarpFieldTrials>());
   }
 
-  if (views.empty()) {
-    return webrtc::CreateEnvironment();
-  }
   return webrtc::CreateEnvironment(
       std::make_unique<CompositeFieldTrials>(std::move(views)));
 }
