@@ -17,7 +17,7 @@ use std::{borrow::Cow, slice};
 use livekit::webrtc::prelude::*;
 
 use super::FfiHandle;
-use crate::{proto, server, FfiError, FfiHandleId, FfiResult};
+use crate::{proto, server, server::async_request::policy, FfiError, FfiHandleId, FfiResult};
 
 pub struct FfiAudioSource {
     pub handle_id: FfiHandleId,
@@ -106,7 +106,23 @@ impl FfiAudioSource {
         let buffer = capture.buffer;
 
         let source = self.source.clone();
-        let async_id = server.resolve_async_id(capture.request_async_id);
+        // Untracked: this runs per audio frame, roughly 100 requests per second per
+        // source, and tracking costs a registry entry and a boxed closure each time.
+        // The tradeoff is that nothing here will catch a handler that fails to answer,
+        // so this path has to be correct on its own.
+        let request = server.begin_request(
+            capture.request_async_id,
+            "capture_audio_frame",
+            policy::HOT_PATH,
+            |async_id, reason| {
+                proto::CaptureAudioFrameCallback {
+                    async_id,
+                    error: Some(format!("failed to capture audio frame: {reason}")),
+                }
+                .into()
+            },
+        );
+        let async_id = request.async_id();
 
         let data = unsafe {
             let len = buffer.num_channels * buffer.samples_per_channel;
@@ -128,21 +144,28 @@ impl FfiAudioSource {
                     };
 
                     let res = source.capture_frame(&audio_frame).await;
-                    if let Err(e) = server.send_event(
+                    request.complete(
                         proto::CaptureAudioFrameCallback {
                             async_id,
                             error: res.err().map(|e| e.to_string()),
                         }
                         .into(),
-                    ) {
-                        log::error!(
-                            "[AUDIO_CAPTURE] Failed to send callback async_id={}: {}",
-                            async_id,
-                            e
-                        );
-                    }
+                    );
                 }
-                _ => {}
+                // Only a native source accepts manually captured frames. This used to
+                // fall through without sending anything, so capturing into any other
+                // source blocked the caller forever; answer with the error instead.
+                _ => {
+                    request.complete(
+                        proto::CaptureAudioFrameCallback {
+                            async_id,
+                            error: Some(
+                                "this audio source does not accept captured frames".to_string(),
+                            ),
+                        }
+                        .into(),
+                    );
+                }
             }
         });
         server.watch_panic(handle);

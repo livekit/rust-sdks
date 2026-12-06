@@ -33,6 +33,7 @@ use tokio::{sync::oneshot, task::JoinHandle};
 
 use crate::{proto, proto::FfiEvent, FfiError, FfiHandleId, FfiResult, INVALID_HANDLE};
 
+pub mod async_request;
 pub mod audio_plugin;
 pub mod audio_source;
 pub mod audio_stream;
@@ -100,6 +101,9 @@ pub struct FfiServer {
     /// The URL and task of each prepare request, so that [`Self::dispose`] can undo them: a
     /// prepare leaves a region refresh running that no room or handle owns.
     prepared_connections: Mutex<Vec<(String, JoinHandle<()>)>>,
+    /// In-flight async requests, so every one of them is guaranteed an answer.
+    /// See [`async_request`].
+    async_requests: async_request::AsyncRequests,
 }
 
 impl Default for FfiServer {
@@ -149,6 +153,7 @@ impl Default for FfiServer {
             logger,
             handle_dropped_txs: Default::default(),
             prepared_connections: Default::default(),
+            async_requests: Default::default(),
         }
     }
 }
@@ -236,8 +241,18 @@ impl FfiServer {
         self.next_id.fetch_add(1, Ordering::Relaxed)
     }
 
+    /// In-flight async requests. See [`async_request`].
+    pub fn async_requests(&self) -> &async_request::AsyncRequests {
+        &self.async_requests
+    }
+
     /// Resolves the async_id to use for a request.
     /// Uses the client-provided ID if available, otherwise generates a new one.
+    ///
+    /// Prefer [`Self::begin_request`], which additionally guarantees the request is
+    /// answered. This remains for the call sites not yet converted; an `async_id` obtained
+    /// here is tracked by nothing, so a handler that fails to emit its callback leaves the
+    /// caller blocked with no error and no diagnostic.
     pub fn resolve_async_id(&self, request_async_id: Option<u64>) -> FfiHandleId {
         request_async_id.unwrap_or_else(|| self.next_id())
     }

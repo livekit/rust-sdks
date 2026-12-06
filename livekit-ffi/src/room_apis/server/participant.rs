@@ -21,6 +21,7 @@ use tokio::sync::oneshot;
 use crate::{
     proto,
     server::{
+        async_request::{policy, UnansweredReason},
         data_stream::{FfiByteStreamWriter, FfiTextStreamWriter},
         data_track as data_track_ffi,
         room::RoomInner,
@@ -54,7 +55,33 @@ impl FfiParticipant {
         server: &'static FfiServer,
         request: proto::PerformRpcRequest,
     ) -> FfiResult<proto::PerformRpcResponse> {
-        let async_id = server.resolve_async_id(request.request_async_id);
+        // `perform_rpc` carries the caller's own `response_timeout_ms`, so the server
+        // imposes no deadline of its own: it would either duplicate that bound or
+        // contradict it. Tracking still applies, so an abandoned request is caught.
+        let rpc_request = server.begin_request(
+            request.request_async_id,
+            "perform_rpc",
+            policy::CALLER_BOUNDED,
+            |async_id, reason| {
+                // Reuse the codes the RPC clients already understand rather than
+                // inventing a new one they would surface as an opaque failure.
+                let code = match reason {
+                    UnansweredReason::TimedOut => RpcErrorCode::ResponseTimeout,
+                    UnansweredReason::Abandoned => RpcErrorCode::ConnectionClosed,
+                };
+                proto::PerformRpcCallback {
+                    async_id,
+                    payload: None,
+                    error: Some(proto::RpcError {
+                        code: code as u32,
+                        message: format!("rpc request {reason}"),
+                        data: None,
+                    }),
+                }
+                .into()
+            },
+        );
+        let async_id = rpc_request.async_id();
 
         let local = self.guard_local_participant()?;
 
@@ -69,17 +96,18 @@ impl FfiParticipant {
             }
             let result = local.perform_rpc(data).await;
 
-            let callback = proto::PerformRpcCallback {
-                async_id,
-                payload: result.as_ref().ok().cloned(),
-                error: result.as_ref().err().map(|error| proto::RpcError {
-                    code: error.code,
-                    message: error.message.clone(),
-                    data: error.data.clone(),
-                }),
-            };
-
-            let _ = server.send_event(callback.into());
+            rpc_request.complete(
+                proto::PerformRpcCallback {
+                    async_id,
+                    payload: result.as_ref().ok().cloned(),
+                    error: result.as_ref().err().map(|error| proto::RpcError {
+                        code: error.code,
+                        message: error.message.clone(),
+                        data: error.data.clone(),
+                    }),
+                }
+                .into(),
+            );
         });
         server.watch_panic(handle);
         Ok(proto::PerformRpcResponse { async_id })

@@ -24,6 +24,7 @@ use tokio::sync::{broadcast, mpsc, oneshot, Mutex as AsyncMutex, Notify};
 use tokio::task::JoinHandle;
 
 use super::FfiDataBuffer;
+use crate::server::async_request::{policy, RequestHandle};
 use crate::server::data_track as data_track_ffi;
 use crate::{
     proto,
@@ -121,16 +122,20 @@ impl Handle {
     }
 }
 
+// These queued requests carry their `RequestHandle` rather than a bare `async_id`: the
+// request is accepted the moment it is queued, so that is where its deadline and its
+// obligation to answer have to start. A handle that reaches the end of the queue without
+// being completed answers itself on drop.
 struct FfiDataPacket {
     payload: DataPacket,
-    async_id: u64,
+    request: RequestHandle,
 }
 
 struct FfiTranscription {
     participant_identity: String,
     segments: Vec<FfiTranscriptionSegment>,
     track_id: String,
-    async_id: u64,
+    request: RequestHandle,
 }
 
 struct FfiTranscriptionSegment {
@@ -144,7 +149,7 @@ struct FfiTranscriptionSegment {
 
 struct FfiSipDtmfPacket {
     payload: SipDTMF,
-    async_id: u64,
+    request: RequestHandle,
 }
 
 impl FfiRoom {
@@ -318,31 +323,21 @@ impl FfiRoom {
 
                     let data_handle = server.watch_panic({
                         let close_rx = close_rx.resubscribe();
-                        server.async_runtime.spawn(data_task(
-                            server,
-                            inner.clone(),
-                            data_rx,
-                            close_rx,
-                        ))
+                        server.async_runtime.spawn(data_task(inner.clone(), data_rx, close_rx))
                     }); // Publish data
 
                     let transcription_handle = server.watch_panic({
                         let close_rx = close_rx.resubscribe();
                         server.async_runtime.spawn(transcription_task(
-                            server,
                             inner.clone(),
                             transcription_rx,
                             close_rx,
                         ))
                     }); // Publish transcription
 
-                    let sip_dtmf_handle =
-                        server.watch_panic(server.async_runtime.spawn(sip_dtmf_task(
-                            server,
-                            inner.clone(),
-                            dtmf_rx,
-                            close_rx,
-                        )));
+                    let sip_dtmf_handle = server.watch_panic(
+                        server.async_runtime.spawn(sip_dtmf_task(inner.clone(), dtmf_rx, close_rx)),
+                    );
 
                     *handle = Some(Handle {
                         sid_handle,
@@ -421,7 +416,19 @@ impl RoomInner {
         let reliable = publish.reliable;
         let topic = publish.topic;
         let destination_identities = publish.destination_identities;
-        let async_id = server.resolve_async_id(publish.request_async_id);
+        let request = server.begin_request(
+            publish.request_async_id,
+            "publish_data",
+            policy::PUBLISH_DATA,
+            |async_id, reason| {
+                proto::PublishDataCallback {
+                    async_id,
+                    error: Some(format!("failed to publish data: {reason}")),
+                }
+                .into()
+            },
+        );
+        let async_id = request.async_id();
 
         if let Err(err) = self.data_tx.send(FfiDataPacket {
             payload: DataPacket {
@@ -433,17 +440,17 @@ impl RoomInner {
                     .map(|str| str.try_into().unwrap())
                     .collect(),
             },
-            async_id,
+            request,
         }) {
-            let handle = server.async_runtime.spawn(async move {
-                let cb = proto::PublishDataCallback {
+            // The room closed: the queue is gone, so answer here. The handle travelled
+            // into the rejected packet, so take it back out to complete it.
+            err.0.request.complete(
+                proto::PublishDataCallback {
                     async_id,
-                    error: Some(format!("failed to send data, room closed: {}", err)),
-                };
-
-                let _ = server.send_event(cb.into());
-            });
-            server.watch_panic(handle);
+                    error: Some("failed to send data, room closed".to_string()),
+                }
+                .into(),
+            );
         }
 
         Ok(proto::PublishDataResponse { async_id })
@@ -454,7 +461,19 @@ impl RoomInner {
         server: &'static FfiServer,
         publish: proto::PublishTranscriptionRequest,
     ) -> FfiResult<proto::PublishTranscriptionResponse> {
-        let async_id = server.resolve_async_id(publish.request_async_id);
+        let request = server.begin_request(
+            publish.request_async_id,
+            "publish_transcription",
+            policy::PUBLISH_DATA,
+            |async_id, reason| {
+                proto::PublishTranscriptionCallback {
+                    async_id,
+                    error: Some(format!("failed to publish transcription: {reason}")),
+                }
+                .into()
+            },
+        );
+        let async_id = request.async_id();
 
         if let Err(err) = self.transcription_tx.send(FfiTranscription {
             participant_identity: publish.participant_identity,
@@ -471,17 +490,15 @@ impl RoomInner {
                 })
                 .collect(),
             track_id: publish.track_id,
-            async_id,
+            request,
         }) {
-            let handle = server.async_runtime.spawn(async move {
-                let cb = proto::PublishTranscriptionCallback {
+            err.0.request.complete(
+                proto::PublishTranscriptionCallback {
                     async_id,
-                    error: Some(format!("failed to send transcription, room closed: {}", err)),
-                };
-
-                let _ = server.send_event(cb.into());
-            });
-            server.watch_panic(handle);
+                    error: Some("failed to send transcription, room closed".to_string()),
+                }
+                .into(),
+            );
         }
 
         Ok(proto::PublishTranscriptionResponse { async_id })
@@ -495,7 +512,19 @@ impl RoomInner {
         let code = publish.code;
         let digit = publish.digit;
         let destination_identities = publish.destination_identities;
-        let async_id = server.resolve_async_id(publish.request_async_id);
+        let request = server.begin_request(
+            publish.request_async_id,
+            "publish_sip_dtmf",
+            policy::PUBLISH_DATA,
+            |async_id, reason| {
+                proto::PublishSipDtmfCallback {
+                    async_id,
+                    error: Some(format!("failed to publish SIP DTMF message: {reason}")),
+                }
+                .into()
+            },
+        );
+        let async_id = request.async_id();
 
         if let Err(err) = self.dtmf_tx.send(FfiSipDtmfPacket {
             payload: SipDTMF {
@@ -506,17 +535,15 @@ impl RoomInner {
                     .map(|str| str.try_into().unwrap())
                     .collect(),
             },
-            async_id,
+            request,
         }) {
-            let handle = server.async_runtime.spawn(async move {
-                let cb = proto::PublishSipDtmfCallback {
+            err.0.request.complete(
+                proto::PublishSipDtmfCallback {
                     async_id,
-                    error: Some(format!("failed to send SIP DTMF message, room closed: {}", err)),
-                };
-
-                let _ = server.send_event(cb.into());
-            });
-            server.watch_panic(handle);
+                    error: Some("failed to send SIP DTMF message, room closed".to_string()),
+                }
+                .into(),
+            );
         }
 
         Ok(proto::PublishSipDtmfResponse { async_id })
@@ -530,7 +557,21 @@ impl RoomInner {
         server: &'static FfiServer,
         publish: proto::PublishTrackRequest,
     ) -> proto::PublishTrackResponse {
-        let async_id = server.resolve_async_id(publish.request_async_id);
+        let request = server.begin_request(
+            publish.request_async_id,
+            "publish_track",
+            policy::PUBLISH_TRACK,
+            |async_id, reason| {
+                proto::PublishTrackCallback {
+                    async_id,
+                    message: Some(proto::publish_track_callback::Message::Error(format!(
+                        "failed to publish track: {reason}"
+                    ))),
+                }
+                .into()
+            },
+        );
+        let async_id = request.async_id();
         let inner = self.clone();
         server.async_runtime.spawn(async move {
             let publish_res = async {
@@ -560,7 +601,7 @@ impl RoomInner {
                     let publication_info = proto::TrackPublicationInfo::from(&ffi_publication);
                     server.store_handle(ffi_publication.handle, ffi_publication);
 
-                    let _ = server.send_event(
+                    request.complete(
                         proto::PublishTrackCallback {
                             async_id,
                             message: Some(proto::publish_track_callback::Message::Publication(
@@ -577,7 +618,7 @@ impl RoomInner {
                 }
                 Err(err) => {
                     // Failed to publish the track
-                    let _ = server.send_event(
+                    request.complete(
                         proto::PublishTrackCallback {
                             async_id,
                             message: Some(proto::publish_track_callback::Message::Error(
@@ -602,7 +643,19 @@ impl RoomInner {
         server: &'static FfiServer,
         unpublish: proto::UnpublishTrackRequest,
     ) -> proto::UnpublishTrackResponse {
-        let async_id = server.resolve_async_id(unpublish.request_async_id);
+        let request = server.begin_request(
+            unpublish.request_async_id,
+            "unpublish_track",
+            policy::UNPUBLISH_TRACK,
+            |async_id, reason| {
+                proto::UnpublishTrackCallback {
+                    async_id,
+                    error: Some(format!("failed to unpublish track: {reason}")),
+                }
+                .into()
+            },
+        );
+        let async_id = request.async_id();
         let inner = self.clone();
         let handle = server.async_runtime.spawn(async move {
             let sid: TrackSid = unpublish.track_sid.try_into().unwrap();
@@ -621,7 +674,7 @@ impl RoomInner {
             };
             // Do not replace the callback for an unpublish already in progress.
             if !registered {
-                let _ = server.send_event(
+                request.complete(
                     proto::UnpublishTrackCallback {
                         async_id,
                         error: Some(format!(
@@ -652,7 +705,7 @@ impl RoomInner {
             };
 
             inner.pending_unpublish_requests.lock().remove(&sid);
-            let _ = server.send_event(proto::UnpublishTrackCallback { async_id, error }.into());
+            request.complete(proto::UnpublishTrackCallback { async_id, error }.into());
         });
         server.watch_panic(handle);
         proto::UnpublishTrackResponse { async_id }
@@ -985,19 +1038,19 @@ async fn close_room_and_workers<T>(
 /// Fail every request still queued when the room closes.
 ///
 /// Each queued request is an `async_id` the FFI client is blocked on. Returning from a
-/// publish task drops its receiver along with everything still in it, and a dropped
-/// request produces no callback at all, so the caller waits forever.
+/// publish task drops its receiver along with everything still in it, so each of those
+/// requests has to be answered on the way out.
 ///
 /// Closing the receiver first means any request racing this teardown fails its
 /// `*_tx.send()` instead, and the request handler answers it with an error directly.
 async fn drain_queued_requests<T>(
-    server: &'static FfiServer,
     rx: &mut mpsc::UnboundedReceiver<T>,
-    callback: impl Fn(T) -> proto::ffi_event::Message,
+    callback: impl Fn(T) -> (RequestHandle, proto::ffi_event::Message),
 ) {
     rx.close();
-    while let Some(request) = rx.recv().await {
-        let _ = server.send_event(callback(request));
+    while let Some(queued) = rx.recv().await {
+        let (request, message) = callback(queued);
+        request.complete(message);
     }
 }
 
@@ -1029,7 +1082,6 @@ async fn until_room_closes<T>(
 
 // Task used to publish data without blocking the client thread
 async fn data_task(
-    server: &'static FfiServer,
     inner: Arc<RoomInner>,
     mut data_rx: mpsc::UnboundedReceiver<FfiDataPacket>,
     mut close_rx: broadcast::Receiver<()>,
@@ -1047,8 +1099,8 @@ async fn data_task(
                     None => (Some(ROOM_CLOSED_MID_REQUEST_ERROR.to_string()), true),
                 };
 
-                let cb = proto::PublishDataCallback { async_id: event.async_id, error };
-                let _ = server.send_event(cb.into());
+                let async_id = event.request.async_id();
+                event.request.complete(proto::PublishDataCallback { async_id, error }.into());
 
                 if closing {
                     break;
@@ -1060,19 +1112,19 @@ async fn data_task(
         }
     }
 
-    drain_queued_requests(server, &mut data_rx, |event: FfiDataPacket| {
-        proto::PublishDataCallback {
-            async_id: event.async_id,
-            error: Some(ROOM_CLOSED_ERROR.to_string()),
-        }
-        .into()
+    drain_queued_requests(&mut data_rx, |event: FfiDataPacket| {
+        let async_id = event.request.async_id();
+        (
+            event.request,
+            proto::PublishDataCallback { async_id, error: Some(ROOM_CLOSED_ERROR.to_string()) }
+                .into(),
+        )
     })
     .await;
 }
 
 // Task used to publish transcriptions without blocking the client thread
 async fn transcription_task(
-    server: &'static FfiServer,
     inner: Arc<RoomInner>,
     mut transcription_rx: mpsc::UnboundedReceiver<FfiTranscription>,
     mut close_rx: broadcast::Receiver<()>,
@@ -1102,8 +1154,9 @@ async fn transcription_task(
                     None => (Some(ROOM_CLOSED_MID_REQUEST_ERROR.to_string()), true),
                 };
 
-                let cb = proto::PublishTranscriptionCallback { async_id: event.async_id, error };
-                let _ = server.send_event(cb.into());
+                let async_id = event.request.async_id();
+                event.request
+                    .complete(proto::PublishTranscriptionCallback { async_id, error }.into());
 
                 if closing {
                     break;
@@ -1115,19 +1168,22 @@ async fn transcription_task(
         }
     }
 
-    drain_queued_requests(server, &mut transcription_rx, |event: FfiTranscription| {
-        proto::PublishTranscriptionCallback {
-            async_id: event.async_id,
-            error: Some(ROOM_CLOSED_ERROR.to_string()),
-        }
-        .into()
+    drain_queued_requests(&mut transcription_rx, |event: FfiTranscription| {
+        let async_id = event.request.async_id();
+        (
+            event.request,
+            proto::PublishTranscriptionCallback {
+                async_id,
+                error: Some(ROOM_CLOSED_ERROR.to_string()),
+            }
+            .into(),
+        )
     })
     .await;
 }
 
 // Task used to publish sip dtmf messages without blocking the client thread
 async fn sip_dtmf_task(
-    server: &'static FfiServer,
     inner: Arc<RoomInner>,
     mut dtmf_rx: mpsc::UnboundedReceiver<FfiSipDtmfPacket>,
     mut close_rx: broadcast::Receiver<()>,
@@ -1143,8 +1199,8 @@ async fn sip_dtmf_task(
                     None => (Some(ROOM_CLOSED_MID_REQUEST_ERROR.to_string()), true),
                 };
 
-                let cb = proto::PublishSipDtmfCallback { async_id: event.async_id, error };
-                let _ = server.send_event(cb.into());
+                let async_id = event.request.async_id();
+                event.request.complete(proto::PublishSipDtmfCallback { async_id, error }.into());
 
                 if closing {
                     break;
@@ -1156,12 +1212,13 @@ async fn sip_dtmf_task(
         }
     }
 
-    drain_queued_requests(server, &mut dtmf_rx, |event: FfiSipDtmfPacket| {
-        proto::PublishSipDtmfCallback {
-            async_id: event.async_id,
-            error: Some(ROOM_CLOSED_ERROR.to_string()),
-        }
-        .into()
+    drain_queued_requests(&mut dtmf_rx, |event: FfiSipDtmfPacket| {
+        let async_id = event.request.async_id();
+        (
+            event.request,
+            proto::PublishSipDtmfCallback { async_id, error: Some(ROOM_CLOSED_ERROR.to_string()) }
+                .into(),
+        )
     })
     .await;
 }
