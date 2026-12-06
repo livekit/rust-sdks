@@ -954,6 +954,27 @@ impl RoomInner {
     }
 }
 
+/// Fail every request still queued when the room closes.
+///
+/// Each queued request is an `async_id` the FFI client is blocked on. Returning from a
+/// publish task drops its receiver along with everything still in it, and a dropped
+/// request produces no callback at all, so the caller waits forever.
+///
+/// Closing the receiver first means any request racing this teardown fails its
+/// `*_tx.send()` instead, and the request handler answers it with an error directly.
+async fn drain_queued_requests<T>(
+    server: &'static FfiServer,
+    rx: &mut mpsc::UnboundedReceiver<T>,
+    callback: impl Fn(T) -> proto::ffi_event::Message,
+) {
+    rx.close();
+    while let Some(request) = rx.recv().await {
+        let _ = server.send_event(callback(request));
+    }
+}
+
+const ROOM_CLOSED_ERROR: &str = "room closed before the request was sent";
+
 // Task used to publish data without blocking the client thread
 async fn data_task(
     server: &'static FfiServer,
@@ -978,6 +999,15 @@ async fn data_task(
             }
         }
     }
+
+    drain_queued_requests(server, &mut data_rx, |event: FfiDataPacket| {
+        proto::PublishDataCallback {
+            async_id: event.async_id,
+            error: Some(ROOM_CLOSED_ERROR.to_string()),
+        }
+        .into()
+    })
+    .await;
 }
 
 // Task used to publish transcriptions without blocking the client thread
@@ -1018,6 +1048,15 @@ async fn transcription_task(
             }
         }
     }
+
+    drain_queued_requests(server, &mut transcription_rx, |event: FfiTranscription| {
+        proto::PublishTranscriptionCallback {
+            async_id: event.async_id,
+            error: Some(ROOM_CLOSED_ERROR.to_string()),
+        }
+        .into()
+    })
+    .await;
 }
 
 // Task used to publish sip dtmf messages without blocking the client thread
@@ -1044,6 +1083,15 @@ async fn sip_dtmf_task(
             }
         }
     }
+
+    drain_queued_requests(server, &mut dtmf_rx, |event: FfiSipDtmfPacket| {
+        proto::PublishSipDtmfCallback {
+            async_id: event.async_id,
+            error: Some(ROOM_CLOSED_ERROR.to_string()),
+        }
+        .into()
+    })
+    .await;
 }
 
 // The utility of this struct is to know the state we're currently processing

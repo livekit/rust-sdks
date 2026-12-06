@@ -87,6 +87,14 @@ pub struct PcGenerationSnapshot {
 
 pub const ICE_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 pub const TRACK_PUBLISH_TIMEOUT: Duration = Duration::from_secs(10);
+/// Bounds how long a queued data packet may wait for the data-channel task to dispatch it.
+///
+/// The transport is already known to be connected by the time a packet is queued (see
+/// [`SessionInner::ensure_publisher_connected`]), so this only covers the backpressure
+/// drain. It must stay bounded because the caller holds the engine's reconnect read lock
+/// for the whole wait: an unbounded wait here blocks the reconnect that would recover the
+/// very transport the packet is waiting on.
+pub const PUBLISH_DATA_TIMEOUT: Duration = Duration::from_secs(30);
 /// The server confirms join-time tracks before it answers the join offer, so the confirmation
 /// has normally arrived once the connection is up; this only bounds a missing one.
 const JOIN_TRACK_CONFIRM_TIMEOUT: Duration = Duration::from_secs(1);
@@ -1222,17 +1230,23 @@ impl RtcSession {
         self.inner.data_channel_receive_states()
     }
 
-    pub async fn get_response(&self, request_id: u32) -> proto::RequestResponse {
+    pub async fn get_response(&self, request_id: u32) -> EngineResult<proto::RequestResponse> {
         self.inner.get_response(request_id).await
     }
 
     /// Awaits the successful [`GetDataBlobResponse`][proto::GetDataBlobResponse] for `request_id`.
-    pub async fn get_data_blob_response(&self, request_id: u32) -> proto::GetDataBlobResponse {
+    pub async fn get_data_blob_response(
+        &self,
+        request_id: u32,
+    ) -> EngineResult<proto::GetDataBlobResponse> {
         self.inner.get_data_blob_response(request_id).await
     }
 
     /// Awaits the successful [`StoreDataBlobResponse`][proto::StoreDataBlobResponse] for `request_id`.
-    pub async fn store_data_blob_response(&self, request_id: u32) -> proto::StoreDataBlobResponse {
+    pub async fn store_data_blob_response(
+        &self,
+        request_id: u32,
+    ) -> EngineResult<proto::StoreDataBlobResponse> {
         self.inner.store_data_blob_response(request_id).await
     }
 }
@@ -1488,7 +1502,8 @@ impl SessionInner {
                 break;
             };
 
-            *buffered_amount += request.encoded_packet.data.len() as u64;
+            let len = request.encoded_packet.data.len() as u64;
+            *buffered_amount += len;
             let result = self
                 .data_channel(SignalTarget::Publisher, kind)
                 .unwrap()
@@ -1496,6 +1511,14 @@ impl SessionInner {
                 .map_err(|err| {
                     EngineError::Internal(format!("failed to send data packet: {:?}", err).into())
                 });
+
+            if result.is_err() {
+                // The bytes never reached the data channel, so no BufferedAmountChange
+                // will ever account for them. Leaving them counted permanently inflates
+                // `buffered_amount`; once it exceeds `threshold` this loop stops popping
+                // and every later request waits on a drain event that cannot arrive.
+                *buffered_amount -= len;
+            }
 
             if let Some(completion_tx) = request.completion_tx {
                 _ = completion_tx.send(result);
@@ -2581,9 +2604,16 @@ impl SessionInner {
                 format!("Failed to enqueue publish packet request: {:?}", err).into(),
             ));
         };
-        completion_rx.await.map_err(|e| {
-            EngineError::Internal(format!("failed to receive data from dc_task: {:?}", e).into())
-        })?
+        match tokio::time::timeout(PUBLISH_DATA_TIMEOUT, completion_rx).await {
+            Ok(result) => result.map_err(|e| {
+                EngineError::Internal(
+                    format!("failed to receive data from dc_task: {:?}", e).into(),
+                )
+            })?,
+            Err(_) => Err(EngineError::Connection(
+                "timed out waiting for the data channel to send the packet".into(),
+            )),
+        }
     }
 
     /// This reconnection if more seemless compared to the full reconnection implemented in
@@ -3002,25 +3032,41 @@ impl SessionInner {
             .collect()
     }
 
-    async fn get_response(&self, request_id: u32) -> proto::RequestResponse {
+    // The pending-request senders are dropped when the session is torn down, which is a
+    // normal race against any in-flight request. Report that as an error rather than
+    // panicking: these run inside FFI request tasks, where a panic means the request's
+    // callback is never sent and the caller waits forever.
+    async fn get_response(&self, request_id: u32) -> EngineResult<proto::RequestResponse> {
         let (tx, rx) = oneshot::channel();
         self.pending_requests.lock().insert(request_id, tx);
         let _guard = PendingResponseGuard::new(&self.pending_requests, request_id);
-        rx.await.unwrap()
+        rx.await.map_err(|_| Self::response_sender_dropped("request"))
     }
 
-    async fn get_data_blob_response(&self, request_id: u32) -> proto::GetDataBlobResponse {
+    async fn get_data_blob_response(
+        &self,
+        request_id: u32,
+    ) -> EngineResult<proto::GetDataBlobResponse> {
         let (tx, rx) = oneshot::channel();
         self.pending_get_data_blob_requests.lock().insert(request_id, tx);
         let _guard = PendingResponseGuard::new(&self.pending_get_data_blob_requests, request_id);
-        rx.await.expect("data blob response sender dropped")
+        rx.await.map_err(|_| Self::response_sender_dropped("get data blob"))
     }
 
-    async fn store_data_blob_response(&self, request_id: u32) -> proto::StoreDataBlobResponse {
+    async fn store_data_blob_response(
+        &self,
+        request_id: u32,
+    ) -> EngineResult<proto::StoreDataBlobResponse> {
         let (tx, rx) = oneshot::channel();
         self.pending_store_data_blob_requests.lock().insert(request_id, tx);
         let _guard = PendingResponseGuard::new(&self.pending_store_data_blob_requests, request_id);
-        rx.await.expect("store data blob response sender dropped")
+        rx.await.map_err(|_| Self::response_sender_dropped("store data blob"))
+    }
+
+    fn response_sender_dropped(what: &str) -> EngineError {
+        EngineError::Connection(
+            format!("the session ended before the server answered the {what}").into(),
+        )
     }
 }
 

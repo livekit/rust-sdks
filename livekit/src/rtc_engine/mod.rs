@@ -485,7 +485,7 @@ impl RtcEngine {
                                                 // on fail
     }
 
-    pub async fn get_response(&self, request_id: u32) -> proto::RequestResponse {
+    pub async fn get_response(&self, request_id: u32) -> EngineResult<proto::RequestResponse> {
         let session = self.inner.running_handle.read().session.clone();
         session.get_response(request_id).await
     }
