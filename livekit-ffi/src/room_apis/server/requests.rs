@@ -278,9 +278,7 @@ fn on_set_remote_track_publication_fec_protection(
     let TrackPublication::Remote(publication) = &ffi_publication.publication else {
         return Err(FfiError::InvalidRequest("publication is not a RemotePublication".into()));
     };
-    if publication.kind() != livekit::track::TrackKind::Video {
-        return Err(FfiError::InvalidRequest("FEC protection applies to video tracks only".into()));
-    }
+    // Like the Rust API, a non-video track only logs a warning.
     publication.set_fec_protection(request.protection.into());
     Ok(proto::SetRemoteTrackPublicationFecProtectionResponse {})
 }
