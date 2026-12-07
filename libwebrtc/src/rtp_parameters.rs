@@ -75,7 +75,7 @@ pub struct RtpFecProtection {
     /// Maximum number of frames covered by one FEC block, in `[1, 6]`.
     ///
     /// Defaults to 1 for [`FecProtectionMode::Fixed`] and the adaptive value otherwise.
-    pub max_fec_frames: Option<i32>,
+    pub max_fec_frames: Option<u32>,
 }
 
 #[derive(Debug, Clone)]

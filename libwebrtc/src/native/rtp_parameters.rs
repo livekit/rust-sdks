@@ -80,7 +80,10 @@ impl From<sys_rp::ffi::RtpFecProtection> for RtpFecProtection {
             key_frame_protection_factor: value
                 .has_key_frame_protection_factor
                 .then_some(value.key_frame_protection_factor),
-            max_fec_frames: value.has_max_fec_frames.then_some(value.max_fec_frames),
+            max_fec_frames: value
+                .has_max_fec_frames
+                .then(|| u32::try_from(value.max_fec_frames).ok())
+                .flatten(),
         }
     }
 }
@@ -93,7 +96,10 @@ impl From<RtpFecProtection> for sys_rp::ffi::RtpFecProtection {
             has_key_frame_protection_factor: value.key_frame_protection_factor.is_some(),
             key_frame_protection_factor: value.key_frame_protection_factor.unwrap_or_default(),
             has_max_fec_frames: value.max_fec_frames.is_some(),
-            max_fec_frames: value.max_fec_frames.unwrap_or_default(),
+            // Saturate so an out-of-range value never wraps to a negative one.
+            max_fec_frames: value
+                .max_fec_frames
+                .map_or(0, |frames| i32::try_from(frames).unwrap_or(i32::MAX)),
         }
     }
 }
