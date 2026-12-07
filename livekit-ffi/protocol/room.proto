@@ -162,6 +162,8 @@ message PublishDataRequest {
   optional string topic = 6;
   repeated string destination_identities = 7;
   optional uint64 request_async_id = 8;
+  // Includes queueing; defaults to 120s. Zero expires on a sweeper tick.
+  optional uint64 request_timeout_ms = 9;
 }
 message PublishDataResponse {
   required uint64 async_id = 1;
@@ -178,6 +180,8 @@ message PublishTranscriptionRequest {
   required string track_id = 3;
   repeated TranscriptionSegment segments = 4;
   optional uint64 request_async_id = 5;
+  // Includes queueing; defaults to 120s. Zero expires on a sweeper tick.
+  optional uint64 request_timeout_ms = 6;
 }
 message PublishTranscriptionResponse {
   required uint64 async_id = 1;
@@ -194,6 +198,8 @@ message PublishSipDtmfRequest {
   required string digit = 3;
   repeated string destination_identities = 4;
   optional uint64 request_async_id = 5;
+  // Includes queueing; defaults to 120s. Zero expires on a sweeper tick.
+  optional uint64 request_timeout_ms = 6;
 }
 message PublishSipDtmfResponse {
   required uint64 async_id = 1;

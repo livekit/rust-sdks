@@ -142,7 +142,15 @@ impl FfiAudioSource {
                         );
                     }
                 }
-                _ => {}
+                _ => {
+                    let _ = server.send_event(
+                        proto::CaptureAudioFrameCallback {
+                            async_id,
+                            error: Some("this audio source does not accept captured frames".into()),
+                        }
+                        .into(),
+                    );
+                }
             }
         });
         server.watch_panic(handle);

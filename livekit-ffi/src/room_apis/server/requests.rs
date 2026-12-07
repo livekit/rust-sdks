@@ -40,8 +40,7 @@ fn on_dispose(
     server: &'static FfiServer,
     dispose: proto::DisposeRequest,
 ) -> FfiResult<proto::DisposeResponse> {
-    *server.config.lock() = None;
-
+    // dispose drains tracked callbacks before clearing the configuration.
     if !dispose.r#async {
         server.async_runtime.block_on(server.dispose());
         Ok(proto::DisposeResponse::default())
