@@ -17,7 +17,7 @@ use livekit::{
         audio_source::{native::NativeAudioSource, AudioSourceOptions, RtcAudioSource},
     },
 };
-use std::{borrow::Cow, fmt, io};
+use std::{borrow::Cow, fmt, io, time::Duration};
 
 /// Pumps fixed-format PCM audio into a [`NativeAudioSource`].
 pub struct AudioPump<S: PcmAudioSource> {
@@ -29,20 +29,20 @@ pub struct AudioPump<S: PcmAudioSource> {
 impl<S: PcmAudioSource> AudioPump<S> {
     /// Creates a pump with a bounded 100 ms RTC input queue.
     pub fn new(source: S) -> Self {
-        Self::with_queue_size(source, 100)
+        Self::with_queue_size(source, Duration::from_millis(100))
     }
 
     /// Creates a pump with the requested RTC input queue duration.
     ///
-    /// `queue_size_ms` must be a multiple of 10. A bounded queue applies
+    /// `queue_size` must be a multiple of 10. A bounded queue applies
     /// backpressure to the producer rather than accumulating audio.
-    pub fn with_queue_size(source: S, queue_size_ms: u32) -> Self {
+    pub fn with_queue_size(source: S, queue_size: Duration) -> Self {
         let format = source.format();
         let rtc_source = NativeAudioSource::new(
             AudioSourceOptions::default(),
             format.sample_rate(),
             format.num_channels(),
-            queue_size_ms,
+            u32::try_from(queue_size.as_millis()).unwrap_or(u32::MAX),
         );
         Self { source, rtc_source, stop: PumpStop::new() }
     }
@@ -167,7 +167,9 @@ mod tests {
     async fn pump_counts_ten_ms_frames() {
         let frames = [0, 10_000_000, 20_000_000]
             .map(|timestamp_ns| PcmAudioFrame { data: vec![1; 480].into(), timestamp_ns });
-        let pump = AudioPump::with_queue_size(FakeSource(frames.into()), 0).spawn().unwrap();
+        let pump = AudioPump::with_queue_size(FakeSource(frames.into()), Duration::from_millis(0))
+            .spawn()
+            .unwrap();
         let stats = pump.join().await.unwrap();
         assert_eq!(stats.frames_captured, 3);
         assert_eq!(stats.exit, PumpExit::EndOfStream);
@@ -175,8 +177,10 @@ mod tests {
 
     #[test]
     fn pump_rejects_twenty_ms_frames() {
+        // 960 samples at 48kHz is 20ms
         let frame = PcmAudioFrame { data: vec![1; 960].into(), timestamp_ns: 0 };
-        let result = AudioPump::with_queue_size(FakeSource([frame].into()), 0).run();
+        let result =
+            AudioPump::with_queue_size(FakeSource([frame].into()), Duration::from_millis(0)).run();
         assert!(matches!(result, Err(PumpError::Source(_))));
     }
 }
