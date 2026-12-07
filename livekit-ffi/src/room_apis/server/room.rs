@@ -380,7 +380,10 @@ impl FfiRoom {
         self.room_event_ready_notify.notify_one();
     }
 
-    /// Close the room and stop the tasks
+    /// Closes the room and waits for core teardown and FFI tasks to finish.
+    ///
+    /// The worker deadline starts draining FFI requests but does not bound this call.
+    /// Disconnect completion still waits for core teardown, including when it stalls.
     pub async fn close(&self, server: &'static FfiServer, reason: DisconnectReason) {
         // drop associated track handles
         for (_, &handle) in self.inner.track_handle_lookup.lock().iter() {

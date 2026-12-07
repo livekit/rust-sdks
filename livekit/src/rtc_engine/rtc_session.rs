@@ -320,12 +320,18 @@ impl PacketDispatch {
     const PENDING: u8 = 0;
     const DISPATCHING: u8 = 1;
     const CANCELLED: u8 = 2;
+    const REJECTED: u8 = 3;
 
     /// Claims the packet for sending unless its publisher cancelled it first.
     fn try_dispatch(&self) -> bool {
         self.0
             .compare_exchange(Self::PENDING, Self::DISPATCHING, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
+    }
+
+    /// Records that the data channel definitively refused a claimed packet.
+    fn reject(&self) {
+        self.0.store(Self::REJECTED, Ordering::Release);
     }
 
     /// Cancels a pending packet, returning whether it is guaranteed not to be sent.
@@ -337,7 +343,7 @@ impl PacketDispatch {
             Ordering::Acquire,
         ) {
             Ok(_) => true,
-            Err(state) => state == Self::CANCELLED,
+            Err(state) => matches!(state, Self::CANCELLED | Self::REJECTED),
         }
     }
 }
@@ -1464,10 +1470,8 @@ impl SessionInner {
         mut close_rx: watch::Receiver<bool>,
     ) {
         let mut lossy_buffered_amount = 0;
-        let mut reliable_buffered_amount = 0;
         let mut lossy_queue = VecDeque::new();
-        let mut reliable_queue = VecDeque::new();
-        let mut retry_queue = TxQueue::new();
+        let mut reliable = ReliableDataQueue::new();
 
         loop {
             tokio::select! {
@@ -1518,12 +1522,12 @@ impl SessionInner {
                                 DataPacketKind::Lossy => {
                                     lossy_queue.push_back(request);
                                     let threshold = self.lossy_dc_buffered_amount_low_threshold.load(Ordering::Relaxed);
-                                    self._send_until_threshold(DataPacketKind::Lossy, threshold, &mut lossy_buffered_amount, &mut lossy_queue, &mut retry_queue);
+                                    self._send_until_threshold(DataPacketKind::Lossy, threshold, &mut lossy_buffered_amount, &mut lossy_queue, &mut reliable.replay);
                                 }
                                 DataPacketKind::Reliable => {
-                                    reliable_queue.push_back(request);
+                                    reliable.pending.push_back(request);
                                     let threshold = self.reliable_dc_buffered_amount_low_threshold.load(Ordering::Relaxed);
-                                    self._send_until_threshold(DataPacketKind::Reliable, threshold, &mut reliable_buffered_amount, &mut reliable_queue, &mut retry_queue);
+                                    reliable.dispatch(threshold, |data| self.send_data_packet(DataPacketKind::Reliable, data));
                                 }
                             }
                         }
@@ -1538,18 +1542,17 @@ impl SessionInner {
                                         lossy_buffered_amount -= sent;
                                     }
                                     let threshold = self.lossy_dc_buffered_amount_low_threshold.load(Ordering::Relaxed);
-                                    self._send_until_threshold(DataPacketKind::Lossy, threshold, &mut lossy_buffered_amount, &mut lossy_queue, &mut retry_queue);
+                                    self._send_until_threshold(DataPacketKind::Lossy, threshold, &mut lossy_buffered_amount, &mut lossy_queue, &mut reliable.replay);
                                 }
                                 DataPacketKind::Reliable => {
-                                    account_reliable_drain(sent, &mut reliable_buffered_amount, &mut retry_queue);
                                     let threshold = self.reliable_dc_buffered_amount_low_threshold.load(Ordering::Relaxed);
-                                    self._send_until_threshold(DataPacketKind::Reliable, threshold, &mut reliable_buffered_amount, &mut reliable_queue, &mut retry_queue);
+                                    reliable.on_bytes_sent(sent, threshold, |data| self.send_data_packet(DataPacketKind::Reliable, data));
                                 }
                             }
                         }
                         DataChannelEventDetail::RetryFrom(last_sequence) => {
                             assert!(event.kind == DataPacketKind::Reliable);
-                            self._enqueue_for_retry_from(last_sequence, &mut retry_queue);
+                            self._enqueue_for_retry_from(last_sequence, &mut reliable.replay);
                         }
                     }
                 },
@@ -1572,13 +1575,18 @@ impl SessionInner {
         retry_queue: &mut TxQueue<EncodedPacket>,
     ) {
         send_queued_packets(kind, threshold, buffered_amount, request_queue, retry_queue, |data| {
-            self.data_channel(SignalTarget::Publisher, kind)
-                .expect("publisher data channel must exist")
-                .send(data, true)
-                .map_err(|err| {
-                    EngineError::Internal(format!("failed to send data packet: {:?}", err).into())
-                })
+            self.send_data_packet(kind, data)
         });
+    }
+
+    /// Sends one packet to the native publisher channel for its reliability kind.
+    fn send_data_packet(&self, kind: DataPacketKind, data: &[u8]) -> EngineResult<()> {
+        self.data_channel(SignalTarget::Publisher, kind)
+            .expect("publisher data channel must exist")
+            .send(data, true)
+            .map_err(|err| {
+                EngineError::Internal(format!("failed to send data packet: {:?}", err).into())
+            })
     }
 
     fn _enqueue_for_retry_from(
@@ -2666,15 +2674,16 @@ impl SessionInner {
                     format!("failed to receive data from dc_task: {:?}", e).into(),
                 )
             })?,
-            Err(_) if pending.0.cancel() => Err(EngineError::Connection(
-                "timed out waiting for the data channel to accept the packet; it was not sent"
-                    .into(),
-            )),
-            Err(_) => Err(EngineError::Connection(
-                "timed out after dispatch started; the packet may or may not have been \
-                 delivered, so resending it may duplicate the operation"
-                    .into(),
-            )),
+            Err(_) => {
+                let not_sent = pending.0.cancel();
+                let reason = if not_sent {
+                    "timed out waiting for the data channel to accept the packet; it was not sent"
+                } else {
+                    "timed out after dispatch started; the packet may or may not have been \
+                     delivered, so resending it may duplicate the operation"
+                };
+                Err(EngineError::Connection(reason.into()))
+            }
         }
     }
 
@@ -3167,6 +3176,9 @@ fn send_queued_packets(
 
         let accepted = result.is_ok();
         if !accepted {
+            if let Some(dispatch) = &request.dispatch {
+                dispatch.reject();
+            }
             // The bytes never reached the data channel, so no BufferedAmountChange
             // will ever account for them. Leaving them counted permanently inflates
             // `buffered_amount`; once it exceeds `threshold` this loop stops popping
@@ -3201,17 +3213,49 @@ fn send_queued_packets(
     );
 }
 
-/// Removes drained bytes and their replay entries before dispatch checks the invariant.
-fn account_reliable_drain(
-    sent: u64,
-    buffered_amount: &mut u64,
-    retry_queue: &mut TxQueue<EncodedPacket>,
-) {
-    if *buffered_amount < sent {
-        log::error!("unexpected reliable buffer size: buffered={}, sent={}", buffered_amount, sent);
+/// Owns reliable packet buffering and replay through enqueue, drain and retry events.
+struct ReliableDataQueue {
+    buffered_amount: u64,
+    pending: VecDeque<PublishDataRequest>,
+    replay: TxQueue<EncodedPacket>,
+}
+
+impl ReliableDataQueue {
+    /// Creates an empty reliable sender queue.
+    fn new() -> Self {
+        Self { buffered_amount: 0, pending: VecDeque::new(), replay: TxQueue::new() }
     }
-    *buffered_amount = buffered_amount.saturating_sub(sent);
-    retry_queue.trim(*buffered_amount as usize);
+
+    /// Sends pending packets while the native channel has buffer headroom.
+    fn dispatch(&mut self, threshold: u64, send: impl FnMut(&[u8]) -> EngineResult<()>) {
+        send_queued_packets(
+            DataPacketKind::Reliable,
+            threshold,
+            &mut self.buffered_amount,
+            &mut self.pending,
+            &mut self.replay,
+            send,
+        );
+    }
+
+    /// Accounts for a native drain before dispatching the next queued packets.
+    fn on_bytes_sent(
+        &mut self,
+        sent: u64,
+        threshold: u64,
+        send: impl FnMut(&[u8]) -> EngineResult<()>,
+    ) {
+        if self.buffered_amount < sent {
+            log::error!(
+                "unexpected reliable buffer size: buffered={}, sent={}",
+                self.buffered_amount,
+                sent,
+            );
+        }
+        self.buffered_amount = self.buffered_amount.saturating_sub(sent);
+        self.replay.trim(self.buffered_amount as usize);
+        self.dispatch(threshold, send);
+    }
 }
 
 /// A registered interest in the server's response to a signalling request.
@@ -3438,60 +3482,72 @@ mod tests {
         }
     }
 
-    /// A drain must remove replay entries before the next dispatch checks accounting.
+    /// Exercises the production drain operation with a packet waiting behind backpressure.
     #[test]
     fn reliable_drain_trims_replay_before_dispatching_more_packets() {
         use super::*;
-        let mut queued = VecDeque::from([queued_packet(1), queued_packet(2)]);
-        let mut replay = TxQueue::new();
-        let mut buffered = 0;
+        let mut queue = ReliableDataQueue::new();
+        queue.pending.extend([queued_packet(1), queued_packet(2)]);
         let mut sent = Vec::new();
-        for expected in [1, 2] {
-            send_queued_packets(
-                DataPacketKind::Reliable,
-                0,
-                &mut buffered,
-                &mut queued,
-                &mut replay,
-                |data| {
-                    sent.push(data[0]);
-                    Ok(())
-                },
-            );
-            assert_eq!(replay.peek().unwrap().sequence, expected);
-            account_reliable_drain(100, &mut buffered, &mut replay);
-            assert_eq!(buffered, 0);
-            assert_eq!(replay.buffered_size(), 0);
-        }
+        queue.dispatch(0, |data| {
+            sent.push(data[0]);
+            Ok(())
+        });
+        assert_eq!(sent, vec![1]);
+        assert_eq!(queue.replay.peek().unwrap().sequence, 1);
+
+        // This is the same entry point used by BufferedAmountChange. Moving the
+        // trim below dispatch inside it triggers the sender assertion here.
+        queue.on_bytes_sent(100, 0, |data| {
+            sent.push(data[0]);
+            Ok(())
+        });
         assert_eq!(sent, vec![1, 2]);
-        assert!(queued.is_empty());
+        assert_eq!(queue.replay.peek().unwrap().sequence, 2);
+        queue.on_bytes_sent(100, 0, |_| panic!("queue is empty"));
+        assert_eq!(queue.buffered_amount, 0);
+        assert_eq!(queue.replay.buffered_size(), 0);
     }
 
     /// Rejected bytes must not evict accepted packets from reliable replay.
     #[test]
     fn rejected_packet_does_not_displace_accepted_replay() {
         use super::*;
-        let mut queued = VecDeque::from([queued_packet(1), queued_packet(2), queued_packet(3)]);
-        let mut replay = TxQueue::new();
-        let mut buffered = 0;
-        send_queued_packets(
-            DataPacketKind::Reliable,
-            1000,
-            &mut buffered,
-            &mut queued,
-            &mut replay,
-            |data| {
-                if data[0] == 3 {
-                    Err(EngineError::Connection("rejected".into()))
-                } else {
-                    Ok(())
-                }
-            },
-        );
-        assert_eq!(buffered, 200);
-        assert_eq!(replay.len(), 2);
-        account_reliable_drain(100, &mut buffered, &mut replay);
-        assert_eq!(replay.peek().unwrap().sequence, 2);
+        let mut queue = ReliableDataQueue::new();
+        queue.pending.extend([queued_packet(1), queued_packet(2), queued_packet(3)]);
+        queue.dispatch(1000, |data| {
+            if data[0] == 3 {
+                Err(EngineError::Connection("rejected".into()))
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(queue.buffered_amount, 200);
+        assert_eq!(queue.replay.len(), 2);
+        queue.on_bytes_sent(100, 1000, |_| panic!("queue is empty"));
+        assert_eq!(queue.replay.peek().unwrap().sequence, 2);
+    }
+
+    /// A native rejection leaves a terminal unsent state even after dispatch was claimed.
+    #[test]
+    fn rejected_dispatch_is_definitively_unsent_and_cannot_dispatch_again() {
+        use super::*;
+        let pending = CancelPendingPacket(Arc::new(PacketDispatch::default()));
+        let (completion_tx, completion_rx) = oneshot::channel();
+        let mut packet = queued_packet(1);
+        packet.dispatch = Some(pending.0.clone());
+        packet.completion_tx = Some(completion_tx);
+        let mut queue = ReliableDataQueue::new();
+        queue.pending.push_back(packet);
+        drop(completion_rx);
+        queue.dispatch(1000, |_| {
+            assert!(!pending.0.cancel(), "outcome is unknown while native send is executing");
+            Err(EngineError::Connection("rejected".into()))
+        });
+        assert!(pending.0.cancel(), "a known rejection is safe to classify as unsent");
+        assert!(!pending.0.try_dispatch(), "rejection must not restore the pending state");
+        assert_eq!(queue.buffered_amount, 0);
+        assert_eq!(queue.replay.len(), 0);
     }
 
     /// Dropping the publisher must prevent dispatch and release queued request state.

@@ -5,4 +5,4 @@ livekit-signaling: patch
 livekit-ffi: patch
 ---
 
-Bound signaling and data publication waits during network interruptions, preserve reliable replay accounting, and fail queued or cancelled FFI requests without abandoning room teardown. Register request responses on the sending session and distinguish unsent timeouts from dispatches with an unknown outcome.
+Prevent stalled sends from blocking reconnects and correct failed-send buffer accounting. Complete queued FFI publishes on shutdown, cancel unsent packets safely, and preserve core teardown and response correlation across reconnects.
