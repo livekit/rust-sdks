@@ -295,6 +295,10 @@ struct PublishPacketRequest {
 
     /// Notifies the caller once the request has been fulfilled.
     completion_tx: oneshot::Sender<Result<(), EngineError>>,
+
+    /// Set once the packet has been handed to the data channel. See
+    /// [`PublishDataRequest::dispatched`].
+    dispatched: Arc<AtomicBool>,
 }
 
 #[derive(Debug)]
@@ -307,6 +311,13 @@ struct PublishDataRequest {
     /// For retries, this will be `None`.
     ///
     completion_tx: Option<oneshot::Sender<Result<(), EngineError>>>,
+
+    /// Set once the packet has been handed to the data channel.
+    ///
+    /// Lets a publisher that gave up waiting distinguish "never left this process", where
+    /// retrying is safe, from "already on the wire, outcome unknown", where retrying may
+    /// duplicate the operation. `None` for retries, which have no publisher to tell.
+    dispatched: Option<Arc<AtomicBool>>,
 }
 
 #[derive(Debug)]
@@ -1234,6 +1245,43 @@ impl RtcSession {
         self.inner.get_response(request_id).await
     }
 
+    /// Registers interest in the response to `request_id` now, so the caller can register
+    /// before sending the request. See [`ResponseWaiter`].
+    pub fn register_response(&self, request_id: u32) -> ResponseWaiter<proto::RequestResponse> {
+        ResponseWaiter::register(
+            self.inner.clone(),
+            request_id,
+            |session| &session.pending_requests,
+            "request",
+        )
+    }
+
+    /// As [`Self::register_response`], for the `GetDataBlob` success response.
+    pub fn register_get_data_blob_response(
+        &self,
+        request_id: u32,
+    ) -> ResponseWaiter<proto::GetDataBlobResponse> {
+        ResponseWaiter::register(
+            self.inner.clone(),
+            request_id,
+            |session| &session.pending_get_data_blob_requests,
+            "get data blob",
+        )
+    }
+
+    /// As [`Self::register_response`], for the `StoreDataBlob` success response.
+    pub fn register_store_data_blob_response(
+        &self,
+        request_id: u32,
+    ) -> ResponseWaiter<proto::StoreDataBlobResponse> {
+        ResponseWaiter::register(
+            self.inner.clone(),
+            request_id,
+            |session| &session.pending_store_data_blob_requests,
+            "store data blob",
+        )
+    }
+
     /// Awaits the successful [`GetDataBlobResponse`][proto::GetDataBlobResponse] for `request_id`.
     pub async fn get_data_blob_response(
         &self,
@@ -1427,6 +1475,7 @@ impl SessionInner {
                                 detail: DataChannelEventDetail::PublishData(PublishDataRequest {
                                     encoded_packet,
                                     completion_tx: request.completion_tx.into(),
+                                    dispatched: Some(request.dispatched),
                                 })
                             };
                             if let Err(err) = self.dc_emitter.send(ev) {
@@ -1502,8 +1551,22 @@ impl SessionInner {
                 break;
             };
 
+            // Nobody is waiting for this packet any more: the publisher timed out, or its
+            // task was cancelled, and the error has already been reported. Putting it on
+            // the wire now would transmit an operation whose caller was told it failed —
+            // a retried RPC would then execute twice.
+            if request.completion_tx.as_ref().is_some_and(|tx| tx.is_closed()) {
+                continue;
+            }
+
             let len = request.encoded_packet.data.len() as u64;
             *buffered_amount += len;
+            // Marked before the send, not after: once the data channel has the bytes they
+            // may already be on the wire, so a publisher that stops waiting from here on
+            // must treat the outcome as unknown.
+            if let Some(dispatched) = &request.dispatched {
+                dispatched.store(true, Ordering::Release);
+            }
             let result = self
                 .data_channel(SignalTarget::Publisher, kind)
                 .unwrap()
@@ -1512,7 +1575,8 @@ impl SessionInner {
                     EngineError::Internal(format!("failed to send data packet: {:?}", err).into())
                 });
 
-            if result.is_err() {
+            let accepted = result.is_ok();
+            if !accepted {
                 // The bytes never reached the data channel, so no BufferedAmountChange
                 // will ever account for them. Leaving them counted permanently inflates
                 // `buffered_amount`; once it exceeds `threshold` this loop stops popping
@@ -1523,10 +1587,29 @@ impl SessionInner {
             if let Some(completion_tx) = request.completion_tx {
                 _ = completion_tx.send(result);
             }
-            if kind == DataPacketKind::Reliable {
+
+            // Only packets the data channel accepted may enter the replay queue. That
+            // queue is trimmed against `buffered_amount`, so an entry with no bytes behind
+            // it makes the queue outgrow the counter and the trim then discards packets
+            // that have not drained yet — dropping them from a replay that still needs
+            // them. A rejected packet also has nothing to replay: it never went out, and
+            // its sender has already been told so.
+            if accepted && kind == DataPacketKind::Reliable {
                 retry_queue.enqueue(request.encoded_packet);
             }
         }
+
+        // Every byte in the replay queue must still be counted in `buffered_amount`,
+        // because the queue is trimmed against that counter: an entry with no buffered
+        // bytes behind it makes the queue outgrow the counter, and the trim then discards
+        // packets that have not drained yet.
+        debug_assert!(
+            kind != DataPacketKind::Reliable
+                || retry_queue.buffered_size() as u64 <= *buffered_amount,
+            "replay queue ({} bytes) outgrew the data channel's buffered amount ({} bytes)",
+            retry_queue.buffered_size(),
+            *buffered_amount,
+        );
     }
 
     fn _enqueue_for_retry_from(
@@ -1554,6 +1637,8 @@ impl SessionInner {
                 detail: DataChannelEventDetail::PublishData(PublishDataRequest {
                     encoded_packet,
                     completion_tx: None,
+                    // A retry has no publisher left to report back to.
+                    dispatched: None,
                 }),
             };
             if let Err(err) = self.dc_emitter.send(ev) {
@@ -2592,11 +2677,13 @@ impl SessionInner {
 
         // Send through the queue with backpressure
         let (completion_tx, completion_rx) = oneshot::channel();
+        let dispatched = Arc::new(AtomicBool::new(false));
         let ev = DataChannelEvent {
             kind,
             detail: DataChannelEventDetail::PublishPacket(PublishPacketRequest {
                 packet,
                 completion_tx,
+                dispatched: dispatched.clone(),
             }),
         };
         if let Err(err) = self.dc_emitter.send(ev) {
@@ -2610,8 +2697,18 @@ impl SessionInner {
                     format!("failed to receive data from dc_task: {:?}", e).into(),
                 )
             })?,
+            // Dropping `completion_rx` here is also what tells the send loop to skip this
+            // packet if it has not been dispatched yet, so the two cases below are
+            // accurate rather than merely likely.
+            Err(_) if dispatched.load(Ordering::Acquire) => Err(EngineError::Connection(
+                "timed out after the packet was handed to the data channel; it may or may \
+                 not have been delivered, so resending it may duplicate the operation"
+                    .into(),
+            )),
             Err(_) => Err(EngineError::Connection(
-                "timed out waiting for the data channel to send the packet".into(),
+                "timed out waiting for the data channel to accept the packet; it was not \
+                 sent"
+                    .into(),
             )),
         }
     }
@@ -3076,6 +3173,54 @@ fn parse_sdp_max_message_size(sdp: &str) -> Option<u64> {
     sdp.lines()
         .find_map(|line| line.trim().strip_prefix("a=max-message-size:"))
         .and_then(|value| value.trim().parse::<u64>().ok())
+}
+
+/// A registered interest in the server's response to a signalling request.
+///
+/// Exists so a caller can register *before* sending. [`SessionInner::get_response`] is an
+/// `async fn`, so it only inserts its waiter when the returned future is first polled,
+/// which is necessarily after the send has completed. A response that arrives in that
+/// window finds no waiter and is discarded, and the caller then waits out its entire
+/// timeout for a reply the server already sent.
+pub struct ResponseWaiter<T> {
+    session: Arc<SessionInner>,
+    request_id: u32,
+    rx: oneshot::Receiver<T>,
+    /// Selects which pending-request map this waiter is registered in, so the
+    /// registration can be released without the caller knowing where it lives.
+    map: fn(&SessionInner) -> &Mutex<HashMap<u32, oneshot::Sender<T>>>,
+    /// Names the request in the error reported when the session ends first.
+    what: &'static str,
+}
+
+impl<T> ResponseWaiter<T> {
+    fn register(
+        session: Arc<SessionInner>,
+        request_id: u32,
+        map: fn(&SessionInner) -> &Mutex<HashMap<u32, oneshot::Sender<T>>>,
+        what: &'static str,
+    ) -> Self {
+        let (tx, rx) = oneshot::channel();
+        map(&session).lock().insert(request_id, tx);
+        Self { session, request_id, rx, map, what }
+    }
+
+    /// Waits for the response. The registration is released either way.
+    pub async fn recv(mut self) -> EngineResult<T> {
+        // Take the receiver out so `Drop` still releases the registration afterwards.
+        let (_, rx) = oneshot::channel();
+        let rx = std::mem::replace(&mut self.rx, rx);
+        rx.await.map_err(|_| SessionInner::response_sender_dropped(self.what))
+    }
+}
+
+impl<T> Drop for ResponseWaiter<T> {
+    fn drop(&mut self) {
+        // Covers both ends of the wait: a response that already arrived removed the entry
+        // on delivery, and abandoning the wait (a timeout, a losing `select!` branch, or
+        // never calling `recv` at all) must not leave a stale one behind.
+        (self.map)(&self.session).lock().remove(&self.request_id);
+    }
 }
 
 /// Removes a pending response registration when dropped.

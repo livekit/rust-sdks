@@ -30,7 +30,7 @@ use tokio::sync::{
 };
 use tokio::task::JoinHandle;
 
-pub use self::rtc_session::{SessionStats, INITIAL_BUFFERED_AMOUNT_LOW_THRESHOLD};
+pub use self::rtc_session::{ResponseWaiter, SessionStats, INITIAL_BUFFERED_AMOUNT_LOW_THRESHOLD};
 use crate::prelude::ParticipantIdentity;
 use crate::{
     id::ParticipantSid,
@@ -488,6 +488,13 @@ impl RtcEngine {
     pub async fn get_response(&self, request_id: u32) -> EngineResult<proto::RequestResponse> {
         let session = self.inner.running_handle.read().session.clone();
         session.get_response(request_id).await
+    }
+
+    /// Registers interest in the response to `request_id` now, so the caller can register
+    /// before sending the request. See [`ResponseWaiter`].
+    pub fn register_response(&self, request_id: u32) -> ResponseWaiter<proto::RequestResponse> {
+        let session = self.inner.running_handle.read().session.clone();
+        session.register_response(request_id)
     }
 
     pub async fn get_stats(&self) -> EngineResult<SessionStats> {

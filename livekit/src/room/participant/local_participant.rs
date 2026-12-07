@@ -599,17 +599,21 @@ impl LocalParticipant {
     /// Both the send and the wait are inside the timeout. `send_request` goes through the
     /// signal write task, which can block on a socket whose peer has gone away, so leaving
     /// it outside leaves the caller unbounded even though the response wait is bounded.
+    ///
+    /// The waiter is registered before the send, so a response that comes back faster than
+    /// the send call returns still finds somewhere to land.
     async fn update_participant_metadata(
         &self,
         request: impl FnOnce(u32) -> proto::UpdateParticipantMetadata,
     ) -> RoomResult<()> {
         let request_id = self.inner.rtc_engine.session().signal_client().next_request_id();
+        let waiter = self.inner.rtc_engine.register_response(request_id);
         let exchange = async {
             self.inner
                 .rtc_engine
                 .send_request(proto::signal_request::Message::UpdateMetadata(request(request_id)))
                 .await;
-            self.inner.rtc_engine.get_response(request_id).await
+            waiter.recv().await
         };
 
         match timeout(REQUEST_TIMEOUT, exchange).await {
@@ -1181,9 +1185,11 @@ impl LocalParticipant {
         let request_id = session.signal_client().next_request_id();
 
         // Success is reported via `StoreDataBlobResponse` and error via `RequestResponse`;
-        // both carry the request id, so both paths are correlated by it.
-        let store_ok_response = session.store_data_blob_response(request_id);
-        let store_error_response = session.get_response(request_id);
+        // both carry the request id, so both paths are correlated by it. Registering both
+        // here, rather than when the futures below are first polled, means a response that
+        // beats the send call's return still finds a waiter.
+        let store_ok_response = session.register_store_data_blob_response(request_id);
+        let store_error_response = session.register_response(request_id);
 
         let request = proto::StoreDataBlobRequest { blob: Some(blob), request_id };
 
@@ -1195,8 +1201,8 @@ impl LocalParticipant {
                 .send_request(proto::signal_request::Message::StoreDataBlobRequest(request))
                 .await;
             tokio::select! {
-                result = store_ok_response => result.map(|_| Ok(())),
-                error = store_error_response => error.map(Err),
+                result = store_ok_response.recv() => result.map(|_| Ok(())),
+                error = store_error_response.recv() => error.map(Err),
             }
         })
         .await
@@ -1221,9 +1227,11 @@ impl LocalParticipant {
         let request_id = session.signal_client().next_request_id();
 
         // Success is reported via `GetDataBlobResponse` and error via `RequestResponse`;
-        // both carry the request id, so both paths are correlated by it.
-        let get_ok_response = session.get_data_blob_response(request_id);
-        let get_error_response = session.get_response(request_id);
+        // both carry the request id, so both paths are correlated by it. Registering both
+        // here, rather than when the futures below are first polled, means a response that
+        // beats the send call's return still finds a waiter.
+        let get_ok_response = session.register_get_data_blob_response(request_id);
+        let get_error_response = session.register_response(request_id);
 
         let request = proto::GetDataBlobRequest {
             key: Some(key),
@@ -1239,8 +1247,8 @@ impl LocalParticipant {
                 .send_request(proto::signal_request::Message::GetDataBlobRequest(request))
                 .await;
             tokio::select! {
-                response = get_ok_response => response.map(Ok),
-                error = get_error_response => error.map(Err),
+                response = get_ok_response.recv() => response.map(Ok),
+                error = get_error_response.recv() => error.map(Err),
             }
         })
         .await
