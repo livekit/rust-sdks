@@ -32,6 +32,7 @@ room-apis = [
   "dep:webrtc-sys-build",
   "tokio/full",
   "tokio/parking_lot",
+  "tokio-util/rt",
 ]
 
 # `core-modules` implements a set of smaller utility modules in rust to abstract away business

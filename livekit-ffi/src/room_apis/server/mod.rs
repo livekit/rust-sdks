@@ -33,7 +33,7 @@ use tokio::{sync::oneshot, task::JoinHandle};
 
 use crate::{proto, proto::FfiEvent, FfiError, FfiHandleId, FfiResult, INVALID_HANDLE};
 
-pub mod async_request;
+mod async_request;
 pub mod audio_plugin;
 pub mod audio_source;
 pub mod audio_stream;
@@ -101,8 +101,7 @@ pub struct FfiServer {
     /// The URL and task of each prepare request, so that [`Self::dispose`] can undo them: a
     /// prepare leaves a region refresh running that no room or handle owns.
     prepared_connections: Mutex<Vec<(String, JoinHandle<()>)>>,
-    /// In-flight async requests, so every one of them is guaranteed an answer.
-    /// See [`async_request`].
+    /// Queued publish deadlines and the owned sweeper task.
     async_requests: async_request::AsyncRequests,
 }
 
@@ -163,6 +162,7 @@ impl Default for FfiServer {
 impl FfiServer {
     pub fn setup(&self, config: FfiConfig) {
         *self.config.lock() = Some(config.clone());
+        self.async_requests.open();
         self.logger.set_capture_logs(config.capture_logs);
 
         log::debug!("initializing ffi server v{}", env!("CARGO_PKG_VERSION")); // TODO: Move this log
@@ -188,8 +188,12 @@ impl FfiServer {
     pub async fn dispose(&'static self) {
         log::debug!("disposing ffi server");
 
-        // Close all rooms
+        // Keep rooms alive before callbacks can make the host release their handles.
         let rooms = self.list_rooms();
+        // Stop admission and answer tracked requests while their callbacks are available.
+        self.async_requests.shutdown().await;
+
+        // Close every room from the snapshot, even if its handle was released above.
 
         for room in rooms {
             room.close(self, DisconnectReason::ClientInitiated).await;
@@ -241,18 +245,7 @@ impl FfiServer {
         self.next_id.fetch_add(1, Ordering::Relaxed)
     }
 
-    /// In-flight async requests. See [`async_request`].
-    pub fn async_requests(&self) -> &async_request::AsyncRequests {
-        &self.async_requests
-    }
-
-    /// Resolves the async_id to use for a request.
-    /// Uses the client-provided ID if available, otherwise generates a new one.
-    ///
-    /// Prefer [`Self::begin_request`], which additionally guarantees the request is
-    /// answered. This remains for the call sites not yet converted; an `async_id` obtained
-    /// here is tracked by nothing, so a handler that fails to emit its callback leaves the
-    /// caller blocked with no error and no diagnostic.
+    /// Resolves an ID for an untracked request, using the client ID when provided.
     pub fn resolve_async_id(&self, request_async_id: Option<u64>) -> FfiHandleId {
         request_async_id.unwrap_or_else(|| self.next_id())
     }
