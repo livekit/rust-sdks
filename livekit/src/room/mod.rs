@@ -1999,9 +1999,7 @@ impl RoomSession {
             async move {
                 let mut set = tokio::task::JoinSet::new();
 
-                for (_, publication) in published_tracks {
-                    let track = publication.track().unwrap();
-
+                for previous_sid in published_tracks.into_keys() {
                     let lp = session.local_participant.clone();
                     let republish_session = session.clone();
                     let republish = async move {
@@ -2012,9 +2010,11 @@ impl RoomSession {
                         // it through to the FFI layer / language bindings,
                         // which use it to find the existing publication
                         // object and update it in place.
-                        let previous_sid = publication.sid();
-                        let _ = lp.unpublish_track(&previous_sid).await;
-                        match lp.publish_track(track.clone(), publication.publish_options()).await {
+                        let Some((track, options)) = lp.take_track_for_republish(&previous_sid)
+                        else {
+                            return;
+                        };
+                        match lp.publish_track(track.clone(), options).await {
                             Ok(new_publication) => {
                                 republish_session.dispatcher.dispatch(
                                     &RoomEvent::LocalTrackRepublished {
