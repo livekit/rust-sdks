@@ -124,9 +124,11 @@ fn interleave_families(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
 }
 
 /// Starts one attempt every `attempt_delay`, each to the next of `addrs`, and returns the first
-/// to connect. Every address gets an attempt, and a short list gets [`MIN_ATTEMPTS`].
-// ponytail: fixed stagger and no cap on attempts in flight. A refused address waits for its
-// slot instead of handing over at once; drive the attempts from a loop if that delay matters.
+/// to connect. An attempt that fails moves the later ones one slot earlier, so the next address
+/// follows a refused one at once. Every address gets an attempt, and a short list gets
+/// [`MIN_ATTEMPTS`].
+// ponytail: no cap on attempts in flight; a host with many dead addresses opens a socket to
+// each. Drive the attempts from a loop with a limit if that shows up.
 async fn race<T, F, Fut>(
     addrs: &[SocketAddr],
     attempt_delay: Duration,
@@ -139,15 +141,29 @@ where
     if addrs.is_empty() {
         return Err(TransportError::Connection("dns lookup returned no addresses".into()));
     }
-    let connect = &connect;
+    let start = tokio::time::Instant::now();
+    let (failed_tx, failed_rx) = tokio::sync::watch::channel(0u32);
+    let (connect, failed_tx) = (&connect, &failed_tx);
     let attempts = (0..addrs.len().max(MIN_ATTEMPTS)).map(|i| {
         let addr = addrs[i % addrs.len()];
+        let mut failed = failed_rx.clone();
         Box::pin(async move {
-            if i > 0 {
-                tokio::time::sleep(attempt_delay * i as u32).await;
-                log::info!("tcp connect still pending, starting attempt {} to {addr}", i + 1);
+            loop {
+                let slot = (i as u32).saturating_sub(*failed.borrow_and_update());
+                tokio::select! {
+                    _ = tokio::time::sleep_until(start + attempt_delay * slot) => break,
+                    Ok(()) = failed.changed() => {}
+                }
             }
-            connect(addr).await
+            if i > 0 {
+                log::info!("starting tcp connect attempt {} to {addr}", i + 1);
+            }
+            let connected = connect(addr).await;
+            if let Err(err) = &connected {
+                log::debug!("tcp connect to {addr} failed: {err}");
+                failed_tx.send_modify(|failed| *failed += 1);
+            }
+            connected
         })
     });
     select_ok(attempts)
@@ -202,6 +218,21 @@ mod tests {
 
         assert_eq!(won, (1, addr));
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    /// A refused address does not hold the next one back for the attempt delay.
+    #[tokio::test]
+    async fn a_refused_address_is_followed_by_the_next_at_once() {
+        let closed = TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let good = listener.local_addr().unwrap();
+
+        let start = tokio::time::Instant::now();
+        let stream =
+            race(&[closed, good], Duration::from_secs(10), TcpStream::connect).await.unwrap();
+
+        assert_eq!(stream.peer_addr().unwrap(), good);
+        assert!(start.elapsed() < Duration::from_secs(1));
     }
 
     #[tokio::test]
