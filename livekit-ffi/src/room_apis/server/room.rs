@@ -94,7 +94,7 @@ pub struct RoomInner {
 
 const ROOM_EVENT_READY_TIMEOUT: Duration = Duration::from_secs(15);
 const UNPUBLISH_EVENT_TIMEOUT: Duration = Duration::from_secs(5);
-/// Upper bound on the core room's own shutdown before the FFI tasks are stopped regardless.
+/// Deadline for stopping FFI workers while core shutdown continues to completion.
 const ROOM_CLOSE_TIMEOUT: Duration = Duration::from_secs(10);
 
 struct Handle {
@@ -390,23 +390,17 @@ impl FfiRoom {
             }
         }
 
-        // Bounded: the publish tasks are only told to stop after this returns, and each of
-        // them owes a callback to every request it is holding. A core shutdown that stalls
-        // must not strand those too — proceed and let them drain.
-        if tokio::time::timeout(
-            ROOM_CLOSE_TIMEOUT,
+        close_room_and_workers(
             self.inner.room.close_with_reason(reason.into()),
+            async {
+                let handle = self.handle.lock().await.take();
+                if let Some(handle) = handle {
+                    handle.close().await;
+                }
+            },
+            ROOM_CLOSE_TIMEOUT,
         )
-        .await
-        .is_err()
-        {
-            log::error!("timed out closing the room; stopping its tasks anyway");
-        }
-
-        let handle = self.handle.lock().await.take();
-        if let Some(handle) = handle {
-            handle.close().await;
-        }
+        .await;
     }
 }
 
@@ -964,6 +958,24 @@ impl RoomInner {
 
     pub fn url(&self) -> String {
         self.url.clone()
+    }
+}
+
+/// Stops FFI workers after the deadline without cancelling the core's teardown future.
+async fn close_room_and_workers<T>(
+    core_close: impl std::future::Future<Output = T>,
+    stop_workers: impl std::future::Future<Output = ()>,
+    deadline: Duration,
+) {
+    tokio::pin!(core_close);
+    if tokio::time::timeout(deadline, &mut core_close).await.is_err() {
+        log::warn!("room shutdown is slow; stopping FFI workers while core teardown continues");
+        // Core close takes its shutdown handles before awaiting. Dropping that future
+        // would detach tasks and make another close return AlreadyClosed. Keep driving
+        // it here, with the caller owning both teardown futures until they finish.
+        tokio::join!(core_close, stop_workers);
+    } else {
+        stop_workers.await;
     }
 }
 
@@ -1823,6 +1835,56 @@ fn build_initial_states(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A worker deadline must allow core teardown to finish and release its owner.
+    #[tokio::test]
+    async fn worker_deadline_preserves_core_teardown_and_releases_its_owner() {
+        for _ in 0..5 {
+            let owner = Arc::new(());
+            let dropped = Arc::downgrade(&owner);
+            let (release_tx, release_rx) = oneshot::channel();
+            let (workers_tx, workers_rx) = oneshot::channel();
+            let (finished_tx, finished_rx) = oneshot::channel();
+            let core_close = async move {
+                let _owner = owner;
+                release_rx.await.unwrap();
+                finished_tx.send(()).unwrap();
+            };
+            let stop_workers = async move {
+                workers_tx.send(()).unwrap();
+            };
+            let task = tokio::spawn(close_room_and_workers(
+                core_close,
+                stop_workers,
+                Duration::from_millis(1),
+            ));
+            tokio::time::timeout(Duration::from_secs(1), workers_rx).await.unwrap().unwrap();
+            assert!(
+                !task.is_finished(),
+                "core shutdown must still have an owner after the deadline"
+            );
+            assert!(dropped.upgrade().is_some());
+            release_tx.send(()).unwrap();
+            tokio::time::timeout(Duration::from_secs(1), task).await.unwrap().unwrap();
+            finished_rx.await.unwrap();
+            assert!(dropped.upgrade().is_none(), "shutdown retained the core owner");
+        }
+    }
+
+    /// Completed shutdown must stop workers without polling a completed future again.
+    #[tokio::test]
+    async fn completed_core_shutdown_stops_workers_without_polling_core_twice() {
+        let (done_tx, done_rx) = oneshot::channel();
+        close_room_and_workers(
+            async {},
+            async {
+                done_tx.send(()).unwrap();
+            },
+            Duration::from_secs(1),
+        )
+        .await;
+        done_rx.await.unwrap();
+    }
 
     /// Check that shutdown releases task-owned state with or without a resolved SID.
     async fn check_sid_task_shutdown(sid_resolved: bool) {

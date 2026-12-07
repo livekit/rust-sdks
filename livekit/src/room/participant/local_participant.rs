@@ -596,7 +596,7 @@ impl LocalParticipant {
 
     /// Sends an `UpdateMetadata` request and waits for the server to answer it.
     ///
-    /// Both the send and the wait are inside the timeout. `send_request` goes through the
+    /// Both the send and the wait are inside the timeout. The signal send goes through the
     /// signal write task, which can block on a socket whose peer has gone away, so leaving
     /// it outside leaves the caller unbounded even though the response wait is bounded.
     ///
@@ -606,13 +606,14 @@ impl LocalParticipant {
         &self,
         request: impl FnOnce(u32) -> proto::UpdateParticipantMetadata,
     ) -> RoomResult<()> {
-        let request_id = self.inner.rtc_engine.session().signal_client().next_request_id();
-        let waiter = self.inner.rtc_engine.register_response(request_id);
+        // Keep ID allocation, response registration and sending on the same session,
+        // even if a full reconnect replaces the engine's session in between.
+        let session = self.inner.rtc_engine.session();
+        let signal = session.signal_client();
+        let request_id = signal.next_request_id();
+        let waiter = session.register_response(request_id);
         let exchange = async {
-            self.inner
-                .rtc_engine
-                .send_request(proto::signal_request::Message::UpdateMetadata(request(request_id)))
-                .await;
+            signal.send(proto::signal_request::Message::UpdateMetadata(request(request_id))).await;
             waiter.recv().await
         };
 
@@ -1196,9 +1197,9 @@ impl LocalParticipant {
         // The send is inside the timeout: it goes through the signal write task, which can
         // block on a socket whose peer has gone away.
         timeout(Self::DATA_BLOB_REQUEST_TIMEOUT, async {
-            self.inner
-                .rtc_engine
-                .send_request(proto::signal_request::Message::StoreDataBlobRequest(request))
+            session
+                .signal_client()
+                .send(proto::signal_request::Message::StoreDataBlobRequest(request))
                 .await;
             tokio::select! {
                 result = store_ok_response.recv() => result.map(|_| Ok(())),
@@ -1242,9 +1243,9 @@ impl LocalParticipant {
         // The send is inside the timeout: it goes through the signal write task, which can
         // block on a socket whose peer has gone away.
         let response = timeout(Self::DATA_BLOB_REQUEST_TIMEOUT, async {
-            self.inner
-                .rtc_engine
-                .send_request(proto::signal_request::Message::GetDataBlobRequest(request))
+            session
+                .signal_client()
+                .send(proto::signal_request::Message::GetDataBlobRequest(request))
                 .await;
             tokio::select! {
                 response = get_ok_response.recv() => response.map(Ok),

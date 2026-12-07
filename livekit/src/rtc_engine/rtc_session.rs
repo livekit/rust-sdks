@@ -18,7 +18,7 @@ use std::{
     fmt::Debug,
     future::Future,
     sync::{
-        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering},
         Arc,
     },
     time::{Duration, Instant},
@@ -296,9 +296,8 @@ struct PublishPacketRequest {
     /// Notifies the caller once the request has been fulfilled.
     completion_tx: oneshot::Sender<Result<(), EngineError>>,
 
-    /// Set once the packet has been handed to the data channel. See
-    /// [`PublishDataRequest::dispatched`].
-    dispatched: Arc<AtomicBool>,
+    /// Arbitrates dispatch against timeout and cancellation.
+    dispatch: Arc<PacketDispatch>,
 }
 
 #[derive(Debug)]
@@ -306,18 +305,50 @@ struct PublishDataRequest {
     /// Encoded data packet.
     encoded_packet: EncodedPacket,
 
-    /// Notifies the caller once the request has been fulfilled.
-    ///
-    /// For retries, this will be `None`.
-    ///
+    /// Notifies the caller once the request has been fulfilled; absent for retries.
     completion_tx: Option<oneshot::Sender<Result<(), EngineError>>>,
 
-    /// Set once the packet has been handed to the data channel.
-    ///
-    /// Lets a publisher that gave up waiting distinguish "never left this process", where
-    /// retrying is safe, from "already on the wire, outcome unknown", where retrying may
-    /// duplicate the operation. `None` for retries, which have no publisher to tell.
-    dispatched: Option<Arc<AtomicBool>>,
+    /// Arbitrates initial dispatch against cancellation; retries are already committed.
+    dispatch: Option<Arc<PacketDispatch>>,
+}
+
+/// Atomically decides whether cancellation or dispatch owns a pending packet.
+#[derive(Debug, Default)]
+struct PacketDispatch(AtomicU8);
+
+impl PacketDispatch {
+    const PENDING: u8 = 0;
+    const DISPATCHING: u8 = 1;
+    const CANCELLED: u8 = 2;
+
+    /// Claims the packet for sending unless its publisher cancelled it first.
+    fn try_dispatch(&self) -> bool {
+        self.0
+            .compare_exchange(Self::PENDING, Self::DISPATCHING, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    /// Cancels a pending packet, returning whether it is guaranteed not to be sent.
+    fn cancel(&self) -> bool {
+        match self.0.compare_exchange(
+            Self::PENDING,
+            Self::CANCELLED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => true,
+            Err(state) => state == Self::CANCELLED,
+        }
+    }
+}
+
+/// Cancels an undispatched packet when its publishing future is dropped.
+struct CancelPendingPacket(Arc<PacketDispatch>);
+
+impl Drop for CancelPendingPacket {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
 }
 
 #[derive(Debug)]
@@ -1475,7 +1506,7 @@ impl SessionInner {
                                 detail: DataChannelEventDetail::PublishData(PublishDataRequest {
                                     encoded_packet,
                                     completion_tx: request.completion_tx.into(),
-                                    dispatched: Some(request.dispatched),
+                                    dispatch: Some(request.dispatch),
                                 })
                             };
                             if let Err(err) = self.dc_emitter.send(ev) {
@@ -1510,15 +1541,9 @@ impl SessionInner {
                                     self._send_until_threshold(DataPacketKind::Lossy, threshold, &mut lossy_buffered_amount, &mut lossy_queue, &mut retry_queue);
                                 }
                                 DataPacketKind::Reliable => {
-                                    if reliable_buffered_amount < sent {
-                                        log::error!("unexpected buffer size detected: reliable_buffered_amount={}, sent={}", reliable_buffered_amount, sent);
-                                        reliable_buffered_amount = 0;
-                                    } else {
-                                        reliable_buffered_amount -= sent;
-                                    }
+                                    account_reliable_drain(sent, &mut reliable_buffered_amount, &mut retry_queue);
                                     let threshold = self.reliable_dc_buffered_amount_low_threshold.load(Ordering::Relaxed);
                                     self._send_until_threshold(DataPacketKind::Reliable, threshold, &mut reliable_buffered_amount, &mut reliable_queue, &mut retry_queue);
-                                    retry_queue.trim(reliable_buffered_amount as usize);
                                 }
                             }
                         }
@@ -1546,70 +1571,14 @@ impl SessionInner {
         request_queue: &mut VecDeque<PublishDataRequest>,
         retry_queue: &mut TxQueue<EncodedPacket>,
     ) {
-        while *buffered_amount <= threshold {
-            let Some(request) = request_queue.pop_front() else {
-                break;
-            };
-
-            // Nobody is waiting for this packet any more: the publisher timed out, or its
-            // task was cancelled, and the error has already been reported. Putting it on
-            // the wire now would transmit an operation whose caller was told it failed —
-            // a retried RPC would then execute twice.
-            if request.completion_tx.as_ref().is_some_and(|tx| tx.is_closed()) {
-                continue;
-            }
-
-            let len = request.encoded_packet.data.len() as u64;
-            *buffered_amount += len;
-            // Marked before the send, not after: once the data channel has the bytes they
-            // may already be on the wire, so a publisher that stops waiting from here on
-            // must treat the outcome as unknown.
-            if let Some(dispatched) = &request.dispatched {
-                dispatched.store(true, Ordering::Release);
-            }
-            let result = self
-                .data_channel(SignalTarget::Publisher, kind)
-                .unwrap()
-                .send(&request.encoded_packet.data, true)
+        send_queued_packets(kind, threshold, buffered_amount, request_queue, retry_queue, |data| {
+            self.data_channel(SignalTarget::Publisher, kind)
+                .expect("publisher data channel must exist")
+                .send(data, true)
                 .map_err(|err| {
                     EngineError::Internal(format!("failed to send data packet: {:?}", err).into())
-                });
-
-            let accepted = result.is_ok();
-            if !accepted {
-                // The bytes never reached the data channel, so no BufferedAmountChange
-                // will ever account for them. Leaving them counted permanently inflates
-                // `buffered_amount`; once it exceeds `threshold` this loop stops popping
-                // and every later request waits on a drain event that cannot arrive.
-                *buffered_amount -= len;
-            }
-
-            if let Some(completion_tx) = request.completion_tx {
-                _ = completion_tx.send(result);
-            }
-
-            // Only packets the data channel accepted may enter the replay queue. That
-            // queue is trimmed against `buffered_amount`, so an entry with no bytes behind
-            // it makes the queue outgrow the counter and the trim then discards packets
-            // that have not drained yet — dropping them from a replay that still needs
-            // them. A rejected packet also has nothing to replay: it never went out, and
-            // its sender has already been told so.
-            if accepted && kind == DataPacketKind::Reliable {
-                retry_queue.enqueue(request.encoded_packet);
-            }
-        }
-
-        // Every byte in the replay queue must still be counted in `buffered_amount`,
-        // because the queue is trimmed against that counter: an entry with no buffered
-        // bytes behind it makes the queue outgrow the counter, and the trim then discards
-        // packets that have not drained yet.
-        debug_assert!(
-            kind != DataPacketKind::Reliable
-                || retry_queue.buffered_size() as u64 <= *buffered_amount,
-            "replay queue ({} bytes) outgrew the data channel's buffered amount ({} bytes)",
-            retry_queue.buffered_size(),
-            *buffered_amount,
-        );
+                })
+        });
     }
 
     fn _enqueue_for_retry_from(
@@ -1638,7 +1607,7 @@ impl SessionInner {
                     encoded_packet,
                     completion_tx: None,
                     // A retry has no publisher left to report back to.
-                    dispatched: None,
+                    dispatch: None,
                 }),
             };
             if let Err(err) = self.dc_emitter.send(ev) {
@@ -2677,13 +2646,13 @@ impl SessionInner {
 
         // Send through the queue with backpressure
         let (completion_tx, completion_rx) = oneshot::channel();
-        let dispatched = Arc::new(AtomicBool::new(false));
+        let pending = CancelPendingPacket(Arc::new(PacketDispatch::default()));
         let ev = DataChannelEvent {
             kind,
             detail: DataChannelEventDetail::PublishPacket(PublishPacketRequest {
                 packet,
                 completion_tx,
-                dispatched: dispatched.clone(),
+                dispatch: pending.0.clone(),
             }),
         };
         if let Err(err) = self.dc_emitter.send(ev) {
@@ -2697,17 +2666,13 @@ impl SessionInner {
                     format!("failed to receive data from dc_task: {:?}", e).into(),
                 )
             })?,
-            // Dropping `completion_rx` here is also what tells the send loop to skip this
-            // packet if it has not been dispatched yet, so the two cases below are
-            // accurate rather than merely likely.
-            Err(_) if dispatched.load(Ordering::Acquire) => Err(EngineError::Connection(
-                "timed out after the packet was handed to the data channel; it may or may \
-                 not have been delivered, so resending it may duplicate the operation"
+            Err(_) if pending.0.cancel() => Err(EngineError::Connection(
+                "timed out waiting for the data channel to accept the packet; it was not sent"
                     .into(),
             )),
             Err(_) => Err(EngineError::Connection(
-                "timed out waiting for the data channel to accept the packet; it was not \
-                 sent"
+                "timed out after dispatch started; the packet may or may not have been \
+                 delivered, so resending it may duplicate the operation"
                     .into(),
             )),
         }
@@ -3175,6 +3140,80 @@ fn parse_sdp_max_message_size(sdp: &str) -> Option<u64> {
         .and_then(|value| value.trim().parse::<u64>().ok())
 }
 
+/// Dispatches queued packets while maintaining accepted-byte and reliable replay accounting.
+fn send_queued_packets(
+    kind: DataPacketKind,
+    threshold: u64,
+    buffered_amount: &mut u64,
+    request_queue: &mut VecDeque<PublishDataRequest>,
+    retry_queue: &mut TxQueue<EncodedPacket>,
+    mut send: impl FnMut(&[u8]) -> EngineResult<()>,
+) {
+    while *buffered_amount <= threshold {
+        let Some(request) = request_queue.pop_front() else {
+            break;
+        };
+
+        // Dispatch and cancellation must claim the same state atomically. Checking
+        // receiver closure separately would let a timeout report "not sent" just
+        // before this task transmits the packet.
+        if request.dispatch.as_ref().is_some_and(|dispatch| !dispatch.try_dispatch()) {
+            continue;
+        }
+
+        let len = request.encoded_packet.data.len() as u64;
+        *buffered_amount += len;
+        let result = send(&request.encoded_packet.data);
+
+        let accepted = result.is_ok();
+        if !accepted {
+            // The bytes never reached the data channel, so no BufferedAmountChange
+            // will ever account for them. Leaving them counted permanently inflates
+            // `buffered_amount`; once it exceeds `threshold` this loop stops popping
+            // and every later request waits on a drain event that cannot arrive.
+            *buffered_amount -= len;
+        }
+
+        if let Some(completion_tx) = request.completion_tx {
+            _ = completion_tx.send(result);
+        }
+
+        // Only packets the data channel accepted may enter the replay queue. That
+        // queue is trimmed against `buffered_amount`, so an entry with no bytes behind
+        // it makes the queue outgrow the counter and the trim then discards packets
+        // that have not drained yet — dropping them from a replay that still needs
+        // them. A rejected packet also has nothing to replay: it never went out, and
+        // its sender has already been told so.
+        if accepted && kind == DataPacketKind::Reliable {
+            retry_queue.enqueue(request.encoded_packet);
+        }
+    }
+
+    // Every byte in the replay queue must still be counted in `buffered_amount`,
+    // because the queue is trimmed against that counter: an entry with no buffered
+    // bytes behind it makes the queue outgrow the counter, and the trim then discards
+    // packets that have not drained yet.
+    debug_assert!(
+        kind != DataPacketKind::Reliable || retry_queue.buffered_size() as u64 <= *buffered_amount,
+        "replay queue ({} bytes) outgrew the data channel's buffered amount ({} bytes)",
+        retry_queue.buffered_size(),
+        *buffered_amount,
+    );
+}
+
+/// Removes drained bytes and their replay entries before dispatch checks the invariant.
+fn account_reliable_drain(
+    sent: u64,
+    buffered_amount: &mut u64,
+    retry_queue: &mut TxQueue<EncodedPacket>,
+) {
+    if *buffered_amount < sent {
+        log::error!("unexpected reliable buffer size: buffered={}, sent={}", buffered_amount, sent);
+    }
+    *buffered_amount = buffered_amount.saturating_sub(sent);
+    retry_queue.trim(*buffered_amount as usize);
+}
+
 /// A registered interest in the server's response to a signalling request.
 ///
 /// Exists so a caller can register *before* sending. [`SessionInner::get_response`] is an
@@ -3388,6 +3427,136 @@ mod tests {
         assert!(is_retained_auxiliary_codec("video/rtx", false));
         assert!(is_retained_auxiliary_codec("video/rtx", true));
         assert!(!is_retained_auxiliary_codec("video/red", false));
+    }
+
+    /// Builds a reliable packet for exercising the production send queue without a transport.
+    fn queued_packet(sequence: u32) -> super::PublishDataRequest {
+        super::PublishDataRequest {
+            encoded_packet: super::EncodedPacket { data: vec![sequence as u8; 100], sequence },
+            completion_tx: None,
+            dispatch: None,
+        }
+    }
+
+    /// A drain must remove replay entries before the next dispatch checks accounting.
+    #[test]
+    fn reliable_drain_trims_replay_before_dispatching_more_packets() {
+        use super::*;
+        let mut queued = VecDeque::from([queued_packet(1), queued_packet(2)]);
+        let mut replay = TxQueue::new();
+        let mut buffered = 0;
+        let mut sent = Vec::new();
+        for expected in [1, 2] {
+            send_queued_packets(
+                DataPacketKind::Reliable,
+                0,
+                &mut buffered,
+                &mut queued,
+                &mut replay,
+                |data| {
+                    sent.push(data[0]);
+                    Ok(())
+                },
+            );
+            assert_eq!(replay.peek().unwrap().sequence, expected);
+            account_reliable_drain(100, &mut buffered, &mut replay);
+            assert_eq!(buffered, 0);
+            assert_eq!(replay.buffered_size(), 0);
+        }
+        assert_eq!(sent, vec![1, 2]);
+        assert!(queued.is_empty());
+    }
+
+    /// Rejected bytes must not evict accepted packets from reliable replay.
+    #[test]
+    fn rejected_packet_does_not_displace_accepted_replay() {
+        use super::*;
+        let mut queued = VecDeque::from([queued_packet(1), queued_packet(2), queued_packet(3)]);
+        let mut replay = TxQueue::new();
+        let mut buffered = 0;
+        send_queued_packets(
+            DataPacketKind::Reliable,
+            1000,
+            &mut buffered,
+            &mut queued,
+            &mut replay,
+            |data| {
+                if data[0] == 3 {
+                    Err(EngineError::Connection("rejected".into()))
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        assert_eq!(buffered, 200);
+        assert_eq!(replay.len(), 2);
+        account_reliable_drain(100, &mut buffered, &mut replay);
+        assert_eq!(replay.peek().unwrap().sequence, 2);
+    }
+
+    /// Dropping the publisher must prevent dispatch and release queued request state.
+    #[test]
+    fn cancelled_packet_is_skipped_and_released() {
+        use super::*;
+        let pending = CancelPendingPacket(Arc::new(PacketDispatch::default()));
+        let dropped = Arc::downgrade(&pending.0);
+        let mut packet = queued_packet(1);
+        packet.dispatch = Some(pending.0.clone());
+        let mut queued = VecDeque::from([packet]);
+        drop(pending);
+        send_queued_packets(
+            DataPacketKind::Reliable,
+            1000,
+            &mut 0,
+            &mut queued,
+            &mut TxQueue::new(),
+            |_| panic!("cancelled packet must never be sent"),
+        );
+        assert!(queued.is_empty());
+        assert!(dropped.upgrade().is_none());
+    }
+
+    /// A concurrent timeout and dispatch must never both claim a pending packet.
+    #[test]
+    fn dispatch_and_timeout_have_exactly_one_winner() {
+        use super::PacketDispatch;
+        use std::{sync::Barrier, thread};
+        for _ in 0..64 {
+            let state = Arc::new(PacketDispatch::default());
+            let barrier = Arc::new(Barrier::new(2));
+            let dispatch_state = state.clone();
+            let dispatch_barrier = barrier.clone();
+            let sender = thread::spawn(move || {
+                dispatch_barrier.wait();
+                dispatch_state.try_dispatch()
+            });
+            barrier.wait();
+            let not_sent = state.cancel();
+            let sent = sender.join().unwrap();
+            assert_ne!(sent, not_sent, "a timeout must never claim not-sent when dispatch wins");
+            assert!(!state.try_dispatch(), "a packet cannot be dispatched twice");
+        }
+    }
+
+    /// A timeout cannot promise non-delivery once dispatch owns the packet.
+    #[test]
+    fn timeout_after_dispatch_claim_reports_unknown_outcome() {
+        use super::*;
+        let pending = CancelPendingPacket(Arc::new(PacketDispatch::default()));
+        let mut packet = queued_packet(1);
+        packet.dispatch = Some(pending.0.clone());
+        let mut queued = VecDeque::from([packet]);
+        send_queued_packets(
+            DataPacketKind::Reliable,
+            1000,
+            &mut 0,
+            &mut queued,
+            &mut TxQueue::new(),
+            |_| {
+                assert!(!pending.0.cancel(), "dispatch already owns this packet");
+                Ok(())
+            },
+        );
     }
 
     /// The server picks negotiated data channels from the protocol the client advertised, so a
