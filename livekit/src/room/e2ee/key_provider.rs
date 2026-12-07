@@ -145,15 +145,20 @@ mod tests {
     }
 
     #[test]
-    fn test_key_index_255_on_a_256_ring() {
+    fn test_key_index_boundaries() {
         let key_provider =
             KeyProvider::new(KeyProviderOptions { key_ring_size: 256, ..Default::default() });
         let identity = ParticipantIdentity::from("p".to_owned());
-
         assert_eq!(key_provider.key_ring_size(), 256);
-        assert!(key_provider.set_key(&identity, 255, vec![7u8; 32]));
-        assert_eq!(key_provider.get_key(&identity, 255), Some(vec![7u8; 32]));
-        assert!(!key_provider.set_key(&identity, 256, vec![7u8; 32]));
+
+        for index in [0, 255] {
+            assert!(key_provider.set_key(&identity, index, vec![7u8; 32]));
+            assert_eq!(key_provider.get_key(&identity, index), Some(vec![7u8; 32]));
+        }
+        for index in [-1, 256] {
+            assert!(!key_provider.set_key(&identity, index, vec![7u8; 32]));
+            assert_eq!(key_provider.get_key(&identity, index), None);
+        }
     }
 
     #[test]

@@ -114,8 +114,6 @@ KeyProvider::KeyProvider(KeyProviderOptions options) {
   rtc_options.ratchet_salt = ratchet_salt;
   rtc_options.ratchet_window_size = options.ratchet_window_size;
   rtc_options.failure_tolerance = options.failure_tolerance;
-  // The frame trailer stores the key index in one byte, so 256 slots cover
-  // every index.
   key_ring_size_ = std::clamp(options.key_ring_size, 1, 256);
   rtc_options.key_ring_size = key_ring_size_;
   rtc_options.key_derivation_algorithm =
