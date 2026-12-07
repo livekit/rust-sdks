@@ -3792,6 +3792,105 @@ impl<'de> serde::Deserialize<'de> for agent_db::wire::Commit {
         deserializer.deserialize_struct("livekit.AgentDB.Wire.Commit", FIELDS, GeneratedVisitor)
     }
 }
+impl serde::Serialize for agent_db::wire::Committed {
+    #[allow(deprecated)]
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+        let mut len = 0;
+        if self.tip != 0 {
+            len += 1;
+        }
+        let mut struct_ser = serializer.serialize_struct("livekit.AgentDB.Wire.Committed", len)?;
+        if self.tip != 0 {
+            #[allow(clippy::needless_borrow)]
+            #[allow(clippy::needless_borrows_for_generic_args)]
+            struct_ser.serialize_field("tip", ToString::to_string(&self.tip).as_str())?;
+        }
+        struct_ser.end()
+    }
+}
+impl<'de> serde::Deserialize<'de> for agent_db::wire::Committed {
+    #[allow(deprecated)]
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        const FIELDS: &[&str] = &[
+            "tip",
+        ];
+
+        #[allow(clippy::enum_variant_names)]
+        enum GeneratedField {
+            Tip,
+            __SkipField__,
+        }
+        impl<'de> serde::Deserialize<'de> for GeneratedField {
+            fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                struct GeneratedVisitor;
+
+                impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+                    type Value = GeneratedField;
+
+                    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        write!(formatter, "expected one of: {:?}", &FIELDS)
+                    }
+
+                    #[allow(unused_variables)]
+                    fn visit_str<E>(self, value: &str) -> std::result::Result<GeneratedField, E>
+                    where
+                        E: serde::de::Error,
+                    {
+                        match value {
+                            "tip" => Ok(GeneratedField::Tip),
+                            _ => Ok(GeneratedField::__SkipField__),
+                        }
+                    }
+                }
+                deserializer.deserialize_identifier(GeneratedVisitor)
+            }
+        }
+        struct GeneratedVisitor;
+        impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+            type Value = agent_db::wire::Committed;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("struct livekit.AgentDB.Wire.Committed")
+            }
+
+            fn visit_map<V>(self, mut map_: V) -> std::result::Result<agent_db::wire::Committed, V::Error>
+                where
+                    V: serde::de::MapAccess<'de>,
+            {
+                let mut tip__ = None;
+                while let Some(k) = map_.next_key()? {
+                    match k {
+                        GeneratedField::Tip => {
+                            if tip__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("tip"));
+                            }
+                            tip__ =
+                                Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
+                            ;
+                        }
+                        GeneratedField::__SkipField__ => {
+                            let _ = map_.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(agent_db::wire::Committed {
+                    tip: tip__.unwrap_or_default(),
+                })
+            }
+        }
+        deserializer.deserialize_struct("livekit.AgentDB.Wire.Committed", FIELDS, GeneratedVisitor)
+    }
+}
 impl serde::Serialize for agent_db::wire::Credit {
     #[allow(deprecated)]
     fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
@@ -4976,6 +5075,9 @@ impl serde::Serialize for agent_db::wire::ServerMessage {
                 agent_db::wire::server_message::Message::Pong(v) => {
                     struct_ser.serialize_field("pong", v)?;
                 }
+                agent_db::wire::server_message::Message::Committed(v) => {
+                    struct_ser.serialize_field("committed", v)?;
+                }
             }
         }
         struct_ser.end()
@@ -5000,6 +5102,7 @@ impl<'de> serde::Deserialize<'de> for agent_db::wire::ServerMessage {
             "done",
             "error",
             "pong",
+            "committed",
         ];
 
         #[allow(clippy::enum_variant_names)]
@@ -5012,6 +5115,7 @@ impl<'de> serde::Deserialize<'de> for agent_db::wire::ServerMessage {
             Done,
             Error,
             Pong,
+            Committed,
             __SkipField__,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
@@ -5042,6 +5146,7 @@ impl<'de> serde::Deserialize<'de> for agent_db::wire::ServerMessage {
                             "done" => Ok(GeneratedField::Done),
                             "error" => Ok(GeneratedField::Error),
                             "pong" => Ok(GeneratedField::Pong),
+                            "committed" => Ok(GeneratedField::Committed),
                             _ => Ok(GeneratedField::__SkipField__),
                         }
                     }
@@ -5120,6 +5225,13 @@ impl<'de> serde::Deserialize<'de> for agent_db::wire::ServerMessage {
                                 return Err(serde::de::Error::duplicate_field("pong"));
                             }
                             message__ = map_.next_value::<::std::option::Option<_>>()?.map(agent_db::wire::server_message::Message::Pong)
+;
+                        }
+                        GeneratedField::Committed => {
+                            if message__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("committed"));
+                            }
+                            message__ = map_.next_value::<::std::option::Option<_>>()?.map(agent_db::wire::server_message::Message::Committed)
 ;
                         }
                         GeneratedField::__SkipField__ => {

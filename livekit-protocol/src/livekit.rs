@@ -9054,7 +9054,7 @@ pub mod agent_db {
         pub struct ServerMessage {
             #[prost(uint32, tag = "1")]
             pub request_id: u32,
-            #[prost(oneof = "server_message::Message", tags = "2, 3, 4, 5, 6, 7, 8")]
+            #[prost(oneof = "server_message::Message", tags = "2, 3, 4, 5, 6, 7, 8, 9")]
             pub message: ::core::option::Option<server_message::Message>,
         }
         /// Nested message and enum types in `ServerMessage`.
@@ -9075,6 +9075,8 @@ pub mod agent_db {
                 Error(super::Error),
                 #[prost(message, tag = "8")]
                 Pong(super::Pong),
+                #[prost(message, tag = "9")]
+                Committed(super::Committed),
             }
         }
         /// SQLite's five storage classes.
@@ -9115,7 +9117,9 @@ pub mod agent_db {
         /// that returns rows, one ExecResult for one that does not, each tagged
         /// with the statement's 0-based index, then a single Done for the whole
         /// batch. A statement that returns no rows still sends its Columns. Credit
-        /// paces the ColumnBatch frames of the batch as a whole.
+        /// paces the ColumnBatch frames of the batch as a whole. A batch that
+        /// writes sends one Committed before its results, once its commit is
+        /// durable.
         #[derive(Clone, PartialEq, ::prost::Message)]
         pub struct Batch {
             #[prost(message, repeated, tag = "1")]
@@ -9224,6 +9228,14 @@ pub mod agent_db {
             /// index within a Batch; 0 and unused for an Exec
             #[prost(uint32, tag = "4")]
             pub statement: u32,
+        }
+        /// A Batch that wrote is durable at tip: it applied. Sent before its
+        /// first result; an Error after it cut only the results, never the
+        /// write. A batch that only reads sends none.
+        #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+        pub struct Committed {
+            #[prost(int64, tag = "1")]
+            pub tip: i64,
         }
         #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
         pub struct Done {
