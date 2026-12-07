@@ -1,0 +1,13 @@
+workers 4 in 2 shards (null video decoder)  publishers 2 x 720p30 vp8 simulcast  tiles 2 @ 720p  hold 30s  single peer connection, auto-subscribe
+
+step  people  verdict  join p95 ttff p95  audio MOS p50/p95/worst        video score p50/p95/worst     stall p95  tester load
+1     4       pass        0.41s    0.52s  4.48/4.47/4.47 (delay)         98/98/98 (delay)                   0.0%  worker_thread 19% (s1 w1)
+2     8       FAIL        0.46s    0.62s  4.47/2.67/2.67 (concealment)   98/28/28 (freeze)                 18.0%  worker_thread 33% (s1 w1)
+       8 subscriptions below the floor for the whole hold > 0 allowed; audio MOS p95 2.67 < 3.50; video stalled p95 18.0% > 5.0%
+3     12      INVALID     0.50s    0.72s  4.48/4.47/4.47 (delay)         98/98/98 (delay)                   0.0%  worker_thread 97% (s1 w1)
+       shard 1: tester lag 34ms on worker 1, worker_thread 97% on worker 1
+
+Capacity: 4 participants. At 8 participants, SLOs broke while the tester stayed healthy.
+Worst at 8: lt-00006 video score p95 28 (freeze), lt-00007 video score p95 28 (freeze), lt-00006 audio MOS p95 2.67 (concealment), lt-00007 audio MOS p95 2.67 (concealment), lt-00000 audio MOS p95 4.47 (delay)
+Uplink at 8: loss p95 0.0%, RTT p95 31ms, 0% of video layers bandwidth-limited, 0% CPU-limited.
+SFU-reported quality at 8: 2 POOR, 1 LOST.

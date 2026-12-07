@@ -1,17 +1,19 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
+    fs::File,
     io::BufReader,
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 use anyhow::{bail, Context};
+use serde_json::{de::IoRead, StreamDeserializer};
 
 use crate::{
     record::{
         Abort, HealthRecord, JoinOutcome, Limitation, MediaKind, MediaWindow, ParticipantEvent,
-        ParticipantId, Publish, Record, RunHeader, ServerQuality, Settings, Slo, StepRecord,
-        TesterLimits, ThreadLoad, WorkerExitRecord, NULL_DECODER,
+        ParticipantId, Publish, Record, RunHeader, ServerQuality, Settings, Shard, Slo, StepRecord,
+        TesterLimits, ThreadLoad, UplinkLayer, WorkerExitRecord, NULL_DECODER,
     },
     score::{self, Reason, Score},
 };
@@ -100,6 +102,16 @@ impl WorkerHealth {
 }
 
 #[derive(Debug, Default)]
+pub struct Tester {
+    pub shard: Option<u32>,
+    pub abort: Option<Abort>,
+    pub workers: BTreeMap<u16, WorkerHealth>,
+    pub cpu_share: Option<f32>,
+    pub cpu_limited_layer_share: Option<f32>,
+    pub worker_exits: Vec<WorkerExitRecord>,
+}
+
+#[derive(Debug, Default)]
 pub struct StepReport {
     pub step: StepRecord,
     pub joins_attempted: u32,
@@ -119,13 +131,10 @@ pub struct StepReport {
     pub server_lost: u32,
     pub decoder_mismatches: u32,
     pub pc_fallbacks: u32,
-    pub workers: BTreeMap<u16, WorkerHealth>,
-    pub cpu_share: Option<f32>,
-    pub cpu_limited_layer_share: Option<f32>,
+    pub testers: Vec<Tester>,
     pub bandwidth_limited_layer_share: Option<f32>,
     pub uplink_loss_pct: Option<Rollup>,
     pub uplink_rtt_ms: Option<Rollup>,
-    pub worker_exits: Vec<WorkerExitRecord>,
     pub verdict: Verdict,
 }
 
@@ -149,6 +158,7 @@ pub struct RunReport {
     pub header: RunHeader,
     pub steps: Vec<StepReport>,
     pub capacity: Option<Capacity>,
+    pub notes: Vec<String>,
 }
 
 pub struct Ledger {
@@ -164,39 +174,95 @@ struct Scores {
     video: Vec<Score>,
 }
 
+#[derive(Clone, Copy)]
+struct Source<'a> {
+    shard: u32,
+    cores: u32,
+    step: &'a StepRecord,
+    records: &'a [Record],
+}
+
+#[derive(Clone, Copy, Default)]
+struct LayerCount {
+    all: u32,
+    cpu: u32,
+    bandwidth: u32,
+}
+
+impl LayerCount {
+    fn add(&mut self, layers: &[UplinkLayer]) {
+        let limited = |why| layers.iter().filter(|l| l.limitation == why).count() as u32;
+        self.all += layers.len() as u32;
+        self.cpu += limited(Limitation::Cpu);
+        self.bandwidth += limited(Limitation::Bandwidth);
+    }
+
+    fn cpu_share(&self) -> Option<f32> {
+        (self.all > 0).then(|| self.cpu as f32 / self.all as f32)
+    }
+
+    fn bandwidth_share(&self) -> Option<f32> {
+        (self.all > 0).then(|| self.bandwidth as f32 / self.all as f32)
+    }
+}
+
 impl Ledger {
     pub fn new(header: RunHeader) -> Self {
         Self { header, roster: BTreeSet::new(), pending: Vec::new(), steps: Vec::new() }
     }
 
     pub fn push(&mut self, record: Record) -> Option<&StepReport> {
-        if let Record::Step(step) = record {
-            let report = self.evaluate(step);
-            self.pending.clear();
-            self.steps.push(report);
-            return self.steps.last();
-        }
-        match &record {
-            Record::Join(j) if matches!(j.outcome, JoinOutcome::Joined { .. }) => {
-                self.roster.insert(j.id);
-            }
-            Record::Event(e) if matches!(e.event, ParticipantEvent::Disconnected { .. }) => {
-                self.roster.remove(&e.id);
-            }
-            _ => {}
-        }
-        self.pending.push(record);
-        None
+        let Record::Step(step) = record else {
+            self.pending.push(record);
+            return None;
+        };
+        let pending = std::mem::take(&mut self.pending);
+        let source = Source {
+            shard: self.header.settings.shard.index,
+            cores: self.header.cores,
+            step: &step,
+            records: &pending,
+        };
+        self.step(&[source]);
+        self.steps.last()
     }
 
     pub fn finish(self) -> RunReport {
-        RunReport { capacity: capacity(&self.steps), header: self.header, steps: self.steps }
+        let capacity = capacity(&self.steps);
+        RunReport { capacity, header: self.header, steps: self.steps, notes: Vec::new() }
     }
 
-    fn evaluate(&self, step: StepRecord) -> StepReport {
+    fn step(&mut self, sources: &[Source]) {
+        for record in sources.iter().flat_map(|s| s.records) {
+            match record {
+                Record::Join(j) if matches!(j.outcome, JoinOutcome::Joined { .. }) => {
+                    self.roster.insert(j.id);
+                }
+                Record::Event(e) if matches!(e.event, ParticipantEvent::Disconnected { .. }) => {
+                    self.roster.remove(&e.id);
+                }
+                _ => {}
+            }
+        }
+        let report = self.evaluate(sources);
+        self.steps.push(report);
+    }
+
+    fn evaluate(&self, sources: &[Source]) -> StepReport {
         let settings = &self.header.settings;
+        let step = whole_step(sources);
+        let owned = step.new_ids().filter(|&id| settings.owns(ParticipantId(id)));
+        let several = sources.len() > 1;
+        let testers = sources
+            .iter()
+            .map(|s| Tester {
+                shard: several.then_some(s.shard),
+                abort: s.step.abort,
+                ..Default::default()
+            })
+            .collect();
         let mut report =
-            StepReport { joins_attempted: step.new_ids().len() as u32, ..Default::default() };
+            StepReport { joins_attempted: owned.count() as u32, testers, ..Default::default() };
         let mut joined = BTreeSet::new();
         let mut join_ms = Vec::new();
         let mut ttff_ms = Vec::new();
@@ -207,11 +273,13 @@ impl Ledger {
         let mut subscriptions: BTreeMap<(ParticipantId, ParticipantId, MediaKind), bool> =
             BTreeMap::new();
         let (mut uplink_loss, mut uplink_rtt) = (Vec::new(), Vec::new());
-        let (mut cpu_limited, mut bandwidth_limited, mut uplink_layers) = (0u32, 0u32, 0u32);
+        let mut layers = LayerCount::default();
+        let mut machine_layers = vec![LayerCount::default(); sources.len()];
 
-        for record in &self.pending {
+        for (i, record) in in_time_order(sources) {
+            let own = sources[i].step;
             match record {
-                Record::Join(j) if step.new_ids().contains(&j.id.0) => {
+                Record::Join(j) if own.new_ids().contains(&j.id.0) => {
                     if let JoinOutcome::Joined { connect_ms, pc_fallback } = j.outcome {
                         joined.insert(j.id);
                         join_ms.push(connect_ms as f32);
@@ -233,7 +301,7 @@ impl Ledger {
                         server_quality.insert(*about, *quality);
                     }
                 },
-                Record::Window(w) if step.measures(w.at, w.dur_ms) => {
+                Record::Window(w) if own.measures(w.at, w.dur_ms) => {
                     let scored = settings.scoring.score(w);
                     delays.push(score::one_way_delay_ms(w));
                     let of_sub = scores.entry(w.sub).or_default();
@@ -255,27 +323,30 @@ impl Ledger {
                     };
                     *subscriptions.entry((w.sub, w.publ, kind)).or_default() |= good;
                 }
-                Record::Uplink(u) if step.measures(u.at, u.dur_ms) => {
+                Record::Uplink(u) if own.measures(u.at, u.dur_ms) => {
                     for layer in &u.layers {
                         uplink_loss.extend(layer.remote_loss.map(|loss| loss * 100.0));
                         uplink_rtt.extend(layer.rtt_ms);
                     }
                     if u.kind == MediaKind::Video {
-                        let limited = |why| u.layers.iter().filter(|l| l.limitation == why).count();
-                        uplink_layers += u.layers.len() as u32;
-                        cpu_limited += limited(Limitation::Cpu) as u32;
-                        bandwidth_limited += limited(Limitation::Bandwidth) as u32;
+                        layers.add(&u.layers);
+                        machine_layers[i].add(&u.layers);
                     }
                 }
-                Record::Health(h) => report.workers.entry(h.worker).or_default().add(h),
-                Record::WorkerExit(w) => report.worker_exits.push(w.clone()),
+                Record::Health(h) => report.testers[i].workers.entry(h.worker).or_default().add(h),
+                Record::WorkerExit(w) => report.testers[i].worker_exits.push(w.clone()),
                 _ => {}
             }
         }
 
         report.join_failures = report.joins_attempted.saturating_sub(joined.len() as u32);
+        // Another shard hosts the ids this ledger does not own, and judges whether they joined.
+        let hosted_elsewhere =
+            (0..step.participants).map(ParticipantId).filter(|&id| !settings.owns(id));
+        let publishers: Vec<ParticipantId> =
+            self.roster.iter().copied().chain(hosted_elsewhere).collect();
         for &sub in &self.roster {
-            for &publ in &self.roster {
+            for &publ in &publishers {
                 for kind in [MediaKind::Audio, MediaKind::Video] {
                     if settings.wants(sub, publ, kind)
                         && !subscriptions.contains_key(&(sub, publ, kind))
@@ -305,12 +376,15 @@ impl Ledger {
         report.one_way_delay_ms = Rollup::of(&mut delays, Tail::High);
         report.server_poor = count_quality(&server_quality, ServerQuality::Poor);
         report.server_lost = count_quality(&server_quality, ServerQuality::Lost);
-        let cores = self.header.cores.max(1) as f32;
-        report.cpu_share = (!report.workers.is_empty())
-            .then(|| report.workers.values().map(|w| w.mean_cpu_cores).sum::<f32>() / cores);
-        let layer_share = |n: u32| (uplink_layers > 0).then(|| n as f32 / uplink_layers as f32);
-        report.cpu_limited_layer_share = layer_share(cpu_limited);
-        report.bandwidth_limited_layer_share = layer_share(bandwidth_limited);
+        for ((tester, source), machine) in
+            report.testers.iter_mut().zip(sources).zip(machine_layers)
+        {
+            let cores = source.cores.max(1) as f32;
+            tester.cpu_share = (!tester.workers.is_empty())
+                .then(|| tester.workers.values().map(|w| w.mean_cpu_cores).sum::<f32>() / cores);
+            tester.cpu_limited_layer_share = machine.cpu_share();
+        }
+        report.bandwidth_limited_layer_share = layers.bandwidth_share();
         report.uplink_loss_pct = Rollup::of(&mut uplink_loss, Tail::High);
         report.uplink_rtt_ms = Rollup::of(&mut uplink_rtt, Tail::High);
         report.step = step;
@@ -328,6 +402,30 @@ impl Ledger {
         };
         report
     }
+}
+
+fn whole_step(sources: &[Source]) -> StepRecord {
+    sources.iter().fold(sources[0].step.clone(), |mut whole, s| {
+        whole.measure_start = whole.measure_start.min(s.step.measure_start);
+        whole.measure_end = whole.measure_end.max(s.step.measure_end);
+        whole.abort = whole.abort.or(s.step.abort);
+        whole
+    })
+}
+
+// server_quality keeps each participant's last report, and several shards report on the same
+// participant, so the last report visited must be the latest in time.
+fn in_time_order<'a>(sources: &'a [Source]) -> impl Iterator<Item = (usize, &'a Record)> {
+    let mut next = vec![0; sources.len()];
+    std::iter::from_fn(move || {
+        let (i, record) = sources
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| s.records.get(next[i]).map(|r| (i, r)))
+            .min_by_key(|(_, r)| r.at())?;
+        next[i] += 1;
+        Some((i, record))
+    })
 }
 
 fn count_quality(latest: &BTreeMap<ParticipantId, ServerQuality>, wanted: ServerQuality) -> u32 {
@@ -398,34 +496,51 @@ fn breaches(report: &StepReport, slo: &Slo) -> Vec<String> {
 
 fn tester_issues(report: &StepReport, limits: &TesterLimits) -> Vec<String> {
     let mut issues = Vec::new();
-    match report.step.abort {
-        Some(Abort::Interrupted) => issues.push("run interrupted with Ctrl-C".to_string()),
-        Some(Abort::JoinTimeout) => issues.push("some join results never arrived".to_string()),
-        Some(Abort::WorkerExited) | None => {}
-    }
-    for w in &report.worker_exits {
-        issues.push(format!("worker {} exited ({})", w.worker, w.status));
-    }
-    for (worker, h) in &report.workers {
-        if h.lag_max_ms > limits.max_lag_ms {
-            issues.push(format!("tester lag {:.0}ms on worker {worker}", h.lag_max_ms));
+    for tester in &report.testers {
+        let found = tester.issues(limits);
+        match tester.shard {
+            None => issues.extend(found),
+            Some(shard) if !found.is_empty() => {
+                issues.push(format!("shard {shard}: {}", found.join(", ")))
+            }
+            Some(_) => {}
         }
-        if let Some(t) = h.hottest_thread.as_ref().filter(|t| t.util > limits.max_thread_util) {
-            issues.push(format!("{} {:.0}% on worker {worker}", t.name, t.util * 100.0));
-        }
-        if let Some(drops) = h.udp_drops.filter(|d| *d > limits.max_udp_drops) {
-            issues.push(format!("{drops} UDP receive drops in 5s on worker {worker}"));
-        }
-    }
-    if let Some(share) = report.cpu_share.filter(|s| *s > limits.max_cpu_share) {
-        issues.push(format!("tester CPU {:.0}% of the machine", share * 100.0));
-    }
-    if let Some(share) =
-        report.cpu_limited_layer_share.filter(|s| *s > limits.max_cpu_limited_layer_share)
-    {
-        issues.push(format!("{:.0}% of publisher layer-windows CPU-limited", share * 100.0));
     }
     issues
+}
+
+impl Tester {
+    fn issues(&self, limits: &TesterLimits) -> Vec<String> {
+        let mut issues = Vec::new();
+        match self.abort {
+            Some(Abort::Interrupted) => issues.push("run interrupted with Ctrl-C".to_string()),
+            Some(Abort::JoinTimeout) => issues.push("some join results never arrived".to_string()),
+            Some(Abort::WorkerExited) | None => {}
+        }
+        for w in &self.worker_exits {
+            issues.push(format!("worker {} exited ({})", w.worker, w.status));
+        }
+        for (worker, h) in &self.workers {
+            if h.lag_max_ms > limits.max_lag_ms {
+                issues.push(format!("tester lag {:.0}ms on worker {worker}", h.lag_max_ms));
+            }
+            if let Some(t) = h.hottest_thread.as_ref().filter(|t| t.util > limits.max_thread_util) {
+                issues.push(format!("{} {:.0}% on worker {worker}", t.name, t.util * 100.0));
+            }
+            if let Some(drops) = h.udp_drops.filter(|d| *d > limits.max_udp_drops) {
+                issues.push(format!("{drops} UDP receive drops in 5s on worker {worker}"));
+            }
+        }
+        if let Some(share) = self.cpu_share.filter(|s| *s > limits.max_cpu_share) {
+            issues.push(format!("tester CPU {:.0}% of the machine", share * 100.0));
+        }
+        if let Some(share) =
+            self.cpu_limited_layer_share.filter(|s| *s > limits.max_cpu_limited_layer_share)
+        {
+            issues.push(format!("{:.0}% of publisher layer-windows CPU-limited", share * 100.0));
+        }
+        issues
+    }
 }
 
 pub fn capacity(steps: &[StepReport]) -> Option<Capacity> {
@@ -460,11 +575,15 @@ fn reason_suffix(r: &ScoreRollup) -> String {
 }
 
 impl StepReport {
-    fn hottest_thread(&self) -> Option<(u16, &ThreadLoad)> {
-        self.workers
+    fn hottest_thread(&self) -> Option<(Option<u32>, u16, &ThreadLoad)> {
+        self.testers
             .iter()
-            .filter_map(|(&w, h)| h.hottest_thread.as_ref().map(|t| (w, t)))
-            .max_by(|a, b| a.1.util.total_cmp(&b.1.util))
+            .flat_map(|tester| {
+                tester.workers.iter().filter_map(move |(&w, h)| {
+                    h.hottest_thread.as_ref().map(|t| (tester.shard, w, t))
+                })
+            })
+            .max_by(|a, b| a.2.util.total_cmp(&b.2.util))
     }
 
     fn notes(&self) -> Option<String> {
@@ -477,10 +596,22 @@ impl StepReport {
     }
 
     fn tester_cell(&self) -> String {
-        if let Some((worker, t)) = self.hottest_thread() {
-            return format!("{} {:.0}% (w{worker})", t.name, t.util * 100.0);
+        if let Some((shard, worker, t)) = self.hottest_thread() {
+            let at = match shard {
+                Some(shard) => format!("s{shard} w{worker}"),
+                None => format!("w{worker}"),
+            };
+            return format!("{} {:.0}% ({at})", t.name, t.util * 100.0);
         }
-        self.cpu_share.map_or("-".into(), |s| format!("cpu {:.0}%", s * 100.0))
+        let busiest = self
+            .testers
+            .iter()
+            .filter_map(|t| t.cpu_share.map(|share| (t.shard, share)))
+            .max_by(|a, b| a.1.total_cmp(&b.1));
+        busiest.map_or("-".into(), |(shard, share)| match shard {
+            Some(shard) => format!("cpu {:.0}% (s{shard})", share * 100.0),
+            None => format!("cpu {:.0}%", share * 100.0),
+        })
     }
 }
 
@@ -584,7 +715,9 @@ fn uplink_line(step: &StepReport) -> Option<String> {
     if let Some(share) = step.bandwidth_limited_layer_share {
         parts.push(format!("{:.0}% of video layers bandwidth-limited", share * 100.0));
     }
-    if let Some(share) = step.cpu_limited_layer_share {
+    let cpu_limited =
+        step.testers.iter().filter_map(|t| t.cpu_limited_layer_share).max_by(f32::total_cmp);
+    if let Some(share) = cpu_limited {
         parts.push(format!("{:.0}% CPU-limited", share * 100.0));
     }
     (!parts.is_empty())
@@ -619,11 +752,17 @@ impl fmt::Display for RunReport {
         let s = &self.header.settings;
         let video = s.publish.includes(MediaKind::Video);
         let mut workers = format!("workers {}", s.workers);
+        if let Some(shards) = self.steps.first().map(|step| step.testers.len()).filter(|&n| n > 1) {
+            workers += &format!(" in {shards} shards");
+        }
         if video {
             let decoder = if s.null_video_decoder { "null" } else { "real" };
             workers += &format!(" ({decoder} video decoder)");
         }
         let mut parts = vec![workers];
+        if s.shard.count.get() > 1 {
+            parts.push(format!("shard {} of {}", s.shard.index, s.shard.count));
+        }
         let per_room = match s.room_size {
             None => "",
             Some(size) => {
@@ -654,6 +793,9 @@ impl fmt::Display for RunReport {
 
         if let Some(sentence) = self.capacity_sentence() {
             writeln!(f, "{sentence}")?;
+        }
+        for note in &self.notes {
+            writeln!(f, "{note}")?;
         }
         if let Some(step) = self.reference() {
             if let Some(line) = worst_line(step) {
@@ -688,31 +830,164 @@ impl fmt::Display for RunReport {
     }
 }
 
-/// Re-scores a run's JSONL file after `rejudge` adjusts the settings recorded in its header.
-pub fn read_file(
-    path: &Path,
+/// Re-scores one run's JSONL file, or the shard files of one run together, after `rejudge`
+/// adjusts the settings recorded in the header.
+pub fn read_files(
+    paths: &[PathBuf],
     rejudge: impl FnOnce(&mut Settings) -> anyhow::Result<()>,
 ) -> anyhow::Result<RunReport> {
-    let file = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
-    let mut records =
-        serde_json::Deserializer::from_reader(BufReader::new(file)).into_iter::<Record>();
-    let mut header = match records.next() {
-        Some(Ok(Record::Run(header))) => header,
-        Some(Ok(_)) | None => bail!("{}: line 1 must be the run header", path.display()),
-        Some(Err(e)) => bail!("{}:{}: {e}", path.display(), e.line()),
+    let mut files =
+        paths.iter().map(|path| RunFile::open(path)).collect::<anyhow::Result<Vec<_>>>()?;
+    let mut header = match files.as_slice() {
+        [] => bail!("no run file given"),
+        [one] => one.header.clone(),
+        several => merged_header(several)?,
     };
-
+    files.sort_by_key(|file| file.header.settings.shard.index);
     rejudge(&mut header.settings)?;
+    let mut alone: Vec<Ledger> = match files.as_slice() {
+        [_] => Vec::new(),
+        several => several.iter().map(|file| Ledger::new(alone_header(&header, file))).collect(),
+    };
     let mut ledger = Ledger::new(header);
-    for record in records {
-        match record {
-            Ok(record) => {
-                ledger.push(record);
+    while let Some(steps) = files.iter_mut().map(Iterator::next).collect::<Option<Vec<_>>>() {
+        let steps = steps.into_iter().collect::<anyhow::Result<Vec<_>>>()?;
+        let mut started = files
+            .iter()
+            .zip(&steps)
+            .filter_map(|(file, (_, step))| Some((file, step.index, step.go?)));
+        if let Some((first, index, at)) = started.next() {
+            if let Some((other, _, go)) = started.find(|&(_, _, go)| go != at) {
+                bail!(
+                    "{} and {} are not shards of one run: step {index} started at {at} and {go}",
+                    first.path.display(),
+                    other.path.display()
+                );
             }
-            Err(e) if e.is_eof() => break,
-            Err(e) => bail!("{}:{}: {e}", path.display(), e.line()),
+        }
+        let sources: Vec<Source> = files
+            .iter()
+            .zip(&steps)
+            .map(|(file, (records, step))| Source {
+                shard: file.header.settings.shard.index,
+                cores: file.header.cores,
+                step,
+                records,
+            })
+            .collect();
+        ledger.step(&sources);
+        for (ledger, &source) in alone.iter_mut().zip(&sources) {
+            ledger.step(&[source]);
         }
     }
+    let mut report = ledger.finish();
+    report.notes = failed_alone(&report.steps, &alone);
+    Ok(report)
+}
 
-    Ok(ledger.finish())
+fn alone_header(merged: &RunHeader, file: &RunFile) -> RunHeader {
+    let own = &file.header.settings;
+    RunHeader {
+        settings: Settings { shard: own.shard, workers: own.workers, ..merged.settings.clone() },
+        ..file.header.clone()
+    }
+}
+
+fn failed_alone(merged: &[StepReport], shards: &[Ledger]) -> Vec<String> {
+    let mut notes = Vec::new();
+    for (i, step) in merged.iter().enumerate() {
+        if !matches!(step.verdict, Verdict::Pass) {
+            continue;
+        }
+        for shard in shards {
+            if let Verdict::Fail(items) | Verdict::Invalid(items) = &shard.steps[i].verdict {
+                notes.push(format!(
+                    "Shard {} failed step {} on its own ({}), which stops a lockstep run there.",
+                    shard.header.settings.shard.index,
+                    step.step.index,
+                    items.join("; ")
+                ));
+            }
+        }
+    }
+    notes
+}
+
+fn merged_header(files: &[RunFile]) -> anyhow::Result<RunHeader> {
+    let masked =
+        |s: &Settings| Settings { shard: Shard { index: 0, ..s.shard }, workers: 0, ..s.clone() };
+    let first = &files[0];
+    for file in &files[1..] {
+        anyhow::ensure!(
+            masked(&file.header.settings) == masked(&first.header.settings),
+            "{} and {} are not shards of one run: their settings differ",
+            first.path.display(),
+            file.path.display()
+        );
+    }
+    let count = first.header.settings.shard.count.get();
+    let mut by_index: BTreeMap<u32, &RunFile> = BTreeMap::new();
+    for file in files {
+        let index = file.header.settings.shard.index;
+        anyhow::ensure!(
+            index < count,
+            "{} is shard {index}, but its run has {count} shards",
+            file.path.display()
+        );
+        if let Some(other) = by_index.insert(index, file) {
+            bail!("{} and {} are both shard {index}", other.path.display(), file.path.display());
+        }
+    }
+    if let Some(missing) = (0..count).find(|index| !by_index.contains_key(index)) {
+        let names: Vec<String> = files.iter().map(|f| f.path.display().to_string()).collect();
+        bail!("shard {missing} of {count} is missing from {}", names.join(", "));
+    }
+    let shard_0 = &by_index[&0].header;
+    Ok(RunHeader {
+        version: shard_0.version.clone(),
+        started: files.iter().map(|f| f.header.started).min().unwrap_or(shard_0.started),
+        cores: files.iter().map(|f| f.header.cores).sum(),
+        settings: Settings {
+            shard: Shard::default(),
+            workers: files.iter().map(|f| f.header.settings.workers).fold(0, u16::saturating_add),
+            ..shard_0.settings.clone()
+        },
+    })
+}
+
+struct RunFile {
+    path: PathBuf,
+    header: RunHeader,
+    records: StreamDeserializer<'static, IoRead<BufReader<File>>, Record>,
+}
+
+impl RunFile {
+    fn open(path: &Path) -> anyhow::Result<Self> {
+        let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
+        let mut records = serde_json::Deserializer::from_reader(BufReader::new(file)).into_iter();
+        let header = match records.next() {
+            Some(Ok(Record::Run(header))) => header,
+            Some(Ok(_)) | None => bail!("{}: line 1 must be the run header", path.display()),
+            Some(Err(e)) => bail!("{}:{}: {e}", path.display(), e.line()),
+        };
+        Ok(Self { path: path.to_path_buf(), header, records })
+    }
+}
+
+impl Iterator for RunFile {
+    type Item = anyhow::Result<(Vec<Record>, StepRecord)>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let mut records = Vec::new();
+        loop {
+            match self.records.next()? {
+                Ok(Record::Step(step)) => return Some(Ok((records, step))),
+                Ok(record) => records.push(record),
+                Err(e) if e.is_eof() => return None,
+                Err(e) => {
+                    return Some(Err(anyhow::anyhow!("{}:{}: {e}", self.path.display(), e.line())))
+                }
+            }
+        }
+    }
 }

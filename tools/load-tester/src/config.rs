@@ -2,7 +2,7 @@ use std::{collections::BTreeSet, num::NonZeroU32, path::Path};
 
 use anyhow::Context;
 
-use crate::record::{Publish, Settings};
+use crate::record::{Publish, Settings, Shard};
 
 const JUDGING: [&str; 3] = ["slo", "limits", "scoring"];
 
@@ -18,6 +18,7 @@ fn known_keys() -> anyhow::Result<BTreeSet<String>> {
         tile_height: Some(0),
         room_size: Some(NonZeroU32::MIN),
         publish: Publish::Audio,
+        shard: Shard { index: 0, count: NonZeroU32::MAX },
         ..Settings::default()
     };
     every.slo.video_score_floor = Some(0.0);

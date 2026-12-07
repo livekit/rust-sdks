@@ -1,4 +1,4 @@
-# Every key at its default; url and room_size have none and workers and tile_height are derived, so those four are commented out.
+# Every key at its default; url and room_size have none, shard is off, and workers and tile_height are derived, so those five are commented out.
 
 # required unless --url or LIVEKIT_URL gives it
 # url = "wss://your-project.livekit.cloud"
@@ -29,6 +29,9 @@ join_rate = 5.0
 settle_s = 10
 # seconds each step is measured
 hold_s = 30
+# off unless set: count testers, with index 0 to count-1, split the participants and make one run
+# together; each joins its share at join_rate / count
+# shard = { index = 0, count = 2 }
 
 [video]
 width = 1280

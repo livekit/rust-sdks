@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeSet,
     num::NonZeroU32,
     ops::Range,
     time::{SystemTime, UNIX_EPOCH},
@@ -116,6 +117,25 @@ impl Default for TesterLimits {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Shard {
+    pub index: u32,
+    pub count: NonZeroU32,
+}
+
+impl Default for Shard {
+    fn default() -> Self {
+        Self { index: 0, count: NonZeroU32::MIN }
+    }
+}
+
+impl Shard {
+    fn is_default(&self) -> bool {
+        *self == Shard::default()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -127,6 +147,8 @@ pub struct Settings {
     #[serde(skip_serializing_if = "Publish::is_both")]
     pub publish: Publish,
     pub steps: Vec<u32>,
+    #[serde(skip_serializing_if = "Shard::is_default")]
+    pub shard: Shard,
     pub video: VideoProfile,
     pub tiles: u32,
     pub tile_height: Option<u32>,
@@ -151,6 +173,7 @@ impl Default for Settings {
             publishers: 4,
             publish: Publish::Both,
             steps: (1..=10).map(|i| i * 10).collect(),
+            shard: Shard::default(),
             video: VideoProfile::default(),
             tiles: 9,
             tile_height: None,
@@ -227,8 +250,20 @@ impl Settings {
         }
         anyhow::ensure!(self.join_rate > 0.0, "join_rate must be positive, got {}", self.join_rate);
         self.scoring.validate()?;
-        match non_finite(&toml::Table::try_from(self)?) {
-            Some(key) => anyhow::bail!("{key} must be a finite number"),
+        if let Some(key) = non_finite(&toml::Table::try_from(self)?) {
+            anyhow::bail!("{key} must be a finite number");
+        }
+        let Shard { index, count } = self.shard;
+        anyhow::ensure!(
+            index < count.get(),
+            "shard.index {index} must be below shard.count {count}"
+        );
+        let first = self.steps[0];
+        let owned: BTreeSet<u32> = (0..first).map(|id| self.shard_of(ParticipantId(id))).collect();
+        match (0..count.get()).rev().find(|shard| !owned.contains(shard)) {
+            Some(empty) => anyhow::bail!(
+                "the first step ({first}) leaves shard {empty} of {count} with no one to join"
+            ),
             None => Ok(()),
         }
     }
@@ -253,10 +288,22 @@ impl Settings {
             && (kind == MediaKind::Audio || seat.index < self.tiles)
     }
 
-    // Publishers and subscribers take turns separately, so neither piles onto one worker when
-    // room_size and workers share a factor.
+    pub fn shard_of(&self, id: ParticipantId) -> u32 {
+        self.turn(id) % self.shard.count
+    }
+
+    pub fn owns(&self, id: ParticipantId) -> bool {
+        self.shard_of(id) == self.shard.index
+    }
+
     pub fn worker(&self, id: ParticipantId) -> usize {
-        let turn = match self.room_size {
+        (self.turn(id) / self.shard.count) as usize % usize::from(self.workers)
+    }
+
+    // Publishers and subscribers take turns separately, so neither piles onto one shard or worker
+    // when room_size shares a factor with the shard count or the workers.
+    fn turn(&self, id: ParticipantId) -> u32 {
+        match self.room_size {
             None => id.0,
             Some(size) => {
                 let seat = self.seat(id);
@@ -266,8 +313,7 @@ impl Settings {
                     seat.room * (size.get() - self.publishers) + seat.index - self.publishers
                 }
             }
-        };
-        turn as usize % usize::from(self.workers)
+        }
     }
 
     fn seat(&self, id: ParticipantId) -> Seat {
@@ -297,6 +343,22 @@ pub enum Record {
     WorkerExit(WorkerExitRecord),
 }
 
+impl Record {
+    pub fn at(&self) -> UnixMs {
+        match self {
+            Record::Run(r) => r.started,
+            Record::Step(s) => s.measure_end,
+            Record::Join(r) => r.at,
+            Record::Subscription(r) => r.at,
+            Record::Window(r) => r.at,
+            Record::Uplink(r) => r.at,
+            Record::Health(r) => r.at,
+            Record::Event(r) => r.at,
+            Record::WorkerExit(r) => r.at,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RunHeader {
     pub version: String,
@@ -310,6 +372,8 @@ pub struct StepRecord {
     pub index: u32,
     pub participants: u32,
     pub first_new: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub go: Option<UnixMs>,
     pub measure_start: UnixMs,
     pub measure_end: UnixMs,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -602,24 +666,69 @@ mod tests {
         }
 
         #[test]
-        fn workers_share_publishers_and_subscribers_evenly(
+        fn shards_partition_ids_and_spread_each_role_across_shards_and_workers(
             (room_size, publishers, participants) in layout(),
+            count in 1u32..7,
             workers in 1u16..6,
         ) {
-            let settings = Settings { workers, ..valid(room_size, publishers, participants) };
-            let mut load = vec![[0u32; 2]; usize::from(workers)];
+            let base = Settings { workers, ..valid(room_size, publishers, participants) };
+            let shards: Vec<Settings> = (0..count)
+                .map(|index| Settings { shard: shard(index, count), ..base.clone() })
+                .collect();
             for id in (0..participants).map(ParticipantId) {
-                load[settings.worker(id)][usize::from(settings.is_publisher(id))] += 1;
-                if room_size.is_none() {
-                    prop_assert_eq!(settings.worker(id), id.0 as usize % usize::from(workers));
+                prop_assert_eq!(shards.iter().filter(|s| s.owns(id)).count(), 1, "{:?}", id);
+                if count == 1 {
+                    prop_assert_eq!(shards[0].worker(id), unsharded_worker(&base, id));
                 }
             }
-            for role in 0..2 {
-                let most = load.iter().map(|l| l[role]).max();
-                let least = load.iter().map(|l| l[role]).min();
-                prop_assert!(most.zip(least).is_some_and(|(m, l)| m - l <= 1), "{:?}", load);
+            let boundaries: Vec<u32> = match room_size {
+                None => (1..=participants).collect(),
+                Some(size) => (size..=participants).step_by(size as usize).collect(),
+            };
+            for end in boundaries {
+                let mut load = vec![vec![[0u32; 2]; usize::from(workers)]; count as usize];
+                for id in (0..end).map(ParticipantId) {
+                    let owner = &shards[shards[0].shard_of(id) as usize];
+                    load[owner.shard.index as usize][owner.worker(id)]
+                        [usize::from(base.is_publisher(id))] += 1;
+                }
+                for role in 0..2 {
+                    let per_shard: Vec<u32> =
+                        load.iter().map(|w| w.iter().map(|l| l[role]).sum()).collect();
+                    prop_assert!(within_one(&per_shard), "step {} shards {:?}", end, load);
+                    for in_shard in &load {
+                        let per_worker: Vec<u32> = in_shard.iter().map(|l| l[role]).collect();
+                        prop_assert!(within_one(&per_worker), "step {} workers {:?}", end, load);
+                    }
+                }
             }
         }
+    }
+
+    fn shard(index: u32, count: u32) -> Shard {
+        Shard { index, count: NonZeroU32::new(count).expect("nonzero") }
+    }
+
+    fn within_one(counts: &[u32]) -> bool {
+        let most = counts.iter().max();
+        let least = counts.iter().min();
+        most.zip(least).is_some_and(|(m, l)| m - l <= 1)
+    }
+
+    fn unsharded_worker(settings: &Settings, id: ParticipantId) -> usize {
+        let turn = match settings.room_size {
+            None => id.0,
+            Some(size) => {
+                let seat = settings.seat(id);
+                if seat.index < settings.publishers {
+                    seat.room * settings.publishers + seat.index
+                } else {
+                    seat.room * (size.get() - settings.publishers) + seat.index
+                        - settings.publishers
+                }
+            }
+        };
+        turn as usize % usize::from(settings.workers)
     }
 
     #[test]
@@ -634,7 +743,7 @@ mod tests {
     }
 
     #[test]
-    fn layouts_that_want_no_subscription_are_rejected_with_the_cause() {
+    fn invalid_layouts_are_rejected_with_the_cause() {
         let cases = [
             (
                 Settings { publish: Publish::Audio, steps: vec![2, 4], ..valid(Some(1), 1, 2) },
@@ -654,6 +763,18 @@ mod tests {
                 Settings { publish: Publish::Audio, steps: vec![1, 4], ..valid(None, 1, 1) },
                 "a first step of 1 leaves no one to subscribe",
             ),
+            (
+                Settings { shard: shard(3, 3), ..valid(None, 2, 4) },
+                "shard.index 3 must be below shard.count 3",
+            ),
+            (
+                Settings { shard: shard(0, 6), ..valid(None, 2, 4) },
+                "the first step (4) leaves shard 5 of 6 with no one to join",
+            ),
+            (
+                Settings { shard: shard(0, 4), ..valid(Some(4), 1, 4) },
+                "the first step (4) leaves shard 3 of 4 with no one to join",
+            ),
         ];
         for (settings, cause) in cases {
             let error = settings.validate().expect_err(cause);
@@ -671,10 +792,12 @@ mod tests {
     }
 
     #[test]
-    fn a_default_header_leaves_out_room_size_and_publish() {
+    fn a_default_header_leaves_out_room_size_publish_and_shard() {
         let default = serde_json::to_string(&Settings::default()).expect("serializes");
         assert!(
-            !default.contains("\"room_size\"") && !default.contains("\"publish\""),
+            ["room_size", "publish", "shard"]
+                .iter()
+                .all(|key| !default.contains(&format!("\"{key}\""))),
             "{default}"
         );
         let rooms = Settings {

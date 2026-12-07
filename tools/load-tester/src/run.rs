@@ -2,7 +2,7 @@ use std::{
     collections::BTreeSet,
     fs::File,
     io::{BufWriter, Write},
-    ops::Range,
+    ops::{ControlFlow, Range},
     path::{Path, PathBuf},
     process::Stdio,
     time::Duration,
@@ -12,7 +12,7 @@ use anyhow::Context;
 use livekit_token::{AccessToken, VideoGrants};
 use load_tester::{
     record::{
-        now_ms, Abort, JoinCommand, ParticipantId, Record, RunHeader, Settings, StepRecord,
+        now_ms, Abort, JoinCommand, ParticipantId, Record, RunHeader, Settings, StepRecord, UnixMs,
         WorkerExitRecord, WorkerInit,
     },
     report::{self, Ledger, RunReport, StepReport, Verdict},
@@ -26,17 +26,23 @@ use tokio::{
     time::Instant,
 };
 
-use crate::{participant::JOIN_TIMEOUT, CHANNEL_CAPACITY};
+use crate::{
+    barrier::{Barrier, Go},
+    participant::JOIN_TIMEOUT,
+    CHANNEL_CAPACITY,
+};
 
 const JOIN_BACKSTOP: Duration = JOIN_TIMEOUT.saturating_add(PIPELINE_SLACK);
 const PIPELINE_SLACK: Duration = Duration::from_secs(2);
 const STOP_DEADLINE: Duration = Duration::from_secs(20);
+const BARRIER_POLL: Duration = Duration::from_millis(200);
 
 pub struct RunConfig {
     pub api_key: String,
     pub api_secret: String,
     pub settings: Settings,
     pub out: PathBuf,
+    pub barrier_dir: Option<PathBuf>,
 }
 
 impl RunConfig {
@@ -62,6 +68,7 @@ pub async fn run(cfg: RunConfig) -> anyhow::Result<()> {
         cores: std::thread::available_parallelism()?.get() as u32,
         settings: cfg.settings.clone(),
     };
+    let barrier = cfg.barrier_dir.as_deref().map(Barrier::open).transpose()?;
     let mut recorder = Recorder::create(&cfg.out, header)?;
     println!("writing {}", cfg.out.display());
     let mut workers = Workers::spawn(&cfg.settings)?;
@@ -71,6 +78,17 @@ pub async fn run(cfg: RunConfig) -> anyhow::Result<()> {
     let hold = secs(cfg.settings.hold_s);
     let mut joined = 0;
     for (i, &target) in cfg.settings.steps.iter().enumerate() {
+        let index = i as u32 + 1;
+        let mut go = None;
+        if let Some(barrier) = &barrier {
+            match workers.released(barrier, index, &mut recorder).await? {
+                ControlFlow::Break(()) => {
+                    println!("the barrier stopped the run before step {index}");
+                    break;
+                }
+                ControlFlow::Continue(at) => go = at,
+            }
+        }
         let mut measure_start = None;
         workers.join(&cfg, joined..target, &mut recorder).await?;
         if workers.abort.is_none() {
@@ -83,9 +101,10 @@ pub async fn run(cfg: RunConfig) -> anyhow::Result<()> {
         let measure_end = now_ms();
         workers.forward(Instant::now() + PIPELINE_SLACK, exited, &mut recorder).await?;
         let step = StepRecord {
-            index: i as u32 + 1,
+            index,
             participants: target,
             first_new: joined,
+            go,
             measure_start: measure_start.unwrap_or(measure_end),
             measure_end,
             abort: workers.abort,
@@ -93,6 +112,9 @@ pub async fn run(cfg: RunConfig) -> anyhow::Result<()> {
         joined = target;
         let report = recorder.step(step)?;
         println!("{}", report::step_line(report));
+        if let Some(barrier) = &barrier {
+            barrier.verdict(index, &report.verdict)?;
+        }
         if !matches!(report.verdict, Verdict::Pass) {
             break;
         }
@@ -190,33 +212,60 @@ impl Workers {
         ids: Range<u32>,
         recorder: &mut Recorder,
     ) -> anyhow::Result<()> {
-        let mut pending: BTreeSet<ParticipantId> = ids.clone().map(ParticipantId).collect();
-        let mut done = |record: &Record| {
+        let settings = &cfg.settings;
+        let start = Instant::now();
+        let gap = Duration::from_secs_f32(1.0 / settings.join_rate);
+        let slot = |id: u32| start + gap * (id - ids.start);
+        let resolves = |pending: &mut BTreeSet<ParticipantId>, record: &Record| {
             exited(record)
                 || matches!(record, Record::Join(j) if pending.remove(&j.id) && pending.is_empty())
         };
-        let period = Duration::from_secs_f32(1.0 / cfg.settings.join_rate);
-        let mut next = Instant::now();
-        for id in ids.map(ParticipantId) {
-            self.forward(next, &mut done, recorder).await?;
+        let owned: Vec<ParticipantId> =
+            ids.clone().map(ParticipantId).filter(|&id| settings.owns(id)).collect();
+        let mut pending: BTreeSet<ParticipantId> = owned.iter().copied().collect();
+        for id in owned {
+            self.forward(slot(id.0), |r| resolves(&mut pending, r), recorder).await?;
             if self.abort.is_some() {
-                break;
+                return Ok(());
             }
             let mut line = serde_json::to_vec(&JoinCommand { id, token: cfg.token(id)? })?;
             line.push(b'\n');
-            let worker = cfg.settings.worker(id);
+            let worker = settings.worker(id);
             if let Err(e) = self.stdins[worker].write_all(&line).await {
                 eprintln!("worker {worker}: {e}");
             }
-            next += period;
         }
-        if self.abort.is_none() {
-            self.forward(Instant::now() + JOIN_BACKSTOP, &mut done, recorder).await?;
+        if !pending.is_empty() {
+            let backstop = Instant::now() + JOIN_BACKSTOP;
+            self.forward(backstop, |r| resolves(&mut pending, r), recorder).await?;
             if !pending.is_empty() {
                 self.abort.get_or_insert(Abort::JoinTimeout);
             }
         }
+        if self.abort.is_none() {
+            self.forward(slot(ids.end - 1), exited, recorder).await?;
+        }
         Ok(())
+    }
+
+    async fn released(
+        &mut self,
+        barrier: &Barrier,
+        step: u32,
+        recorder: &mut Recorder,
+    ) -> anyhow::Result<ControlFlow<(), Option<UnixMs>>> {
+        while self.abort.is_none() {
+            match barrier.go(step)? {
+                None => self.forward(Instant::now() + BARRIER_POLL, exited, recorder).await?,
+                Some(Go::Stop) => return Ok(ControlFlow::Break(())),
+                Some(Go::At(at)) => {
+                    let wait = Duration::from_millis(at.saturating_sub(now_ms()));
+                    self.forward(Instant::now() + wait, exited, recorder).await?;
+                    return Ok(ControlFlow::Continue(self.abort.is_none().then_some(at)));
+                }
+            }
+        }
+        Ok(ControlFlow::Continue(None))
     }
 
     async fn forward(

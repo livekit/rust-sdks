@@ -1,3 +1,4 @@
+mod barrier;
 mod health;
 mod participant;
 mod run;
@@ -32,8 +33,9 @@ struct Cli {
 enum Cmd {
     /// Ramp participants in steps and report the largest step where every SLO held.
     Run(Box<RunArgs>),
-    /// Re-score the JSONL file of an earlier run; --config and --set re-judge it with other
-    /// [slo], [limits] and [scoring] values, and the file's other sections are ignored.
+    /// Re-score an earlier run from its JSONL file, or from all its shard files together. --config
+    /// and --set re-judge it with other [slo], [limits] and [scoring] values; the config file's
+    /// other sections are ignored.
     Report(ReportArgs),
     #[command(hide = true)]
     Worker(WorkerArgs),
@@ -70,11 +72,18 @@ struct RunArgs {
     /// JSONL output file. Default: load-test-<unix seconds>.jsonl
     #[arg(long)]
     out: Option<PathBuf>,
+    /// Directory shared with a coordinator, one per tester. Before each step the tester waits for
+    /// go-<step> to hold stop or a start time in Unix ms within an hour of now, the same time for
+    /// every shard; after the step it writes verdict-<step> as pass or fail. At start the
+    /// directory must hold no go or verdict files, except a go-1 holding stop or a future time.
+    #[arg(long, value_name = "DIR")]
+    barrier_dir: Option<PathBuf>,
 }
 
 #[derive(Args)]
 struct ReportArgs {
-    file: PathBuf,
+    #[arg(required = true)]
+    files: Vec<PathBuf>,
     #[command(flatten)]
     config: ConfigArgs,
 }
@@ -94,6 +103,7 @@ impl RunArgs {
             out: self
                 .out
                 .unwrap_or_else(|| PathBuf::from(format!("load-test-{}.jsonl", now_ms() / 1000))),
+            barrier_dir: self.barrier_dir,
             settings,
         })
     }
@@ -108,7 +118,7 @@ fn main() -> anyhow::Result<()> {
         Cmd::Report(args) => {
             let file = args.config.file()?;
             let report =
-                report::read_file(&args.file, |s| config::rejudge(s, file, &args.config.set))?;
+                report::read_files(&args.files, |s| config::rejudge(s, file, &args.config.set))?;
             let path = args.config.path.iter().map(|p| p.display().to_string());
             let overrides: Vec<String> = path.chain(args.config.set.iter().cloned()).collect();
             if !overrides.is_empty() {
