@@ -106,3 +106,25 @@ Content-Length: 0
         }
     }
 }
+
+#[cfg(all(
+    feature = "rustls-tls-native-roots",
+    not(any(feature = "native-tls", feature = "native-tls-vendored"))
+))]
+#[tokio::test]
+async fn wss_handshake_failure_returns_a_transport_error() {
+    // This must also return normally when built with tokio-rustls/aws_lc_rs
+    // alongside the ring provider enabled by rustls-tls-native-roots.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let transport = livekit_net::testing::native_ws_client();
+    let (result, accepted) = tokio::join!(
+        transport.connect(format!("wss://127.0.0.1:{port}"), vec![], 5000),
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let (stream, _) = listener.accept().await.unwrap();
+            drop(stream);
+        }),
+    );
+    assert!(accepted.is_ok(), "the client never reached the loopback server");
+    assert!(matches!(result, Err(livekit_net::TransportError::Connection(_))));
+}
