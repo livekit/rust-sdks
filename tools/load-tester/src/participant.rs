@@ -120,24 +120,32 @@ impl Participant {
     }
 
     async fn publish(&mut self) -> RoomResult<()> {
-        let profile = self.ctx.settings.video;
-        let audio = NativeAudioSource::new(AudioSourceOptions::default(), SAMPLE_RATE, 1, 0);
-        let video = NativeVideoSource::new(
-            VideoResolution { width: profile.width, height: profile.height },
-            false,
-        );
-        let mic = LocalAudioTrack::create_audio_track("mic", RtcAudioSource::Native(audio.clone()));
-        let camera =
-            LocalVideoTrack::create_video_track("camera", RtcVideoSource::Native(video.clone()));
-        let uplink = |rtc_id, kind| Uplink { rtc_id, kind, tracker: Default::default() };
-        self.uplinks = vec![
-            uplink(mic.rtc_track().id(), MediaKind::Audio),
-            uplink(camera.rtc_track().id(), MediaKind::Video),
-        ];
+        let settings = &self.ctx.settings;
         let local = self.room.local_participant();
-        let audio_options = media::audio_options(&self.ctx.settings.audio);
-        local.publish_track(LocalTrack::Audio(mic), audio_options).await?;
-        local.publish_track(LocalTrack::Video(camera), media::video_options(&profile)).await?;
+        let uplink = |rtc_id, kind| Uplink { rtc_id, kind, tracker: Default::default() };
+        let mut audio = None;
+        if settings.publish.includes(MediaKind::Audio) {
+            let source = NativeAudioSource::new(AudioSourceOptions::default(), SAMPLE_RATE, 1, 0);
+            let mic =
+                LocalAudioTrack::create_audio_track("mic", RtcAudioSource::Native(source.clone()));
+            self.uplinks.push(uplink(mic.rtc_track().id(), MediaKind::Audio));
+            let options = media::audio_options(&settings.audio);
+            local.publish_track(LocalTrack::Audio(mic), options).await?;
+            audio = Some(source);
+        }
+        let mut video = None;
+        if settings.publish.includes(MediaKind::Video) {
+            let profile = settings.video;
+            let resolution = VideoResolution { width: profile.width, height: profile.height };
+            let source = NativeVideoSource::new(resolution, false);
+            let camera = LocalVideoTrack::create_video_track(
+                "camera",
+                RtcVideoSource::Native(source.clone()),
+            );
+            self.uplinks.push(uplink(camera.rtc_track().id(), MediaKind::Video));
+            local.publish_track(LocalTrack::Video(camera), media::video_options(&profile)).await?;
+            video = Some(source);
+        }
         self.ctx.publishers.add(self.id, audio, video);
         Ok(())
     }

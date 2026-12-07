@@ -1,0 +1,10 @@
+{"t":"run","version":"0.1.0","started":1760000000000,"cores":8,"settings":{"url":"ws://localhost:7880","room":"lt-fixture","room_size":2,"publishers":2,"publish":"audio","steps":[4],"tiles":2,"null_video_decoder":true,"workers":2,"join_rate":5.0,"settle_s":10,"hold_s":30,"slo":{"video_score_floor":80.0,"delay_ceiling_ms":400.0},"audio":{"red":false,"dtx":true}}}
+{"t":"join","at":1760000100000,"id":0,"outcome":{"status":"joined","connect_ms":380}}
+{"t":"join","at":1760000100150,"id":1,"outcome":{"status":"joined","connect_ms":391}}
+{"t":"join","at":1760000100300,"id":2,"outcome":{"status":"joined","connect_ms":402}}
+{"t":"join","at":1760000100450,"id":3,"outcome":{"status":"joined","connect_ms":413}}
+{"t":"window","at":1760000149000,"dur_ms":5000,"sub":0,"publ":1,"rtt_ms":38.0,"track":"TR_A1","media":{"kind":"audio","packets_received":250,"packets_lost":0,"samples":240000,"concealed":360,"concealment_events":0,"jb_delay_s":10800.0,"jb_emitted":240000}}
+{"t":"window","at":1760000149000,"dur_ms":5000,"sub":1,"publ":0,"rtt_ms":38.0,"track":"TR_A0","media":{"kind":"audio","packets_received":250,"packets_lost":0,"samples":240000,"concealed":360,"concealment_events":0,"jb_delay_s":10800.0,"jb_emitted":240000}}
+{"t":"window","at":1760000149000,"dur_ms":5000,"sub":2,"publ":3,"rtt_ms":38.0,"track":"TR_A3","media":{"kind":"audio","packets_received":250,"packets_lost":0,"samples":240000,"concealed":360,"concealment_events":0,"jb_delay_s":10800.0,"jb_emitted":240000}}
+{"t":"window","at":1760000149000,"dur_ms":5000,"sub":3,"publ":2,"rtt_ms":38.0,"track":"TR_A2","media":{"kind":"audio","packets_received":250,"packets_lost":0,"samples":240000,"concealed":360,"concealment_events":0,"jb_delay_s":10800.0,"jb_emitted":240000}}
+{"t":"step","index":1,"participants":4,"first_new":0,"measure_start":1760000120000,"measure_end":1760000150000}

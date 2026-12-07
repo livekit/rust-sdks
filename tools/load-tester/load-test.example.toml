@@ -1,13 +1,18 @@
-# Every key at its default; url has none and workers and tile_height are derived, so those three are commented out.
+# Every key at its default; url and room_size have none and workers and tile_height are derived, so those four are commented out.
 
 # required unless --url or LIVEKIT_URL gives it
 # url = "wss://your-project.livekit.cloud"
 room = "load-test"
-# participants 0..publishers publish a mic and a camera; they join first
+# off unless set: participants join rooms of this many, named <room>-00000, <room>-00001 and so on,
+# and every step must be a multiple of it
+# room_size = 2
+# the first N participants of each room publish; they join before the rest of their room
 publishers = 4
+# both | audio | video: what each publisher sends, a mic, a camera or both
+publish = "both"
 # participants per step, strictly increasing
 steps = [10, 20, 30, 40, 50, 60, 70, 80, 90, 100]
-# each participant watches video from the first N publishers; other video stays subscribed but unforwarded
+# each participant watches video from the first N publishers of its room; other video stays subscribed but unforwarded
 tiles = 9
 # height the subscriber asks the SFU for; derived from the camera height
 # tile_height = 720

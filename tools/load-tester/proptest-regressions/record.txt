@@ -1,0 +1,11 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 5431381191a5a817cc6258f7b2a2d6694094da4a8e41c3982ecbfba5f86237b2 # shrinks to (room_size, publishers, participants) = (Some(1), 1, 1), tiles = 1, publish = Both
+cc b338f70cf542d250366ed3f2cbe211d4a8d9afd3ba45768ed516d0161ad3f026 # shrinks to (room_size, publishers, participants) = (None, 1, 1), tiles = 0, publish = Both
+cc c33cec4af40179e4119d6e300797008eedba97bcb91377936604f177c8a0621a # shrinks to (room_size, publishers, participants) = (Some(2), 1, 2), tiles = 0, publish = Video
+cc 44415bc68fd3847c943504a893caf75cb106142a25b43c0d668cf451f542dbae # shrinks to (room_size, publishers, participants) = (Some(2), 0, 2), tiles = 0, publish = Both
+cc 3f48e87c6463128fdabd59459202f2870684a9ded68f0324d5f293da6bbb9d84 # shrinks to (room_size, publishers, participants) = (Some(2), 1, 6), workers = 2

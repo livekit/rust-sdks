@@ -20,5 +20,8 @@ parking_lot = { workspace = true }
 libc = "0.2"
 toml = "1"
 
+[dev-dependencies]
+proptest = { version = "1", default-features = false, features = ["std"] }
+
 [package.metadata.feature-combinations]
 mode = "powerset"

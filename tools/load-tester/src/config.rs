@@ -1,8 +1,8 @@
-use std::{collections::BTreeSet, path::Path};
+use std::{collections::BTreeSet, num::NonZeroU32, path::Path};
 
 use anyhow::Context;
 
-use crate::record::Settings;
+use crate::record::{Publish, Settings};
 
 const JUDGING: [&str; 3] = ["slo", "limits", "scoring"];
 
@@ -14,7 +14,12 @@ pub fn parse(text: &str) -> anyhow::Result<toml::Table> {
 }
 
 fn known_keys() -> anyhow::Result<BTreeSet<String>> {
-    let mut every = Settings { tile_height: Some(0), ..Settings::default() };
+    let mut every = Settings {
+        tile_height: Some(0),
+        room_size: Some(NonZeroU32::MIN),
+        publish: Publish::Audio,
+        ..Settings::default()
+    };
     every.slo.video_score_floor = Some(0.0);
     every.slo.delay_ceiling_ms = Some(0.0);
     Ok(dotted_keys(&toml::Table::try_from(every)?))
@@ -132,6 +137,8 @@ mod tests {
         let mut defaults = toml::Table::try_from(Settings::default()).expect("serializes");
         defaults.remove("url");
         defaults.remove("workers");
+        // serializing skips publish at its default, but the example still lists it
+        defaults.insert("publish".into(), "both".into());
         assert_eq!(dotted_keys(&example), dotted_keys(&defaults));
         assert_eq!(example.try_into::<Settings>().expect("typed"), Settings::default());
 

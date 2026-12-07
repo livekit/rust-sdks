@@ -43,7 +43,7 @@ impl RunConfig {
     fn token(&self, id: ParticipantId) -> anyhow::Result<String> {
         let grants = VideoGrants {
             room_join: true,
-            room: self.settings.room.clone(),
+            room: self.settings.room_name(id),
             can_publish: Some(self.settings.is_publisher(id)),
             can_subscribe: Some(true),
             ..Default::default()
@@ -204,7 +204,7 @@ impl Workers {
             }
             let mut line = serde_json::to_vec(&JoinCommand { id, token: cfg.token(id)? })?;
             line.push(b'\n');
-            let worker = id.0 as usize % self.stdins.len();
+            let worker = cfg.settings.worker(id);
             if let Err(e) = self.stdins[worker].write_all(&line).await {
                 eprintln!("worker {worker}: {e}");
             }

@@ -203,21 +203,34 @@ fn painted(width: u32, height: u32, shift: usize) -> I420Buffer {
     buffer
 }
 
-type Publisher = (ParticipantId, NativeAudioSource, NativeVideoSource);
+#[derive(Clone, Default)]
+struct Sources {
+    audio: Vec<(ParticipantId, NativeAudioSource)>,
+    video: Vec<(ParticipantId, NativeVideoSource)>,
+}
 
 #[derive(Default)]
-pub struct Publishers(Mutex<Vec<Publisher>>);
+pub struct Publishers(Mutex<Sources>);
 
 impl Publishers {
-    pub fn add(&self, id: ParticipantId, audio: NativeAudioSource, video: NativeVideoSource) {
-        self.0.lock().push((id, audio, video));
+    pub fn add(
+        &self,
+        id: ParticipantId,
+        audio: Option<NativeAudioSource>,
+        video: Option<NativeVideoSource>,
+    ) {
+        let mut sources = self.0.lock();
+        sources.audio.extend(audio.map(|source| (id, source)));
+        sources.video.extend(video.map(|source| (id, source)));
     }
 
     pub fn remove(&self, id: ParticipantId) {
-        self.0.lock().retain(|(publ, ..)| *publ != id);
+        let mut sources = self.0.lock();
+        sources.audio.retain(|(publ, _)| *publ != id);
+        sources.video.retain(|(publ, _)| *publ != id);
     }
 
-    fn snapshot(&self) -> Vec<Publisher> {
+    fn snapshot(&self) -> Sources {
         self.0.lock().clone()
     }
 }
@@ -237,6 +250,10 @@ impl Pump {
     /// The worst lateness of a tick that fed media since the last call.
     pub fn lateness(&self) -> Duration {
         Duration::from_micros(self.late_us.swap(0, Relaxed))
+    }
+
+    fn late(&self, by: Duration) {
+        self.late_us.fetch_max(by.as_micros() as u64, Relaxed);
     }
 
     pub fn run(&self, publishers: &Publishers, profile: VideoProfile) {
@@ -259,27 +276,28 @@ impl Pump {
                 std::thread::sleep(next - now);
                 continue;
             }
-            let publishers = publishers.snapshot();
-            if !publishers.is_empty() {
-                self.late_us.fetch_max((now - next).as_micros() as u64, Relaxed);
-            }
+            let Sources { audio, video } = publishers.snapshot();
             if now >= next_audio {
-                for (_, audio, _) in &publishers {
-                    if let Err(e) = block_on(audio.capture_frame(&tone)) {
+                if !audio.is_empty() {
+                    self.late(now - next_audio);
+                }
+                for (_, source) in &audio {
+                    if let Err(e) = block_on(source.capture_frame(&tone)) {
                         eprintln!("audio capture: {e}");
                     }
                 }
                 next_audio = skip_past(next_audio, AUDIO_FRAME, now);
             }
             if now >= next_video {
-                if !publishers.is_empty() {
+                if !video.is_empty() {
+                    self.late(now - next_video);
                     if ring.is_empty() {
                         ring = frame_ring(profile.width, profile.height);
                     }
                     let buffer = &ring[frame % RING_FRAMES];
                     let video_frame = VideoFrame::new(VideoRotation::VideoRotation0, buffer);
-                    for (_, _, video) in &publishers {
-                        video.capture_frame(&video_frame);
+                    for (_, source) in &video {
+                        source.capture_frame(&video_frame);
                     }
                     frame += 1;
                 }

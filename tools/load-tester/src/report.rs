@@ -10,8 +10,8 @@ use anyhow::{bail, Context};
 use crate::{
     record::{
         Abort, HealthRecord, JoinOutcome, Limitation, MediaKind, MediaWindow, ParticipantEvent,
-        ParticipantId, Record, RunHeader, ServerQuality, Settings, Slo, StepRecord, TesterLimits,
-        ThreadLoad, WorkerExitRecord, NULL_DECODER,
+        ParticipantId, Publish, Record, RunHeader, ServerQuality, Settings, Slo, StepRecord,
+        TesterLimits, ThreadLoad, WorkerExitRecord, NULL_DECODER,
     },
     score::{self, Reason, Score},
 };
@@ -275,7 +275,7 @@ impl Ledger {
 
         report.join_failures = report.joins_attempted.saturating_sub(joined.len() as u32);
         for &sub in &self.roster {
-            for &publ in self.roster.range(..ParticipantId(settings.publishers)) {
+            for &publ in &self.roster {
                 for kind in [MediaKind::Audio, MediaKind::Video] {
                     if settings.wants(sub, publ, kind)
                         && !subscriptions.contains_key(&(sub, publ, kind))
@@ -617,20 +617,34 @@ fn worst_line(step: &StepReport) -> Option<String> {
 impl fmt::Display for RunReport {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let s = &self.header.settings;
-        writeln!(
-            f,
-            "workers {} ({} video decoder)  publishers {} x {} {} {}  tiles {} @ {}p  hold {}s  {} peer connection, auto-subscribe",
-            s.workers,
-            if s.null_video_decoder { "null" } else { "real" },
-            s.publishers,
-            s.video,
-            s.video.codec,
-            s.video.layering(),
-            s.tiles,
-            s.tile_height(),
-            s.hold_s,
-            if s.single_peer_connection { "single" } else { "dual" },
-        )?;
+        let video = s.publish.includes(MediaKind::Video);
+        let mut workers = format!("workers {}", s.workers);
+        if video {
+            let decoder = if s.null_video_decoder { "null" } else { "real" };
+            workers += &format!(" ({decoder} video decoder)");
+        }
+        let mut parts = vec![workers];
+        let per_room = match s.room_size {
+            None => "",
+            Some(size) => {
+                parts.push(format!("rooms of {size}"));
+                " per room"
+            }
+        };
+        let camera = format!("{} {} {}", s.video, s.video.codec, s.video.layering());
+        let sends = match s.publish {
+            Publish::Both => camera,
+            Publish::Video => format!("{camera}, no audio"),
+            Publish::Audio => "audio only".to_string(),
+        };
+        parts.push(format!("publishers {}{per_room} x {sends}", s.publishers));
+        if video {
+            parts.push(format!("tiles {} @ {}p", s.tiles, s.tile_height()));
+        }
+        parts.push(format!("hold {}s", s.hold_s));
+        let peer_connection = if s.single_peer_connection { "single" } else { "dual" };
+        parts.push(format!("{peer_connection} peer connection, auto-subscribe"));
+        writeln!(f, "{}", parts.join("  "))?;
         writeln!(f)?;
         writeln!(f, "{}", step_header())?;
         for step in &self.steps {
