@@ -268,6 +268,21 @@ fn on_set_remote_track_publication_quality(
     Ok(proto::SetRemoteTrackPublicationQualityResponse {})
 }
 
+fn on_set_remote_track_publication_fec_protection(
+    server: &'static FfiServer,
+    request: proto::SetRemoteTrackPublicationFecProtectionRequest,
+) -> FfiResult<proto::SetRemoteTrackPublicationFecProtectionResponse> {
+    let ffi_publication =
+        server.retrieve_handle::<FfiPublication>(request.track_publication_handle)?;
+
+    let TrackPublication::Remote(publication) = &ffi_publication.publication else {
+        return Err(FfiError::InvalidRequest("publication is not a RemotePublication".into()));
+    };
+    // Like the Rust API, a non-video track only logs a warning.
+    publication.set_fec_protection(request.protection.into());
+    Ok(proto::SetRemoteTrackPublicationFecProtectionResponse {})
+}
+
 fn on_set_local_metadata(
     server: &'static FfiServer,
     set_local_metadata: proto::SetLocalMetadataRequest,
@@ -1503,6 +1518,9 @@ pub fn handle_request(
         }
         Request::SetRemoteTrackPublicationQuality(req) => {
             on_set_remote_track_publication_quality(server, req)?.into()
+        }
+        Request::SetRemoteTrackPublicationFecProtection(req) => {
+            on_set_remote_track_publication_fec_protection(server, req)?.into()
         }
         Request::SendStreamHeader(req) => on_send_stream_header(server, req)?.into(),
         Request::SendStreamChunk(req) => on_send_stream_chunk(server, req)?.into(),
