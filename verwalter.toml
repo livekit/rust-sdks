@@ -15,6 +15,7 @@ members = [
   "livekit-protocol",
   "livekit-region",
   "livekit-rpc",
+  "livekit-session",
   "livekit-signaling",
   "livekit-telemetry",
   "livekit-token",

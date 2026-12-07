@@ -103,6 +103,8 @@ Several crates export items to Swift/Kotlin/Python through UniFFI — `livekit-f
 - Formatting, API tests, and license checks retain their broad existing coverage. The changeset check runs only for pull requests and responds to label changes.
 - The protobuf generation workflows remain standalone because they write generated changes back to pull request branches. Release and package-publishing workflows are also outside the review aggregate.
 - When adding or renaming files that affect a filtered stage, update the corresponding filter in `ci.yml` in the same change.
+- The `core` filter of `ci.yml` lists the files that no build, test or feature-combination job reads. Add a file there only if that holds: a file that is not listed runs these jobs.
+- Do not cache `target/` with `actions/cache`. One run of the build matrix saves more than the 10 GB that a repository can keep, and GitHub then evicts every cache, the sccache objects too. Use sccache.
 - When adding a new pull request validation workflow, make it reusable, call it from `ci.yml`, and add it to the final `CI` job's `needs` list. Retain `workflow_dispatch` when standalone diagnostics are useful.
 
 ## Feature combinations
@@ -127,13 +129,13 @@ check = [
 ]
 ```
 
-A crate with no such table is not feature-checked at all. Today eleven crates are `"powerset"`, `livekit` and `livekit-api` are `"curated"`, and `livekit-ffi` deliberately declares nothing.
+A crate with no such table is not feature-checked at all. Today twelve crates are `"powerset"`, `livekit`, `livekit-api` and `livekit-session` are `"curated"`, and `livekit-ffi` deliberately declares nothing.
 
 - **When adding a workspace crate**, give it `mode = "powerset"` and stop there
   - Its features are then picked up automatically as they are added, and no CI file changes
   - Reach for `"curated"` only when the powerset is genuinely too expensive — that is a real loss of coverage, so it needs a reason recorded next to the table
   - cargo-hack only varies the features of packages it is given. A crate with no table still gets built as a dependency, which makes it easy to assume it is covered when it is not
-- **When adding a feature to a `"curated"` crate** (`livekit`, `livekit-api`), add the configurations a user would plausibly select to that crate's `check` list
+- **When adding a feature to a `"curated"` crate** (`livekit`, `livekit-api`, `livekit-session`), add the configurations a user would plausibly select to that crate's `check` list
   - A curated crate's new feature is invisible to this job until it is listed there — this is the standing cost of `"curated"`
   - Each entry is a complete feature set, run as `--no-default-features --features <entry joined by commas>`. Spell defaults as `"default"`, since a bare `[]` already means "no features at all"
   - Pair the feature with what it realistically ships alongside (a TLS backend together with `native`, say) rather than listing it on its own
@@ -155,6 +157,7 @@ A crate with no such table is not feature-checked at all. Today eleven crates ar
 ## Documenting changes
 
 - Releases are managed by [_verwalter_](https://github.com/livekit/verwalter), configured in `verwalter.toml`
+- The release steps and the recovery commands are in [`RELEASING.md`](RELEASING.md)
 - Every PR that changes a crate needs a changeset; a PR that needs no release takes the `internal` label instead
 - Write the changeset with `verwalter changeset --level <patch|minor|major>` or create it manually in `/.changeset`
 - List only the crates whose own behavior changed
