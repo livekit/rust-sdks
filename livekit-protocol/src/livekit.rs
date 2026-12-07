@@ -9428,7 +9428,7 @@ pub mod agent_db {
                 #[prost(message, tag = "11")]
                 Ping(super::Ping),
                 /// One of exec, query or batch, serialized and zstd-compressed with
-                /// its size in the frame header; never any other kind.
+                /// its size in the frame header; never any other kind, never nested.
                 #[prost(bytes, tag = "12")]
                 Zstd(::prost::alloc::vec::Vec<u8>),
             }
@@ -9459,7 +9459,7 @@ pub mod agent_db {
                 #[prost(message, tag = "8")]
                 Pong(super::Pong),
                 /// A column_batch, serialized and zstd-compressed with its size in
-                /// the frame header; never any other kind.
+                /// the frame header; never any other kind, never nested.
                 #[prost(bytes, tag = "10")]
                 Zstd(::prost::alloc::vec::Vec<u8>),
             }
