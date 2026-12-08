@@ -56,7 +56,7 @@ publish_dry_run = true
 path = "livekit-ffi"
 # No API check: the contract of this package is the FFI protocol and the
 # UniFFI bindings, not its Rust API.
-check.api = "true"
+check.api = false
 versioning.files = [
   "Cargo.toml",
   "../livekit-ffi-node-bindings/package.json",
