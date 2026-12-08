@@ -35,8 +35,7 @@ jobs:
   # Fails a PR that changes a package of verwalter.toml without a changeset,
   # or with a changeset level below what the change of the public API needs.
   # The `internal` label exempts a PR. The release PR is exempt by its branch.
-  # On the release PR, this job runs the publish dry run instead
-  # (`[check].publish_dry_run` in verwalter.toml).
+  # On the release PR, this job runs the publish dry run instead.
   check-changeset:
     name: Check for changeset
     runs-on: ubuntu-latest
@@ -57,8 +56,7 @@ jobs:
 
       - uses: livekit/verwalter@3f40b4e107e10a378283c7399ca72323b2e78e1f # v0.33.1
         env:
-          # webrtc-sys/build.rs then skips the native build in the publish
-          # dry run. This job has no libwebrtc toolchain.
+          # webrtc-sys then skips its native build in the publish dry run.
           DOCS_RS: 1
         with:
           command: check
