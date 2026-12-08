@@ -68,20 +68,28 @@ impl Display for Handle {
 
 /// Utility for allocating unique track handles to use for publishing tracks.
 ///
-/// This is currently a simple linear allocator and handles are not reused
-/// once being allocated.
+/// Handles are allocated in increasing order, wrapping around once the handle
+/// space is exhausted, and skipping handles that are still in use. This makes
+/// reuse of a recently freed handle as unlikely as possible.
 ///
 #[derive(Debug, Default)]
 pub struct HandleAllocator {
-    /// Next handle value.
+    /// Last allocated handle value.
     value: u16,
 }
 
 impl HandleAllocator {
-    /// Returns a unique track handle for the next publication, if one can be obtained.
-    pub fn get(&mut self) -> Option<Handle> {
-        self.value = self.value.checked_add(1)?;
-        Handle(self.value).into()
+    /// Returns a track handle for the next publication for which `in_use`
+    /// returns false, if one can be obtained.
+    pub fn get(&mut self, in_use: impl Fn(Handle) -> bool) -> Option<Handle> {
+        for _ in 0..u16::MAX {
+            self.value = self.value.checked_add(1).unwrap_or(1);
+            let handle = Handle(self.value);
+            if !in_use(handle) {
+                return Some(handle);
+            }
+        }
+        None
     }
 }
 
@@ -89,5 +97,31 @@ impl HandleAllocator {
 impl fake::Dummy<fake::Faker> for Handle {
     fn dummy_with_rng<R: rand::Rng + ?Sized>(_: &fake::Faker, rng: &mut R) -> Self {
         Self::try_from(rng.random_range(1..u16::MAX)).unwrap()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn test_wraps_around_skipping_zero() {
+        let mut allocator = HandleAllocator { value: u16::MAX - 1 };
+        assert_eq!(allocator.get(|_| false), Some(Handle(u16::MAX)));
+        assert_eq!(allocator.get(|_| false), Some(Handle(1)));
+    }
+
+    #[test]
+    fn test_skips_handles_in_use() {
+        let in_use: HashSet<_> = [Handle(u16::MAX), Handle(1)].into();
+        let mut allocator = HandleAllocator { value: u16::MAX - 1 };
+        assert_eq!(allocator.get(|h| in_use.contains(&h)), Some(Handle(2)));
+    }
+
+    #[test]
+    fn test_exhausted_when_all_in_use() {
+        let mut allocator = HandleAllocator::default();
+        assert_eq!(allocator.get(|_| true), None);
     }
 }
