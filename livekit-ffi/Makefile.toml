@@ -18,6 +18,8 @@ SUPPORT_DIR = "./support"
 LIB_NAME = "lib${CARGO_MAKE_CRATE_FS_NAME}"
 TARGET_DIR = "${CARGO_MAKE_CRATE_TARGET_DIRECTORY}"
 SPM_NAME = "LiveKitFFI"
+SPM_IOS_MIN = "13.0"
+SPM_MACOS_MIN = "10.15"
 DART_PACKAGE_NAME = "livekit_ffi"
 # Rendered into pubspec.yaml by dart-generate-manifest. Fail closed: every
 # profile gets `publish_to: none` (dev packages embed a host dylib and must
@@ -290,8 +292,8 @@ set -e
 # rebased on top, livekit/cargo-swift#4).
 cargo install --git https://github.com/livekit/cargo-swift.git --rev c92be034d15129321fb08da0416df4b376930748 --locked cargo-swift
 
-export IPHONEOS_DEPLOYMENT_TARGET=13.0
-export MACOSX_DEPLOYMENT_TARGET=10.15
+export IPHONEOS_DEPLOYMENT_TARGET="${SPM_IOS_MIN}"
+export MACOSX_DEPLOYMENT_TARGET="${SPM_MACOS_MIN}"
 if [ "${LK_PLATFORM}" = "swift" ]; then
   export TVOS_DEPLOYMENT_TARGET=17.0
   export XROS_DEPLOYMENT_TARGET=26.0
@@ -300,8 +302,6 @@ if [ "${LK_PLATFORM}" = "swift" ]; then
 else
   # libyuv's Clang bindgen rejects conflicting Apple deployment targets.
   unset TVOS_DEPLOYMENT_TARGET XROS_DEPLOYMENT_TARGET WATCHOS_DEPLOYMENT_TARGET
-  export IPHONEOS_DEPLOYMENT_TARGET=14.0
-  export MACOSX_DEPLOYMENT_TARGET=11.0
 fi
 
 platform_flags=""
@@ -510,6 +510,8 @@ run_task = "swift-package-flow"
 [tasks.swift-room-package.env]
 LANG = "swift"
 LK_PLATFORM = "swift-room"
+SPM_IOS_MIN = "14.0"
+SPM_MACOS_MIN = "11.0"
 SPM_PLATFORMS = { value = "macos ios", condition = { env_not_set = ["SPM_PLATFORMS"] } }
 
 [tasks.swift-room-package]
@@ -519,6 +521,8 @@ run_task = "swift-package-flow"
 [tasks.swift-room-host-package.env]
 LANG = "swift"
 LK_PLATFORM = "swift-room-host"
+SPM_IOS_MIN = "14.0"
+SPM_MACOS_MIN = "11.0"
 SPM_PLATFORMS = { value = "macos ios", condition = { env_not_set = ["SPM_PLATFORMS"] } }
 
 [tasks.swift-room-host-package]

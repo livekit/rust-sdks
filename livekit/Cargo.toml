@@ -57,7 +57,7 @@ check = [
 ]
 
 [dependencies]
-# MoQ shared state/predicate waits; no runtime, clock or simulator features.
+# Shared state/predicate waits; no runtime, clock or simulator features.
 kio = { version = "0.7.0", default-features = false, features = ["async"] }
 uniffi = { workspace = true, optional = true }
 livekit-signaling = { workspace = true }
