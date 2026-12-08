@@ -1144,7 +1144,7 @@ impl RtcSession {
                     .send(proto::signal_request::Message::UnpublishDataTrackRequest(event.into()))
                     .await
             }
-            OutputEvent::PacketsAvailable(packets) => self.try_send_data_track_packets(packets),
+            OutputEvent::PacketsAvailable(event) => self.try_send_data_track_packets(event.packets),
         }
     }
 

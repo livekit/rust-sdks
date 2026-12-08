@@ -47,8 +47,7 @@ pub enum InputEvent {
 pub enum OutputEvent {
     SfuPublishRequest(SfuPublishRequest),
     SfuUnpublishRequest(SfuUnpublishRequest),
-    /// Serialized packets are ready to be sent over the transport.
-    PacketsAvailable(Vec<Bytes>),
+    PacketsAvailable(PacketsAvailable),
 }
 
 // MARK: - Input events
@@ -129,6 +128,18 @@ pub struct SfuPublishRequest {
     pub schema: Option<DataTrackSchemaId>,
     pub frame_encoding: Option<DataTrackFrameEncoding>,
 }
+
+/// Serialized packets for a single frame are ready to be sent over the transport.
+#[derive(Debug)]
+pub struct PacketsAvailable {
+    /// Identifies the track the frame belongs to.
+    pub key: TrackKey,
+    pub packets: Vec<Bytes>,
+}
+
+/// Opaque identifier distinguishing the local tracks packets belong to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TrackKey(pub(super) Handle);
 
 /// Request sent to the SFU to unpublish a track.
 ///
