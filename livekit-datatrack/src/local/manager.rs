@@ -23,7 +23,7 @@ use crate::{
     local::LocalDataTrack,
     packet::{self, Handle},
 };
-use anyhow::{anyhow, Context};
+use anyhow::Context;
 use futures_core::Stream;
 use std::{
     collections::HashMap,
@@ -116,17 +116,10 @@ impl Manager {
             return;
         }
 
-        let Some(handle) = self.handle_allocator.get() else {
+        let Some(handle) = self.handle_allocator.get(|h| self.descriptors.contains_key(&h)) else {
             _ = event.result_tx.send(Err(PublishError::LimitReached));
             return;
         };
-
-        if self.descriptors.contains_key(&handle) {
-            _ = event.result_tx.send(Err(PublishError::Internal(
-                anyhow!("Descriptor for handle already exists").into(),
-            )));
-            return;
-        }
 
         let (result_tx, result_rx) = oneshot::channel();
         self.descriptors.insert(handle, Descriptor::Pending(result_tx));
