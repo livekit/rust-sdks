@@ -2243,6 +2243,7 @@ impl SessionInner {
             publisher_pc.set_max_send_bitrate_bps(ultimate_bps, is_screen_share).await;
         }
 
+        let is_simulcast = encodings.len() > 1;
         let init = RtpTransceiverInit {
             direction: RtpTransceiverDirection::SendOnly,
             stream_ids: Default::default(),
@@ -2270,6 +2271,7 @@ impl SessionInner {
             transceiver.set_codec_preferences(preferred_video_codecs(
                 pc_factory.get_rtp_sender_capabilities(MediaType::Video).codecs,
                 options.video_codec,
+                is_simulcast,
                 is_producible,
             ))?;
         }
@@ -3114,11 +3116,13 @@ make_rtc_config!(make_rtc_config_reconnect, proto::ReconnectResponse);
 fn preferred_video_codecs(
     codecs: Vec<RtpCodecCapability>,
     video_codec: VideoCodec,
+    is_simulcast: bool,
     is_producible: impl Fn(&str) -> bool,
 ) -> Vec<RtpCodecCapability> {
     let mut matched = Vec::new();
     let mut partial_matched = Vec::new();
     let mut producible_codecs = Vec::new();
+    let mut retained_codecs = Vec::new();
     let requested_mime_type = format!("video/{}", video_codec.as_str());
 
     for codec in codecs {
@@ -3132,6 +3136,8 @@ fn preferred_video_codecs(
                 }
             }
             partial_matched.push(codec);
+        } else if is_retained_auxiliary_codec(&mime_type, is_simulcast) {
+            retained_codecs.push(codec);
         } else if is_producible(&mime_type) {
             producible_codecs.push(codec);
         }
@@ -3146,6 +3152,12 @@ fn preferred_video_codecs(
         );
         matched = producible_codecs;
     }
+    // libwebrtc's codec preference matching drops any codec missing
+    // from the list and never re-adds flexfec. Retain rtx and, for
+    // single-layer senders, flexfec-03 so retransmissions and FEC
+    // negotiate. How much FEC is sent is set per track through
+    // RtpParameters::fec_protection.
+    matched.append(&mut retained_codecs);
     matched
 }
 
@@ -3164,6 +3176,19 @@ fn uses_negotiated_data_channels(
         && server_protocol.min(client_protocol as i32) >= NEGOTIATED_DATA_CHANNELS_PROTOCOL as i32
 }
 
+/// Whether a non-media video codec (lowercase MIME type) stays in a sender's codec preferences.
+///
+/// `rtx` is always kept. `flexfec-03` is kept only for single-layer senders: libwebrtc allocates
+/// no FlexFEC SSRC for simulcast, and builds without the fix for livekit/libwebrtc#351 abort on
+/// an RTCP stats lookup when such a sender negotiates FlexFEC.
+fn is_retained_auxiliary_codec(mime_type: &str, is_simulcast: bool) -> bool {
+    match mime_type {
+        "video/rtx" => true,
+        "video/flexfec-03" => !is_simulcast,
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::{future, sync::Arc, time::Duration};
@@ -3177,8 +3202,9 @@ mod tests {
     use crate::options::VideoCodec;
 
     use super::{
-        cancel_on_close, parse_sdp_max_message_size, preferred_video_codecs, recovery_decision,
-        uses_negotiated_data_channels, DEFAULT_MAX_MESSAGE_SIZE,
+        cancel_on_close, is_retained_auxiliary_codec, parse_sdp_max_message_size,
+        preferred_video_codecs, recovery_decision, uses_negotiated_data_channels,
+        DEFAULT_MAX_MESSAGE_SIZE,
     };
 
     fn codec(mime_type: &str, fmtp: Option<&str>) -> RtpCodecCapability {
@@ -3206,6 +3232,7 @@ mod tests {
                 codec("video/H264", None),
             ],
             VideoCodec::H264,
+            false,
             |_| false,
         );
         assert_eq!(
@@ -3223,6 +3250,7 @@ mod tests {
                 codec("video/H264", None),
             ],
             VideoCodec::H264,
+            false,
             |_| false,
         );
         assert_eq!(selected.len(), 2);
@@ -3238,15 +3266,51 @@ mod tests {
             codec("video/VP8", None),
             codec("video/vp9", Some("profile-id=2")),
         ];
-        let vp9 = preferred_video_codecs(codecs.clone(), VideoCodec::VP9, |_| false);
+        let vp9 = preferred_video_codecs(codecs.clone(), VideoCodec::VP9, false, |_| false);
         assert_eq!(vp9.len(), 2);
         assert_eq!(vp9[0].sdp_fmtp_line.as_deref(), Some("profile-id=0"));
         assert_eq!(vp9[1].sdp_fmtp_line.as_deref(), Some("profile-id=2"));
-        assert_eq!(preferred_video_codecs(codecs.clone(), VideoCodec::VP8, |_| false).len(), 1);
-        assert!(preferred_video_codecs(codecs.clone(), VideoCodec::H265, |_| false).is_empty());
-        let fallback = preferred_video_codecs(codecs, VideoCodec::H265, |mime| mime == "video/vp8");
+        assert_eq!(
+            preferred_video_codecs(codecs.clone(), VideoCodec::VP8, false, |_| false).len(),
+            1
+        );
+        assert!(
+            preferred_video_codecs(codecs.clone(), VideoCodec::H265, false, |_| false).is_empty()
+        );
+        let fallback =
+            preferred_video_codecs(codecs, VideoCodec::H265, false, |mime| mime == "video/vp8");
         assert_eq!(fallback.len(), 1);
         assert_eq!(fallback[0].mime_type, "video/VP8");
+    }
+
+    #[test]
+    fn h264_preferences_keep_repair_codecs_for_the_sender() {
+        let codecs = vec![
+            codec("video/flexfec-03", None),
+            codec("video/H264", Some("profile-level-id=64001f")),
+            codec("video/rtx", None),
+            codec("video/H264", Some("profile-level-id=42e01f")),
+        ];
+        for simulcast in [false, true] {
+            let selected =
+                preferred_video_codecs(codecs.clone(), VideoCodec::H264, simulcast, |_| false);
+            assert_eq!(selected[0].sdp_fmtp_line.as_deref(), Some("profile-level-id=42e01f"));
+            let mime: Vec<_> = selected.iter().map(|c| c.mime_type.as_str()).collect();
+            if simulcast {
+                assert_eq!(mime, ["video/H264", "video/rtx"]);
+            } else {
+                assert_eq!(mime, ["video/H264", "video/flexfec-03", "video/rtx"]);
+            }
+        }
+    }
+
+    #[test]
+    fn simulcast_senders_do_not_offer_flexfec() {
+        assert!(is_retained_auxiliary_codec("video/flexfec-03", false));
+        assert!(!is_retained_auxiliary_codec("video/flexfec-03", true));
+        assert!(is_retained_auxiliary_codec("video/rtx", false));
+        assert!(is_retained_auxiliary_codec("video/rtx", true));
+        assert!(!is_retained_auxiliary_codec("video/red", false));
     }
 
     /// The server picks negotiated data channels from the protocol the client advertised, so a

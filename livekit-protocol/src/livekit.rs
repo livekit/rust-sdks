@@ -3854,7 +3854,7 @@ pub mod signal_request {
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct SignalResponse {
-    #[prost(oneof = "signal_response::Message", tags = "1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31")]
+    #[prost(oneof = "signal_response::Message", tags = "1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 32, 30, 31")]
     pub message: ::core::option::Option<signal_response::Message>,
 }
 /// Nested message and enum types in `SignalResponse`.
@@ -3948,6 +3948,9 @@ pub mod signal_response {
         /// Sent to data track subscribers to provide mapping from track SIDs to handles.
         #[prost(message, tag = "29")]
         DataTrackSubscriberHandles(super::DataTrackSubscriberHandles),
+        /// Sent to data track publisher to indicate a change in demand.
+        #[prost(message, tag = "32")]
+        DataTrackDemandUpdate(super::DataTrackDemandUpdate),
         /// Sent in response to `StoreDataBlobRequest`.
         #[prost(message, tag = "30")]
         StoreDataBlobResponse(super::StoreDataBlobResponse),
@@ -4074,6 +4077,15 @@ pub mod data_track_subscriber_handles {
         #[prost(string, tag = "3")]
         pub track_sid: ::prost::alloc::string::String,
     }
+}
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct DataTrackDemandUpdate {
+    /// Publisher handle of the track.
+    #[prost(uint32, tag = "1")]
+    pub pub_handle: u32,
+    /// Whether or not the track currently has any subscribers.
+    #[prost(bool, tag = "2")]
+    pub has_subscribers: bool,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct TrickleRequest {
@@ -4233,6 +4245,14 @@ pub struct GetDataBlobResponse {
     #[prost(message, optional, tag = "2")]
     pub blob: ::core::option::Option<DataBlob>,
 }
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct FecProtection {
+    #[prost(enumeration = "FecProtectionMode", tag = "1")]
+    pub mode: i32,
+    /// Used by FEC_MODE_FIXED and FEC_MODE_MINIMUM; ignored otherwise.
+    #[prost(enumeration = "FecProtectionLevel", tag = "2")]
+    pub level: i32,
+}
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct UpdateTrackSettings {
     #[prost(string, repeated, tag = "1")]
@@ -4260,6 +4280,15 @@ pub struct UpdateTrackSettings {
     ///     higher priority tracks first. lowest priority tracks can be paused
     #[prost(uint32, tag = "8")]
     pub priority: u32,
+    /// Proactive FlexFEC protection for the subscribed video tracks in track_sids.
+    /// Ignored for audio tracks, and when the server has downstream FlexFEC
+    /// disabled or flexfec-03 was not negotiated with the subscriber.
+    /// Unlike the other fields, omitting this keeps the previous setting; the
+    /// initial setting is FEC_MODE_DISABLED.
+    /// Unknown modes are treated as FEC_MODE_DISABLED; an unknown level is treated
+    /// as FEC_LEVEL_UNSPECIFIED.
+    #[prost(message, optional, tag = "9")]
+    pub fec: ::core::option::Option<FecProtection>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct UpdateLocalAudioTrack {
@@ -4692,6 +4721,9 @@ pub struct ConnectionSettings {
     pub disable_ice_lite: bool,
     #[prost(bool, optional, tag = "5")]
     pub auto_subscribe_data_track: ::core::option::Option<bool>,
+    /// preferred ICE candidate protocol, UDP means no preference
+    #[prost(enumeration = "CandidateProtocol", tag = "6")]
+    pub candidate_protocol: i32,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct JoinRequest {
@@ -4786,6 +4818,82 @@ impl SignalTarget {
         match value {
             "PUBLISHER" => Some(Self::Publisher),
             "SUBSCRIBER" => Some(Self::Subscriber),
+            _ => None,
+        }
+    }
+}
+/// How proactive video FEC protection is controlled for a subscribed track.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum FecProtectionMode {
+    /// No proactive FEC. Zero value, so an empty FECProtection disables FEC.
+    FecModeDisabled = 0,
+    /// Fully automatic: protection follows observed packet loss, aligned with the
+    /// libwebrtc algorithm. Level is ignored.
+    FecModeAdaptive = 1,
+    /// Constant protection at the given level, regardless of packet loss.
+    FecModeFixed = 2,
+    /// Protection never drops below the given level; it rises adaptively under
+    /// higher packet loss and returns to that floor once loss subsides.
+    FecModeMinimum = 3,
+}
+impl FecProtectionMode {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::FecModeDisabled => "FEC_MODE_DISABLED",
+            Self::FecModeAdaptive => "FEC_MODE_ADAPTIVE",
+            Self::FecModeFixed => "FEC_MODE_FIXED",
+            Self::FecModeMinimum => "FEC_MODE_MINIMUM",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "FEC_MODE_DISABLED" => Some(Self::FecModeDisabled),
+            "FEC_MODE_ADAPTIVE" => Some(Self::FecModeAdaptive),
+            "FEC_MODE_FIXED" => Some(Self::FecModeFixed),
+            "FEC_MODE_MINIMUM" => Some(Self::FecModeMinimum),
+            _ => None,
+        }
+    }
+}
+/// Proactive video FEC presets, matching the publish-track protection levels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum FecProtectionLevel {
+    /// Server default, currently FEC_LEVEL_LOW.
+    FecLevelUnspecified = 0,
+    /// approximately 15% repair packet overhead
+    FecLevelLow = 1,
+    /// approximately 25% repair packet overhead
+    FecLevelMedium = 2,
+    /// approximately 35% repair packet overhead
+    FecLevelHigh = 3,
+}
+impl FecProtectionLevel {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::FecLevelUnspecified => "FEC_LEVEL_UNSPECIFIED",
+            Self::FecLevelLow => "FEC_LEVEL_LOW",
+            Self::FecLevelMedium => "FEC_LEVEL_MEDIUM",
+            Self::FecLevelHigh => "FEC_LEVEL_HIGH",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "FEC_LEVEL_UNSPECIFIED" => Some(Self::FecLevelUnspecified),
+            "FEC_LEVEL_LOW" => Some(Self::FecLevelLow),
+            "FEC_LEVEL_MEDIUM" => Some(Self::FecLevelMedium),
+            "FEC_LEVEL_HIGH" => Some(Self::FecLevelHigh),
             _ => None,
         }
     }
@@ -11218,6 +11326,9 @@ pub struct StartSession {
     /// API key that issued the join token, for correlating sessions with the key
     #[prost(string, tag = "27")]
     pub api_key: ::prost::alloc::string::String,
+    /// client preferred ICE candidate protocol, UDP means no preference
+    #[prost(enumeration = "CandidateProtocol", tag = "28")]
+    pub candidate_protocol: i32,
 }
 /// room info that should not be returned to clients
 #[derive(Clone, PartialEq, ::prost::Message)]

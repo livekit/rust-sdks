@@ -134,7 +134,7 @@ pub(crate) fn prepare_publish(
 }
 
 /// Applies the video sender settings that must be in place before media flows: the degradation
-/// preference and, when needed, the frame transformer.
+/// preference, FEC protection and, when needed, the frame transformer.
 pub(crate) fn configure_sender(
     track: &LocalTrack,
     options: &TrackPublishOptions,
@@ -147,13 +147,21 @@ pub(crate) fn configure_sender(
     let resolution = video_track.rtc_source().video_resolution();
     let degradation_pref = options::get_default_degradation_preference(options, resolution.height);
     let mut params = sender.parameters();
+    if params.encodings.len() > 1 && options.fec.mode != options::FecProtectionMode::Disabled {
+        log::warn!(
+            "FEC protection {:?} has no effect on a simulcast track; publish with simulcast disabled to send FlexFEC",
+            options.fec
+        );
+    }
     params.set_degradation_preference(degradation_pref);
+    params.set_fec_protection(Some(options.fec.into()));
     if let Err(e) = sender.set_parameters(params) {
-        log::warn!("Failed to set degradation preference: {:?}", e);
+        log::warn!("Failed to set video sender parameters: {:?}", e);
     } else {
         log::debug!(
-            "Set degradation preference to {:?} for video track (height={})",
+            "Set degradation preference to {:?} and FEC protection to {:?} for video track (height={})",
             degradation_pref,
+            options.fec,
             resolution.height
         );
     }
@@ -733,36 +741,58 @@ impl LocalParticipant {
         sid: &TrackSid,
         // _stop_on_unpublish: bool,
     ) -> RoomResult<LocalTrackPublication> {
-        let publication = self.remove_publication(sid);
-        if let Some(TrackPublication::Local(publication)) = publication {
-            let track = publication.track().unwrap();
-            let remove_result = {
-                let sender = track.transceiver().unwrap().sender();
-                self.inner.rtc_engine.remove_track(sender)
-            };
+        let (publication, track) = self
+            .take_local_publication(sid)
+            .ok_or_else(|| RoomError::Internal("track not found".to_string()))?;
+        self.finish_unpublish(&publication, &track)?;
+        Ok(publication)
+    }
 
-            // The peer connection may already be closed after a server-initiated
-            // disconnect. Always release the local publication/track graph even
-            // when removing its sender is no longer possible.
-            track.set_transceiver(None);
+    pub(crate) fn take_track_for_republish(
+        &self,
+        sid: &TrackSid,
+    ) -> Option<(LocalTrack, TrackPublishOptions)> {
+        // An explicit unpublish can remove the publication after reconnect snapshots the SIDs.
+        let (publication, track) = self.take_local_publication(sid)?;
+        publication.mark_unpublished_for_republish();
 
-            if let Some(local_track_unpublished) =
-                self.local.events.local_track_unpublished.lock().as_ref()
-            {
-                local_track_unpublished(self.clone(), publication.clone());
-            }
+        // The sender belongs to the old peer connection. Republish even if removing it fails.
+        let _ = self.finish_unpublish(&publication, &track);
+        Some((track, publication.publish_options()))
+    }
 
-            publication.set_track(None);
-            if remove_result.is_ok() {
-                self.inner.rtc_engine.publisher_negotiation_needed();
-            }
+    fn take_local_publication(
+        &self,
+        sid: &TrackSid,
+    ) -> Option<(LocalTrackPublication, LocalTrack)> {
+        let TrackPublication::Local(publication) = self.remove_publication(sid)? else {
+            return None;
+        };
+        let track = publication.track()?;
+        Some((publication, track))
+    }
 
-            remove_result?;
+    fn finish_unpublish(
+        &self,
+        publication: &LocalTrackPublication,
+        track: &LocalTrack,
+    ) -> EngineResult<()> {
+        let sender = track.transceiver().unwrap().sender();
+        let remove_result = self.inner.rtc_engine.remove_track(sender);
 
-            Ok(publication)
-        } else {
-            Err(RoomError::Internal("track not found".to_string()))
+        // Release the local publication and track even if the peer connection already closed.
+        track.set_transceiver(None);
+        if let Some(local_track_unpublished) =
+            self.local.events.local_track_unpublished.lock().as_ref()
+        {
+            local_track_unpublished(self.clone(), publication.clone());
         }
+
+        publication.set_track(None);
+        if remove_result.is_ok() {
+            self.inner.rtc_engine.publisher_negotiation_needed();
+        }
+        remove_result
     }
 
     /** internal */

@@ -20,6 +20,16 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  # No LTO in these builds. The release profile has `lto = true` and
+  # `codegen-units = 1`, and `--workspace` builds about 20 example binaries.
+  # Each binary ran a full LTO link in each job, and no cache can keep that
+  # step. The rest of the release profile stays: opt-level, `panic = abort`
+  # and strip. ffi-builds.yml builds livekit-ffi with the profile as it
+  # ships, for the same targets, on each push to main and for a release.
+  # The values are the same for a PR and for main, so a PR can use the
+  # sccache objects that the runs on main save.
+  CARGO_PROFILE_RELEASE_LTO: "false"
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
   # sccache caches rustc invocations across runs (key: source hash + flags).
   # RUSTC_WRAPPER is intentionally NOT set at workflow scope — see the probe
   # step below for why (transient GHA cache backend errors should not fail
@@ -143,13 +153,10 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-cargo-registry-
 
-      - name: Cache cargo target
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
-        with:
-          path: target/
-          key: ${{ runner.os }}-cargo-target-${{ matrix.target }}-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-cargo-target-${{ matrix.target }}-
+      # No cache of `target/`. One run saved a `target/` cache for each job, more
+      # in total than the 10 GB that a repository can keep. GitHub then evicted
+      # every cache within minutes, the sccache objects too, so each job built
+      # from zero. sccache alone fits in the limit.
 
       - name: Build (Cargo)
         if: ${{ !contains(matrix.target, 'android') }}

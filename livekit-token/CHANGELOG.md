@@ -5,6 +5,28 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.6.1
+
+### Patch Changes
+
+- Updated dependencies: livekit-protocol@0.11.0
+
+## 0.6.0
+
+### Minor Changes
+
+- Add token mode to the server API clients. `LiveKitApi::with_token_provider` asks a `TokenProvider` for a token with the grants of each request, so a client can run without an API key and secret. `Claims::to_claims_json` gives the grants in the form that a job token request takes. - [#1715](https://github.com/livekit/rust-sdks/pull/1715) ([@davidzhao](https://github.com/davidzhao))
+  
+  `ServiceError` is now `#[non_exhaustive]`, and has the new variants `TokenProvider` and `InvalidToken`. A `match` on it needs a wildcard arm.
+  
+  A thread call now asks for one action on the thread or scope that it names, in place of every action on every thread. For example, `ThreadClient::get("AT_1")` asks for `{"read": true, "threadIds": ["AT_1"]}`.
+  
+  `AgentThreadGrants::can_update` now takes a thread id. A write grant that names the thread may update it; before, only a project-wide grant (`all`) could.
+
+### Patch Changes
+
+- Updated dependencies: livekit-protocol@0.10.0
+
 ## 0.5.0 (2026-11-18)
 
 ### Breaking Changes

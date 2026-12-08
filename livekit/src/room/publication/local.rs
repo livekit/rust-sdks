@@ -12,7 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::{fmt::Debug, sync::Arc};
+use std::{
+    fmt::Debug,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+};
 
 use livekit_protocol::{self as proto, AudioTrackFeature, PacketTrailerFeature};
 use parking_lot::Mutex;
@@ -23,6 +29,7 @@ use crate::{e2ee::EncryptionType, options::TrackPublishOptions, prelude::*};
 #[derive(Default)]
 struct LocalInfo {
     publish_options: Mutex<TrackPublishOptions>,
+    unpublished_for_republish: AtomicBool,
 }
 
 #[derive(Clone)]
@@ -59,6 +66,16 @@ impl LocalTrackPublication {
 
     pub(crate) fn set_track(&self, track: Option<Track>) {
         super::set_track(&self.inner, &TrackPublication::Local(self.clone()), track);
+    }
+
+    pub(crate) fn mark_unpublished_for_republish(&self) {
+        self.local.unpublished_for_republish.store(true, Ordering::Relaxed);
+    }
+
+    /// Returns whether this publication's unpublish event came from automatic republish.
+    #[doc(hidden)]
+    pub fn was_unpublished_for_republish(&self) -> bool {
+        self.local.unpublished_for_republish.load(Ordering::Relaxed)
     }
 
     pub(crate) fn proto_info(&self) -> proto::TrackInfo {
