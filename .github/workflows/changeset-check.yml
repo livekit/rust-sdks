@@ -53,6 +53,6 @@ jobs:
       - uses: taiki-e/install-action@b6ff580856c41316412a0b9b60540fbc6f8c82cc # v2.86.7
         with: { tool: cargo-semver-checks }
 
-      - uses: livekit/verwalter@39e3d7c57c2b6d96cf2d4b7771f3ab199490faba # v0.31.0
+      - uses: livekit/verwalter@3f40b4e107e10a378283c7399ca72323b2e78e1f # v0.33.1
         with:
           command: check
