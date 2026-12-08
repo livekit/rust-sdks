@@ -35,9 +35,71 @@ use tokio::{
     net::TcpStream as TokioTcpStream,
 };
 
-use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
+
+#[cfg(feature = "rustls-tls-native-roots")]
+use std::sync::Arc;
+#[cfg(feature = "rustls-tls-native-roots")]
+use tokio_rustls::rustls;
 
 use tokio::net::TcpStream;
+
+#[cfg(feature = "rustls-tls-native-roots")]
+fn rustls_config(include_bundled_roots: bool) -> Result<Arc<rustls::ClientConfig>, TransportError> {
+    let mut root_store = rustls::RootCertStore::empty();
+    let native_certs = rustls_native_certs::load_native_certs();
+    if !native_certs.errors.is_empty() {
+        log::warn!("Native root CA certificate loading errors: {:?}", native_certs.errors);
+    }
+    if native_certs.certs.is_empty() && !include_bundled_roots {
+        return Err(TransportError::Connection(format!(
+            "Could not load any native root certificates: {:?}",
+            native_certs.errors
+        )));
+    }
+    root_store.add_parsable_certificates(native_certs.certs);
+    #[cfg(feature = "rustls-tls-webpki-roots")]
+    if include_bundled_roots {
+        root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    }
+
+    // Cargo can enable AWS-LC through an unrelated dependency. Pick the
+    // transport's ring provider locally if the application has no default.
+    let provider = rustls::crypto::CryptoProvider::get_default()
+        .cloned()
+        .unwrap_or_else(|| Arc::new(rustls::crypto::ring::default_provider()));
+    let config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|error| TransportError::Connection(error.to_string()))?
+        .with_root_certificates(root_store)
+        .with_no_client_auth();
+    Ok(Arc::new(config))
+}
+
+async fn connect_direct(
+    request: http::Request<()>,
+    url: &url::Url,
+) -> Result<WebSocketStream<MaybeTlsStream<TcpStream>>, TransportError> {
+    #[cfg(all(
+        feature = "rustls-tls-native-roots",
+        not(any(feature = "native-tls", feature = "native-tls-vendored"))
+    ))]
+    if url.scheme() == "wss" {
+        let config = rustls_config(cfg!(feature = "rustls-tls-webpki-roots"))?;
+        let connector = tokio_tungstenite::Connector::Rustls(config);
+        return tokio_tungstenite::connect_async_tls_with_config(
+            request,
+            None,
+            false,
+            Some(connector),
+        )
+        .await
+        .map(|(stream, _)| stream)
+        .map_err(map_ws_err);
+    }
+    let _ = url;
+    tokio_tungstenite::connect_async(request).await.map(|(stream, _)| stream).map_err(map_ws_err)
+}
 
 pub(super) async fn connect_ws(
     request: http::Request<()>,
@@ -152,42 +214,15 @@ pub(super) async fn connect_ws(
                 #[cfg(feature = "rustls-tls-native-roots")]
                 {
                     // For WSS, we need to establish TLS over the proxy connection
-                    use std::sync::Arc;
-                    use tokio_rustls::{
-                        rustls::{self, pki_types::ServerName},
-                        TlsConnector,
-                    };
+                    use rustls::pki_types::ServerName;
+                    use tokio_rustls::TlsConnector;
 
-                    // Load native root certificates
-                    let mut root_store = rustls::RootCertStore::empty();
-                    let cert_result = rustls_native_certs::load_native_certs();
-                    if !cert_result.errors.is_empty() {
-                        log::warn!(
-                            "Native root CA certificate loading errors: {:?}",
-                            cert_result.errors
-                        );
-                    }
-                    if cert_result.certs.is_empty() {
-                        return Err(TransportError::Connection(format!(
-                            "Could not load any native root certificates: {:?}",
-                            cert_result.errors
-                        )));
-                    }
-                    let total = cert_result.certs.len();
-                    let (added, ignored) = root_store.add_parsable_certificates(cert_result.certs);
-                    log::debug!(
-                        "Added {added}/{total} native root certificates ({ignored} ignored)"
-                    );
-
-                    let tls_config = rustls::ClientConfig::builder()
-                        .with_root_certificates(root_store)
-                        .with_no_client_auth();
-
+                    let tls_config = rustls_config(false)?;
                     let server_name = ServerName::try_from(host.to_owned()).map_err(|_| {
                         TransportError::Connection(format!("Invalid DNS name: {}", host))
                     })?;
 
-                    let connector = TlsConnector::from(Arc::new(tls_config));
+                    let connector = TlsConnector::from(tls_config);
                     let tls_stream =
                         connector.connect(server_name, proxy_stream).await.map_err(|e| {
                             TransportError::Connection(format!("TLS connection error: {}", e))
@@ -215,13 +250,11 @@ pub(super) async fn connect_ws(
             ws_stream
         } else {
             // Proxy var is empty, connect directly
-            let (ws_stream, _) = connect_async(request).await.map_err(map_ws_err)?;
-            ws_stream
+            connect_direct(request, url).await?
         }
     } else {
         // No proxy env var set, connect directly
-        let (ws_stream, _) = connect_async(request).await.map_err(map_ws_err)?;
-        ws_stream
+        connect_direct(request, url).await?
     };
 
     Ok(ws_stream)
