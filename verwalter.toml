@@ -45,6 +45,12 @@ command = "cargo publish --no-verify"
 # script has the details.
 [check]
 api = "\"$VERWALTER_ROOT/.github/scripts/api_check.sh\""
+# On the release PR, `verwalter check` runs one `cargo publish --dry-run` for
+# all crates that the merge releases. A version that crates.io rejects then
+# fails the release PR and does not reach `main`. Unlike the publish command,
+# the dry run builds each packaged crate. changeset-check.yml sets DOCS_RS=1,
+# so webrtc-sys skips its native build.
+publish_dry_run = true
 
 [packages.livekit-ffi]
 path = "livekit-ffi"
