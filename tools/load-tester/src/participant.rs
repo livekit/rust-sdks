@@ -11,7 +11,7 @@ use livekit::{
     webrtc::{
         audio_source::{native::NativeAudioSource, AudioSourceOptions},
         audio_stream::native::NativeAudioStream,
-        prelude::{RtcAudioSource, RtcVideoSource, VideoResolution},
+        prelude::{IceServer, IceTransportsType, RtcAudioSource, RtcVideoSource, VideoResolution},
         video_source::native::NativeVideoSource,
         video_stream::native::NativeVideoStream,
     },
@@ -95,6 +95,14 @@ impl Participant {
         let mut options = RoomOptions::default();
         options.dynacast = true;
         options.single_peer_connection = ctx.settings.single_peer_connection;
+        if !ctx.settings.stun_only.is_empty() {
+            options.rtc_config.ice_transport_type = IceTransportsType::NoHost;
+            options.rtc_config.ice_servers = vec![IceServer {
+                urls: ctx.settings.stun_only.iter().map(|s| format!("stun:{s}")).collect(),
+                username: String::new(),
+                password: String::new(),
+            }];
+        }
         let started = Instant::now();
         let (room, events) = Room::connect(&ctx.settings.url, token, options).await?;
         let connected_at = Instant::now();

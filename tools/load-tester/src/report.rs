@@ -783,6 +783,9 @@ impl fmt::Display for RunReport {
         parts.push(format!("hold {}s", s.hold_s));
         let peer_connection = if s.single_peer_connection { "single" } else { "dual" };
         parts.push(format!("{peer_connection} peer connection, auto-subscribe"));
+        if !s.stun_only.is_empty() {
+            parts.push("public addresses only".to_string());
+        }
         writeln!(f, "{}", parts.join("  "))?;
         writeln!(f)?;
         writeln!(f, "{}", step_header())?;

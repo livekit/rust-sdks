@@ -154,6 +154,7 @@ pub struct Settings {
     pub tile_height: Option<u32>,
     pub null_video_decoder: bool,
     pub single_peer_connection: bool,
+    pub stun_only: Vec<String>,
     pub workers: u16,
     pub join_rate: f32,
     pub settle_s: u32,
@@ -179,6 +180,7 @@ impl Default for Settings {
             tile_height: None,
             null_video_decoder: false,
             single_peer_connection: RoomOptions::default().single_peer_connection,
+            stun_only: Vec::new(),
             workers: default_workers(),
             join_rate: 5.0,
             settle_s: 10,
@@ -206,6 +208,13 @@ impl Settings {
             !self.url.is_empty(),
             "url is not set: pass --url, export LIVEKIT_URL, or set url in the config file"
         );
+        if let Some(bad) = self.stun_only.iter().find(|server| {
+            !server.rsplit_once(':').is_some_and(|(host, port)| {
+                !host.is_empty() && !host.contains('/') && port.parse::<u16>().is_ok_and(|p| p > 0)
+            })
+        }) {
+            anyhow::bail!("stun_only entries must be host:port, got {bad:?}");
+        }
         let increasing = self.steps.windows(2).all(|w| w[0] < w[1]);
         anyhow::ensure!(
             self.steps.first().is_some_and(|&first| first > 0) && increasing,
