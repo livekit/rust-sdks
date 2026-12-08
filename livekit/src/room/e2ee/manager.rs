@@ -237,8 +237,10 @@ impl E2eeManager {
         self.inner.lock().enabled && self.initialized()
     }
 
+    /// Whether outgoing data packets are encrypted. Follows [`set_enabled`](Self::set_enabled).
     pub fn is_dc_encryption_enabled(&self) -> bool {
-        self.inner.lock().dc_encryption_enabled
+        let inner = self.inner.lock();
+        inner.enabled && inner.dc_encryption_enabled
     }
 
     pub fn set_enabled(&self, enabled: bool) {
