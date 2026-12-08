@@ -54,3 +54,17 @@ pub enum MessageSendError {
     #[error("failed to send: {0}")]
     Stream(#[from] StreamError),
 }
+
+/// Why [`Session::set_encryption_enabled`](crate::Session::set_encryption_enabled)
+/// failed.
+#[derive(Debug, Error)]
+#[non_exhaustive]
+pub enum EncryptionToggleError {
+    /// The session has no connected room.
+    #[error("session is not connected")]
+    NotConnected,
+    /// The room was connected without
+    /// [`RoomOptions::encryption`](livekit::RoomOptions::encryption).
+    #[error("encryption is not configured")]
+    NotConfigured,
+}

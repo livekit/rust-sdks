@@ -33,7 +33,7 @@ use tokio_stream::wrappers::BroadcastStream;
 use crate::actor::{lock, Connection, SessionActor, Shared};
 use crate::agent::AgentState;
 use crate::constants::{DEFAULT_AGENT_CONNECT_TIMEOUT, DEFAULT_EVENT_BUFFER_SIZE, TOPIC_CHAT};
-use crate::error::{MessageSendError, SessionStartError};
+use crate::error::{EncryptionToggleError, MessageSendError, SessionStartError};
 use crate::messages::{Message, MessageOrigin, MessageUpdate};
 
 /// Where a [`Session`] gets its credentials, chosen by the [`SessionOptions`]
@@ -133,7 +133,7 @@ impl SessionOptions {
 
     /// Sets the options for the session's room, including
     /// [`encryption`](RoomOptions::encryption), which can be toggled once
-    /// connected through [`Session::room`].
+    /// connected with [`Session::set_encryption_enabled`].
     pub fn with_room_options(mut self, room_options: RoomOptions) -> Self {
         self.room_options = room_options;
         self
@@ -494,6 +494,27 @@ impl Session {
         lock(&self.inner.lifecycle).room().cloned()
     }
 
+    /// Turns end-to-end encryption of the room's media on or off, e.g. to talk
+    /// to a participant that does not support it.
+    ///
+    /// Encryption must be configured through
+    /// [`RoomOptions::encryption`](RoomOptions::encryption), see
+    /// [`SessionOptions::with_room_options`]. Every [`start`](Self::start)
+    /// connects a new room, which begins with encryption on.
+    ///
+    /// Covers both media and data, such as chat and transcriptions. Turning
+    /// encryption off also stops decrypting the media of participants that
+    /// still encrypt, such as the agent.
+    pub fn set_encryption_enabled(&self, enabled: bool) -> Result<(), EncryptionToggleError> {
+        let room = self.room().ok_or(EncryptionToggleError::NotConnected)?;
+        let e2ee_manager = room.e2ee_manager();
+        if e2ee_manager.key_provider().is_none() {
+            return Err(EncryptionToggleError::NotConfigured);
+        }
+        e2ee_manager.set_enabled(enabled);
+        Ok(())
+    }
+
     /// Sends `text` to the agent as chat, and adds it to the feed as
     /// [`MessageOrigin::UserInput`] once sent. A failed send adds nothing.
     pub async fn send_text(&self, text: &str) -> Result<Message, MessageSendError> {
@@ -641,6 +662,20 @@ mod tests {
         assert!(matches!(session.start().await, Err(SessionStartError::Token(_))));
         let options = lock(&fetched).take().expect("source was not fetched");
         assert_eq!(options, TokenSourceFetchOptions::new().with_agent_name("my-agent"));
+    }
+
+    #[test]
+    fn encryption_toggle_needs_a_connected_room() {
+        let source = RecordingSource(Arc::default());
+        let options =
+            SessionOptions::new_configurable_source(source, TokenSourceFetchOptions::new())
+                .with_platform_audio(false);
+        let session = Session::new(options);
+
+        assert!(matches!(
+            session.set_encryption_enabled(false),
+            Err(EncryptionToggleError::NotConnected)
+        ));
     }
 
     #[test]
