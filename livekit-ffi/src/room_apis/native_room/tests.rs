@@ -2049,3 +2049,6 @@ fn subscription_dimensions_preserve_core_layout_requests() {
     receiver.leave();
     sender.leave();
 }
+
+#[path = "media_tests.rs"]
+mod media_tests;
