@@ -2093,6 +2093,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b97b65636e5b9ef369943878ac74335ba1c55c1cb6adbf1e2c293c624248d693"
 
 [[package]]
+name = "fec_test"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "env_logger 0.11.11",
+ "futures",
+ "livekit",
+ "livekit-api",
+ "log",
+ "tokio",
+]
+
+[[package]]
 name = "filetime"
 version = "0.2.29"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3645,7 +3659,7 @@ dependencies = [
 
 [[package]]
 name = "libwebrtc"
-version = "0.4.2"
+version = "0.5.0"
 dependencies = [
  "cxx",
  "env_logger 0.11.11",
@@ -3762,7 +3776,7 @@ checksum = "11d3d7f243d5c5a8b9bb5d6dd2b1602c0cb0b9db1621bafc7ed66e35ff9fe092"
 
 [[package]]
 name = "livekit"
-version = "0.12.2"
+version = "0.13.0"
 dependencies = [
  "anyhow",
  "bmrng",
@@ -3797,7 +3811,7 @@ dependencies = [
 
 [[package]]
 name = "livekit-api"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "async-trait",
  "base64 0.21.7",
@@ -3826,7 +3840,7 @@ dependencies = [
 
 [[package]]
 name = "livekit-capture"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "bytes",
  "chrono",
@@ -3845,7 +3859,7 @@ dependencies = [
 
 [[package]]
 name = "livekit-common"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "bytes",
  "livekit-protocol",
@@ -3854,7 +3868,7 @@ dependencies = [
 
 [[package]]
 name = "livekit-data-stream"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "async-compression",
  "bmrng",
@@ -3877,7 +3891,7 @@ dependencies = [
 
 [[package]]
 name = "livekit-datatrack"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "anyhow",
  "bytes",
@@ -3899,7 +3913,7 @@ dependencies = [
 
 [[package]]
 name = "livekit-ffi"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -3962,7 +3976,7 @@ dependencies = [
 
 [[package]]
 name = "livekit-protocol"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "pbjson",
  "pbjson-types",
@@ -3979,7 +3993,7 @@ dependencies = [
 
 [[package]]
 name = "livekit-rpc"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "bytes",
  "chrono",
@@ -3996,7 +4010,7 @@ dependencies = [
 
 [[package]]
 name = "livekit-session"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4014,7 +4028,7 @@ dependencies = [
 
 [[package]]
 name = "livekit-signaling"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "async-trait",
  "base64 0.21.7",
@@ -4039,7 +4053,7 @@ dependencies = [
 
 [[package]]
 name = "livekit-telemetry"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -4060,7 +4074,7 @@ dependencies = [
 
 [[package]]
 name = "livekit-token"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "hmac",
  "jsonwebtoken",
@@ -8742,7 +8756,7 @@ dependencies = [
 
 [[package]]
 name = "webrtc-sys"
-version = "0.3.55"
+version = "0.4.0"
 dependencies = [
  "cc",
  "cxx",
@@ -8755,7 +8769,7 @@ dependencies = [
 
 [[package]]
 name = "webrtc-sys-build"
-version = "0.3.21"
+version = "0.3.22"
 dependencies = [
  "anyhow",
  "fs2",

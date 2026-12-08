@@ -126,6 +126,141 @@ impl AudioPreset {
     }
 }
 
+/// How proactive FlexFEC protection is controlled for a published video track.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum FecProtectionMode {
+    /// Send no repair packets.
+    #[default]
+    Disabled,
+    /// Follow observed packet loss and RTT using libwebrtc's adaptive algorithm.
+    ///
+    /// [`FecProtection::level`] is ignored.
+    Adaptive,
+    /// Request a constant ratio of repair packets set by [`FecProtection::level`],
+    /// regardless of packet loss. Each frame is protected on its own.
+    Fixed,
+    /// Never drop below [`FecProtection::level`]; rise adaptively under higher packet loss and
+    /// return to that floor once loss subsides.
+    Minimum,
+}
+
+/// Proactive FlexFEC protection preset.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum FecProtectionLevel {
+    /// Request one repair packet per ~6.7 media packets (ratio 0.15).
+    #[default]
+    Low,
+    /// Request one repair packet per 4 media packets (ratio 0.25).
+    Medium,
+    /// Request one repair packet per ~2.9 media packets (ratio 0.35).
+    High,
+}
+
+impl FecProtectionLevel {
+    /// Fraction of media packets requested as FEC packets for this level.
+    const fn protection_factor(self) -> f64 {
+        match self {
+            Self::Low => 0.15,
+            Self::Medium => 0.25,
+            Self::High => 0.35,
+        }
+    }
+}
+
+/// Proactive FlexFEC protection applied to a published video track.
+///
+/// FlexFEC is negotiated for every published video track; this sets how many repair packets are
+/// sent. Ratios are requests rather than caps: repair packets are rounded up to whole packets per
+/// frame, so frames that span only a few packets get proportionally more overhead. libwebrtc does
+/// not send FlexFEC for simulcast senders, so disable simulcast on tracks that need protection.
+///
+/// The same settings select the repairs the SFU sends for a subscribed video track, see
+/// [`RemoteTrackPublication::set_fec_protection`](crate::prelude::RemoteTrackPublication::set_fec_protection).
+///
+/// ```
+/// use livekit::options::{FecProtection, FecProtectionLevel, FecProtectionMode};
+///
+/// let fec = FecProtection::fixed(FecProtectionLevel::Medium);
+/// assert_eq!(fec.mode, FecProtectionMode::Fixed);
+/// assert_eq!(FecProtection::default().mode, FecProtectionMode::Disabled);
+/// ```
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FecProtection {
+    /// How the protection rate is derived.
+    pub mode: FecProtectionMode,
+    /// Used by [`FecProtectionMode::Fixed`] and [`FecProtectionMode::Minimum`]; ignored otherwise.
+    pub level: FecProtectionLevel,
+}
+
+impl FecProtection {
+    /// No proactive FEC.
+    pub const DISABLED: Self =
+        Self { mode: FecProtectionMode::Disabled, level: FecProtectionLevel::Low };
+
+    /// Protection that follows observed packet loss.
+    pub const fn adaptive() -> Self {
+        Self { mode: FecProtectionMode::Adaptive, level: FecProtectionLevel::Low }
+    }
+
+    /// Constant protection at `level`.
+    pub const fn fixed(level: FecProtectionLevel) -> Self {
+        Self { mode: FecProtectionMode::Fixed, level }
+    }
+
+    /// Adaptive protection that never drops below `level`.
+    pub const fn minimum(level: FecProtectionLevel) -> Self {
+        Self { mode: FecProtectionMode::Minimum, level }
+    }
+}
+
+impl From<FecProtection> for RtpFecProtection {
+    fn from(value: FecProtection) -> Self {
+        use libwebrtc::rtp_parameters::FecProtectionMode as RtpMode;
+
+        // Always set an explicit mode, including `Disabled`, so libwebrtc's
+        // adaptive FEC never turns on by itself for a published track.
+        let (mode, protection_factor) = match value.mode {
+            FecProtectionMode::Disabled => (RtpMode::Disabled, 0.0),
+            FecProtectionMode::Adaptive => (RtpMode::Adaptive, 0.0),
+            FecProtectionMode::Fixed => (RtpMode::Fixed, value.level.protection_factor()),
+            FecProtectionMode::Minimum => (RtpMode::Minimum, value.level.protection_factor()),
+        };
+        Self { mode, protection_factor, ..Default::default() }
+    }
+}
+
+impl From<FecProtectionMode> for proto::FecProtectionMode {
+    fn from(mode: FecProtectionMode) -> Self {
+        match mode {
+            FecProtectionMode::Disabled => Self::FecModeDisabled,
+            FecProtectionMode::Adaptive => Self::FecModeAdaptive,
+            FecProtectionMode::Fixed => Self::FecModeFixed,
+            FecProtectionMode::Minimum => Self::FecModeMinimum,
+        }
+    }
+}
+
+impl From<FecProtectionLevel> for proto::FecProtectionLevel {
+    fn from(level: FecProtectionLevel) -> Self {
+        match level {
+            FecProtectionLevel::Low => Self::FecLevelLow,
+            FecProtectionLevel::Medium => Self::FecLevelMedium,
+            FecProtectionLevel::High => Self::FecLevelHigh,
+        }
+    }
+}
+
+impl From<FecProtection> for proto::FecProtection {
+    fn from(fec: FecProtection) -> Self {
+        Self {
+            mode: proto::FecProtectionMode::from(fec.mode).into(),
+            level: proto::FecProtectionLevel::from(fec.level).into(),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct TrackPublishOptions {
     // If the encodings aren't set, LiveKit will compute the most appropriate ones
@@ -148,6 +283,8 @@ pub struct TrackPublishOptions {
     /// If the requested backend is unavailable, the SDK logs a warning and
     /// falls back to another compatible encoder.
     pub video_encoder: VideoEncoderBackend,
+    /// Proactive FlexFEC protection for this video track.
+    pub fec: FecProtection,
     /// RTP scalability mode (e.g. "L3T3_KEY"). When set, a single RTP
     /// encoding is produced and that mode is forwarded to libwebrtc to
     /// enable true SVC for VP9/AV1. Has no effect for VP8/H264.
@@ -181,8 +318,69 @@ impl Default for TrackPublishOptions {
             preconnect_buffer: false,
             frame_metadata_features: FrameMetadataFeatures::default(),
             video_encoder: VideoEncoderBackend::Auto,
+            fec: FecProtection::DISABLED,
             scalability_mode: None,
             degradation_preference: None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod fec_tests {
+    use libwebrtc::rtp_parameters::{FecProtectionMode as RtpMode, RtpFecProtection};
+
+    use super::{FecProtection, FecProtectionLevel, TrackPublishOptions};
+
+    #[test]
+    fn fec_protection_maps_to_rtp_policy() {
+        use FecProtectionLevel::*;
+        let cases = [
+            (FecProtection::DISABLED, RtpMode::Disabled, 0.0),
+            (FecProtection::adaptive(), RtpMode::Adaptive, 0.0),
+            (FecProtection::fixed(Low), RtpMode::Fixed, 0.15),
+            (FecProtection::fixed(Medium), RtpMode::Fixed, 0.25),
+            (FecProtection::fixed(High), RtpMode::Fixed, 0.35),
+            (FecProtection::minimum(Low), RtpMode::Minimum, 0.15),
+            (FecProtection::minimum(Medium), RtpMode::Minimum, 0.25),
+            (FecProtection::minimum(High), RtpMode::Minimum, 0.35),
+        ];
+
+        for (fec, mode, protection_factor) in cases {
+            let policy = RtpFecProtection::from(fec);
+            assert_eq!(policy.mode, mode, "{fec:?}");
+            assert_eq!(policy.protection_factor, protection_factor, "{fec:?}");
+            assert_eq!(policy.key_frame_protection_factor, None);
+            assert_eq!(policy.max_fec_frames, None);
+        }
+    }
+
+    #[test]
+    fn fec_is_disabled_by_default() {
+        assert_eq!(TrackPublishOptions::default().fec, FecProtection::DISABLED);
+        assert_eq!(FecProtection::default(), FecProtection::DISABLED);
+    }
+
+    #[test]
+    fn fec_protection_maps_to_proto() {
+        use livekit_protocol::{
+            FecProtection as Proto, FecProtectionLevel as Level, FecProtectionMode as Mode,
+        };
+        use FecProtectionLevel::*;
+
+        let proto = |mode: Mode, level: Level| Proto { mode: mode.into(), level: level.into() };
+        let cases = [
+            (FecProtection::DISABLED, proto(Mode::FecModeDisabled, Level::FecLevelLow)),
+            (FecProtection::adaptive(), proto(Mode::FecModeAdaptive, Level::FecLevelLow)),
+            (FecProtection::fixed(Low), proto(Mode::FecModeFixed, Level::FecLevelLow)),
+            (FecProtection::fixed(Medium), proto(Mode::FecModeFixed, Level::FecLevelMedium)),
+            (FecProtection::fixed(High), proto(Mode::FecModeFixed, Level::FecLevelHigh)),
+            (FecProtection::minimum(Low), proto(Mode::FecModeMinimum, Level::FecLevelLow)),
+            (FecProtection::minimum(Medium), proto(Mode::FecModeMinimum, Level::FecLevelMedium)),
+            (FecProtection::minimum(High), proto(Mode::FecModeMinimum, Level::FecLevelHigh)),
+        ];
+
+        for (fec, expected) in cases {
+            assert_eq!(Proto::from(fec), expected, "{fec:?}");
         }
     }
 }

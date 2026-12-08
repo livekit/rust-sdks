@@ -17,6 +17,8 @@ syntax = "proto2";
 package livekit.proto;
 option csharp_namespace = "LiveKit.Proto";
 
+import "room.proto";
+
 // Enable/Disable a remote track publication
 message EnableRemoteTrackPublicationRequest {
   required uint64 track_publication_handle = 1;
@@ -48,3 +50,12 @@ message SetRemoteTrackPublicationQualityRequest {
 }
 
 message SetRemoteTrackPublicationQualityResponse {}
+
+// Request FlexFEC repair packets from the SFU for a subscribed video track.
+// The protection is kept across resubscriptions and takes effect without renegotiation.
+message SetRemoteTrackPublicationFecProtectionRequest {
+  required uint64 track_publication_handle = 1;
+  required FecProtection protection = 2;
+}
+
+message SetRemoteTrackPublicationFecProtectionResponse {}
