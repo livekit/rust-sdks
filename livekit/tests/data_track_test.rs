@@ -135,6 +135,47 @@ async fn test_publish_many_tracks() -> Result<()> {
 
 #[cfg(feature = "__lk-e2e-test")]
 #[test_log::test(tokio::test)]
+async fn test_push_on_multiple_tracks_at_once() -> Result<()> {
+    const TRACK_COUNT: usize = 10;
+
+    let mut rooms = test_rooms(2).await?;
+    let (pub_room, _) = rooms.pop().unwrap();
+    let (_, mut sub_room_event_rx) = rooms.pop().unwrap();
+
+    let mut tracks = Vec::new();
+    for idx in 0..TRACK_COUNT {
+        tracks.push(pub_room.local_participant().publish_data_track(format!("track_{idx}")).await?);
+    }
+
+    let publish = async {
+        loop {
+            for track in &tracks {
+                _ = track.try_push(vec![0xFA; 64].into());
+            }
+            time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+
+    let subscribe = async {
+        let mut streams = Vec::new();
+        for _ in 0..TRACK_COUNT {
+            let track = wait_for_remote_track(&mut sub_room_event_rx).await.unwrap();
+            streams.push(track.subscribe().await.unwrap());
+        }
+        for stream in &mut streams {
+            assert!(stream.next().await.is_some(), "No frame received");
+        }
+    };
+
+    timeout(Duration::from_secs(5), async {
+        tokio::select! { _ = publish => (), _ = subscribe => () };
+    })
+    .await?;
+    Ok(())
+}
+
+#[cfg(feature = "__lk-e2e-test")]
+#[test_log::test(tokio::test)]
 async fn test_publish_unauthorized() -> Result<()> {
     let (room, _) = test_rooms_with_options([TestRoomOptions {
         grants: VideoGrants {
