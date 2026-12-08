@@ -157,20 +157,30 @@ cargo make dart-package
 
 See [support/dart/README.md](./support/dart/README.md).
 
-## Room-only typed boundary
+## Typed Room and media
 
-The typed UniFFI surface retains Room, participant, publication and track observation,
-publication controls, data, streams, RPC and encryption. Capture devices, raw frames,
-source/sink adapters, startup media inputs and typed RTC statistics are deferred to a
-separate media stack. Telemetry remains available. The legacy protobuf/C API is unchanged.
+Use `default_room_options()` for core defaults. `connect` and `connect_with_tracks`
+share the ordered join and terminal cleanup. The latter also accepts local tracks
+to publish during join. Participant, publication and track observations retain
+their independent revisions.
 
-Use `default_room_options()` to obtain Rust defaults and edit the returned record.
-`None` clears encryption/layered SDKs or resets the stream-limit override. The effective
-stream-limit query uses the same core rule as the receiver; no host default table exists.
+A manual PCM, device microphone or CPU video source belongs to its creating Room.
+Publishing returns the `FfiPublication` association used by the Room's controls
+and statistics commands. Pass a remote association from the initial membership or
+ordered event cursor to `audio_frames` or `video_frames`. Frame iterators own a
+bounded queue and can be cancelled independently. Disconnect releases the Room's
+sources and sinks. Subscribing to audio and injecting PCM do not start a microphone.
 
-`tests/swift-room-only` is a standalone generated-binding consumer. It has no dependency
-on the Swift v2 SDK or its media adapters. Full-v2 compatibility requires the separate
-media stack; compiling this consumer is not a full-v2 compatibility claim.
+The Swift SDK uses the host-transport package. Build on Apple silicon from
+`livekit-ffi` with the pinned cargo-swift generator:
+
+```sh
+SPM_PLATFORMS=macos SPM_TARGET_FLAG="--target aarch64-apple-darwin" cargo make swift-room-host-package
+export LIVEKIT_FFI_PACKAGE_PATH="$PWD/packages/swift/LiveKitFFI"
+```
+
+`tests/swift-room-only` remains a standalone generated-binding consumer of the
+observation and command APIs.
 
 ## Native room controls
 

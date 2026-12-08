@@ -48,6 +48,8 @@ mod encryption;
 mod errors;
 mod events;
 mod helpers;
+mod media;
+mod media_frames;
 mod publications;
 mod rpc;
 pub use rpc::*;
@@ -442,6 +444,7 @@ where
 
 struct Shared {
     rpc_slots: Arc<tokio::sync::Semaphore>,
+    media: Mutex<media::Media>,
     /// kio wakes every wait on this state after each change.
     inner: kio::Shared<Inner>,
     /// The connect and driver task. [`FfiRoom::disconnect`] joins it.
@@ -461,6 +464,7 @@ impl Drop for Finish {
                 });
             }
         });
+        self.0.media.lock().clear();
         self.0.update(Inner::finish);
     }
 }
@@ -490,8 +494,15 @@ impl Shared {
             } else if inner.room.is_none() {
                 inner.disconnected(DisconnectReason::ClientInitiated);
             }
-            if idle {
+            if idle && self.media.lock().is_empty() {
                 inner.finish();
+            } else if idle {
+                // Pre-connect sources also need owned runtime cleanup. Keep cancel nonblocking.
+                let shared = self.clone();
+                *self.task.lock() = Some(crate::FFI_SERVER.async_runtime.spawn(async move {
+                    shared.media.lock().clear();
+                    shared.update(Inner::finish);
+                }));
             }
         });
     }
@@ -558,7 +569,7 @@ impl Shared {
 
         // ponytail: a cancelled connect runs to its end and is closed then. The core does not
         // document that a dropped connect future releases its transports.
-        let connected = connect.await;
+        let connected = self.connect_until_terminal(connect).await;
         let (room, mut events) = match connected {
             Ok(connected) => connected,
             Err(error) => {
@@ -588,6 +599,19 @@ impl Shared {
         self.drive(&room, &mut events).await;
     }
 
+    /// Keep connecting after cancellation, but release capture before awaiting the late result.
+    async fn connect_until_terminal<T>(&self, connect: impl Future<Output = T>) -> T {
+        tokio::pin!(connect);
+        tokio::select! {
+            biased;
+            _ = self.terminated() => {
+                self.media.lock().clear();
+                connect.await
+            }
+            result = &mut connect => result,
+        }
+    }
+
     async fn wait_finished(&self, timeout: Duration) -> Result<(), FfiRoomError> {
         tokio::time::timeout(timeout, async {
             self.inner.wait(|inner| ready_if(inner.finished)).await;
@@ -604,6 +628,7 @@ impl Shared {
     async fn drive(self: &Arc<Self>, room: &Room, events: &mut UnboundedReceiver<RoomEvent>) {
         self.drive_events(events, room.sid(), room.maybe_sid().is_some()).await;
 
+        self.media.lock().clear();
         // Never drop this shutdown future: core close takes its task bundle once.
         // `AlreadyClosed` means that the core closes the room by itself.
         let _ = room.close().await;
@@ -657,6 +682,9 @@ impl Shared {
                 && !(inner.terminal.is_some() && inner.room.is_none())
                 && inner.connection != NativeConnectionState::Disconnected
             {
+                if let RoomEvent::TrackUnsubscribed { track, .. } = &event {
+                    self.media.lock().remove_sinks(&track.clone().into());
+                }
                 inner.apply(event);
             }
         });
@@ -699,6 +727,7 @@ impl FfiRoom {
         Arc::new(Self {
             shared: Arc::new(Shared {
                 rpc_slots: Arc::new(tokio::sync::Semaphore::new(64)),
+                media: Mutex::default(),
                 inner: kio::Shared::new(inner),
                 task: Mutex::default(),
             }),
@@ -718,33 +747,7 @@ impl FfiRoom {
         token: String,
         options: FfiRoomOptions,
     ) -> Result<FfiRoomState, FfiRoomError> {
-        let options: RoomOptions = options.try_into()?;
-        let shared = &self.shared;
-        shared.update(|inner| {
-            if let Some(error) = &inner.terminal {
-                return Err(error.clone());
-            }
-            if inner.connection != NativeConnectionState::Idle {
-                return Err(FfiRoomError::InvalidState {
-                    reason: "connect was already called".to_owned(),
-                });
-            }
-            inner.connection = NativeConnectionState::Connecting;
-            inner.revision += 1;
-            let task = shared.clone().run(url, token, options);
-            *shared.task.lock() = Some(crate::FFI_SERVER.async_runtime.spawn(task));
-            Ok(())
-        })?;
-
-        // kio returns the lock with the answer, so the result is taken one time.
-        let mut inner = shared
-            .inner
-            .wait(|inner| ready_if(inner.connect_result.is_some() || inner.terminal.is_some()))
-            .await;
-        match inner.connect_result.take() {
-            Some(result) => result,
-            None => Err(inner.terminal.clone().unwrap_or(FfiRoomError::Closed)),
-        }
+        self.connect_core(url, token, options.try_into()?).await
     }
 
     /// Requests shutdown and waits up to ten seconds for the owned driver to finish.
@@ -858,5 +861,41 @@ impl FfiRoom {
     /// Captures receiver-ordered membership for cursor baselines and internal tests.
     fn state(&self) -> FfiRoomState {
         self.shared.inner.lock().snapshot()
+    }
+}
+
+impl FfiRoom {
+    async fn connect_core(
+        &self,
+        url: String,
+        token: String,
+        options: RoomOptions,
+    ) -> Result<FfiRoomState, FfiRoomError> {
+        let shared = &self.shared;
+        shared.update(|inner| {
+            if let Some(error) = &inner.terminal {
+                return Err(error.clone());
+            }
+            if inner.connection != NativeConnectionState::Idle {
+                return Err(FfiRoomError::InvalidState {
+                    reason: "connect was already called".to_owned(),
+                });
+            }
+            inner.connection = NativeConnectionState::Connecting;
+            inner.revision += 1;
+            let task = shared.clone().run(url, token, options);
+            *shared.task.lock() = Some(crate::FFI_SERVER.async_runtime.spawn(task));
+            Ok(())
+        })?;
+
+        // kio returns the lock with the answer, so the result is taken one time.
+        let mut inner = shared
+            .inner
+            .wait(|inner| ready_if(inner.connect_result.is_some() || inner.terminal.is_some()))
+            .await;
+        match inner.connect_result.take() {
+            Some(result) => result,
+            None => Err(inner.terminal.clone().unwrap_or(FfiRoomError::Closed)),
+        }
     }
 }

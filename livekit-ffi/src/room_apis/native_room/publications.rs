@@ -16,13 +16,16 @@
 use super::{FfiPublication, FfiRoom, FfiRoomError};
 use livekit::prelude::*;
 
-fn current(room: &Room, association: &FfiPublication) -> Result<TrackPublication, FfiRoomError> {
+pub(super) fn current(
+    room: &Room,
+    association: &FfiPublication,
+) -> Result<TrackPublication, FfiRoomError> {
     if !room.contains_publication(&association.participant, &association.publication) {
         return Err(invalid("publication is not a current member of this room"));
     }
     Ok(association.publication.as_ref().clone())
 }
-fn remote(
+pub(super) fn remote(
     room: &Room,
     association: &FfiPublication,
 ) -> Result<RemoteTrackPublication, FfiRoomError> {
