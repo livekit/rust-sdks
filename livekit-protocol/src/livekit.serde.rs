@@ -3806,6 +3806,228 @@ impl<'de> serde::Deserialize<'de> for agent_db::wire::Commit {
         deserializer.deserialize_struct("livekit.AgentDB.Wire.Commit", FIELDS, GeneratedVisitor)
     }
 }
+impl serde::Serialize for agent_db::wire::CompressedAnswer {
+    #[allow(deprecated)]
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+        let mut len = 0;
+        if self.column_batch.is_some() {
+            len += 1;
+        }
+        let mut struct_ser = serializer.serialize_struct("livekit.AgentDB.Wire.CompressedAnswer", len)?;
+        if let Some(v) = self.column_batch.as_ref() {
+            struct_ser.serialize_field("columnBatch", v)?;
+        }
+        struct_ser.end()
+    }
+}
+impl<'de> serde::Deserialize<'de> for agent_db::wire::CompressedAnswer {
+    #[allow(deprecated)]
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        const FIELDS: &[&str] = &[
+            "column_batch",
+            "columnBatch",
+        ];
+
+        #[allow(clippy::enum_variant_names)]
+        enum GeneratedField {
+            ColumnBatch,
+            __SkipField__,
+        }
+        impl<'de> serde::Deserialize<'de> for GeneratedField {
+            fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                struct GeneratedVisitor;
+
+                impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+                    type Value = GeneratedField;
+
+                    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        write!(formatter, "expected one of: {:?}", &FIELDS)
+                    }
+
+                    #[allow(unused_variables)]
+                    fn visit_str<E>(self, value: &str) -> std::result::Result<GeneratedField, E>
+                    where
+                        E: serde::de::Error,
+                    {
+                        match value {
+                            "columnBatch" | "column_batch" => Ok(GeneratedField::ColumnBatch),
+                            _ => Ok(GeneratedField::__SkipField__),
+                        }
+                    }
+                }
+                deserializer.deserialize_identifier(GeneratedVisitor)
+            }
+        }
+        struct GeneratedVisitor;
+        impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+            type Value = agent_db::wire::CompressedAnswer;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("struct livekit.AgentDB.Wire.CompressedAnswer")
+            }
+
+            fn visit_map<V>(self, mut map_: V) -> std::result::Result<agent_db::wire::CompressedAnswer, V::Error>
+                where
+                    V: serde::de::MapAccess<'de>,
+            {
+                let mut column_batch__ = None;
+                while let Some(k) = map_.next_key()? {
+                    match k {
+                        GeneratedField::ColumnBatch => {
+                            if column_batch__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("columnBatch"));
+                            }
+                            column_batch__ = map_.next_value()?;
+                        }
+                        GeneratedField::__SkipField__ => {
+                            let _ = map_.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(agent_db::wire::CompressedAnswer {
+                    column_batch: column_batch__,
+                })
+            }
+        }
+        deserializer.deserialize_struct("livekit.AgentDB.Wire.CompressedAnswer", FIELDS, GeneratedVisitor)
+    }
+}
+impl serde::Serialize for agent_db::wire::CompressedRequest {
+    #[allow(deprecated)]
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+        let mut len = 0;
+        if self.message.is_some() {
+            len += 1;
+        }
+        let mut struct_ser = serializer.serialize_struct("livekit.AgentDB.Wire.CompressedRequest", len)?;
+        if let Some(v) = self.message.as_ref() {
+            match v {
+                agent_db::wire::compressed_request::Message::Exec(v) => {
+                    struct_ser.serialize_field("exec", v)?;
+                }
+                agent_db::wire::compressed_request::Message::Query(v) => {
+                    struct_ser.serialize_field("query", v)?;
+                }
+                agent_db::wire::compressed_request::Message::Batch(v) => {
+                    struct_ser.serialize_field("batch", v)?;
+                }
+            }
+        }
+        struct_ser.end()
+    }
+}
+impl<'de> serde::Deserialize<'de> for agent_db::wire::CompressedRequest {
+    #[allow(deprecated)]
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        const FIELDS: &[&str] = &[
+            "exec",
+            "query",
+            "batch",
+        ];
+
+        #[allow(clippy::enum_variant_names)]
+        enum GeneratedField {
+            Exec,
+            Query,
+            Batch,
+            __SkipField__,
+        }
+        impl<'de> serde::Deserialize<'de> for GeneratedField {
+            fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                struct GeneratedVisitor;
+
+                impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+                    type Value = GeneratedField;
+
+                    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        write!(formatter, "expected one of: {:?}", &FIELDS)
+                    }
+
+                    #[allow(unused_variables)]
+                    fn visit_str<E>(self, value: &str) -> std::result::Result<GeneratedField, E>
+                    where
+                        E: serde::de::Error,
+                    {
+                        match value {
+                            "exec" => Ok(GeneratedField::Exec),
+                            "query" => Ok(GeneratedField::Query),
+                            "batch" => Ok(GeneratedField::Batch),
+                            _ => Ok(GeneratedField::__SkipField__),
+                        }
+                    }
+                }
+                deserializer.deserialize_identifier(GeneratedVisitor)
+            }
+        }
+        struct GeneratedVisitor;
+        impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+            type Value = agent_db::wire::CompressedRequest;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("struct livekit.AgentDB.Wire.CompressedRequest")
+            }
+
+            fn visit_map<V>(self, mut map_: V) -> std::result::Result<agent_db::wire::CompressedRequest, V::Error>
+                where
+                    V: serde::de::MapAccess<'de>,
+            {
+                let mut message__ = None;
+                while let Some(k) = map_.next_key()? {
+                    match k {
+                        GeneratedField::Exec => {
+                            if message__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("exec"));
+                            }
+                            message__ = map_.next_value::<::std::option::Option<_>>()?.map(agent_db::wire::compressed_request::Message::Exec)
+;
+                        }
+                        GeneratedField::Query => {
+                            if message__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("query"));
+                            }
+                            message__ = map_.next_value::<::std::option::Option<_>>()?.map(agent_db::wire::compressed_request::Message::Query)
+;
+                        }
+                        GeneratedField::Batch => {
+                            if message__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("batch"));
+                            }
+                            message__ = map_.next_value::<::std::option::Option<_>>()?.map(agent_db::wire::compressed_request::Message::Batch)
+;
+                        }
+                        GeneratedField::__SkipField__ => {
+                            let _ = map_.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(agent_db::wire::CompressedRequest {
+                    message: message__,
+                })
+            }
+        }
+        deserializer.deserialize_struct("livekit.AgentDB.Wire.CompressedRequest", FIELDS, GeneratedVisitor)
+    }
+}
 impl serde::Serialize for agent_db::wire::Credit {
     #[allow(deprecated)]
     fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>

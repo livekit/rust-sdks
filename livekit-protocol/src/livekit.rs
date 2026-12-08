@@ -9379,14 +9379,12 @@ pub mod agent_db {
     /// server never sends more un-consumed batches than granted. A frame is at
     /// most 16 MiB, both ways.
     ///
-    /// Compression: an Exec, Query or Batch, or a ColumnBatch, whose
-    /// serialization is 1 KiB or more may be sent as `zstd`: its other fields,
-    /// serialized then zstd-compressed with the decompressed size in the zstd
-    /// frame header, beside its request_id. Decompressed, a message is at most
-    /// 16 MiB too. No other message is ever compressed, and a `zstd` that
-    /// decodes to any other is a protocol error. The Hello never is: it carries
-    /// the token, and a compressed secret beside data an attacker influences
-    /// leaks through the frame's length (CRIME).
+    /// Compression: an exec, query or batch, or a column batch, whose
+    /// serialization is 1 KiB or more may be sent as `zstd` (CompressedRequest,
+    /// CompressedAnswer), beside its request_id. Decompressed, it is at most
+    /// 16 MiB too. Nothing else is ever compressed. The Hello never is: it
+    /// carries the token, and a compressed secret beside data an attacker
+    /// influences leaks through the frame's length (CRIME).
     #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
     pub struct Wire {
     }
@@ -9427,8 +9425,9 @@ pub mod agent_db {
                 Credit(super::Credit),
                 #[prost(message, tag = "11")]
                 Ping(super::Ping),
-                /// One of exec, query or batch, serialized and zstd-compressed with
-                /// its size in the frame header; never any other kind, never nested.
+                /// A CompressedRequest: a zstd frame whose header records the
+                /// decompressed size. A reader checks that size against its limit
+                /// before allocating, decompresses, then parses the CompressedRequest.
                 #[prost(bytes, tag = "12")]
                 Zstd(::prost::alloc::vec::Vec<u8>),
             }
@@ -9458,11 +9457,36 @@ pub mod agent_db {
                 Error(super::Error),
                 #[prost(message, tag = "8")]
                 Pong(super::Pong),
-                /// A column_batch, serialized and zstd-compressed with its size in
-                /// the frame header; never any other kind, never nested.
+                /// A CompressedAnswer: a zstd frame whose header records the
+                /// decompressed size. A reader checks that size against its limit
+                /// before allocating, decompresses, then parses the CompressedAnswer.
                 #[prost(bytes, tag = "10")]
                 Zstd(::prost::alloc::vec::Vec<u8>),
             }
+        }
+        /// What ClientMessage.zstd decompresses to.
+        #[derive(Clone, PartialEq, ::prost::Message)]
+        pub struct CompressedRequest {
+            #[prost(oneof = "compressed_request::Message", tags = "1, 2, 3")]
+            pub message: ::core::option::Option<compressed_request::Message>,
+        }
+        /// Nested message and enum types in `CompressedRequest`.
+        pub mod compressed_request {
+            #[derive(Clone, PartialEq, ::prost::Oneof)]
+            pub enum Message {
+                #[prost(message, tag = "1")]
+                Exec(super::Statement),
+                #[prost(message, tag = "2")]
+                Query(super::Statement),
+                #[prost(message, tag = "3")]
+                Batch(super::Batch),
+            }
+        }
+        /// What ServerMessage.zstd decompresses to.
+        #[derive(Clone, PartialEq, ::prost::Message)]
+        pub struct CompressedAnswer {
+            #[prost(message, optional, tag = "1")]
+            pub column_batch: ::core::option::Option<ColumnBatch>,
         }
         /// SQLite's five storage classes.
         #[derive(Clone, PartialEq, ::prost::Message)]
