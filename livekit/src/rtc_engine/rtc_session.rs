@@ -145,10 +145,76 @@ impl NegotiationQueue {
 pub type SessionEmitter = mpsc::UnboundedSender<SessionEvent>;
 pub type SessionEvents = mpsc::UnboundedReceiver<SessionEvent>;
 
+/// WebRTC stats of a session, grouped by media direction.
+///
+/// With a single peer connection, its report is split by direction: sending
+/// stats go to [`publisher_stats`](Self::publisher_stats), receiving stats to
+/// [`subscriber_stats`](Self::subscriber_stats), and stats that both
+/// directions share, such as the transport, candidates, certificates, data
+/// channels and the peer connection itself, appear in both lists.
 #[derive(Debug, Clone)]
 pub struct SessionStats {
+    /// Stats for sending media: `outbound-rtp`, `remote-inbound-rtp`,
+    /// `media-source` and their codecs.
     pub publisher_stats: Vec<RtcStats>,
+    /// Stats for receiving media: `inbound-rtp`, `remote-outbound-rtp`,
+    /// `media-playout` and their codecs.
     pub subscriber_stats: Vec<RtcStats>,
+}
+
+impl SessionStats {
+    /// Splits the report of a single peer connection by media direction.
+    ///
+    /// A codec goes to the side whose RTP streams reference it, or to both
+    /// when both do or neither does.
+    fn from_single_pc(stats: Vec<RtcStats>) -> Self {
+        let mut sent_codecs = HashSet::new();
+        let mut received_codecs = HashSet::new();
+        for stat in &stats {
+            match stat {
+                RtcStats::OutboundRtp(s) => {
+                    sent_codecs.insert(s.stream.codec_id.clone());
+                }
+                RtcStats::InboundRtp(s) => {
+                    received_codecs.insert(s.stream.codec_id.clone());
+                }
+                _ => {}
+            }
+        }
+
+        let mut publisher_stats = Vec::new();
+        let mut subscriber_stats = Vec::new();
+        for stat in stats {
+            let (to_publisher, to_subscriber) = match &stat {
+                RtcStats::OutboundRtp(_)
+                | RtcStats::RemoteInboundRtp(_)
+                | RtcStats::MediaSource(_) => (true, false),
+                RtcStats::InboundRtp(_)
+                | RtcStats::RemoteOutboundRtp(_)
+                | RtcStats::MediaPlayout(_) => (false, true),
+                RtcStats::Codec(c) => {
+                    let sent = sent_codecs.contains(&c.rtc.id);
+                    let received = received_codecs.contains(&c.rtc.id);
+                    if sent || received {
+                        (sent, received)
+                    } else {
+                        (true, true)
+                    }
+                }
+                _ => (true, true),
+            };
+            match (to_publisher, to_subscriber) {
+                (true, true) => {
+                    subscriber_stats.push(stat.clone());
+                    publisher_stats.push(stat);
+                }
+                (true, false) => publisher_stats.push(stat),
+                (false, _) => subscriber_stats.push(stat),
+            }
+        }
+
+        Self { publisher_stats, subscriber_stats }
+    }
 }
 
 #[derive(Debug)]
@@ -1101,12 +1167,11 @@ impl RtcSession {
     pub async fn get_stats(&self) -> EngineResult<SessionStats> {
         let publisher_stats = self.inner.publisher_pc.peer_connection().get_stats().await?;
 
-        let subscriber_stats = if let Some(ref sub_pc) = self.inner.subscriber_pc {
-            sub_pc.peer_connection().get_stats().await?
-        } else {
-            // In single PC mode, there's no separate subscriber stats
-            Vec::new()
+        let Some(ref sub_pc) = self.inner.subscriber_pc else {
+            // In single PC mode, the one peer connection both sends and receives.
+            return Ok(SessionStats::from_single_pc(publisher_stats));
         };
+        let subscriber_stats = sub_pc.peer_connection().get_stats().await?;
 
         Ok(SessionStats { publisher_stats, subscriber_stats })
     }
@@ -3185,10 +3250,106 @@ mod tests {
         time::timeout,
     };
 
+    use libwebrtc::stats::{self, RtcStats};
+
     use super::{
         cancel_on_close, is_retained_auxiliary_codec, parse_sdp_max_message_size,
-        recovery_decision, uses_negotiated_data_channels, DEFAULT_MAX_MESSAGE_SIZE,
+        recovery_decision, uses_negotiated_data_channels, SessionStats, DEFAULT_MAX_MESSAGE_SIZE,
     };
+
+    fn codec(id: &str) -> RtcStats {
+        let mut s = stats::CodecStats::default();
+        s.rtc.id = id.to_owned();
+        RtcStats::Codec(s)
+    }
+
+    fn inbound(id: &str, codec_id: &str) -> RtcStats {
+        let mut s = stats::InboundRtpStats::default();
+        s.rtc.id = id.to_owned();
+        s.stream.codec_id = codec_id.to_owned();
+        RtcStats::InboundRtp(s)
+    }
+
+    fn outbound(id: &str, codec_id: &str) -> RtcStats {
+        let mut s = stats::OutboundRtpStats::default();
+        s.rtc.id = id.to_owned();
+        s.stream.codec_id = codec_id.to_owned();
+        RtcStats::OutboundRtp(s)
+    }
+
+    fn ids(stats: &[RtcStats]) -> Vec<&str> {
+        stats
+            .iter()
+            .map(|s| match s {
+                RtcStats::Codec(s) => s.rtc.id.as_str(),
+                RtcStats::InboundRtp(s) => s.rtc.id.as_str(),
+                RtcStats::OutboundRtp(s) => s.rtc.id.as_str(),
+                RtcStats::RemoteInboundRtp(s) => s.rtc.id.as_str(),
+                RtcStats::RemoteOutboundRtp(s) => s.rtc.id.as_str(),
+                RtcStats::MediaSource(s) => s.rtc.id.as_str(),
+                RtcStats::MediaPlayout(s) => s.rtc.id.as_str(),
+                RtcStats::Transport(s) => s.rtc.id.as_str(),
+                other => panic!("unexpected stat in test: {other:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn single_pc_stats_are_split_by_direction() {
+        let mut remote_inbound = stats::RemoteInboundRtpStats::default();
+        remote_inbound.rtc.id = "remote-inbound".to_owned();
+        let mut remote_outbound = stats::RemoteOutboundRtpStats::default();
+        remote_outbound.rtc.id = "remote-outbound".to_owned();
+        let mut source = stats::MediaSourceStats::default();
+        source.rtc.id = "source".to_owned();
+        let mut playout = stats::MediaPlayoutStats::default();
+        playout.rtc.id = "playout".to_owned();
+        let mut transport = stats::TransportStats::default();
+        transport.rtc.id = "transport".to_owned();
+
+        let split = SessionStats::from_single_pc(vec![
+            codec("codec-sent"),
+            codec("codec-received"),
+            codec("codec-both"),
+            codec("codec-unused"),
+            outbound("outbound-video", "codec-sent"),
+            outbound("outbound-audio", "codec-both"),
+            inbound("inbound-video", "codec-received"),
+            inbound("inbound-audio", "codec-both"),
+            RtcStats::RemoteInboundRtp(remote_inbound),
+            RtcStats::RemoteOutboundRtp(remote_outbound),
+            RtcStats::MediaSource(source),
+            RtcStats::MediaPlayout(playout),
+            RtcStats::Transport(transport),
+        ]);
+
+        assert_eq!(
+            ids(&split.publisher_stats),
+            [
+                "codec-sent",
+                "codec-both",
+                "codec-unused",
+                "outbound-video",
+                "outbound-audio",
+                "remote-inbound",
+                "source",
+                "transport",
+            ]
+        );
+        assert_eq!(
+            ids(&split.subscriber_stats),
+            [
+                "codec-received",
+                "codec-both",
+                "codec-unused",
+                "inbound-video",
+                "inbound-audio",
+                "remote-outbound",
+                "playout",
+                "transport",
+            ]
+        );
+    }
 
     #[test]
     fn simulcast_senders_do_not_offer_flexfec() {
