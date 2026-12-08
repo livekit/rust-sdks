@@ -1295,6 +1295,13 @@ impl SessionInner {
         let mut current =
             HashMap::<(String, String), (MediaStream, MediaStreamTrack, RtpTransceiver)>::new();
         for transceiver in pc.transceivers() {
+            // A receiver may retain its streams across an inactive SDP section.
+            if !matches!(
+                transceiver.current_direction(),
+                Some(RtpTransceiverDirection::RecvOnly | RtpTransceiverDirection::SendRecv)
+            ) {
+                continue;
+            }
             let Some(mid) = transceiver.mid() else { continue };
             let receiver = transceiver.receiver();
             let Some(track) = receiver.track() else { continue };
@@ -1656,12 +1663,10 @@ impl SessionInner {
                 let offer_sdp =
                     SessionDescription::parse(&offer.sdp, offer.r#type.parse().unwrap()).unwrap();
 
-                let answer = self
-                    .subscriber_pc
-                    .as_ref()
-                    .unwrap()
-                    .create_anwser(offer_sdp, AnswerOptions::default())
-                    .await?;
+                let subscriber = self.subscriber_pc.as_ref().unwrap();
+                let answer = subscriber.create_anwser(offer_sdp, AnswerOptions::default()).await?;
+                // Reusing the same mid and msid after unsubscribe does not necessarily fire OnTrack.
+                self.process_remote_track_addition(&subscriber.peer_connection());
 
                 self.signal_client
                     .send(proto::signal_request::Message::Answer(proto::SessionDescription {
