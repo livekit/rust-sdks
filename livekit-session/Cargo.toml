@@ -1,7 +1,7 @@
 [package]
 name = "livekit-session"
 description = "Agent sessions for the LiveKit Rust SDK"
-version = "0.0.0"
+version = "0.1.1"
 license.workspace = true
 edition.workspace = true
 repository.workspace = true

@@ -15,8 +15,8 @@
 //! Core publishing values: metadata only, no parallel options model or conversion.
 use super::TrackSource;
 pub use livekit::options::{
-    AudioEncoding, DegradationPreference, FrameMetadataFeatures, TrackPublishOptions, VideoCodec,
-    VideoEncoderBackend, VideoEncoding, VideoPreset,
+    AudioEncoding, DegradationPreference, FecProtection, FrameMetadataFeatures,
+    TrackPublishOptions, VideoCodec, VideoEncoderBackend, VideoEncoding, VideoPreset,
 };
 
 /// Retains the configured audio bitrate in publication observations.
@@ -74,6 +74,7 @@ pub struct TrackPublishOptions {
     pub preconnect_buffer: bool,
     pub frame_metadata_features: FrameMetadataFeatures,
     pub video_encoder: VideoEncoderBackend,
+    pub fec: FecProtection,
     pub scalability_mode: Option<String>,
     pub degradation_preference: Option<DegradationPreference>,
 }

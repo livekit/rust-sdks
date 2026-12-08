@@ -2273,6 +2273,7 @@ impl SessionInner {
             publisher_pc.set_max_send_bitrate_bps(ultimate_bps, is_screen_share).await;
         }
 
+        let is_simulcast = encodings.len() > 1;
         let init = RtpTransceiverInit {
             direction: RtpTransceiverDirection::SendOnly,
             stream_ids: Default::default(),
@@ -2302,6 +2303,7 @@ impl SessionInner {
             let mut matched = Vec::new();
             let mut partial_matched = Vec::new();
             let mut producible_codecs = Vec::new();
+            let mut retained_codecs = Vec::new();
 
             for codec in pc_factory.get_rtp_sender_capabilities(MediaType::Video).codecs {
                 let mime_type = codec.mime_type.to_lowercase();
@@ -2315,6 +2317,8 @@ impl SessionInner {
                         }
                     }
                     partial_matched.push(codec);
+                } else if is_retained_auxiliary_codec(&mime_type, is_simulcast) {
+                    retained_codecs.push(codec);
                 } else if is_producible(&mime_type) {
                     producible_codecs.push(codec);
                 }
@@ -2327,6 +2331,13 @@ impl SessionInner {
                 );
                 matched = producible_codecs;
             }
+
+            // libwebrtc's codec preference matching drops any codec missing
+            // from the list and never re-adds flexfec. Retain rtx and, for
+            // single-layer senders, flexfec-03 so retransmissions and FEC
+            // negotiate. How much FEC is sent is set per track through
+            // RtpParameters::fec_protection.
+            matched.append(&mut retained_codecs);
 
             transceiver.set_codec_preferences(matched)?;
         }
@@ -3182,6 +3193,19 @@ fn uses_negotiated_data_channels(
         && server_protocol.min(client_protocol as i32) >= NEGOTIATED_DATA_CHANNELS_PROTOCOL as i32
 }
 
+/// Whether a non-media video codec (lowercase MIME type) stays in a sender's codec preferences.
+///
+/// `rtx` is always kept. `flexfec-03` is kept only for single-layer senders: libwebrtc allocates
+/// no FlexFEC SSRC for simulcast, and builds without the fix for livekit/libwebrtc#351 abort on
+/// an RTCP stats lookup when such a sender negotiates FlexFEC.
+fn is_retained_auxiliary_codec(mime_type: &str, is_simulcast: bool) -> bool {
+    match mime_type {
+        "video/rtx" => true,
+        "video/flexfec-03" => !is_simulcast,
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::{future, sync::Arc, time::Duration};
@@ -3192,8 +3216,8 @@ mod tests {
     };
 
     use super::{
-        cancel_on_close, parse_sdp_max_message_size, recovery_decision,
-        uses_negotiated_data_channels, DEFAULT_MAX_MESSAGE_SIZE,
+        cancel_on_close, is_retained_auxiliary_codec, parse_sdp_max_message_size,
+        recovery_decision, uses_negotiated_data_channels, DEFAULT_MAX_MESSAGE_SIZE,
     };
 
     #[tokio::test]
@@ -3230,6 +3254,15 @@ mod tests {
         // Startup registrations can be dropped before anybody polls their receiver.
         drop(PendingTrack::register(&pending, "cid").unwrap());
         assert!(pending.lock().is_empty());
+    }
+
+    #[test]
+    fn simulcast_senders_do_not_offer_flexfec() {
+        assert!(is_retained_auxiliary_codec("video/flexfec-03", false));
+        assert!(!is_retained_auxiliary_codec("video/flexfec-03", true));
+        assert!(is_retained_auxiliary_codec("video/rtx", false));
+        assert!(is_retained_auxiliary_codec("video/rtx", true));
+        assert!(!is_retained_auxiliary_codec("video/red", false));
     }
 
     /// The server picks negotiated data channels from the protocol the client advertised, so a

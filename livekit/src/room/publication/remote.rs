@@ -15,10 +15,10 @@
 use std::{fmt::Debug, sync::Arc};
 
 use livekit_protocol::{self as proto, AudioTrackFeature, PacketTrailerFeature};
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 
 use super::{PermissionStatus, SubscriptionStatus, TrackPublication, TrackPublicationInner};
-use crate::{e2ee::EncryptionType, prelude::*, track::VideoQuality};
+use crate::{e2ee::EncryptionType, options::FecProtection, prelude::*, track::VideoQuality};
 
 type SubscribedHandler = Box<dyn Fn(RemoteTrackPublication, RemoteTrack) + Send>;
 type UnsubscribedHandler = Box<dyn Fn(RemoteTrackPublication, RemoteTrack) + Send>;
@@ -30,6 +30,7 @@ type SubscriptionUpdateNeededHandler = Box<dyn Fn(RemoteTrackPublication, bool) 
 type EnabledStatusChangedHandler = Box<dyn Fn(RemoteTrackPublication, bool) + Send>;
 type VideoDimensionsChangedHandler = Box<dyn Fn(RemoteTrackPublication, TrackDimension) + Send>;
 type VideoQualityChangedHandler = Box<dyn Fn(RemoteTrackPublication, VideoQuality) + Send>;
+type FecProtectionChangedHandler = Box<dyn Fn(RemoteTrackPublication, FecProtection) + Send>;
 
 #[derive(Default)]
 struct RemoteEvents {
@@ -41,9 +42,21 @@ struct RemoteEvents {
     enabled_status_changed: Mutex<Option<EnabledStatusChangedHandler>>,
     video_dimensions_changed: Mutex<Option<VideoDimensionsChangedHandler>>,
     video_quality_changed: Mutex<Option<VideoQualityChangedHandler>>,
+    fec_protection_changed: Mutex<Option<FecProtectionChangedHandler>>,
 }
 
+#[derive(Default)]
+struct RemoteInfo {
+    /// Last protection requested through [`RemoteTrackPublication::set_fec_protection`].
+    fec_protection: Option<FecProtection>,
+    /// Last quality requested through [`RemoteTrackPublication::set_video_quality`], cleared when
+    /// explicit dimensions are requested instead.
+    video_quality: Option<VideoQuality>,
+}
+
+#[derive(Default)]
 struct RemoteInner {
+    info: RwLock<RemoteInfo>,
     events: RemoteEvents,
 }
 
@@ -82,7 +95,7 @@ impl RemoteTrackPublication {
             info.desired = Some(auto_subscribe);
             info.allowed = Some(true);
         }
-        Self { inner, remote: Arc::new(RemoteInner { events: Default::default() }) }
+        Self { inner, remote: Default::default() }
     }
 
     /// This is called by the RemoteParticipant when it successfully subscribe to the track or when
@@ -109,6 +122,12 @@ impl RemoteTrackPublication {
         if let Some(track) = track {
             if let Some(subscribed) = self.remote.events.subscribed.lock().as_ref() {
                 subscribed(self.clone(), track);
+            }
+            // A protection requested before the track arrived, or kept from an earlier
+            // subscription, is sent now that the subscription has a track.
+            let fec_protection = self.remote.info.read().fec_protection;
+            if let Some(protection) = fec_protection {
+                self.emit_fec_protection_changed(protection);
             }
         }
 
@@ -235,6 +254,13 @@ impl RemoteTrackPublication {
         *self.remote.events.video_quality_changed.lock() = Some(Box::new(f));
     }
 
+    pub(crate) fn on_fec_protection_changed(
+        &self,
+        f: impl Fn(RemoteTrackPublication, FecProtection) + Send + 'static,
+    ) {
+        *self.remote.events.fec_protection_changed.lock() = Some(Box::new(f));
+    }
+
     pub fn set_subscribed(&self, subscribed: bool) {
         let old_subscription_state = self.subscription_status();
         let old_permission_state = self.permission_status();
@@ -281,11 +307,46 @@ impl RemoteTrackPublication {
             log::warn!("Cannot set video quality for a track that is not simulcasted");
             return;
         }
+        self.remote.info.write().video_quality = Some(quality);
         if let Some(video_quality_changed) =
             self.remote.events.video_quality_changed.lock().as_ref()
         {
             video_quality_changed(self.clone(), quality)
         }
+    }
+
+    /// Requests FlexFEC repair packets from the SFU for this video track.
+    ///
+    /// The SFU only sends repairs when downstream FlexFEC is enabled on the server and
+    /// `flexfec-03` was negotiated for the subscription; otherwise the request has no effect.
+    /// The setting is kept across resubscriptions and changes without renegotiation.
+    /// [`FecProtection::DISABLED`], the default, stops the repairs.
+    pub fn set_fec_protection(&self, protection: FecProtection) {
+        if self.inner.revision.is_terminal() {
+            return;
+        }
+        if self.kind() != TrackKind::Video {
+            log::warn!("Cannot set FEC protection for a track that is not video");
+            return;
+        }
+        self.remote.info.write().fec_protection = Some(protection);
+        // Without a track the subscription is not active yet; `set_track` sends it once it is.
+        if self.is_subscribed() {
+            self.emit_fec_protection_changed(protection);
+        }
+    }
+
+    fn emit_fec_protection_changed(&self, protection: FecProtection) {
+        if let Some(fec_protection_changed) =
+            self.remote.events.fec_protection_changed.lock().as_ref()
+        {
+            fec_protection_changed(self.clone(), protection)
+        }
+    }
+
+    /// Quality last requested through [`Self::set_video_quality`], if it is still in effect.
+    pub(crate) fn requested_video_quality(&self) -> Option<VideoQuality> {
+        self.remote.info.read().video_quality
     }
 
     pub fn set_enabled(&self, enabled: bool) {
@@ -319,6 +380,7 @@ impl RemoteTrackPublication {
             return;
         }
         if self.is_subscribed() {
+            self.remote.info.write().video_quality = None;
             if dimension != self.dimension() {
                 let TrackDimension(width, height) = dimension;
                 let mut new_info = self.proto_info();
@@ -410,5 +472,63 @@ impl RemoteTrackPublication {
 
     pub fn frame_metadata_features(&self) -> Vec<PacketTrailerFeature> {
         self.inner.info.read().frame_metadata_features.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use livekit_protocol as proto;
+
+    use super::RemoteTrackPublication;
+    use crate::{
+        options::{FecProtection, FecProtectionLevel},
+        track::VideoQuality,
+    };
+
+    fn video_publication() -> RemoteTrackPublication {
+        let info = proto::TrackInfo {
+            sid: "TR_video".into(),
+            r#type: proto::TrackType::Video as i32,
+            simulcast: true,
+            ..Default::default()
+        };
+        RemoteTrackPublication::new(info, None, true)
+    }
+
+    /// Without a track, sending the request would also send `disabled: true`, which pauses the
+    /// subscription, so the protection is only stored until the track arrives.
+    #[test]
+    fn fec_protection_waits_for_the_track() {
+        let publication = video_publication();
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        publication.on_fec_protection_changed({
+            let sent = sent.clone();
+            move |_, protection| sent.lock().unwrap().push(protection)
+        });
+
+        let protection = FecProtection::fixed(FecProtectionLevel::High);
+        publication.set_fec_protection(protection);
+
+        assert!(sent.lock().unwrap().is_empty());
+        assert_eq!(publication.remote.info.read().fec_protection, Some(protection));
+    }
+
+    #[test]
+    fn terminal_publication_ignores_fec_requests() {
+        let publication = video_publication();
+        super::TrackPublication::Remote(publication.clone()).finish_observation();
+        publication.set_fec_protection(FecProtection::adaptive());
+        assert_eq!(publication.remote.info.read().fec_protection, None);
+    }
+
+    #[test]
+    fn requested_video_quality_is_kept_for_later_updates() {
+        let publication = video_publication();
+        assert_eq!(publication.requested_video_quality(), None);
+
+        publication.set_video_quality(VideoQuality::Low);
+        assert_eq!(publication.requested_video_quality(), Some(VideoQuality::Low));
     }
 }

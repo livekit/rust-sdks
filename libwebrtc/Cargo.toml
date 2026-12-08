@@ -1,6 +1,6 @@
 [package]
 name = "libwebrtc"
-version = "0.4.2"
+version = "0.5.0"
 edition.workspace = true
 homepage = "https://livekit.io"
 license.workspace = true

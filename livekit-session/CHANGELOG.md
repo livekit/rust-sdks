@@ -1,0 +1,13 @@
+# Changelog
+
+## 0.1.1
+
+### Patch Changes
+
+- Updated dependencies: livekit@0.13.0, livekit-api@0.12.1, livekit-protocol@0.11.0, livekit-token@0.6.1
+
+## 0.1.0
+
+### Minor Changes
+
+- Add the `livekit-session` crate, whose `Session` fetches credentials from a token source, connects a room, publishes the platform microphone and plays the agent's audio by default (`SessionOptions::with_platform_audio`), projects the agent's state (`AgentState`) into a `watch` channel, and merges chat and transcripts into one message feed, with a README and an `examples/session` voice and text chat. - [#1593](https://github.com/livekit/rust-sdks/pull/1593) ([@MaxHeimbrock](https://github.com/MaxHeimbrock))

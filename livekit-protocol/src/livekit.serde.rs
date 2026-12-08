@@ -14734,6 +14734,9 @@ impl serde::Serialize for ConnectionSettings {
         if self.auto_subscribe_data_track.is_some() {
             len += 1;
         }
+        if self.candidate_protocol != 0 {
+            len += 1;
+        }
         let mut struct_ser = serializer.serialize_struct("livekit.ConnectionSettings", len)?;
         if self.auto_subscribe {
             struct_ser.serialize_field("autoSubscribe", &self.auto_subscribe)?;
@@ -14749,6 +14752,11 @@ impl serde::Serialize for ConnectionSettings {
         }
         if let Some(v) = self.auto_subscribe_data_track.as_ref() {
             struct_ser.serialize_field("autoSubscribeDataTrack", v)?;
+        }
+        if self.candidate_protocol != 0 {
+            let v = CandidateProtocol::try_from(self.candidate_protocol)
+                .map_err(|_| serde::ser::Error::custom(format!("Invalid variant {}", self.candidate_protocol)))?;
+            struct_ser.serialize_field("candidateProtocol", &v)?;
         }
         struct_ser.end()
     }
@@ -14770,6 +14778,8 @@ impl<'de> serde::Deserialize<'de> for ConnectionSettings {
             "disableIceLite",
             "auto_subscribe_data_track",
             "autoSubscribeDataTrack",
+            "candidate_protocol",
+            "candidateProtocol",
         ];
 
         #[allow(clippy::enum_variant_names)]
@@ -14779,6 +14789,7 @@ impl<'de> serde::Deserialize<'de> for ConnectionSettings {
             SubscriberAllowPause,
             DisableIceLite,
             AutoSubscribeDataTrack,
+            CandidateProtocol,
             __SkipField__,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
@@ -14806,6 +14817,7 @@ impl<'de> serde::Deserialize<'de> for ConnectionSettings {
                             "subscriberAllowPause" | "subscriber_allow_pause" => Ok(GeneratedField::SubscriberAllowPause),
                             "disableIceLite" | "disable_ice_lite" => Ok(GeneratedField::DisableIceLite),
                             "autoSubscribeDataTrack" | "auto_subscribe_data_track" => Ok(GeneratedField::AutoSubscribeDataTrack),
+                            "candidateProtocol" | "candidate_protocol" => Ok(GeneratedField::CandidateProtocol),
                             _ => Ok(GeneratedField::__SkipField__),
                         }
                     }
@@ -14830,6 +14842,7 @@ impl<'de> serde::Deserialize<'de> for ConnectionSettings {
                 let mut subscriber_allow_pause__ = None;
                 let mut disable_ice_lite__ = None;
                 let mut auto_subscribe_data_track__ = None;
+                let mut candidate_protocol__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
                         GeneratedField::AutoSubscribe => {
@@ -14862,6 +14875,12 @@ impl<'de> serde::Deserialize<'de> for ConnectionSettings {
                             }
                             auto_subscribe_data_track__ = map_.next_value()?;
                         }
+                        GeneratedField::CandidateProtocol => {
+                            if candidate_protocol__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("candidateProtocol"));
+                            }
+                            candidate_protocol__ = Some(map_.next_value::<CandidateProtocol>()? as i32);
+                        }
                         GeneratedField::__SkipField__ => {
                             let _ = map_.next_value::<serde::de::IgnoredAny>()?;
                         }
@@ -14873,6 +14892,7 @@ impl<'de> serde::Deserialize<'de> for ConnectionSettings {
                     subscriber_allow_pause: subscriber_allow_pause__,
                     disable_ice_lite: disable_ice_lite__.unwrap_or_default(),
                     auto_subscribe_data_track: auto_subscribe_data_track__,
+                    candidate_protocol: candidate_protocol__.unwrap_or_default(),
                 })
             }
         }
@@ -27786,6 +27806,276 @@ impl<'de> serde::Deserialize<'de> for ExportReplayRequest {
             }
         }
         deserializer.deserialize_struct("livekit.ExportReplayRequest", FIELDS, GeneratedVisitor)
+    }
+}
+impl serde::Serialize for FecProtection {
+    #[allow(deprecated)]
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+        let mut len = 0;
+        if self.mode != 0 {
+            len += 1;
+        }
+        if self.level != 0 {
+            len += 1;
+        }
+        let mut struct_ser = serializer.serialize_struct("livekit.FECProtection", len)?;
+        if self.mode != 0 {
+            let v = FecProtectionMode::try_from(self.mode)
+                .map_err(|_| serde::ser::Error::custom(format!("Invalid variant {}", self.mode)))?;
+            struct_ser.serialize_field("mode", &v)?;
+        }
+        if self.level != 0 {
+            let v = FecProtectionLevel::try_from(self.level)
+                .map_err(|_| serde::ser::Error::custom(format!("Invalid variant {}", self.level)))?;
+            struct_ser.serialize_field("level", &v)?;
+        }
+        struct_ser.end()
+    }
+}
+impl<'de> serde::Deserialize<'de> for FecProtection {
+    #[allow(deprecated)]
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        const FIELDS: &[&str] = &[
+            "mode",
+            "level",
+        ];
+
+        #[allow(clippy::enum_variant_names)]
+        enum GeneratedField {
+            Mode,
+            Level,
+            __SkipField__,
+        }
+        impl<'de> serde::Deserialize<'de> for GeneratedField {
+            fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                struct GeneratedVisitor;
+
+                impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+                    type Value = GeneratedField;
+
+                    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        write!(formatter, "expected one of: {:?}", &FIELDS)
+                    }
+
+                    #[allow(unused_variables)]
+                    fn visit_str<E>(self, value: &str) -> std::result::Result<GeneratedField, E>
+                    where
+                        E: serde::de::Error,
+                    {
+                        match value {
+                            "mode" => Ok(GeneratedField::Mode),
+                            "level" => Ok(GeneratedField::Level),
+                            _ => Ok(GeneratedField::__SkipField__),
+                        }
+                    }
+                }
+                deserializer.deserialize_identifier(GeneratedVisitor)
+            }
+        }
+        struct GeneratedVisitor;
+        impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+            type Value = FecProtection;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("struct livekit.FECProtection")
+            }
+
+            fn visit_map<V>(self, mut map_: V) -> std::result::Result<FecProtection, V::Error>
+                where
+                    V: serde::de::MapAccess<'de>,
+            {
+                let mut mode__ = None;
+                let mut level__ = None;
+                while let Some(k) = map_.next_key()? {
+                    match k {
+                        GeneratedField::Mode => {
+                            if mode__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("mode"));
+                            }
+                            mode__ = Some(map_.next_value::<FecProtectionMode>()? as i32);
+                        }
+                        GeneratedField::Level => {
+                            if level__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("level"));
+                            }
+                            level__ = Some(map_.next_value::<FecProtectionLevel>()? as i32);
+                        }
+                        GeneratedField::__SkipField__ => {
+                            let _ = map_.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(FecProtection {
+                    mode: mode__.unwrap_or_default(),
+                    level: level__.unwrap_or_default(),
+                })
+            }
+        }
+        deserializer.deserialize_struct("livekit.FECProtection", FIELDS, GeneratedVisitor)
+    }
+}
+impl serde::Serialize for FecProtectionLevel {
+    #[allow(deprecated)]
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        let variant = match self {
+            Self::FecLevelUnspecified => "FEC_LEVEL_UNSPECIFIED",
+            Self::FecLevelLow => "FEC_LEVEL_LOW",
+            Self::FecLevelMedium => "FEC_LEVEL_MEDIUM",
+            Self::FecLevelHigh => "FEC_LEVEL_HIGH",
+        };
+        serializer.serialize_str(variant)
+    }
+}
+impl<'de> serde::Deserialize<'de> for FecProtectionLevel {
+    #[allow(deprecated)]
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        const FIELDS: &[&str] = &[
+            "FEC_LEVEL_UNSPECIFIED",
+            "FEC_LEVEL_LOW",
+            "FEC_LEVEL_MEDIUM",
+            "FEC_LEVEL_HIGH",
+        ];
+
+        struct GeneratedVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+            type Value = FecProtectionLevel;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(formatter, "expected one of: {:?}", &FIELDS)
+            }
+
+            fn visit_i64<E>(self, v: i64) -> std::result::Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                i32::try_from(v)
+                    .ok()
+                    .and_then(|x| x.try_into().ok())
+                    .ok_or_else(|| {
+                        serde::de::Error::invalid_value(serde::de::Unexpected::Signed(v), &self)
+                    })
+            }
+
+            fn visit_u64<E>(self, v: u64) -> std::result::Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                i32::try_from(v)
+                    .ok()
+                    .and_then(|x| x.try_into().ok())
+                    .ok_or_else(|| {
+                        serde::de::Error::invalid_value(serde::de::Unexpected::Unsigned(v), &self)
+                    })
+            }
+
+            fn visit_str<E>(self, value: &str) -> std::result::Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                match value {
+                    "FEC_LEVEL_UNSPECIFIED" => Ok(FecProtectionLevel::FecLevelUnspecified),
+                    "FEC_LEVEL_LOW" => Ok(FecProtectionLevel::FecLevelLow),
+                    "FEC_LEVEL_MEDIUM" => Ok(FecProtectionLevel::FecLevelMedium),
+                    "FEC_LEVEL_HIGH" => Ok(FecProtectionLevel::FecLevelHigh),
+                    _ => Err(serde::de::Error::unknown_variant(value, FIELDS)),
+                }
+            }
+        }
+        deserializer.deserialize_any(GeneratedVisitor)
+    }
+}
+impl serde::Serialize for FecProtectionMode {
+    #[allow(deprecated)]
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        let variant = match self {
+            Self::FecModeDisabled => "FEC_MODE_DISABLED",
+            Self::FecModeAdaptive => "FEC_MODE_ADAPTIVE",
+            Self::FecModeFixed => "FEC_MODE_FIXED",
+            Self::FecModeMinimum => "FEC_MODE_MINIMUM",
+        };
+        serializer.serialize_str(variant)
+    }
+}
+impl<'de> serde::Deserialize<'de> for FecProtectionMode {
+    #[allow(deprecated)]
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        const FIELDS: &[&str] = &[
+            "FEC_MODE_DISABLED",
+            "FEC_MODE_ADAPTIVE",
+            "FEC_MODE_FIXED",
+            "FEC_MODE_MINIMUM",
+        ];
+
+        struct GeneratedVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+            type Value = FecProtectionMode;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(formatter, "expected one of: {:?}", &FIELDS)
+            }
+
+            fn visit_i64<E>(self, v: i64) -> std::result::Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                i32::try_from(v)
+                    .ok()
+                    .and_then(|x| x.try_into().ok())
+                    .ok_or_else(|| {
+                        serde::de::Error::invalid_value(serde::de::Unexpected::Signed(v), &self)
+                    })
+            }
+
+            fn visit_u64<E>(self, v: u64) -> std::result::Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                i32::try_from(v)
+                    .ok()
+                    .and_then(|x| x.try_into().ok())
+                    .ok_or_else(|| {
+                        serde::de::Error::invalid_value(serde::de::Unexpected::Unsigned(v), &self)
+                    })
+            }
+
+            fn visit_str<E>(self, value: &str) -> std::result::Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                match value {
+                    "FEC_MODE_DISABLED" => Ok(FecProtectionMode::FecModeDisabled),
+                    "FEC_MODE_ADAPTIVE" => Ok(FecProtectionMode::FecModeAdaptive),
+                    "FEC_MODE_FIXED" => Ok(FecProtectionMode::FecModeFixed),
+                    "FEC_MODE_MINIMUM" => Ok(FecProtectionMode::FecModeMinimum),
+                    _ => Err(serde::de::Error::unknown_variant(value, FIELDS)),
+                }
+            }
+        }
+        deserializer.deserialize_any(GeneratedVisitor)
     }
 }
 impl serde::Serialize for FeatureUsageInfo {
@@ -73128,6 +73418,9 @@ impl serde::Serialize for StartSession {
         if !self.api_key.is_empty() {
             len += 1;
         }
+        if self.candidate_protocol != 0 {
+            len += 1;
+        }
         let mut struct_ser = serializer.serialize_struct("livekit.StartSession", len)?;
         if !self.room_name.is_empty() {
             struct_ser.serialize_field("roomName", &self.room_name)?;
@@ -73202,6 +73495,11 @@ impl serde::Serialize for StartSession {
         if !self.api_key.is_empty() {
             struct_ser.serialize_field("apiKey", &self.api_key)?;
         }
+        if self.candidate_protocol != 0 {
+            let v = CandidateProtocol::try_from(self.candidate_protocol)
+                .map_err(|_| serde::ser::Error::custom(format!("Invalid variant {}", self.candidate_protocol)))?;
+            struct_ser.serialize_field("candidateProtocol", &v)?;
+        }
         struct_ser.end()
     }
 }
@@ -73252,6 +73550,8 @@ impl<'de> serde::Deserialize<'de> for StartSession {
             "tokenExpiresAt",
             "api_key",
             "apiKey",
+            "candidate_protocol",
+            "candidateProtocol",
         ];
 
         #[allow(clippy::enum_variant_names)]
@@ -73279,6 +73579,7 @@ impl<'de> serde::Deserialize<'de> for StartSession {
             UseSinglePeerConnection,
             TokenExpiresAt,
             ApiKey,
+            CandidateProtocol,
             __SkipField__,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
@@ -73324,6 +73625,7 @@ impl<'de> serde::Deserialize<'de> for StartSession {
                             "useSinglePeerConnection" | "use_single_peer_connection" => Ok(GeneratedField::UseSinglePeerConnection),
                             "tokenExpiresAt" | "token_expires_at" => Ok(GeneratedField::TokenExpiresAt),
                             "apiKey" | "api_key" => Ok(GeneratedField::ApiKey),
+                            "candidateProtocol" | "candidate_protocol" => Ok(GeneratedField::CandidateProtocol),
                             _ => Ok(GeneratedField::__SkipField__),
                         }
                     }
@@ -73366,6 +73668,7 @@ impl<'de> serde::Deserialize<'de> for StartSession {
                 let mut use_single_peer_connection__ = None;
                 let mut token_expires_at__ = None;
                 let mut api_key__ = None;
+                let mut candidate_protocol__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
                         GeneratedField::RoomName => {
@@ -73508,6 +73811,12 @@ impl<'de> serde::Deserialize<'de> for StartSession {
                             }
                             api_key__ = Some(map_.next_value()?);
                         }
+                        GeneratedField::CandidateProtocol => {
+                            if candidate_protocol__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("candidateProtocol"));
+                            }
+                            candidate_protocol__ = Some(map_.next_value::<CandidateProtocol>()? as i32);
+                        }
                         GeneratedField::__SkipField__ => {
                             let _ = map_.next_value::<serde::de::IgnoredAny>()?;
                         }
@@ -73537,6 +73846,7 @@ impl<'de> serde::Deserialize<'de> for StartSession {
                     use_single_peer_connection: use_single_peer_connection__.unwrap_or_default(),
                     token_expires_at: token_expires_at__.unwrap_or_default(),
                     api_key: api_key__.unwrap_or_default(),
+                    candidate_protocol: candidate_protocol__.unwrap_or_default(),
                 })
             }
         }
@@ -83106,6 +83416,9 @@ impl serde::Serialize for UpdateTrackSettings {
         if self.priority != 0 {
             len += 1;
         }
+        if self.fec.is_some() {
+            len += 1;
+        }
         let mut struct_ser = serializer.serialize_struct("livekit.UpdateTrackSettings", len)?;
         if !self.track_sids.is_empty() {
             struct_ser.serialize_field("trackSids", &self.track_sids)?;
@@ -83130,6 +83443,9 @@ impl serde::Serialize for UpdateTrackSettings {
         if self.priority != 0 {
             struct_ser.serialize_field("priority", &self.priority)?;
         }
+        if let Some(v) = self.fec.as_ref() {
+            struct_ser.serialize_field("fec", v)?;
+        }
         struct_ser.end()
     }
 }
@@ -83148,6 +83464,7 @@ impl<'de> serde::Deserialize<'de> for UpdateTrackSettings {
             "height",
             "fps",
             "priority",
+            "fec",
         ];
 
         #[allow(clippy::enum_variant_names)]
@@ -83159,6 +83476,7 @@ impl<'de> serde::Deserialize<'de> for UpdateTrackSettings {
             Height,
             Fps,
             Priority,
+            Fec,
             __SkipField__,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
@@ -83188,6 +83506,7 @@ impl<'de> serde::Deserialize<'de> for UpdateTrackSettings {
                             "height" => Ok(GeneratedField::Height),
                             "fps" => Ok(GeneratedField::Fps),
                             "priority" => Ok(GeneratedField::Priority),
+                            "fec" => Ok(GeneratedField::Fec),
                             _ => Ok(GeneratedField::__SkipField__),
                         }
                     }
@@ -83214,6 +83533,7 @@ impl<'de> serde::Deserialize<'de> for UpdateTrackSettings {
                 let mut height__ = None;
                 let mut fps__ = None;
                 let mut priority__ = None;
+                let mut fec__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
                         GeneratedField::TrackSids => {
@@ -83266,6 +83586,12 @@ impl<'de> serde::Deserialize<'de> for UpdateTrackSettings {
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
+                        GeneratedField::Fec => {
+                            if fec__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("fec"));
+                            }
+                            fec__ = map_.next_value()?;
+                        }
                         GeneratedField::__SkipField__ => {
                             let _ = map_.next_value::<serde::de::IgnoredAny>()?;
                         }
@@ -83279,6 +83605,7 @@ impl<'de> serde::Deserialize<'de> for UpdateTrackSettings {
                     height: height__.unwrap_or_default(),
                     fps: fps__.unwrap_or_default(),
                     priority: priority__.unwrap_or_default(),
+                    fec: fec__,
                 })
             }
         }
