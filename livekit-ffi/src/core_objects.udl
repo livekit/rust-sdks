@@ -11,6 +11,7 @@ interface FfiParticipant {
 // Effective mute samples the live local child; observation retains stored publication mute.
 [Remote]
 interface FfiTrackPublication {
+    boolean same_instance([ByRef] FfiTrackPublication other);
     NativePublicationState observation();
     TrackSid sid();
     boolean is_muted();
@@ -19,6 +20,7 @@ interface FfiTrackPublication {
 // Enabled/codec are native live queries, outside state revisions.
 [Remote]
 interface FfiTrack {
+    boolean same_instance([ByRef] FfiTrack other);
     NativeTrackState observation();
     boolean is_enabled();
     boolean is_remote();

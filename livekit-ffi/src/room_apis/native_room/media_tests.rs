@@ -64,6 +64,95 @@ fn media_validation_and_child_handles_do_not_retain_session() {
     assert!(weak.upgrade().is_none(), "child audio handle retained session");
 }
 
+#[test]
+fn startup_rejects_foreign_and_released_tracks_before_join() {
+    let owner = FfiRoom::new();
+    let other = FfiRoom::new();
+    let audio = block_on(owner.create_audio_track("startup".into(), 1)).unwrap();
+    let handle = Arc::new(audio.info().unwrap());
+    for session in [&other, &owner] {
+        if Arc::ptr_eq(session, &owner) {
+            block_on(audio.release()).unwrap();
+        }
+        let result = block_on(session.connect_with_tracks(
+            String::new(),
+            String::new(),
+            connect_options(),
+            vec![super::super::media::NativeStartupTrack {
+                track: handle.clone(),
+                options: Default::default(),
+            }],
+        ));
+        assert!(
+            matches!(result, Err(FfiRoomError::InvalidState { reason }) if reason.contains("not owned"))
+        );
+        assert_eq!(session.state().connection, NativeConnectionState::Idle);
+    }
+}
+
+#[serial_test::serial]
+#[test]
+#[ignore = "requires a local LiveKit server"]
+fn eighty_distinct_subscriptions_accept_one_reader_each() {
+    use super::super::media::NativeStartupTrack;
+    let room = unique("eighty");
+    let mut receiver = Peer::join(&room, "receiver");
+    let mut publishers = Vec::new();
+    let mut readers = Vec::new();
+    for identity in ["first", "second"] {
+        let session = FfiRoom::new();
+        let startup = block_on(session.create_audio_track("startup".into(), 1)).unwrap();
+        let entries = vec![NativeStartupTrack {
+            track: Arc::new(startup.info().unwrap()),
+            options: media_publish_options(TrackSource::Microphone),
+        }];
+        let token = AccessToken::with_api_key(
+            &env_or("LK_TEST_API_KEY", "devkey"),
+            &env_or("LK_TEST_API_SECRET", "secret"),
+        )
+        .with_identity(identity)
+        .with_grants(VideoGrants { room_join: true, room: room.clone(), ..Default::default() })
+        .to_jwt()
+        .unwrap();
+        let state = block_on(session.connect_with_tracks(
+            env_or("LK_TEST_URL", "ws://127.0.0.1:7880"),
+            token,
+            FfiRoomOptions {
+                auto_subscribe: false,
+                connect_timeout: Duration::from_secs(30),
+                ..connect_options()
+            },
+            entries,
+        ))
+        .unwrap();
+        assert_eq!(state.publications.iter().filter(|p| p.participant.is_local()).count(), 1);
+        assert!(block_on(startup.release()).is_err());
+        for i in 0..40 {
+            if i != 0 {
+                let source = block_on(session.create_audio_track(format!("audio-{i}"), 1)).unwrap();
+                block_on(source.publish(media_publish_options(TrackSource::Microphone))).unwrap();
+            }
+            let (publication, track) = receiver.expect(|event| match event {
+                NativeRoomEvent::TrackSubscribed { publication, track } => {
+                    Some((publication.clone(), track.clone()))
+                }
+                _ => None,
+            });
+            let reader =
+                block_on(receiver.session.audio_frames(publication.clone(), 1, 1)).unwrap();
+            assert!(reader.matches_track(track));
+            assert!(block_on(receiver.session.audio_frames(publication, 1, 1)).is_err());
+            readers.push(reader);
+        }
+        publishers.push(session);
+    }
+    assert_eq!(readers.len(), 80);
+    block_on(receiver.session.disconnect()).unwrap();
+    for publisher in publishers {
+        block_on(publisher.disconnect()).unwrap();
+    }
+}
+
 #[serial_test::serial]
 #[test]
 #[ignore = "requires a local LiveKit server; synthetic sources prove codec transport, not physical devices"]

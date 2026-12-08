@@ -445,6 +445,8 @@ where
 struct Shared {
     rpc_slots: Arc<tokio::sync::Semaphore>,
     media: Mutex<media::Media>,
+    sink_attachment: tokio::sync::Mutex<()>,
+    device_acquisition: tokio::sync::Mutex<()>,
     /// kio wakes every wait on this state after each change.
     inner: kio::Shared<Inner>,
     /// The connect and driver task. [`FfiRoom::disconnect`] joins it.
@@ -464,12 +466,17 @@ impl Drop for Finish {
                 });
             }
         });
-        self.0.media.lock().clear();
+        self.0.clear_media();
         self.0.update(Inner::finish);
     }
 }
 
 impl Shared {
+    fn clear_media(&self) {
+        let mut removed = std::mem::take(&mut *self.media.lock());
+        removed.clear();
+    }
+
     fn update<R>(&self, change: impl FnOnce(&mut Inner) -> R) -> R {
         change(&mut self.inner.lock())
     }
@@ -500,7 +507,7 @@ impl Shared {
                 // Pre-connect sources also need owned runtime cleanup. Keep cancel nonblocking.
                 let shared = self.clone();
                 *self.task.lock() = Some(crate::FFI_SERVER.async_runtime.spawn(async move {
-                    shared.media.lock().clear();
+                    shared.clear_media();
                     shared.update(Inner::finish);
                 }));
             }
@@ -605,7 +612,7 @@ impl Shared {
         tokio::select! {
             biased;
             _ = self.terminated() => {
-                self.media.lock().clear();
+                self.clear_media();
                 connect.await
             }
             result = &mut connect => result,
@@ -615,6 +622,7 @@ impl Shared {
     async fn wait_finished(&self, timeout: Duration) -> Result<(), FfiRoomError> {
         tokio::time::timeout(timeout, async {
             self.inner.wait(|inner| ready_if(inner.finished)).await;
+            let _acquisition = self.device_acquisition.lock().await;
             let task = self.task.lock().take();
             if let Some(task) = task {
                 let _ = task.await;
@@ -628,7 +636,7 @@ impl Shared {
     async fn drive(self: &Arc<Self>, room: &Room, events: &mut UnboundedReceiver<RoomEvent>) {
         self.drive_events(events, room.sid(), room.maybe_sid().is_some()).await;
 
-        self.media.lock().clear();
+        self.clear_media();
         // Never drop this shutdown future: core close takes its task bundle once.
         // `AlreadyClosed` means that the core closes the room by itself.
         let _ = room.close().await;
@@ -728,6 +736,8 @@ impl FfiRoom {
             shared: Arc::new(Shared {
                 rpc_slots: Arc::new(tokio::sync::Semaphore::new(64)),
                 media: Mutex::default(),
+                sink_attachment: Default::default(),
+                device_acquisition: Default::default(),
                 inner: kio::Shared::new(inner),
                 task: Mutex::default(),
             }),
@@ -881,6 +891,7 @@ impl FfiRoom {
                     reason: "connect was already called".to_owned(),
                 });
             }
+            shared.media.lock().reserve_startup(&options)?;
             inner.connection = NativeConnectionState::Connecting;
             inner.revision += 1;
             let task = shared.clone().run(url, token, options);
