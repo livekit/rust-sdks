@@ -1073,9 +1073,6 @@ async fn signal_task(
                                 regions,
                             );
                         }
-                        proto::signal_response::Message::Pong(timestamp) => {
-                            inner.record_pong(*timestamp).await;
-                        }
                         proto::signal_response::Message::PongResp(ref pong) => {
                             inner.record_pong(pong.timestamp).await;
                             // Reset the ping_timeout if we received a pong
@@ -2051,26 +2048,26 @@ mod tests {
         assert!(matches!(event, Some(SignalEvent::Close(_))), "expected a Close event");
     }
 
-    /// The signal task records the server time of both pong messages, and a resume sends it.
+    /// The signal task records the server time of a pong, and a resume sends it.
     #[tokio::test]
     async fn a_resume_sends_the_time_of_the_last_pong() {
         crate::test_transport::install_mock_transport();
-        let pong_resp = proto::Pong { timestamp: 2000, ..Default::default() };
-        for (pong, timestamp) in [
-            (proto::signal_response::Message::Pong(1000), 1000),
-            (proto::signal_response::Message::PongResp(pong_resp), 2000),
-        ] {
-            let frame = proto::SignalResponse { message: Some(pong) }.encode_to_vec();
-            let (client, mut events) =
-                client_over(Arc::new(FramesConn { frames: Mutex::new(vec![frame]) }));
-            let event = tokio::time::timeout(Duration::from_secs(5), events.recv()).await;
-            assert!(matches!(event, Ok(Some(SignalEvent::Message(_)))), "expected the pong");
-
-            let _ = client.restart(proto::ReconnectReason::RrUnknown).await;
-            let sent = format!("last_pong_timestamp={timestamp}");
-            let dialed = crate::test_transport::WS_CONNECTS.lock().unwrap().clone();
-            assert!(dialed.iter().any(|url| url.contains(&sent)), "no {sent} in {dialed:?}");
+        let pong = proto::Pong { timestamp: 2000, ..Default::default() };
+        let frame = proto::SignalResponse {
+            message: Some(proto::signal_response::Message::PongResp(pong)),
         }
+        .encode_to_vec();
+        let (client, mut events) =
+            client_over(Arc::new(FramesConn { frames: Mutex::new(vec![frame]) }));
+        let event = tokio::time::timeout(Duration::from_secs(5), events.recv()).await;
+        assert!(matches!(event, Ok(Some(SignalEvent::Message(_)))), "expected the pong");
+
+        let _ = client.restart(proto::ReconnectReason::RrUnknown).await;
+        let dialed = crate::test_transport::WS_CONNECTS.lock().unwrap().clone();
+        assert!(
+            dialed.iter().any(|url| url.contains("last_pong_timestamp=2000")),
+            "no last_pong_timestamp=2000 in {dialed:?}"
+        );
     }
 
     /// A pong that arrives after the transport was given up does not count.
