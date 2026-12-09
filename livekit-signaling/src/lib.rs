@@ -375,9 +375,7 @@ struct SignalInner {
     options: SignalOptions,
     join_response: proto::JoinResponse,
     request_id: AtomicU32,
-    /// Server time of the last pong from a live transport, or zero before the first. The
-    /// server replays the updates a resume missed from it. Per session, so a new join starts
-    /// without one.
+    /// Server time of the last pong from a live transport, or zero before the first.
     last_pong_timestamp: AtomicI64,
     /// Tracks whether single PC mode is active (v1 path succeeded)
     single_pc_mode_active: bool,
@@ -1011,8 +1009,7 @@ impl SignalInner {
         self.request_id.fetch_add(1, Ordering::SeqCst)
     }
 
-    /// Record the server time of a pong. Only a pong from a live transport counts: the read
-    /// loop can still deliver one after a close was asked for.
+    /// Record the server time of a pong, but only while the transport is live.
     async fn record_pong(&self, timestamp: i64) {
         // The read guard is held across the store, so a close cannot land in between.
         let state = self.state.read().await;
@@ -2047,8 +2044,7 @@ mod tests {
         assert!(matches!(event, Some(SignalEvent::Close(_))), "expected a Close event");
     }
 
-    /// A resumable client on `url`, on the v1 path when `v1`, whose transport delivers
-    /// `pongs`. Returns once its signal task processed all of them.
+    /// A resumable client on `url` whose signal task processed `pongs`, on v1 when `v1`.
     async fn client_on(
         url: &str,
         v1: bool,
@@ -2074,8 +2070,7 @@ mod tests {
         (client, events)
     }
 
-    /// Resumes `client` and returns the last pong time its resume request carried. The shared
-    /// mock never answers a resume, so only the request is of interest.
+    /// Resumes `client` and returns the last pong time that its resume request carried.
     async fn resume(client: &SignalClient) -> Option<i64> {
         let _ = client.restart(proto::ReconnectReason::RrUnknown).await;
         let url = crate::test_transport::WS_CONNECTS
@@ -2107,8 +2102,7 @@ mod tests {
         proto::signal_response::Message::PongResp(proto::Pong { last_ping_timestamp: 1, timestamp })
     }
 
-    /// The server replays the updates a resume missed from the server time of the last pong,
-    /// which both pong messages carry. Both signalling paths send it.
+    /// Both pong messages carry the server time, and both signalling paths send it.
     #[tokio::test]
     async fn a_resume_sends_the_server_time_of_the_last_pong() {
         crate::test_transport::install_mock_transport();
@@ -2133,8 +2127,7 @@ mod tests {
         }
     }
 
-    /// The read loop can deliver a pong after the transport was lost or a close was asked
-    /// for. Only a pong from a live transport counts.
+    /// A pong that arrives after the transport was given up does not count.
     #[tokio::test]
     async fn a_pong_after_the_transport_was_given_up_is_ignored() {
         crate::test_transport::install_mock_transport();
