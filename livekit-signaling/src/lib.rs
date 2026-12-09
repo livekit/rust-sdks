@@ -19,7 +19,7 @@ use std::{
     fmt::Debug,
     io::Write,
     sync::{
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicI64, AtomicU32, Ordering},
         Arc,
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -375,6 +375,10 @@ struct SignalInner {
     options: SignalOptions,
     join_response: proto::JoinResponse,
     request_id: AtomicU32,
+    /// Server time of the last pong from a live transport, or zero before the first. The
+    /// server replays the updates a resume missed from it. Per session, so a new join starts
+    /// without one.
+    last_pong_timestamp: AtomicI64,
     /// Tracks whether single PC mode is active (v1 path succeeded)
     single_pc_mode_active: bool,
 }
@@ -709,6 +713,7 @@ impl SignalInner {
             project_url: project_url.to_string(),
             join_response: join_response.clone(),
             request_id: AtomicU32::new(1),
+            last_pong_timestamp: AtomicI64::new(0),
             single_pc_mode_active,
         });
 
@@ -729,8 +734,8 @@ impl SignalInner {
     )> {
         // Try v1 path first if single_peer_connection is enabled
         let use_v1_path = options.single_peer_connection;
-        // For initial connection: reconnect=false, reconnect_reason=None, participant_sid=""
-        let lk_url = get_livekit_url(url, options, use_v1_path, false, None, "", initial_publish)?;
+        // A new join, so no resume.
+        let lk_url = get_livekit_url(url, options, use_v1_path, None, initial_publish)?;
         match SignalStream::connect(lk_url.clone(), token, options.connect_timeout).await {
             Ok((new_stream, stream_events)) => {
                 log::debug!(
@@ -758,7 +763,7 @@ impl SignalInner {
                     matches!(&err, SignalError::Handshake { status } if status.as_u16() == 404);
 
                 if use_v1_path && is_not_found {
-                    let lk_url_v0 = get_livekit_url(url, options, false, false, None, "", None)?;
+                    let lk_url_v0 = get_livekit_url(url, options, false, None, None)?;
                     log::warn!("v1 path not found (404), falling back to v0 path");
                     match SignalStream::connect(lk_url_v0.clone(), token, options.connect_timeout)
                         .await
@@ -859,15 +864,17 @@ impl SignalInner {
             old_stream.close(false).await;
         }
 
-        let sid = &self.join_response.participant.as_ref().unwrap().sid;
+        let resume = Resume {
+            participant_sid: &self.join_response.participant.as_ref().unwrap().sid,
+            reason,
+            last_pong_timestamp: self.last_pong_timestamp.load(Ordering::Relaxed),
+        };
         let token = self.token.lock().clone();
         let lk_url = get_livekit_url(
             &self.url,
             &self.options,
             self.single_pc_mode_active,
-            true,
-            Some(reason as i32),
-            sid,
+            Some(&resume),
             None,
         )
         .unwrap();
@@ -1003,6 +1010,16 @@ impl SignalInner {
     pub fn next_request_id(&self) -> u32 {
         self.request_id.fetch_add(1, Ordering::SeqCst)
     }
+
+    /// Record the server time of a pong. Only a pong from a live transport counts: the read
+    /// loop can still deliver one after a close was asked for.
+    async fn record_pong(&self, timestamp: i64) {
+        // The read guard is held across the store, so a close cannot land in between.
+        let state = self.state.read().await;
+        if state.stream().is_some() {
+            self.last_pong_timestamp.store(timestamp, Ordering::Relaxed);
+        }
+    }
 }
 
 /// Middleware task to receive SignalStream events and handle SignalClient specific logic
@@ -1059,7 +1076,11 @@ async fn signal_task(
                                 regions,
                             );
                         }
+                        proto::signal_response::Message::Pong(timestamp) => {
+                            inner.record_pong(*timestamp).await;
+                        }
                         proto::signal_response::Message::PongResp(ref pong) => {
+                            inner.record_pong(pong.timestamp).await;
                             // Reset the ping_timeout if we received a pong
                             let now = SystemTime::now()
                                 .duration_since(UNIX_EPOCH)
@@ -1147,17 +1168,22 @@ fn client_info_sdk_for_name(sdk: &str) -> proto::client_info::Sdk {
     }
 }
 
+/// What a resume tells the server about the session it resumes.
+struct Resume<'a> {
+    participant_sid: &'a str,
+    reason: proto::ReconnectReason,
+    /// Server time of the last pong, or zero when none arrived. Sent only when non-zero.
+    last_pong_timestamp: i64,
+}
+
 /// Create the base64-encoded WrappedJoinRequest parameter required for v1 path
 ///
 /// Parameters:
 /// - options: SignalOptions containing auto_subscribe, adaptive_stream, etc.
-/// - reconnect: true if this is a reconnection attempt
-/// - participant_sid: the participant SID (only used during reconnection)
+/// - resume: the session to resume, `None` for a new join
 fn create_join_request_param(
     options: &SignalOptions,
-    reconnect: bool,
-    reconnect_reason: Option<i32>,
-    participant_sid: &str,
+    resume: Option<&Resume>,
     os: String,
     os_version: String,
     device_model: String,
@@ -1185,7 +1211,7 @@ fn create_join_request_param(
     let mut join_request = proto::JoinRequest {
         client_info: Some(client_info),
         connection_settings: Some(connection_settings),
-        reconnect,
+        reconnect: resume.is_some(),
         publisher_offer: initial_publish.map(|p| p.offer.clone()),
         add_track_requests: initial_publish
             .map(|p| p.add_track_requests.clone())
@@ -1193,14 +1219,11 @@ fn create_join_request_param(
         ..Default::default()
     };
 
-    // Only set participant_sid if non-empty (for reconnects)
-    if !participant_sid.is_empty() {
-        join_request.participant_sid = participant_sid.to_string();
-    }
-
-    // Only set reconnect_reason if provided
-    if let Some(reason) = reconnect_reason {
-        join_request.reconnect_reason = reason;
+    if let Some(resume) = resume {
+        join_request.participant_sid = resume.participant_sid.to_string();
+        join_request.reconnect_reason = resume.reason as i32;
+        // Zero is the protobuf default, so no pong encodes as an absent field.
+        join_request.last_pong_timestamp = resume.last_pong_timestamp;
     }
 
     // Serialize JoinRequest to bytes
@@ -1240,16 +1263,12 @@ fn create_join_request_param(
 /// - url: the base server URL
 /// - options: SignalOptions
 /// - use_v1_path: if true, use /rtc/v1 (single PC mode), otherwise /rtc (dual PC mode)
-/// - reconnect: true if this is a reconnection attempt
-/// - reconnect_reason: reason for reconnection (only used when reconnect=true)
-/// - participant_sid: the participant SID (only used during reconnection)
+/// - resume: the session to resume, `None` for a new join
 fn get_livekit_url(
     url: &str,
     options: &SignalOptions,
     use_v1_path: bool,
-    reconnect: bool,
-    reconnect_reason: Option<i32>,
-    participant_sid: &str,
+    resume: Option<&Resume>,
     initial_publish: Option<&InitialPublish>,
 ) -> SignalResult<url::Url> {
     let mut lk_url = url::Url::parse(url).map_err(|err| SignalError::UrlParse(err.to_string()))?;
@@ -1282,9 +1301,7 @@ fn get_livekit_url(
         // All other info (sdk, protocol, auto_subscribe, etc.) is inside the JoinRequest protobuf
         let join_request_param = create_join_request_param(
             options,
-            reconnect,
-            reconnect_reason,
-            participant_sid,
+            resume,
             os_info.os_type().to_string(),
             os_info.version().to_string(),
             device_model.to_string(),
@@ -1326,20 +1343,19 @@ fn get_livekit_url(
         }
 
         // For reconnects in v0 path, add reconnect and sid as separate query parameters
-        if reconnect {
+        if let Some(resume) = resume {
+            // The server parses `reconnect_reason` with `strconv.Atoi` (`rtcservice.go`), so it
+            // is the enum's numeric value stringified (e.g. "3"), not its name. On the v1 path the
+            // equivalent travels inside the JoinRequest protobuf as an integer field.
             lk_url
                 .query_pairs_mut()
                 .append_pair("reconnect", "1")
-                .append_pair("sid", participant_sid);
-
-            // The server parses this with `strconv.Atoi` (`rtcservice.go`), so it is the
-            // enum's numeric value stringified, not its name. `reconnect_reason` is already
-            // an `i32` (the caller casts), so `to_string` yields e.g. "3". On the v1 path the
-            // equivalent travels inside the JoinRequest protobuf as an integer field.
-            if let Some(reason_value) = reconnect_reason {
+                .append_pair("sid", resume.participant_sid)
+                .append_pair("reconnect_reason", &(resume.reason as i32).to_string());
+            if resume.last_pong_timestamp != 0 {
                 lk_url
                     .query_pairs_mut()
-                    .append_pair("reconnect_reason", reason_value.to_string().as_str());
+                    .append_pair("last_pong_timestamp", &resume.last_pong_timestamp.to_string());
             }
         }
     }
@@ -1514,8 +1530,6 @@ async fn get_reconnect_response(
 
 #[cfg(test)]
 mod tests {
-    use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-
     use super::*;
 
     fn signal_options_for_cpp(version: &str) -> SignalOptions {
@@ -1526,7 +1540,7 @@ mod tests {
     }
 
     fn decode_join_request_param_for_test(param: &str) -> proto::JoinRequest {
-        let wrapped_bytes = BASE64_STANDARD.decode(param).unwrap();
+        let wrapped_bytes = BASE64_URL_SAFE.decode(param).unwrap();
         let wrapped = proto::WrappedJoinRequest::decode(wrapped_bytes.as_slice()).unwrap();
         proto::JoinRequest::decode(wrapped.join_request.as_slice()).unwrap()
     }
@@ -1538,14 +1552,13 @@ mod tests {
     #[test]
     fn resume_reports_the_reconnect_reason_on_both_signalling_paths() {
         let reason = proto::ReconnectReason::RrSubscriberFailed;
+        let resume = Resume { participant_sid: "PA_test", reason, last_pong_timestamp: 0 };
 
         let v0 = get_livekit_url(
             "ws://localhost:7880",
             &SignalOptions::default(),
             /* use_v1_path= */ false,
-            /* reconnect= */ true,
-            Some(reason as i32),
-            "PA_test",
+            Some(&resume),
             None,
         )
         .unwrap();
@@ -1564,9 +1577,7 @@ mod tests {
             "ws://localhost:7880",
             &SignalOptions::default(),
             /* use_v1_path= */ true,
-            /* reconnect= */ true,
-            Some(reason as i32),
-            "PA_test",
+            Some(&resume),
             None,
         )
         .unwrap();
@@ -1585,9 +1596,7 @@ mod tests {
             "ws://localhost:7880",
             &SignalOptions::default(),
             /* use_v1_path= */ false,
-            /* reconnect= */ false,
             None,
-            "",
             None,
         )
         .unwrap();
@@ -1624,6 +1633,7 @@ mod tests {
             options: SignalOptions::default(),
             join_response,
             request_id: AtomicU32::new(1),
+            last_pong_timestamp: AtomicI64::new(0),
             single_pc_mode_active: false,
         })
     }
@@ -2000,8 +2010,15 @@ mod tests {
 
     /// A connected client with its signal task running over `conn`.
     fn client_over(conn: Arc<dyn livekit_net::WsConnection>) -> (SignalClient, SignalEvents) {
+        client_with(make_stub_inner_with(resumable_join()), conn)
+    }
+
+    /// As [`client_over`], on `inner`.
+    fn client_with(
+        inner: Arc<SignalInner>,
+        conn: Arc<dyn livekit_net::WsConnection>,
+    ) -> (SignalClient, SignalEvents) {
         let (stream, stream_events) = SignalStream::spawn(conn);
-        let inner = make_stub_inner_with(resumable_join());
         *inner.state.try_write().expect("no other owner yet") = SignalState::Connected(stream);
         let (emitter, events) = mpsc::unbounded_channel();
         let handle = tokio::spawn(signal_task(inner.clone(), emitter.clone(), stream_events));
@@ -2030,6 +2047,133 @@ mod tests {
             .await
             .expect("a lost transport must report Close");
         assert!(matches!(event, Some(SignalEvent::Close(_))), "expected a Close event");
+    }
+
+    /// A resumable client on `url`, on the v1 path when `v1`, whose transport delivers
+    /// `pongs`. Returns once its signal task processed all of them.
+    async fn client_on(
+        url: &str,
+        v1: bool,
+        pongs: &[proto::signal_response::Message],
+    ) -> (SignalClient, SignalEvents) {
+        let mut inner = make_stub_inner_with(resumable_join());
+        let stub = Arc::get_mut(&mut inner).expect("no other owner yet");
+        stub.url = url.into();
+        stub.single_pc_mode_active = v1;
+        // `FramesConn` pops from the end.
+        let frames = pongs
+            .iter()
+            .rev()
+            .map(|pong| proto::SignalResponse { message: Some(pong.clone()) }.encode_to_vec())
+            .collect();
+        let (client, mut events) =
+            client_with(inner, Arc::new(FramesConn { frames: Mutex::new(frames) }));
+        // The signal task forwards a pong only after it recorded it.
+        for _ in pongs {
+            let event = tokio::time::timeout(Duration::from_secs(5), events.recv()).await;
+            assert!(matches!(event, Ok(Some(SignalEvent::Message(_)))), "expected the pong");
+        }
+        (client, events)
+    }
+
+    /// Resumes `client` and returns the last pong time its resume request carried. The shared
+    /// mock never answers a resume, so only the request is of interest.
+    async fn resume(client: &SignalClient) -> Option<i64> {
+        let _ = client.restart(proto::ReconnectReason::RrUnknown).await;
+        let url = crate::test_transport::WS_CONNECTS
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|url| url.starts_with(&client.url()))
+            .cloned()
+            .expect("the resume dialed the client's url");
+        let url = url::Url::parse(&url).unwrap();
+        let param = |name: &str| {
+            url.query_pairs().find(|(key, _)| key == name).map(|(_, value)| value.into_owned())
+        };
+        match param("join_request") {
+            Some(join_request) => {
+                let join_request = decode_join_request_param_for_test(&join_request);
+                assert!(join_request.reconnect, "expected a resume");
+                Some(join_request.last_pong_timestamp).filter(|timestamp| *timestamp != 0)
+            }
+            None => {
+                assert_eq!(param("reconnect").as_deref(), Some("1"), "expected a resume");
+                param("last_pong_timestamp").map(|timestamp| timestamp.parse().unwrap())
+            }
+        }
+    }
+
+    fn pong_resp(timestamp: i64) -> proto::signal_response::Message {
+        proto::signal_response::Message::PongResp(proto::Pong { last_ping_timestamp: 1, timestamp })
+    }
+
+    /// The server replays the updates a resume missed from the server time of the last pong,
+    /// which both pong messages carry. Both signalling paths send it.
+    #[tokio::test]
+    async fn a_resume_sends_the_server_time_of_the_last_pong() {
+        crate::test_transport::install_mock_transport();
+        let pongs =
+            [("pong", proto::signal_response::Message::Pong(1234)), ("pongresp", pong_resp(1234))];
+        for v1 in [false, true] {
+            for (name, pong) in &pongs {
+                let url = format!("wss://lastpong-{name}-v1{v1}.localhost");
+                let (client, _events) = client_on(&url, v1, &[pong_resp(1000), pong.clone()]).await;
+                assert_eq!(resume(&client).await, Some(1234), "{name}, v1: {v1}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_resume_sends_no_pong_time_before_a_pong() {
+        crate::test_transport::install_mock_transport();
+        for v1 in [false, true] {
+            let url = format!("wss://lastpong-none-v1{v1}.localhost");
+            let (client, _events) = client_on(&url, v1, &[]).await;
+            assert_eq!(resume(&client).await, None, "v1: {v1}");
+        }
+    }
+
+    /// The read loop can deliver a pong after the transport was lost or a close was asked
+    /// for. Only a pong from a live transport counts.
+    #[tokio::test]
+    async fn a_pong_after_the_transport_was_given_up_is_ignored() {
+        crate::test_transport::install_mock_transport();
+        for v1 in [false, true] {
+            let url = format!("wss://lastpong-lost-v1{v1}.localhost");
+            let (client, events) = client_on(&url, v1, &[pong_resp(1000)]).await;
+            client.inner.transport_failed(&client.emitter, "test").await;
+            client.inner.record_pong(2000).await;
+            drop(events);
+            assert_eq!(resume(&client).await, Some(1000), "lost transport, v1: {v1}");
+
+            let url = format!("wss://lastpong-closing-v1{v1}.localhost");
+            let (client, _events) = client_on(&url, v1, &[pong_resp(1000)]).await;
+            let mut state = client.inner.state.write().await;
+            let _ = state.transition(SignalInput::Close).expect("a connected client closes");
+            drop(state);
+            client.inner.record_pong(2000).await;
+            let _ = client.inner.state.write().await.transition(SignalInput::CloseComplete);
+            assert_eq!(resume(&client).await, Some(1000), "requested close, v1: {v1}");
+        }
+    }
+
+    /// The time belongs to the session: a new join starts without one.
+    #[tokio::test]
+    async fn a_new_session_does_not_carry_the_pong_time_over() {
+        crate::test_transport::install_mock_transport();
+        for v1 in [false, true] {
+            let url = format!("wss://joinonly-lastpong-v1{v1}.localhost");
+            let (previous, _events) = client_on(&url, v1, &[pong_resp(1000)]).await;
+            previous.close().await;
+
+            let options = SignalOptions { single_peer_connection: v1, ..Default::default() };
+            let (client, _, _events) =
+                SignalClient::connect(&url, "t", options, None).await.expect("the mock joins");
+            assert_eq!(client.is_single_pc_mode_active(), v1);
+            assert_eq!(resume(&client).await, None, "v1: {v1}");
+        }
     }
 
     /// Polls `condition` until it holds, failing after five seconds.
@@ -2286,39 +2430,30 @@ mod tests {
     fn livekit_url_test() {
         let io = SignalOptions::default();
 
-        assert!(get_livekit_url("localhost:7880", &io, false, false, None, "", None).is_err());
+        assert!(get_livekit_url("localhost:7880", &io, false, None, None).is_err());
         assert_eq!(
-            get_livekit_url("https://localhost:7880", &io, false, false, None, "", None)
-                .unwrap()
-                .scheme(),
+            get_livekit_url("https://localhost:7880", &io, false, None, None).unwrap().scheme(),
             "wss"
         );
         assert_eq!(
-            get_livekit_url("http://localhost:7880", &io, false, false, None, "", None)
-                .unwrap()
-                .scheme(),
+            get_livekit_url("http://localhost:7880", &io, false, None, None).unwrap().scheme(),
             "ws"
         );
         assert_eq!(
-            get_livekit_url("wss://localhost:7880", &io, false, false, None, "", None)
-                .unwrap()
-                .scheme(),
+            get_livekit_url("wss://localhost:7880", &io, false, None, None).unwrap().scheme(),
             "wss"
         );
         assert_eq!(
-            get_livekit_url("ws://localhost:7880", &io, false, false, None, "", None)
-                .unwrap()
-                .scheme(),
+            get_livekit_url("ws://localhost:7880", &io, false, None, None).unwrap().scheme(),
             "ws"
         );
-        assert!(get_livekit_url("ftp://localhost:7880", &io, false, false, None, "", None).is_err());
+        assert!(get_livekit_url("ftp://localhost:7880", &io, false, None, None).is_err());
     }
 
     #[test]
     fn livekit_url_v0_reports_cpp_sdk_and_version() {
         let io = signal_options_for_cpp("9.9.9-test");
-        let lk_url =
-            get_livekit_url("wss://localhost:7880", &io, false, false, None, "", None).unwrap();
+        let lk_url = get_livekit_url("wss://localhost:7880", &io, false, None, None).unwrap();
         let query: std::collections::HashMap<_, _> = lk_url.query_pairs().into_owned().collect();
 
         assert_eq!(query.get("sdk").map(String::as_str), Some("cpp"));
@@ -2335,8 +2470,7 @@ mod tests {
         io.client_capabilities = vec![Capability::CapCompressionDeflateRaw];
         io.client_protocol = 3;
 
-        let v0 =
-            get_livekit_url("wss://localhost:7880", &io, false, false, None, "", None).unwrap();
+        let v0 = get_livekit_url("wss://localhost:7880", &io, false, None, None).unwrap();
         let query: std::collections::HashMap<_, _> = v0.query_pairs().into_owned().collect();
         assert_eq!(query.get("protocol").map(String::as_str), Some("16"));
         assert_eq!(
@@ -2345,7 +2479,7 @@ mod tests {
         );
         assert_eq!(query.get("client_protocol").map(String::as_str), Some("3"));
 
-        let v1 = get_livekit_url("wss://localhost:7880", &io, true, false, None, "", None).unwrap();
+        let v1 = get_livekit_url("wss://localhost:7880", &io, true, None, None).unwrap();
         let join_request_param = v1
             .query_pairs()
             .find_map(|(key, value)| (key == "join_request").then(|| value.into_owned()))
@@ -2360,8 +2494,7 @@ mod tests {
     #[test]
     fn livekit_url_v1_join_request_reports_cpp_sdk_and_version() {
         let io = signal_options_for_cpp("9.9.9-test");
-        let lk_url =
-            get_livekit_url("wss://localhost:7880", &io, true, false, None, "", None).unwrap();
+        let lk_url = get_livekit_url("wss://localhost:7880", &io, true, None, None).unwrap();
         let join_request_param = lk_url
             .query_pairs()
             .find_map(|(key, value)| (key == "join_request").then(|| value.into_owned()))
@@ -2389,16 +2522,9 @@ mod tests {
                 ..Default::default()
             }],
         };
-        let lk_url = get_livekit_url(
-            "wss://localhost:7880",
-            &io,
-            true,
-            false,
-            None,
-            "",
-            Some(&initial_publish),
-        )
-        .unwrap();
+        let lk_url =
+            get_livekit_url("wss://localhost:7880", &io, true, None, Some(&initial_publish))
+                .unwrap();
         let join_request_param = lk_url
             .query_pairs()
             .find_map(|(key, value)| (key == "join_request").then(|| value.into_owned()))
@@ -2423,8 +2549,7 @@ mod tests {
         io.sdk_options.other_sdks = Some("ros_portal:1.2.3,another-sdk:2.0.0".to_string());
 
         // v1 path: other_sdks travels inside the join_request param
-        let lk_url =
-            get_livekit_url("wss://localhost:7880", &io, true, false, None, "", None).unwrap();
+        let lk_url = get_livekit_url("wss://localhost:7880", &io, true, None, None).unwrap();
         let join_request_param = lk_url
             .query_pairs()
             .find_map(|(key, value)| (key == "join_request").then(|| value.into_owned()))
@@ -2434,8 +2559,7 @@ mod tests {
         assert_eq!(client_info.other_sdks, "ros_portal:1.2.3,another-sdk:2.0.0");
 
         // v0 path: other_sdks is a query param
-        let lk_url =
-            get_livekit_url("wss://localhost:7880", &io, false, false, None, "", None).unwrap();
+        let lk_url = get_livekit_url("wss://localhost:7880", &io, false, None, None).unwrap();
         let other_sdks = lk_url
             .query_pairs()
             .find_map(|(key, value)| (key == "other_sdks").then(|| value.into_owned()))
@@ -2453,12 +2577,10 @@ mod tests {
             let mut io = SignalOptions::default();
             io.sdk_options.other_sdks = other_sdks;
 
-            let lk_url =
-                get_livekit_url("wss://localhost:7880", &io, false, false, None, "", None).unwrap();
+            let lk_url = get_livekit_url("wss://localhost:7880", &io, false, None, None).unwrap();
             assert!(lk_url.query_pairs().all(|(key, _)| key != "other_sdks"));
 
-            let lk_url =
-                get_livekit_url("wss://localhost:7880", &io, true, false, None, "", None).unwrap();
+            let lk_url = get_livekit_url("wss://localhost:7880", &io, true, None, None).unwrap();
             let join_request_param = lk_url
                 .query_pairs()
                 .find_map(|(key, value)| (key == "join_request").then(|| value.into_owned()))
@@ -2471,8 +2593,7 @@ mod tests {
     #[test]
     fn validate_url_test() {
         let io = SignalOptions::default();
-        let lk_url =
-            get_livekit_url("wss://localhost:7880", &io, false, false, None, "", None).unwrap();
+        let lk_url = get_livekit_url("wss://localhost:7880", &io, false, None, None).unwrap();
         let validate_url = get_validate_url(lk_url);
 
         // Should be /rtc/validate, not /rtc/rtc/validate
@@ -2485,8 +2606,7 @@ mod tests {
     fn livekit_url_reports_the_default_protocol_and_capabilities() {
         let io = SignalOptions::default();
 
-        let v0 =
-            get_livekit_url("wss://localhost:7880", &io, false, false, None, "", None).unwrap();
+        let v0 = get_livekit_url("wss://localhost:7880", &io, false, None, None).unwrap();
         let query: std::collections::HashMap<_, _> = v0.query_pairs().into_owned().collect();
         let expected = CLIENT_CAPABILITIES
             .iter()
@@ -2497,7 +2617,7 @@ mod tests {
         assert_eq!(query.get("capabilities"), Some(&expected));
         assert_eq!(query.get("client_protocol"), Some(&CLIENT_PROTOCOL_VERSION.to_string()));
 
-        let v1 = get_livekit_url("wss://localhost:7880", &io, true, false, None, "", None).unwrap();
+        let v1 = get_livekit_url("wss://localhost:7880", &io, true, None, None).unwrap();
         let join_request_param = v1
             .query_pairs()
             .find_map(|(key, value)| (key == "join_request").then(|| value.into_owned()))

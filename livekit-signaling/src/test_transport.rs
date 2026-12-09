@@ -25,6 +25,7 @@
 //! which stays open and never sends a frame. A URL containing `unauthorized` fails the
 //! WebSocket upgrade with a 401, and one containing `regions401` fails it with a 503. A URL
 //! containing `stalledclose` yields a connection that ends at once and never finishes closing.
+//! A URL containing `joinonly` yields a connection that sends a `JoinResponse` and then ends.
 //!
 //! MockTransport::request dispatches deterministically on the request inputs:
 //!
@@ -177,6 +178,23 @@ impl WsClient for MockTransport {
         }
         if url.contains("regions401") {
             return Err(TransportError::Http { status: 503 });
+        }
+        if url.contains("joinonly") {
+            let join = proto::SignalResponse {
+                message: Some(proto::signal_response::Message::Join(proto::JoinResponse {
+                    participant: Some(proto::ParticipantInfo {
+                        sid: "PA_joinonly".into(),
+                        ..Default::default()
+                    }),
+                    ping_interval: 10,
+                    ping_timeout: 20,
+                    ..Default::default()
+                })),
+            };
+            let frames = vec![join.encode_to_vec()];
+            return Ok(WsConnectResult {
+                connection: Arc::new(MockConn { outbound: AsyncMutex::new(frames) }),
+            });
         }
         let pong = proto::SignalResponse {
             message: Some(proto::signal_response::Message::PongResp(proto::Pong::default())),
