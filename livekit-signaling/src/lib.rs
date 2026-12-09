@@ -1344,9 +1344,7 @@ fn get_livekit_url(
 
         // For reconnects in v0 path, add reconnect and sid as separate query parameters
         if let Some(resume) = resume {
-            // The server parses `reconnect_reason` with `strconv.Atoi` (`rtcservice.go`), so it
-            // is the enum's numeric value stringified (e.g. "3"), not its name. On the v1 path the
-            // equivalent travels inside the JoinRequest protobuf as an integer field.
+            // The server parses `reconnect_reason` with `strconv.Atoi`: the number, not the name.
             lk_url
                 .query_pairs_mut()
                 .append_pair("reconnect", "1")
