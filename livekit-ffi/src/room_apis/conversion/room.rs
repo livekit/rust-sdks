@@ -15,7 +15,7 @@
 use crate::{proto, server::room::FfiRoom};
 use livekit::{
     e2ee::{
-        key_provider::{KeyProvider, KeyProviderOptions},
+        key_provider::{KeyProvider, KeyProviderOptions, DEFAULT_KEY_SIZE},
         E2eeOptions, EncryptionType,
     },
     options::{
@@ -216,6 +216,7 @@ impl From<proto::KeyProviderOptions> for KeyProviderOptions {
             failure_tolerance: value.failure_tolerance,
             key_ring_size: value.key_ring_size,
             key_derivation_algorithm,
+            key_size: DEFAULT_KEY_SIZE,
         }
     }
 }
