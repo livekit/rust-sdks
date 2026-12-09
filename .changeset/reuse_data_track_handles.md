@@ -1,5 +1,7 @@
 ---
 livekit-datatrack: patch
+livekit: patch
+livekit-ffi: patch
 ---
 
-Reuse freed data track handles, so a long-lived participant can keep publishing data tracks after 65,535 publications.
+Reuse data track handles after the SFU confirms teardown so a long-lived participant can keep publishing after 65,535 publications.

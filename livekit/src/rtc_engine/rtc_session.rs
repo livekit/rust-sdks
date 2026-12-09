@@ -1715,6 +1715,12 @@ impl SessionInner {
                     _ = self.emitter.send(SessionEvent::LocalDataTrackInput(event.into()));
                     return Ok(());
                 }
+                if let Some(event) =
+                    dt::local::unpublish_result_from_request_response(&request_response)
+                {
+                    _ = self.emitter.send(SessionEvent::LocalDataTrackInput(event.into()));
+                    return Ok(());
+                }
                 if let Some(proto::request_response::Request::AddTrack(req)) =
                     &request_response.request
                 {
