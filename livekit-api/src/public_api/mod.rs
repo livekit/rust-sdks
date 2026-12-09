@@ -37,8 +37,8 @@ pub(crate) const PROJECT: &str = "p_";
 
 const TOKEN_TTL: Duration = Duration::from_secs(60);
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
-const STAGING_URL: &str = "https://beta-api.staging.livekit.cloud";
-const PRODUCTION_URL: &str = "https://beta-api.livekit.cloud";
+const STAGING_URL: &str = "https://api.staging.livekit.cloud";
+const PRODUCTION_URL: &str = "https://api.livekit.cloud";
 
 /// The Public API base URL of a project URL (`LIVEKIT_URL`): LiveKit Cloud projects
 /// use the Cloud Public API, any other host (self-hosted) serves it itself.
@@ -263,13 +263,10 @@ mod tests {
 
     #[test]
     fn public_api_url_from_project_url() {
-        let staging = "https://beta-api.staging.livekit.cloud";
+        let staging = "https://api.staging.livekit.cloud";
         assert_eq!(public_api_url("wss://my-app-abc.staging.livekit.cloud"), staging);
         assert_eq!(public_api_url("https://my-app-abc.staging.livekit.cloud/"), staging);
-        assert_eq!(
-            public_api_url("wss://my-app-abc.livekit.cloud"),
-            "https://beta-api.livekit.cloud"
-        );
+        assert_eq!(public_api_url("wss://my-app-abc.livekit.cloud"), "https://api.livekit.cloud");
         assert_eq!(public_api_url("ws://localhost:7880"), "http://localhost:7880");
         assert_eq!(public_api_url("http://127.0.0.1:8080/"), "http://127.0.0.1:8080");
         assert_eq!(public_api_url("https://livekit.example.com"), "https://livekit.example.com");
