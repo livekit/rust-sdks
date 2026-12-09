@@ -228,8 +228,16 @@ mod tests {
         let good = listener.local_addr().unwrap();
 
         let start = tokio::time::Instant::now();
-        let stream =
-            race(&[closed, good], Duration::from_secs(10), TcpStream::connect).await.unwrap();
+        // The refusal is synthetic: Windows retries a refused loopback connect for about two
+        // seconds before it reports the error.
+        let stream = race(&[closed, good], Duration::from_secs(10), |addr| async move {
+            if addr == closed {
+                return Err(std::io::ErrorKind::ConnectionRefused.into());
+            }
+            TcpStream::connect(addr).await
+        })
+        .await
+        .unwrap();
 
         assert_eq!(stream.peer_addr().unwrap(), good);
         assert!(start.elapsed() < Duration::from_secs(1));
