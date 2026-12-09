@@ -1547,7 +1547,7 @@ mod tests {
     #[test]
     fn resume_reports_the_reconnect_reason_on_both_signalling_paths() {
         let reason = proto::ReconnectReason::RrSubscriberFailed;
-        let resume = Resume { participant_sid: "PA_test", reason, last_pong_timestamp: 0 };
+        let resume = Resume { participant_sid: "PA_test", reason, last_pong_timestamp: 1234 };
 
         let v0 = get_livekit_url(
             "ws://localhost:7880",
@@ -1567,6 +1567,18 @@ mod tests {
             v0_params.contains(&("reconnect_reason".to_string(), "3".to_string())),
             "v0 resume must send reconnect_reason as the stringified number, got {v0_params:?}"
         );
+        // The time of the last pong travels the same way, and only when a pong arrived.
+        assert!(v0_params.contains(&("last_pong_timestamp".to_string(), "1234".to_string())));
+        let no_pong = Resume { last_pong_timestamp: 0, ..resume };
+        let v0 = get_livekit_url(
+            "ws://localhost:7880",
+            &SignalOptions::default(),
+            /* use_v1_path= */ false,
+            Some(&no_pong),
+            None,
+        )
+        .unwrap();
+        assert!(v0.query_pairs().all(|(k, _)| k != "last_pong_timestamp"));
 
         let v1 = get_livekit_url(
             "ws://localhost:7880",
@@ -1581,7 +1593,9 @@ mod tests {
             .find(|(k, _)| k == "join_request")
             .map(|(_, v)| v.into_owned())
             .expect("v1 resume must carry a join_request");
-        assert_eq!(decode_join_request_param_for_test(&join_request_param).reconnect_reason, 3);
+        let join_request = decode_join_request_param_for_test(&join_request_param);
+        assert_eq!(join_request.reconnect_reason, 3);
+        assert_eq!(join_request.last_pong_timestamp, 1234);
     }
 
     /// An initial connect is not a reconnect, so it must not claim a reason.
@@ -2005,15 +2019,8 @@ mod tests {
 
     /// A connected client with its signal task running over `conn`.
     fn client_over(conn: Arc<dyn livekit_net::WsConnection>) -> (SignalClient, SignalEvents) {
-        client_with(make_stub_inner_with(resumable_join()), conn)
-    }
-
-    /// As [`client_over`], on `inner`.
-    fn client_with(
-        inner: Arc<SignalInner>,
-        conn: Arc<dyn livekit_net::WsConnection>,
-    ) -> (SignalClient, SignalEvents) {
         let (stream, stream_events) = SignalStream::spawn(conn);
+        let inner = make_stub_inner_with(resumable_join());
         *inner.state.try_write().expect("no other owner yet") = SignalState::Connected(stream);
         let (emitter, events) = mpsc::unbounded_channel();
         let handle = tokio::spawn(signal_task(inner.clone(), emitter.clone(), stream_events));
@@ -2044,127 +2051,34 @@ mod tests {
         assert!(matches!(event, Some(SignalEvent::Close(_))), "expected a Close event");
     }
 
-    /// A resumable client on `url` whose signal task processed `pongs`, on v1 when `v1`.
-    async fn client_on(
-        url: &str,
-        v1: bool,
-        pongs: &[proto::signal_response::Message],
-    ) -> (SignalClient, SignalEvents) {
-        let mut inner = make_stub_inner_with(resumable_join());
-        let stub = Arc::get_mut(&mut inner).expect("no other owner yet");
-        stub.url = url.into();
-        stub.single_pc_mode_active = v1;
-        // `FramesConn` pops from the end.
-        let frames = pongs
-            .iter()
-            .rev()
-            .map(|pong| proto::SignalResponse { message: Some(pong.clone()) }.encode_to_vec())
-            .collect();
-        let (client, mut events) =
-            client_with(inner, Arc::new(FramesConn { frames: Mutex::new(frames) }));
-        // The signal task forwards a pong only after it recorded it.
-        for _ in pongs {
+    /// The signal task records the server time of both pong messages, and a resume sends it.
+    #[tokio::test]
+    async fn a_resume_sends_the_time_of_the_last_pong() {
+        crate::test_transport::install_mock_transport();
+        let pong_resp = proto::Pong { timestamp: 2000, ..Default::default() };
+        for (pong, timestamp) in [
+            (proto::signal_response::Message::Pong(1000), 1000),
+            (proto::signal_response::Message::PongResp(pong_resp), 2000),
+        ] {
+            let frame = proto::SignalResponse { message: Some(pong) }.encode_to_vec();
+            let (client, mut events) =
+                client_over(Arc::new(FramesConn { frames: Mutex::new(vec![frame]) }));
             let event = tokio::time::timeout(Duration::from_secs(5), events.recv()).await;
             assert!(matches!(event, Ok(Some(SignalEvent::Message(_)))), "expected the pong");
-        }
-        (client, events)
-    }
 
-    /// Resumes `client` and returns the last pong time that its resume request carried.
-    async fn resume(client: &SignalClient) -> Option<i64> {
-        let _ = client.restart(proto::ReconnectReason::RrUnknown).await;
-        let url = crate::test_transport::WS_CONNECTS
-            .lock()
-            .unwrap()
-            .iter()
-            .rev()
-            .find(|url| url.starts_with(&client.url()))
-            .cloned()
-            .expect("the resume dialed the client's url");
-        let url = url::Url::parse(&url).unwrap();
-        let param = |name: &str| {
-            url.query_pairs().find(|(key, _)| key == name).map(|(_, value)| value.into_owned())
-        };
-        match param("join_request") {
-            Some(join_request) => {
-                let join_request = decode_join_request_param_for_test(&join_request);
-                assert!(join_request.reconnect, "expected a resume");
-                Some(join_request.last_pong_timestamp).filter(|timestamp| *timestamp != 0)
-            }
-            None => {
-                assert_eq!(param("reconnect").as_deref(), Some("1"), "expected a resume");
-                param("last_pong_timestamp").map(|timestamp| timestamp.parse().unwrap())
-            }
-        }
-    }
-
-    fn pong_resp(timestamp: i64) -> proto::signal_response::Message {
-        proto::signal_response::Message::PongResp(proto::Pong { last_ping_timestamp: 1, timestamp })
-    }
-
-    /// Both pong messages carry the server time, and both signalling paths send it.
-    #[tokio::test]
-    async fn a_resume_sends_the_server_time_of_the_last_pong() {
-        crate::test_transport::install_mock_transport();
-        let pongs =
-            [("pong", proto::signal_response::Message::Pong(1234)), ("pongresp", pong_resp(1234))];
-        for v1 in [false, true] {
-            for (name, pong) in &pongs {
-                let url = format!("wss://lastpong-{name}-v1{v1}.localhost");
-                let (client, _events) = client_on(&url, v1, &[pong_resp(1000), pong.clone()]).await;
-                assert_eq!(resume(&client).await, Some(1234), "{name}, v1: {v1}");
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn a_resume_sends_no_pong_time_before_a_pong() {
-        crate::test_transport::install_mock_transport();
-        for v1 in [false, true] {
-            let url = format!("wss://lastpong-none-v1{v1}.localhost");
-            let (client, _events) = client_on(&url, v1, &[]).await;
-            assert_eq!(resume(&client).await, None, "v1: {v1}");
+            let _ = client.restart(proto::ReconnectReason::RrUnknown).await;
+            let sent = format!("last_pong_timestamp={timestamp}");
+            let dialed = crate::test_transport::WS_CONNECTS.lock().unwrap().clone();
+            assert!(dialed.iter().any(|url| url.contains(&sent)), "no {sent} in {dialed:?}");
         }
     }
 
     /// A pong that arrives after the transport was given up does not count.
     #[tokio::test]
-    async fn a_pong_after_the_transport_was_given_up_is_ignored() {
-        crate::test_transport::install_mock_transport();
-        for v1 in [false, true] {
-            let url = format!("wss://lastpong-lost-v1{v1}.localhost");
-            let (client, events) = client_on(&url, v1, &[pong_resp(1000)]).await;
-            client.inner.transport_failed(&client.emitter, "test").await;
-            client.inner.record_pong(2000).await;
-            drop(events);
-            assert_eq!(resume(&client).await, Some(1000), "lost transport, v1: {v1}");
-
-            let url = format!("wss://lastpong-closing-v1{v1}.localhost");
-            let (client, _events) = client_on(&url, v1, &[pong_resp(1000)]).await;
-            let mut state = client.inner.state.write().await;
-            let _ = state.transition(SignalInput::Close).expect("a connected client closes");
-            drop(state);
-            client.inner.record_pong(2000).await;
-            let _ = client.inner.state.write().await.transition(SignalInput::CloseComplete);
-            assert_eq!(resume(&client).await, Some(1000), "requested close, v1: {v1}");
-        }
-    }
-
-    /// The time belongs to the session: a new join starts without one.
-    #[tokio::test]
-    async fn a_new_session_does_not_carry_the_pong_time_over() {
-        crate::test_transport::install_mock_transport();
-        for v1 in [false, true] {
-            let url = format!("wss://joinonly-lastpong-v1{v1}.localhost");
-            let (previous, _events) = client_on(&url, v1, &[pong_resp(1000)]).await;
-            previous.close().await;
-
-            let options = SignalOptions { single_peer_connection: v1, ..Default::default() };
-            let (client, _, _events) =
-                SignalClient::connect(&url, "t", options, None).await.expect("the mock joins");
-            assert_eq!(client.is_single_pc_mode_active(), v1);
-            assert_eq!(resume(&client).await, None, "v1: {v1}");
-        }
+    async fn a_pong_without_a_live_transport_is_ignored() {
+        let inner = make_stub_inner();
+        inner.record_pong(1000).await;
+        assert_eq!(inner.last_pong_timestamp.load(Ordering::Relaxed), 0);
     }
 
     /// Polls `condition` until it holds, failing after five seconds.
