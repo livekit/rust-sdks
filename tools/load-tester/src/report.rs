@@ -784,7 +784,7 @@ impl fmt::Display for RunReport {
         let peer_connection = if s.single_peer_connection { "single" } else { "dual" };
         parts.push(format!("{peer_connection} peer connection, auto-subscribe"));
         if !s.stun_only.is_empty() {
-            parts.push("public addresses only".to_string());
+            parts.push("STUN only, no private host candidates".to_string());
         }
         writeln!(f, "{}", parts.join("  "))?;
         writeln!(f)?;

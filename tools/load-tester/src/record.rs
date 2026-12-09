@@ -1,5 +1,6 @@
 use std::{
     collections::BTreeSet,
+    net::SocketAddr,
     num::NonZeroU32,
     ops::Range,
     time::{SystemTime, UNIX_EPOCH},
@@ -198,6 +199,20 @@ fn default_workers() -> u16 {
     (cores / 4).clamp(1, u16::MAX as usize) as u16
 }
 
+// libwebrtc splits an unbracketed host at its first colon, so IPv6 needs brackets and a pasted
+// "stun:" prefix would fail every join.
+fn is_stun_server(server: &str) -> bool {
+    if let Ok(addr) = server.parse::<SocketAddr>() {
+        return addr.port() > 0;
+    }
+    server.split_once(':').is_some_and(|(host, port)| {
+        !host.is_empty()
+            && host.chars().all(|c| c.is_ascii_alphanumeric() || "-._".contains(c))
+            && port.bytes().all(|b| b.is_ascii_digit())
+            && port.parse::<u16>().is_ok_and(|p| p > 0)
+    })
+}
+
 impl Settings {
     pub fn tile_height(&self) -> u32 {
         self.tile_height.unwrap_or(self.video.height)
@@ -208,12 +223,8 @@ impl Settings {
             !self.url.is_empty(),
             "url is not set: pass --url, export LIVEKIT_URL, or set url in the config file"
         );
-        if let Some(bad) = self.stun_only.iter().find(|server| {
-            !server.rsplit_once(':').is_some_and(|(host, port)| {
-                !host.is_empty() && !host.contains('/') && port.parse::<u16>().is_ok_and(|p| p > 0)
-            })
-        }) {
-            anyhow::bail!("stun_only entries must be host:port, got {bad:?}");
+        if let Some(bad) = self.stun_only.iter().find(|server| !is_stun_server(server)) {
+            anyhow::bail!("stun_only entries must be host:port or [ipv6]:port, got {bad:?}");
         }
         let increasing = self.steps.windows(2).all(|w| w[0] < w[1]);
         anyhow::ensure!(
@@ -788,6 +799,27 @@ mod tests {
         for (settings, cause) in cases {
             let error = settings.validate().expect_err(cause);
             assert_eq!(error.to_string(), cause);
+        }
+    }
+
+    #[test]
+    fn stun_only_takes_only_the_forms_libwebrtc_parses() {
+        let with = |server: &str| Settings { stun_only: vec![server.into()], ..valid(None, 1, 2) };
+        for good in ["74.125.250.129:19302", "stun.l.google.com:19302", "[2001:db8::1]:3478"] {
+            with(good).validate().expect(good);
+        }
+        for bad in [
+            "stun:74.125.250.129:19302",
+            "2001:db8::1",
+            ":3478",
+            "stun.example.com:0",
+            "stun.example.com:+3478",
+        ] {
+            let error = with(bad).validate().expect_err(bad);
+            assert_eq!(
+                error.to_string(),
+                format!("stun_only entries must be host:port or [ipv6]:port, got {bad:?}")
+            );
         }
     }
 

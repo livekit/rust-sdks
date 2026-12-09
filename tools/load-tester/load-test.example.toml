@@ -21,8 +21,9 @@ null_video_decoder = false
 # true asks for one peer connection for publishing and subscribing, as the SDK defaults, and the
 # SDK falls back to two when the server lacks it. false always uses two
 single_peer_connection = true
-# STUN servers as host:port. When set, testers offer the SFU only the public addresses these servers
-# report, never a local one, so media reaches testers the way it reaches clients on the internet
+# STUN servers as host:port or [ipv6]:port. When set, they replace the server's ICE servers (TURN
+# included) and testers offer no host candidates on private addresses. libwebrtc still offers host
+# candidates on public addresses, global IPv6 included
 stun_only = []
 # worker processes, each with its own WebRTC runtime; derived as cores / 4, at least 1
 # workers = 2
