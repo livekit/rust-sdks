@@ -14,6 +14,7 @@
 
 mod connection;
 mod direct;
+mod prepared;
 mod proxy;
 
 use crate::{
@@ -39,6 +40,7 @@ pub struct NativeTransport {
     // reqwest pools connections per client, so a per-request client would redo
     // TCP/TLS setup (and root-store loading) on every call.
     http: reqwest::Client,
+    prepared: prepared::PreparedSlot,
 }
 
 impl NativeTransport {
@@ -48,7 +50,7 @@ impl NativeTransport {
             .build()
             // `reqwest::Client::new` panics the same way.
             .expect("the TLS backend initializes");
-        Self { http }
+        Self { http, prepared: Default::default() }
     }
 }
 
@@ -77,7 +79,7 @@ fn downgrades(from: &url::Url, to: &url::Url) -> bool {
 /// The shared default transport behind the registry fallback. Memoized because
 /// consumers resolve a client per request: a fresh transport per resolution
 /// would defeat its connection pooling.
-fn default_transport() -> Arc<NativeTransport> {
+pub(crate) fn default_transport() -> Arc<NativeTransport> {
     use std::sync::OnceLock;
     static DEFAULT: OnceLock<Arc<NativeTransport>> = OnceLock::new();
     Arc::clone(DEFAULT.get_or_init(|| Arc::new(NativeTransport::new())))
@@ -140,8 +142,10 @@ impl WsClient for NativeTransport {
         }
 
         let connect_fut = async {
-            let ws = self::proxy::connect_ws(request, &parsed).await?;
-            Ok::<_, TransportError>(ws)
+            if let Some(upgraded) = self.prepared.upgrade(request.clone(), &parsed).await {
+                return upgraded;
+            }
+            self::proxy::connect_ws(request, &parsed).await
         };
 
         let ws = tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), connect_fut)
@@ -149,6 +153,18 @@ impl WsClient for NativeTransport {
             .map_err(|_| TransportError::Timeout)??;
 
         Ok(WsConnectResult { connection: Arc::new(self::connection::NativeConnection::new(ws)) })
+    }
+}
+
+impl NativeTransport {
+    /// Opens the connection that the next WebSocket connect to `url`'s endpoint uses. Without
+    /// effect when a proxy is configured for `url`, as that connect goes through the proxy.
+    pub(crate) async fn prepare_ws(&self, url: &str) -> Result<(), TransportError> {
+        let url = url::Url::parse(url).map_err(|e| TransportError::Connection(e.to_string()))?;
+        if self::proxy::proxy_env(&url).is_ok_and(|proxy| !proxy.is_empty()) {
+            return Ok(());
+        }
+        self.prepared.prepare(&url).await
     }
 }
 

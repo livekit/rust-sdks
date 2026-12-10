@@ -103,6 +103,32 @@ pub fn has_ws_client() -> bool {
     WS.get().is_some()
 }
 
+/// Opens the connection that the next WebSocket connect to `url`'s scheme, host and port uses,
+/// so that connect sends its upgrade request at once. `url` is a `ws` or `wss` URL; its path
+/// and query are ignored.
+///
+/// One connection is kept per process: a later call replaces and closes it. It is closed when
+/// no connect takes it within 30 s, and a connect does not take it once the server closed it
+/// or sent anything on it.
+///
+/// Best effort: only the built-in transport uses it, so this does nothing when a host
+/// registered its own client with [`set_ws_client`]. A failure is returned for logging, and
+/// the next connect opens its own connection as usual.
+pub async fn prepare_ws_connection(url: &str) -> Result<(), TransportError> {
+    if WS.get().is_some() {
+        return Ok(());
+    }
+    #[cfg(feature = "native")]
+    {
+        native::default_transport().prepare_ws(url).await
+    }
+    #[cfg(not(feature = "native"))]
+    {
+        let _ = url;
+        Ok(())
+    }
+}
+
 /// Resolve the process-wide WebSocket client.
 ///
 /// Returns the explicitly registered client if any; otherwise, on native builds,

@@ -38,16 +38,20 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 use tokio::net::TcpStream;
 
+/// The proxy for `url` from `HTTPS_PROXY` or `HTTP_PROXY`. An empty value means no proxy.
+pub(super) fn proxy_env(url: &url::Url) -> Result<String, env::VarError> {
+    if url.scheme() == "wss" {
+        env::var("HTTPS_PROXY").or_else(|_| env::var("https_proxy"))
+    } else {
+        env::var("HTTP_PROXY").or_else(|_| env::var("http_proxy"))
+    }
+}
+
 pub(super) async fn connect_ws(
     request: http::Request<()>,
     url: &url::Url,
 ) -> Result<WebSocketStream<MaybeTlsStream<TcpStream>>, TransportError> {
-    // Check for HTTP_PROXY or HTTPS_PROXY environment variables
-    let proxy_env = if url.scheme() == "wss" {
-        env::var("HTTPS_PROXY").or_else(|_| env::var("https_proxy"))
-    } else {
-        env::var("HTTP_PROXY").or_else(|_| env::var("http_proxy"))
-    };
+    let proxy_env = proxy_env(url);
 
     // Connect directly or through proxy
     let ws_stream = if let Ok(proxy_url) = proxy_env {

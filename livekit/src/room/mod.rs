@@ -630,11 +630,16 @@ impl Drop for CloseOnDrop {
 }
 
 impl Room {
-    /// Picks the best region of a LiveKit Cloud project before [`Room::connect`], so that the
-    /// next connect to `url` dials that region directly. Does nothing for other URLs.
+    /// Prepares the next [`Room::connect`] to `url`, so that it skips work it would otherwise
+    /// wait for.
     ///
-    /// The region list is refreshed in the background until that connect, until a later
-    /// `prepare_connection` to the same project, or until `token` expires.
+    /// For a LiveKit Cloud project, picks the best region, so that the connect dials that
+    /// region directly. The region list is refreshed in the background until that connect,
+    /// until a later `prepare_connection` to the same project, or until `token` expires.
+    ///
+    /// Then opens the TCP and TLS connection that the connect's signal WebSocket uses, to that
+    /// region or to `url`. The connect sends its WebSocket upgrade on it at once. One connection
+    /// is kept per process, and it is closed when no connect takes it within 30 s.
     ///
     /// Best effort: a failure is logged, and the next connect starts at `url` as usual.
     pub async fn prepare_connection(url: &str, token: &str) {
