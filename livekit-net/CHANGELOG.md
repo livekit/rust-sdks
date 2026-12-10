@@ -8,6 +8,12 @@
 
 - The native HTTP client no longer follows a redirect from `https` to a plaintext scheme, so an `Authorization` header never reaches a plaintext URL on the same host and port. An `http` to `https` upgrade is still followed.
 
+## 0.2.1
+
+### Patch Changes
+
+- The native WebSocket transport now starts a second and third TCP connect, 250 ms apart and across the resolved addresses, while the first one is still pending, so a dropped SYN no longer holds a signal connect until its timeout. - [#1772](https://github.com/livekit/rust-sdks/pull/1772) ([@lukasIO](https://github.com/lukasIO))
+
 ## 0.1.4 (2026-10-20)
 
 ### Fixes

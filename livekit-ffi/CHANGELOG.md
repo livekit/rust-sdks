@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.18.1
+
+### Patch Changes
+
+- Fix the Dart bindings crashing on 32-bit Android (armeabi-v7a) by passing UniFFI handles as 64-bit integers, which the native library expects. - [#1812](https://github.com/livekit/rust-sdks/pull/1812) ([@hiroshihorie](https://github.com/hiroshihorie))
+- Updated dependencies: livekit@0.13.1, livekit-capture@0.3.4, livekit-common@0.2.3, livekit-data-stream@0.3.3, livekit-datatrack@0.3.3, livekit-net@0.2.1, livekit-protocol@0.12.0, livekit-signaling@0.4.2, livekit-telemetry@0.3.3, livekit-token@0.6.2, webrtc-sys@0.4.1
+
 ## 0.18.0
 
 ### Minor Changes
