@@ -72,24 +72,20 @@ fn first_cached_region(host: &str) -> Option<String> {
     }
 }
 
-/// Requests the root of `region_url` once, so that its host name is resolved before a connect
-/// dials it, as the JS SDK does with a `HEAD`. The WebSocket opens its own connection, so only
-/// the system's DNS cache carries over. Best effort: the response is ignored. A `GET`, because
-/// [`livekit_net::HttpMethod`] has no `HEAD` and host SDKs implement it.
-async fn resolve_region_host(region_url: &str) {
-    let Ok(mut url) = url::Url::parse(region_url) else { return };
-    let scheme = match url.scheme() {
-        "wss" => "https",
-        "ws" => "http",
-        other => other,
-    }
-    .to_owned();
-    if url.set_scheme(&scheme).is_err() {
-        return;
-    }
-    url.set_path("/");
-    let Ok(http) = super::require_http_client() else { return };
-    let _ = tokio::time::timeout(REGION_FETCH_TIMEOUT, http.get(url.to_string(), vec![])).await;
+/// The `ws` or `wss` URL that the next connect to `url` dials first: the region that
+/// [`RegionUrlProvider::prepare`] picked, or `url`, with the scheme the connect converts it to.
+fn first_signal_url(url: &str) -> Option<String> {
+    let host = region_host(url).ok()?;
+    let region =
+        prepared_refreshes().lock().contains_key(&host).then(|| first_cached_region(&host));
+    let mut first = url::Url::parse(region.flatten().as_deref().unwrap_or(url)).ok()?;
+    let scheme = match first.scheme() {
+        "https" => "wss",
+        "http" => "ws",
+        _ => return Some(first.into()),
+    };
+    first.set_scheme(scheme).ok()?;
+    Some(first.into())
 }
 
 fn region_host(url: &str) -> SignalResult<String> {
@@ -177,31 +173,47 @@ impl RegionUrlProvider {
         }
     }
 
-    /// Fetches the region list for a LiveKit Cloud `url` and keeps it fresh, so that the next
-    /// [`SignalClient::connect`](crate::SignalClient::connect) to it dials the best region
-    /// directly instead of the project URL. Does nothing for other URLs.
+    /// Prepares the next [`SignalClient::connect`](crate::SignalClient::connect) to `url`.
     ///
-    /// The refresh runs until that connect takes it over, a later `prepare` for the same host
-    /// replaces it, or the server rejects `token`, for example once it expires.
+    /// For a LiveKit Cloud `url`, fetches the region list and keeps it fresh, so that the
+    /// connect dials the best region directly instead of the project URL. The refresh runs
+    /// until that connect takes it over, a later `prepare` for the same host replaces it, or
+    /// the server rejects `token`, for example once it expires.
+    ///
+    /// For any `url`, then opens the connection that the connect's WebSocket uses, to the
+    /// region it dials or to `url`, with [`livekit_net::begin_ws_preparation`]. The
+    /// preparation begins before the region lookup, so a later `prepare` or a cancel during
+    /// the lookup outdates it. That part is best effort, and its failure is only logged.
     pub async fn prepare(url: &str, token: &str) -> SignalResult<()> {
+        let preparation = livekit_net::begin_ws_preparation();
+        let regions = Self::prepare_regions(url, token).await;
+        if let Some(first_url) = first_signal_url(url) {
+            if let Err(err) = preparation.open(&first_url).await {
+                log::debug!("could not open the signal connection ahead of the connect: {err}");
+            }
+        }
+        regions
+    }
+
+    async fn prepare_regions(url: &str, token: &str) -> SignalResult<()> {
         if Self::fetch_region_urls(url, token).await?.is_empty() {
             return Ok(());
         }
         let host = region_host(url)?;
         let (url, token) = (url.to_owned(), token.to_owned());
         let refresh = tokio::spawn(async move { Self::keep_fresh(&url, || token.clone()).await });
-        if let Some(replaced) = prepared_refreshes().lock().insert(host.clone(), refresh) {
+        if let Some(replaced) = prepared_refreshes().lock().insert(host, refresh) {
             replaced.abort();
-        }
-        if let Some(region_url) = first_cached_region(&host) {
-            resolve_region_host(&region_url).await;
         }
         Ok(())
     }
 
-    /// Undoes [`Self::prepare`] for `url`'s host: stops its refresh, and the next connect starts
-    /// at `url`.
+    /// Undoes [`Self::prepare`] for `url`'s host: stops its refresh, so the next connect starts
+    /// at `url`. Also keeps a socket from being parked, for any `url`, with
+    /// [`livekit_net::cancel_prepared_ws_connection`]. A region lookup in flight still starts
+    /// its refresh when it ends, as before.
     pub fn cancel_prepared(url: &str) {
+        livekit_net::cancel_prepared_ws_connection();
         let Ok(host) = region_host(url) else { return };
         if let Some(refresh) = prepared_refreshes().lock().remove(&host) {
             refresh.abort();
@@ -586,22 +598,31 @@ mod tests {
         assert_eq!(RegionUrlProvider::take_prepared(URL), None, "the prepare was not undone");
     }
 
-    /// `prepare` requests the root of the region it picks, so that the region host is resolved
-    /// before the connect dials it.
+    /// The connection that `prepare` opens goes to the region it picked, or to the URL itself
+    /// when there is none, with the scheme the connect uses. `tests/prepare_connection.rs`
+    /// runs the real prepare and cancel: a registered client, as the mock is, turns them off.
     #[tokio::test]
-    async fn prepare_resolves_the_region_host() {
-        crate::test_transport::install_mock_transport();
-        const URL: &str = "wss://prepare-dns.livekit.cloud";
+    async fn the_prepared_connection_goes_where_the_connect_dials() {
+        const URL: &str = "https://prepare-first-url.livekit.cloud";
+        let host = region_host(URL).unwrap();
 
-        RegionUrlProvider::prepare(URL, "tok").await.expect("prepare");
+        assert_eq!(
+            first_signal_url(URL).as_deref(),
+            Some("wss://prepare-first-url.livekit.cloud/")
+        );
+        region_cache().insert(host.clone(), vec!["wss://first-url.livekit.cloud".into()], None);
+        prepared_refreshes().lock().insert(host, tokio::spawn(std::future::pending()));
+        assert_eq!(first_signal_url(URL).as_deref(), Some("wss://first-url.livekit.cloud/"));
         RegionUrlProvider::cancel_prepared(URL);
+        assert_eq!(
+            first_signal_url(URL).as_deref(),
+            Some("wss://prepare-first-url.livekit.cloud/")
+        );
 
-        let contacted = crate::test_transport::HTTP_REQUESTS
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|url| url == "https://us-mock.livekit.cloud/");
-        assert!(contacted, "prepare did not contact the region host");
+        assert_eq!(
+            first_signal_url("http://localhost:7880").as_deref(),
+            Some("ws://localhost:7880/")
+        );
     }
 
     /// A second `prepare` for a host replaces the first refresh instead of adding one.

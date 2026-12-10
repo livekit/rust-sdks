@@ -630,11 +630,28 @@ impl Drop for CloseOnDrop {
 }
 
 impl Room {
-    /// Picks the best region of a LiveKit Cloud project before [`Room::connect`], so that the
-    /// next connect to `url` dials that region directly. Does nothing for other URLs.
+    /// Prepares the next [`Room::connect`] to `url`, so that it skips work it would otherwise
+    /// wait for.
     ///
-    /// The region list is refreshed in the background until that connect, until a later
-    /// `prepare_connection` to the same project, or until `token` expires.
+    /// For a LiveKit Cloud project, picks the best region, so that the connect dials that
+    /// region directly. The region list is refreshed in the background until that connect,
+    /// until a later `prepare_connection` to the same project, or until `token` expires.
+    ///
+    /// Then opens the TCP and TLS connection that the connect's signal WebSocket uses, to that
+    /// region or to `url`. The connect sends its WebSocket upgrade on it at once, when it runs on
+    /// the same Tokio runtime. One connection is kept per process, and it is closed when no
+    /// connect takes it within 30 s of this call. No URL gets this when a proxy is set.
+    ///
+    /// A `wss` URL gets this only when `rustls-tls-native-roots` is the only TLS feature. The
+    /// prepared connection uses the SDK's rustls with the platform's native roots, from
+    /// `rustls-native-certs`, which reads `SSL_CERT_FILE` when it is set.
+    ///
+    /// - Warning: A connect without a prepared connection uses the TLS of `tokio-tungstenite`.
+    ///   When another crate in the app enables its `native-tls` feature, that is native TLS,
+    ///   which can trust other CAs. For example, on Windows with `SSL_CERT_FILE` set, rustls
+    ///   trusts that file and Schannel the system store. A prepared connect can then succeed
+    ///   against a server that a fresh connect rejects. Both paths always verify the server. An
+    ///   app that needs the exact policy of a fresh connect can skip `prepare_connection`.
     ///
     /// Best effort: a failure is logged, and the next connect starts at `url` as usual.
     pub async fn prepare_connection(url: &str, token: &str) {
@@ -643,8 +660,12 @@ impl Room {
         }
     }
 
-    /// Undoes [`Room::prepare_connection`] for `url`: stops its background refresh, and the next
-    /// connect to `url` starts at `url`.
+    /// Undoes [`Room::prepare_connection`] for `url`: stops its background refresh, so the next
+    /// connect to `url` starts at `url`. Also keeps a socket from being parked: the prepared
+    /// connection is closed, whichever URL it is for, because the process keeps one, and a
+    /// `prepare_connection` that began before this call parks nothing. A TLS handshake in flight
+    /// is not stopped: it ends within 3 s, and its connection is then closed. A region lookup in
+    /// flight is not stopped either: its refresh still starts when it ends, as before.
     pub fn cancel_prepared_connection(url: &str) {
         RegionUrlProvider::cancel_prepared(url);
     }

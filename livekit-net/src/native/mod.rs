@@ -14,7 +14,9 @@
 
 mod connection;
 mod direct;
+mod prepared;
 mod proxy;
+mod tls;
 
 use crate::{
     Header, HttpClient, HttpMethod, HttpResponse, TransportError, WsClient, WsConnectResult,
@@ -140,8 +142,18 @@ impl WsClient for NativeTransport {
         }
 
         let connect_fut = async {
-            let ws = self::proxy::connect_ws(request, &parsed).await?;
-            Ok::<_, TransportError>(ws)
+            // Read once, so that a proxy set after the prepare never sees the prepared direct
+            // connection used.
+            let proxy = self::proxy::proxy_env(&parsed);
+            if !proxy.as_ref().is_ok_and(|proxy| !proxy.is_empty()) {
+                if let Some(stream) = prepared::SLOT.take(&parsed).await {
+                    log::debug!("sending the upgrade on the prepared connection");
+                    let upgraded =
+                        tokio_tungstenite::client_async_with_config(request, stream, None).await;
+                    return upgraded.map(|(ws, _)| ws).map_err(self::proxy::map_ws_err);
+                }
+            }
+            self::proxy::connect_ws(request, &parsed, proxy).await
         };
 
         let ws = tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), connect_fut)
@@ -150,6 +162,27 @@ impl WsClient for NativeTransport {
 
         Ok(WsConnectResult { connection: Arc::new(self::connection::NativeConnection::new(ws)) })
     }
+}
+
+pub(crate) use prepared::Ticket;
+
+pub(crate) fn begin_prepare_ws() -> Ticket {
+    prepared::SLOT.begin(prepared::LIFETIME)
+}
+
+/// Opens the connection that the next direct WebSocket connect to `url`'s endpoint takes. Builds
+/// no [`NativeTransport`]: its reqwest client needs a crypto provider that the build can lack.
+pub(crate) async fn prepare_ws(ticket: Ticket, url: &str) -> Result<(), TransportError> {
+    let url = url::Url::parse(url).map_err(|e| TransportError::Connection(e.to_string()))?;
+    if self::proxy::proxy_env(&url).is_ok_and(|proxy| !proxy.is_empty()) {
+        // That connect goes through the proxy, so it takes nothing.
+        return Ok(());
+    }
+    prepared::SLOT.open(ticket, &url).await
+}
+
+pub(crate) fn cancel_prepared_ws() {
+    prepared::SLOT.cancel();
 }
 
 #[async_trait::async_trait]
