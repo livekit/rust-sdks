@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Its own binary: its case runs in a child process that alone has the `SSL_CERT_FILE` the fresh
-//! path reads, so no test changes the environment of a process.
+//! Its own binary: each case runs in a child process that alone has the `SSL_CERT_FILE` the
+//! fresh path reads, so no test changes the environment of a process.
 #![cfg(all(
     feature = "native",
     feature = "rustls-tls-native-roots",
@@ -26,7 +26,7 @@
 
 use std::{process::Command, sync::Arc, time::Duration};
 
-use tokio::net::TcpListener;
+use tokio::{io::AsyncWriteExt, net::TcpListener};
 use tokio_rustls::{
     rustls::{
         crypto::ring,
@@ -34,50 +34,61 @@ use tokio_rustls::{
         server::Acceptor,
         ServerConfig,
     },
-    LazyConfigAcceptor,
+    LazyConfigAcceptor, TlsAcceptor,
 };
 
 /// The variable that names the key file of the test certificate in the child process.
 const KEY_FILE: &str = "LIVEKIT_NET_TEST_KEY_FILE";
 
 /// The server name that a fresh and a prepared `wss` connect send, for a DNS name and for an
-/// IPv6 literal, which the URL brackets and TLS must not. Both paths trust a self-signed
-/// certificate through `SSL_CERT_FILE`, which only the child process has.
+/// IPv6 literal, which the URL brackets and TLS must not.
 #[test]
 fn fresh_and_prepared_wss_send_the_same_server_name() {
+    run_in_child("server_names");
+}
+
+/// A server that closes the prepared `wss` connection between two `block_on` calls of a
+/// current-thread runtime, with and without session tickets before the close: the connect polls
+/// the take before the I/O driver records anything, and still opens a fresh connection.
+#[test]
+fn a_peer_close_between_two_block_on_calls_opens_a_fresh_wss_connection() {
+    run_in_child("peer_close");
+}
+
+/// Runs the ignored test `name` in a child process that trusts a self-signed certificate
+/// through `SSL_CERT_FILE`, which both the fresh and the prepared path read.
+fn run_in_child(name: &str) {
     let names = ["localhost", "127.0.0.1", "::1"].map(String::from).to_vec();
     let identity = rcgen::generate_simple_self_signed(names).unwrap();
-    let dir = std::env::temp_dir().join(format!("livekit-net-server-name-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let (cert, key) = (dir.join("cert.pem"), dir.join("key.pem"));
+    let dir = tempfile::tempdir().unwrap();
+    let (cert, key) = (dir.path().join("cert.pem"), dir.path().join("key.pem"));
     std::fs::write(&cert, identity.cert.pem()).unwrap();
     std::fs::write(&key, identity.signing_key.serialize_pem()).unwrap();
 
     let output = Command::new(std::env::current_exe().unwrap())
-        .args(["server_names", "--exact", "--ignored", "--nocapture"])
+        .args([name, "--exact", "--ignored", "--nocapture"])
         .env("SSL_CERT_FILE", &cert)
         .env(KEY_FILE, &key)
         .env_remove("HTTP_PROXY")
         .env_remove("http_proxy")
         .env_remove("HTTPS_PROXY")
         .env_remove("https_proxy")
-        .output();
-    let _ = std::fs::remove_dir_all(&dir);
+        .output()
+        .unwrap();
 
-    let output = output.unwrap();
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{stdout}{stderr}");
     assert!(stdout.contains("1 passed"), "the child ran no test: {stdout}{stderr}");
 }
 
-#[tokio::test]
-#[ignore = "the child process of fresh_and_prepared_wss_send_the_same_server_name"]
-async fn server_names() {
+/// The server configuration of the child process, from the certificate and key of
+/// [`run_in_child`]. `None` outside that child.
+fn server_config() -> Option<ServerConfig> {
     let (Some(cert), Some(key)) = (std::env::var_os("SSL_CERT_FILE"), std::env::var_os(KEY_FILE))
     else {
-        eprintln!("skipped: only fresh_and_prepared_wss_send_the_same_server_name runs it");
-        return;
+        eprintln!("skipped: only a test of this binary runs it, in a child process");
+        return None;
     };
     let cert = CertificateDer::from_pem_slice(&std::fs::read(cert).unwrap()).unwrap();
     let key = PrivateKeyDer::from_pem_slice(&std::fs::read(key).unwrap()).unwrap();
@@ -87,6 +98,55 @@ async fn server_names() {
         .with_no_client_auth()
         .with_single_cert(vec![cert], key)
         .unwrap();
+    Some(server)
+}
+
+#[test]
+#[ignore = "the child process of a_peer_close_between_two_block_on_calls_opens_a_fresh_wss_connection"]
+fn peer_close() {
+    let Some(server) = server_config() else { return };
+    let ws = livekit_net::ws_client().unwrap();
+    for tickets in [0, 2] {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let mut config = server.clone();
+        config.send_tls13_tickets = tickets;
+        let acceptor = TlsAcceptor::from(Arc::new(config));
+
+        let (listener, url, tls) = runtime.block_on(async {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let url = format!("wss://localhost:{}/rtc", listener.local_addr().unwrap().port());
+            let accepting = async {
+                let socket = accept(&listener).await.expect("no connection within 5 s");
+                acceptor.accept(socket).await
+            };
+            let (prepared, tls) =
+                tokio::join!(livekit_net::begin_ws_preparation().open(&url), accepting);
+            prepared.unwrap_or_else(|e| panic!("prepare, {tickets} tickets: {e}"));
+            let mut tls = tls.unwrap();
+            tls.flush().await.unwrap();
+            (listener, url, tls)
+        });
+        drop(tls);
+        std::thread::sleep(Duration::from_millis(50));
+
+        runtime.block_on(async {
+            let server = tokio::spawn(async move {
+                let socket = accept(&listener).await.expect("the connect opened no connection");
+                tokio_tungstenite::accept_async(acceptor.accept(socket).await.unwrap())
+                    .await
+                    .unwrap();
+            });
+            let connected = ws.connect(url, vec![], 5000).await;
+            connected.unwrap_or_else(|e| panic!("connect, {tickets} tickets: {e}"));
+            server.await.unwrap();
+        });
+    }
+}
+
+#[tokio::test]
+#[ignore = "the child process of fresh_and_prepared_wss_send_the_same_server_name"]
+async fn server_names() {
+    let Some(server) = server_config() else { return };
     let server = Arc::new(server);
     let ws = livekit_net::ws_client().unwrap();
 

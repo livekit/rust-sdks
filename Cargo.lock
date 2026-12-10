@@ -4024,6 +4024,7 @@ dependencies = [
  "rcgen",
  "reqwest 0.12.28",
  "rustls-native-certs",
+ "tempfile",
  "tokio",
  "tokio-rustls",
  "tokio-tungstenite",

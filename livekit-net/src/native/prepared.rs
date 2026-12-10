@@ -29,6 +29,7 @@
 
 use std::{
     future::poll_fn,
+    io::{self, ErrorKind},
     pin::Pin,
     sync::{Mutex, MutexGuard, PoisonError},
     task::Poll,
@@ -37,6 +38,7 @@ use std::{
 
 use tokio::{
     io::{AsyncRead, ReadBuf},
+    net::TcpStream,
     runtime::{self, Handle},
 };
 
@@ -105,7 +107,22 @@ impl Prepared {
     /// Whether the peer sent nothing, closed nothing and failed nothing since the handshake.
     /// A TLS stream processes the records the server sends after the handshake, such as
     /// session tickets, and still reads nothing.
+    ///
+    /// The socket is asked first: tokio reads only what its I/O driver recorded, and a
+    /// current-thread runtime polls the connect before its driver runs.
     async fn is_idle(&mut self) -> bool {
+        let Some(tcp) = tls::tcp(&self.stream) else { return false };
+        match peek(tcp) {
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+            // Wait until the driver records the bytes, so the stream below reads them.
+            Ok(1..) => {
+                if tcp.readable().await.is_err() {
+                    return false;
+                }
+            }
+            // An end or an error from the peer.
+            _ => return false,
+        }
         let mut byte = [0u8; 1];
         let mut buf = ReadBuf::new(&mut byte);
         let stream = &mut self.stream;
@@ -116,6 +133,17 @@ impl Prepared {
         }))
         .await
     }
+}
+
+/// Peeks at `tcp`'s socket through a duplicate of it, without tokio's recorded readiness.
+fn peek(tcp: &TcpStream) -> io::Result<usize> {
+    #[cfg(unix)]
+    let socket = std::os::fd::AsFd::as_fd(tcp).try_clone_to_owned()?;
+    #[cfg(windows)]
+    let socket = std::os::windows::io::AsSocket::as_socket(tcp).try_clone_to_owned()?;
+    let socket = std::net::TcpStream::from(socket);
+    socket.set_nonblocking(true)?;
+    socket.peek(&mut [0u8; 1])
 }
 
 struct Slot {
@@ -276,13 +304,18 @@ pub(super) mod tests {
         EXCLUSIVE.blocking_lock()
     }
 
-    /// The next connection to `listener`, within 5 s, for a test without a runtime.
+    /// The next connection to `listener`, within 5 s, for a test without a runtime. The
+    /// listener is left non-blocking, as [`TcpListener::from_std`] needs, and the connection
+    /// blocking, so a read timeout applies: on macOS it would inherit the listener's mode.
     fn accept_std(listener: &std::net::TcpListener) -> std::net::TcpStream {
         listener.set_nonblocking(true).unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             match listener.accept() {
-                Ok((socket, _)) => break socket,
+                Ok((socket, _)) => {
+                    socket.set_nonblocking(false).unwrap();
+                    break socket;
+                }
                 Err(e)
                     if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline =>
                 {
@@ -712,6 +745,38 @@ pub(super) mod tests {
         prepared.set_read_timeout(Some(PATIENCE)).unwrap();
         assert_eq!(prepared.read(&mut [0u8; 1]).unwrap(), 0, "the prepared connection was used");
         drop(preparing);
+    }
+
+    /// A peer that closes the prepared connection, or sends on it unasked, between two `block_on`
+    /// calls of a current-thread runtime: the connect polls the take before the I/O driver
+    /// records anything, and still opens its own connection.
+    #[test]
+    fn a_peer_end_between_two_block_on_calls_discards_the_connection() {
+        use std::io::Write;
+
+        let _slot = exclusive_blocking();
+        for unsolicited in [None, Some(b"x")] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = url("ws", "127.0.0.1", listener.local_addr().unwrap().port());
+            let runtime =
+                tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            runtime.block_on(prepare(&url)).unwrap();
+            let mut prepared = Some(accept_std(&listener));
+            match unsolicited {
+                Some(bytes) => prepared.as_mut().unwrap().write_all(bytes).unwrap(),
+                None => prepared = None,
+            }
+            std::thread::sleep(Duration::from_millis(50));
+
+            let upgrades = runtime.block_on(async {
+                let server = serve_next(TcpListener::from_std(listener).unwrap());
+                connect(&url, 5000).await.unwrap_or_else(|e| panic!("{unsolicited:?}: {e}"));
+                server.await.unwrap().1
+            });
+
+            assert_eq!(upgrades, 1);
+            drop(prepared);
+        }
     }
 
     /// Outside a Tokio runtime, for example on another executor, a preparation does nothing and

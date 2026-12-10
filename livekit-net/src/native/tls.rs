@@ -51,7 +51,7 @@ mod imp {
     };
     use tokio_tungstenite::MaybeTlsStream;
 
-    use super::{super::direct::connect_tcp, Stream};
+    use super::{super::direct::connect_tcp, Stream, TcpStream};
     use crate::TransportError;
 
     pub(in super::super) const ENABLED: bool = true;
@@ -74,6 +74,15 @@ mod imp {
                 (Self::Fallback, None) => true,
                 _ => false,
             }
+        }
+    }
+
+    /// The TCP stream under `stream`.
+    pub(in super::super) fn tcp(stream: &Stream) -> Option<&TcpStream> {
+        match stream {
+            Stream::Plain(tcp) => Some(tcp),
+            Stream::Rustls(tls) => Some(tls.get_ref().0),
+            _ => None,
         }
     }
 
@@ -238,10 +247,18 @@ mod imp {
     ))
 )))]
 mod imp {
-    use super::Stream;
+    use super::{Stream, TcpStream};
     use crate::TransportError;
 
     pub(in super::super) const ENABLED: bool = false;
+
+    /// The TCP stream under `stream`.
+    pub(in super::super) fn tcp(stream: &Stream) -> Option<&TcpStream> {
+        match stream {
+            Stream::Plain(tcp) => Some(tcp),
+            _ => None,
+        }
+    }
 
     /// No prepared connection has TLS in this build.
     #[derive(Debug)]
@@ -261,4 +278,4 @@ mod imp {
     }
 }
 
-pub(super) use imp::{connect, Provider, ENABLED};
+pub(super) use imp::{connect, tcp, Provider, ENABLED};
