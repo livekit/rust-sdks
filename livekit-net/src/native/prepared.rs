@@ -13,36 +13,42 @@
 // limitations under the License.
 
 //! A WebSocket connection opened ahead of the connect that uses it. [`PreparedSlot::prepare`]
-//! runs TCP and TLS to an endpoint, and the next connect to the same scheme, host and port takes
-//! the open stream and sends its upgrade request at once.
+//! runs TCP, and TLS for `wss`, to an endpoint. The next direct connect to the same scheme, host
+//! and port takes the open stream and sends its upgrade request at once.
 //!
-//! The slot holds one connection. A connection is taken only while it is unexpired and has
-//! read nothing: a byte, a close or an error from the peer before the take discards it, so no
-//! request is ever written on a connection that is known to be gone. Once the request is
-//! written, a failure is returned as it is on a fresh connection, without a retry: the server
-//! can already have acted on the request.
+//! The process has one slot. Each prepare takes a new generation before it opens anything: that
+//! closes the connection the slot holds and outdates every prepare still in flight. A prepare
+//! keeps its connection only while its generation is current. A cancel starts a generation and
+//! opens nothing.
+//!
+//! A connection is taken only while it is unexpired and has read nothing: a byte, a close or an
+//! error from the peer before the take discards it, so no request is written on a connection
+//! that is known to be gone. Once the request is written, a failure is returned as it is on a
+//! fresh connection, without a retry: the server can already have acted on the request.
 
 use std::{
+    future::poll_fn,
     pin::Pin,
-    sync::{Arc, Mutex, PoisonError},
-    task::{Context, Waker},
+    sync::{Mutex, MutexGuard, PoisonError},
+    task::Poll,
     time::{Duration, Instant, SystemTime},
 };
 
-use tokio::{
-    io::{AsyncRead, ReadBuf},
-    net::TcpStream,
-};
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
+use tokio::io::{AsyncRead, ReadBuf};
 
-use super::{direct::connect_tcp, proxy::map_ws_err};
+use super::{direct::connect_tcp, tls, tls::Stream};
 use crate::TransportError;
 
-type Stream = MaybeTlsStream<TcpStream>;
+/// How long after the prepare starts a connect can take its connection. An idle TLS connection
+/// to LiveKit Cloud still answered an upgrade after 65 s, and `livekit-server` after 45 s.
+pub(super) const LIFETIME: Duration = Duration::from_secs(30);
 
-/// How long a prepared connection waits for a connect. An idle TLS connection to LiveKit Cloud
-/// still answered an upgrade after 65 s, and `livekit-server` after 45 s.
-const LIFETIME: Duration = Duration::from_secs(30);
+/// How long TCP and TLS can take, as long as the region host request that this replaces.
+const OPEN_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// The slot of the process.
+pub(super) static SLOT: PreparedSlot =
+    PreparedSlot(Mutex::new(Slot { generation: 0, parked: None }));
 
 /// What a connection is shared by: `ws` and `wss` to one host and port are two endpoints.
 #[derive(Debug, PartialEq, Eq)]
@@ -68,366 +74,384 @@ impl TryFrom<&url::Url> for Endpoint {
 struct Prepared {
     endpoint: Endpoint,
     stream: Stream,
-    opened: Instant,
-    opened_wall: SystemTime,
-    lifetime: Duration,
+    deadline: Instant,
+    wall_deadline: SystemTime,
 }
 
 impl Prepared {
     /// `Instant` stops while the device sleeps and the wall clock can be set back, so both
-    /// clocks must agree that the connection is younger than its lifetime.
+    /// clocks must agree that the deadline is still ahead.
     fn is_fresh(&self) -> bool {
-        self.opened.elapsed() < self.lifetime
-            && self.opened_wall.elapsed().is_ok_and(|age| age < self.lifetime)
+        Instant::now() < self.deadline && SystemTime::now() < self.wall_deadline
     }
 
     /// Whether the peer sent nothing, closed nothing and failed nothing since the handshake.
     /// A TLS stream processes the records the server sends after the handshake, such as
     /// session tickets, and still reads nothing.
-    fn is_idle(&mut self) -> bool {
+    async fn is_idle(&mut self) -> bool {
         let mut byte = [0u8; 1];
         let mut buf = ReadBuf::new(&mut byte);
-        let mut cx = Context::from_waker(Waker::noop());
-        Pin::new(&mut self.stream).poll_read(&mut cx, &mut buf).is_pending()
+        let stream = &mut self.stream;
+        // Without the coop budget: once a task spent it, tokio answers `Pending` before it looks
+        // at the socket, and a closed or written connection would pass as idle.
+        tokio::task::unconstrained(poll_fn(|cx| {
+            Poll::Ready(Pin::new(&mut *stream).poll_read(cx, &mut buf).is_pending())
+        }))
+        .await
     }
 }
 
-/// The one prepared connection of a transport.
-#[derive(Default)]
-pub(super) struct PreparedSlot(Arc<Mutex<Option<Prepared>>>);
+struct Slot {
+    generation: u64,
+    parked: Option<Prepared>,
+}
+
+pub(super) struct PreparedSlot(Mutex<Slot>);
 
 impl PreparedSlot {
     /// Opens TCP, and TLS for `wss`, to `url`'s endpoint, and keeps the connection for the next
-    /// [`Self::take`]. Replaces and closes the connection an earlier call kept.
-    pub(super) async fn prepare(&self, url: &url::Url) -> Result<(), TransportError> {
-        self.prepare_for(url, LIFETIME).await
+    /// [`Self::take`] within `lifetime`, [`LIFETIME`] outside tests. Closes the connection the
+    /// slot held. A `wss` URL is not prepared without the SDK's own TLS: a connect then runs the
+    /// TLS of `tokio-tungstenite`.
+    pub(super) async fn prepare(
+        &'static self,
+        url: &url::Url,
+        lifetime: Duration,
+    ) -> Result<(), TransportError> {
+        let generation = self.next_generation();
+        let (deadline, wall_deadline) = (Instant::now() + lifetime, SystemTime::now() + lifetime);
+        let endpoint = Endpoint::try_from(url)?;
+        let secure = match endpoint.scheme.as_str() {
+            "ws" => false,
+            "wss" if tls::ENABLED => true,
+            "wss" => return Ok(()),
+            other => {
+                return Err(TransportError::Connection(format!(
+                    "cannot prepare a {other} connection"
+                )))
+            }
+        };
+        let open = async {
+            if secure {
+                tls::connect(&endpoint.host, endpoint.port).await
+            } else {
+                connect_tcp(&endpoint.host, endpoint.port).await.map(Stream::Plain)
+            }
+        };
+        let stream = tokio::time::timeout(OPEN_TIMEOUT.min(lifetime), open)
+            .await
+            .map_err(|_| TransportError::Timeout)??;
+        self.publish(generation, Prepared { endpoint, stream, deadline, wall_deadline });
+        Ok(())
     }
 
-    async fn prepare_for(&self, url: &url::Url, lifetime: Duration) -> Result<(), TransportError> {
-        let endpoint = Endpoint::try_from(url)?;
-        let (opened, opened_wall) = (Instant::now(), SystemTime::now());
-        let stream = open(&endpoint).await?;
-        let prepared = Prepared { endpoint, stream, opened, opened_wall, lifetime };
-        let replaced = self.lock().replace(prepared);
-        drop(replaced);
+    /// Closes the connection the slot holds, and outdates every prepare in flight.
+    pub(super) fn cancel(&self) {
+        self.next_generation();
+    }
 
-        // Closes the connection when no connect takes it. Holds the slot weakly, so a dropped
-        // transport does not wait for it.
-        let slot = Arc::downgrade(&self.0);
+    fn next_generation(&self) -> u64 {
+        let mut slot = self.lock();
+        slot.generation += 1;
+        let (generation, replaced) = (slot.generation, slot.parked.take());
+        drop(slot);
+        drop(replaced);
+        generation
+    }
+
+    /// Keeps `prepared` while `generation` is current and its deadline is ahead, and closes it
+    /// at that deadline when no connect took it.
+    fn publish(&'static self, generation: u64, prepared: Prepared) {
+        let deadline = prepared.deadline;
+        let mut slot = self.lock();
+        if slot.generation != generation || !prepared.is_fresh() {
+            drop(slot);
+            return;
+        }
+        slot.parked = Some(prepared);
+        drop(slot);
+
+        // Moved into the task, so it clears the slot also when the runtime drops the task
+        // before or while it sleeps.
+        let expiry = Expiry { slot: self, generation };
         tokio::spawn(async move {
-            tokio::time::sleep(lifetime).await;
-            let Some(slot) = slot.upgrade() else { return };
-            let expired = slot
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .take_if(|prepared| !prepared.is_fresh());
-            drop(expired);
+            let _expiry = expiry;
+            tokio::time::sleep_until(deadline.into()).await;
         });
-        Ok(())
     }
 
     /// Takes the prepared connection when it goes to `url`'s endpoint and is fresh and idle.
     /// A connection that is expired or not idle is closed; one to another endpoint is kept.
-    fn take(&self, url: &url::Url) -> Option<Stream> {
+    pub(super) async fn take(&self, url: &url::Url) -> Option<Stream> {
         let endpoint = Endpoint::try_from(url).ok()?;
-        let mut prepared = {
-            let mut slot = self.lock();
-            slot.take_if(|prepared| prepared.endpoint == endpoint)?
-        };
-        (prepared.is_fresh() && prepared.is_idle()).then_some(prepared.stream)
+        let mut prepared = self.lock().parked.take_if(|prepared| prepared.endpoint == endpoint)?;
+        (prepared.is_fresh() && prepared.is_idle().await).then_some(prepared.stream)
     }
 
-    /// Sends the upgrade request for `url` on the prepared connection, when there is one to
-    /// take. `None` when there is none, and the caller opens its own.
-    pub(super) async fn upgrade(
-        &self,
-        request: http::Request<()>,
-        url: &url::Url,
-    ) -> Option<Result<WebSocketStream<Stream>, TransportError>> {
-        let stream = self.take(url)?;
-        log::debug!("sending the upgrade on the prepared connection");
-        let upgraded = tokio_tungstenite::client_async_with_config(request, stream, None).await;
-        Some(upgraded.map(|(ws, _)| ws).map_err(map_ws_err))
-    }
-
-    fn lock(&self) -> std::sync::MutexGuard<'_, Option<Prepared>> {
+    fn lock(&self) -> MutexGuard<'_, Slot> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
-async fn open(endpoint: &Endpoint) -> Result<Stream, TransportError> {
-    let secure = match endpoint.scheme.as_str() {
-        "ws" => false,
-        "wss" => true,
-        other => {
-            return Err(TransportError::Connection(format!("cannot prepare a {other} connection")))
-        }
-    };
-    let socket = connect_tcp(&endpoint.host, endpoint.port).await?;
-    if secure {
-        tls(&endpoint.host, socket).await
-    } else {
-        Ok(MaybeTlsStream::Plain(socket))
+/// Closes the connection of `generation` when it is still in the slot.
+struct Expiry {
+    slot: &'static PreparedSlot,
+    generation: u64,
+}
+
+impl Drop for Expiry {
+    fn drop(&mut self) {
+        let mut slot = self.slot.lock();
+        let expired = if slot.generation == self.generation { slot.parked.take() } else { None };
+        drop(slot);
+        drop(expired);
     }
-}
-
-/// TLS as `tokio-tungstenite` runs it for a connect without a connector: `native-tls` when that
-/// backend is enabled, otherwise `rustls` with the roots its features select.
-#[cfg(any(feature = "native-tls", feature = "native-tls-vendored"))]
-async fn tls(host: &str, socket: TcpStream) -> Result<Stream, TransportError> {
-    use tokio_native_tls::{native_tls, TlsConnector};
-
-    let tls_error = |e: native_tls::Error| TransportError::Connection(format!("TLS error: {e}"));
-    let connector = TlsConnector::from(native_tls::TlsConnector::new().map_err(tls_error)?);
-    let stream = connector.connect(domain(host), socket).await.map_err(tls_error)?;
-    Ok(MaybeTlsStream::NativeTls(stream))
-}
-
-#[cfg(all(
-    not(any(feature = "native-tls", feature = "native-tls-vendored")),
-    any(
-        feature = "rustls-tls-native-roots",
-        feature = "rustls-tls-webpki-roots",
-        feature = "__rustls-tls"
-    )
-))]
-async fn tls(host: &str, socket: TcpStream) -> Result<Stream, TransportError> {
-    use tokio_rustls::{
-        rustls::{pki_types::ServerName, ClientConfig, RootCertStore},
-        TlsConnector,
-    };
-
-    #[allow(unused_mut)]
-    let mut roots = RootCertStore::empty();
-    #[cfg(feature = "rustls-tls-native-roots")]
-    {
-        let native = rustls_native_certs::load_native_certs();
-        #[cfg(not(feature = "rustls-tls-webpki-roots"))]
-        if native.certs.is_empty() {
-            return Err(TransportError::Connection(format!(
-                "no native root CA certificates found: {:?}",
-                native.errors
-            )));
-        }
-        roots.add_parsable_certificates(native.certs);
-    }
-    #[cfg(feature = "rustls-tls-webpki-roots")]
-    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-
-    let config = ClientConfig::builder().with_root_certificates(roots).with_no_client_auth();
-    let name = ServerName::try_from(domain(host).to_owned())
-        .map_err(|_| TransportError::Connection(format!("invalid DNS name: {host}")))?;
-    let stream = TlsConnector::from(Arc::new(config))
-        .connect(name, socket)
-        .await
-        .map_err(|e| TransportError::Connection(format!("TLS error: {e}")))?;
-    Ok(MaybeTlsStream::Rustls(stream))
-}
-
-/// Without a TLS backend a `wss` connect fails before it sends anything, so there is nothing to
-/// prepare.
-#[cfg(not(any(
-    feature = "native-tls",
-    feature = "native-tls-vendored",
-    feature = "rustls-tls-native-roots",
-    feature = "rustls-tls-webpki-roots",
-    feature = "__rustls-tls"
-)))]
-async fn tls(_host: &str, _socket: TcpStream) -> Result<Stream, TransportError> {
-    Err(TransportError::Connection("wss needs a TLS feature of livekit-net".into()))
-}
-
-/// The name TLS verifies: [`url::Url::host_str`] brackets an IPv6 literal.
-#[cfg(any(
-    feature = "native-tls",
-    feature = "native-tls-vendored",
-    feature = "rustls-tls-native-roots",
-    feature = "rustls-tls-webpki-roots",
-    feature = "__rustls-tls"
-))]
-fn domain(host: &str) -> &str {
-    host.trim_start_matches('[').trim_end_matches(']')
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use tokio::{
-        io::{AsyncReadExt, AsyncWriteExt},
-        net::TcpListener,
+pub(super) mod tests {
+    use std::{
+        future::Future,
+        sync::{
+            atomic::{AtomicUsize, Ordering::SeqCst},
+            Arc,
+        },
     };
-    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
-    const PATIENCE: Duration = Duration::from_millis(300);
+    use tokio::{
+        io::{AsyncReadExt, AsyncWrite, AsyncWriteExt},
+        net::{TcpListener, TcpStream},
+        sync::MutexGuard,
+    };
+    use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
 
-    async fn listener() -> (TcpListener, url::Url) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = url::Url::parse(&format!("ws://{}/rtc", listener.local_addr().unwrap())).unwrap();
-        (listener, url)
+    use super::*;
+    use crate::WsClient;
+
+    pub(in super::super) const PATIENCE: Duration = Duration::from_millis(300);
+
+    static EXCLUSIVE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// Serializes the tests that use the slot of the process.
+    pub(in super::super) async fn exclusive() -> MutexGuard<'static, ()> {
+        EXCLUSIVE.lock().await
     }
 
-    /// Connects as `NativeTransport` does without a proxy: the prepared connection, or a new one.
-    /// Times out, so that a connect on the wrong connection fails the test instead of hanging it.
-    async fn connect(slot: &PreparedSlot, url: &url::Url) -> Result<(), TransportError> {
-        let request = url.as_str().into_client_request().unwrap();
-        let connecting = async {
-            match slot.upgrade(request.clone(), url).await {
-                Some(upgraded) => upgraded.map(drop),
-                None => super::super::direct::connect_direct(request, url).await.map(drop),
-            }
+    pub(in super::super) async fn bind(ip: &str) -> std::io::Result<(TcpListener, u16)> {
+        let listener = TcpListener::bind((ip, 0)).await?;
+        let port = listener.local_addr()?.port();
+        Ok((listener, port))
+    }
+
+    pub(in super::super) fn url(scheme: &str, host: &str, port: u16) -> url::Url {
+        url::Url::parse(&format!("{scheme}://{host}:{port}/rtc")).unwrap()
+    }
+
+    pub(in super::super) async fn prepare(url: &url::Url) -> Result<(), TransportError> {
+        super::super::prepare_ws(url.as_str()).await
+    }
+
+    /// The connect of the built-in transport, with a timeout of `timeout_ms`.
+    pub(in super::super) async fn connect(
+        url: &url::Url,
+        timeout_ms: u64,
+    ) -> Result<(), TransportError> {
+        super::super::default_transport()
+            .connect(url.to_string(), vec![], timeout_ms)
+            .await
+            .map(drop)
+    }
+
+    /// Answers the upgrade on `socket`, and counts it in `upgrades`.
+    pub(in super::super) async fn answer<S>(socket: S, upgrades: Arc<AtomicUsize>)
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
+        // The callback type of `tungstenite` fixes the error.
+        #[allow(clippy::result_large_err)]
+        let count = |_: &Request, response: Response| {
+            upgrades.fetch_add(1, SeqCst);
+            Ok(response)
         };
-        tokio::time::timeout(Duration::from_secs(5), connecting).await.expect("connect timed out")
-    }
-
-    /// Accepts one connection and answers its upgrade.
-    async fn accept_upgrade(socket: TcpStream) {
-        tokio_tungstenite::accept_async(socket).await.unwrap();
+        tokio_tungstenite::accept_hdr_async(socket, count).await.expect("the upgrade");
     }
 
     /// Whether the peer of `socket` closed it, rather than leaving it open and silent.
-    async fn closed(socket: &mut TcpStream) -> bool {
+    pub(in super::super) async fn closed(socket: &mut TcpStream) -> bool {
         let mut byte = [0u8; 1];
         matches!(tokio::time::timeout(PATIENCE, socket.read(&mut byte)).await, Ok(Ok(0) | Err(_)))
     }
 
-    async fn no_other_connection(listener: &TcpListener) -> bool {
+    pub(in super::super) async fn no_other_connection(listener: &TcpListener) -> bool {
         tokio::time::timeout(PATIENCE, listener.accept()).await.is_err()
     }
 
+    /// Answers the upgrade of the next connection to `listener`, on a task.
+    fn serve_next(listener: TcpListener) -> tokio::task::JoinHandle<(TcpListener, usize)> {
+        tokio::spawn(async move {
+            let upgrades = Arc::new(AtomicUsize::new(0));
+            answer(listener.accept().await.unwrap().0, Arc::clone(&upgrades)).await;
+            (listener, upgrades.load(SeqCst))
+        })
+    }
+
+    /// Polls `future` with the coop budget of the task spent at its first poll, as it is after
+    /// a busy stretch of the task.
+    async fn with_spent_budget<F: Future>(future: F) -> F::Output {
+        use tokio::task::coop;
+
+        let mut future = std::pin::pin!(future);
+        let mut first = true;
+        poll_fn(|cx| {
+            if std::mem::take(&mut first) {
+                for _ in 0..1024 {
+                    if !coop::has_budget_remaining() {
+                        break;
+                    }
+                    if let Poll::Ready(restore) = coop::poll_proceed(cx) {
+                        restore.made_progress();
+                    }
+                }
+                assert!(!coop::has_budget_remaining(), "the budget is not spent");
+            }
+            future.as_mut().poll(cx)
+        })
+        .await
+    }
+
+    async fn plain(url: &url::Url) -> Prepared {
+        let endpoint = Endpoint::try_from(url).unwrap();
+        let stream = Stream::Plain(connect_tcp(&endpoint.host, endpoint.port).await.unwrap());
+        let (deadline, wall_deadline) = (Instant::now() + LIFETIME, SystemTime::now() + LIFETIME);
+        Prepared { endpoint, stream, deadline, wall_deadline }
+    }
+
+    fn is_parked() -> bool {
+        SLOT.lock().parked.is_some()
+    }
+
+    /// One TCP connection and one upgrade request. Fails when the connect opens its own.
     #[tokio::test]
-    async fn connect_uses_the_prepared_connection() {
-        let (listener, url) = listener().await;
-        let slot = PreparedSlot::default();
-        slot.prepare(&url).await.unwrap();
+    async fn connect_takes_the_prepared_connection() {
+        let _slot = exclusive().await;
+        let (listener, port) = bind("127.0.0.1").await.unwrap();
+        let url = url("ws", "127.0.0.1", port);
+        prepare(&url).await.unwrap();
         let (socket, _) = listener.accept().await.unwrap();
 
-        let server = tokio::spawn(accept_upgrade(socket));
-        connect(&slot, &url).await.unwrap();
-
+        let upgrades = Arc::new(AtomicUsize::new(0));
+        let server = tokio::spawn(answer(socket, Arc::clone(&upgrades)));
+        connect(&url, 5000).await.unwrap();
         server.await.unwrap();
-        assert!(no_other_connection(&listener).await);
-        assert!(slot.lock().is_none());
+
+        assert!(no_other_connection(&listener).await, "the connect opened its own connection");
+        assert_eq!(upgrades.load(SeqCst), 1);
+        assert!(!is_parked());
     }
 
     #[tokio::test]
     async fn another_endpoint_leaves_the_prepared_connection() {
-        let (prepared_listener, prepared_url) = listener().await;
-        let (listener, url) = listener().await;
-        let slot = PreparedSlot::default();
-        slot.prepare(&prepared_url).await.unwrap();
+        let _slot = exclusive().await;
+        let (prepared_listener, prepared_port) = bind("127.0.0.1").await.unwrap();
+        let (listener, port) = bind("127.0.0.1").await.unwrap();
+        prepare(&url("ws", "127.0.0.1", prepared_port)).await.unwrap();
         let (mut prepared, _) = prepared_listener.accept().await.unwrap();
 
-        let server =
-            tokio::spawn(async move { accept_upgrade(listener.accept().await.unwrap().0).await });
-        connect(&slot, &url).await.unwrap();
-        server.await.unwrap();
+        let server = serve_next(listener);
+        connect(&url("ws", "127.0.0.1", port), 5000).await.unwrap();
+        assert_eq!(server.await.unwrap().1, 1);
 
         assert!(!closed(&mut prepared).await);
-        assert!(slot.lock().is_some());
+        assert!(is_parked());
+        SLOT.cancel();
     }
 
     /// `ws` prepared and `wss` connected to the same host and port do not share a connection.
     #[tokio::test]
     async fn another_scheme_leaves_the_prepared_connection() {
-        let (listener, url) = listener().await;
-        let slot = PreparedSlot::default();
-        slot.prepare(&url).await.unwrap();
+        let _slot = exclusive().await;
+        let (listener, port) = bind("127.0.0.1").await.unwrap();
+        prepare(&url("ws", "127.0.0.1", port)).await.unwrap();
         let (mut prepared, _) = listener.accept().await.unwrap();
 
-        let mut secure = url.clone();
-        secure.set_scheme("wss").unwrap();
         // The listener speaks no TLS, so the connect fails once its own connection is dropped.
         let own = async { tokio::time::timeout(PATIENCE, listener.accept()).await.map(drop) };
-        let (result, own) = tokio::join!(connect(&slot, &secure), own);
+        let secure = url("wss", "127.0.0.1", port);
+        let (result, own) = tokio::join!(connect(&secure, 5000), own);
 
         assert!(own.is_ok(), "the wss connect opened no connection of its own");
         assert!(result.is_err());
         assert!(!closed(&mut prepared).await);
-        assert!(slot.lock().is_some());
-    }
-
-    #[tokio::test]
-    async fn an_expired_connection_is_closed_and_not_taken() {
-        let (listener, url) = listener().await;
-        let slot = PreparedSlot::default();
-        slot.prepare_for(&url, Duration::from_millis(50)).await.unwrap();
-        let (mut prepared, _) = listener.accept().await.unwrap();
-
-        assert!(closed(&mut prepared).await, "the expired connection stayed open");
-        assert!(slot.lock().is_none());
-
-        let server =
-            tokio::spawn(async move { accept_upgrade(listener.accept().await.unwrap().0).await });
-        connect(&slot, &url).await.unwrap();
-        server.await.unwrap();
-    }
-
-    /// The take checks the age itself, so a connection whose timer has not run yet is refused.
-    #[tokio::test]
-    async fn an_expired_connection_is_not_taken_before_its_timer() {
-        let (listener, url) = listener().await;
-        let slot = PreparedSlot::default();
-        slot.prepare(&url).await.unwrap();
-        let (mut prepared, _) = listener.accept().await.unwrap();
-        slot.lock().as_mut().unwrap().lifetime = Duration::ZERO;
-
-        let server =
-            tokio::spawn(async move { accept_upgrade(listener.accept().await.unwrap().0).await });
-        connect(&slot, &url).await.unwrap();
-        server.await.unwrap();
-
-        assert!(closed(&mut prepared).await);
-    }
-
-    #[tokio::test]
-    async fn a_newer_prepare_closes_the_older_connection() {
-        let (listener, url) = listener().await;
-        let slot = PreparedSlot::default();
-        slot.prepare(&url).await.unwrap();
-        let (mut first, _) = listener.accept().await.unwrap();
-        slot.prepare(&url).await.unwrap();
-        let (second, _) = listener.accept().await.unwrap();
-
-        assert!(closed(&mut first).await, "the replaced connection stayed open");
-
-        let server = tokio::spawn(accept_upgrade(second));
-        connect(&slot, &url).await.unwrap();
-        server.await.unwrap();
-        assert!(no_other_connection(&listener).await);
+        assert!(is_parked());
+        SLOT.cancel();
     }
 
     /// A peer that closes the prepared connection, or sends on it unasked, before the take: the
-    /// connect opens its own connection and sends one request there.
+    /// connect opens its own connection and sends one request there. Also with the coop budget
+    /// spent, when tokio answers `Pending` without looking at the socket.
     #[tokio::test]
     async fn a_peer_end_before_the_take_discards_the_connection() {
-        for unsolicited in [None, Some(b"x")] {
-            let (listener, url) = listener().await;
-            let slot = PreparedSlot::default();
-            slot.prepare(&url).await.unwrap();
-            let (mut prepared, _) = listener.accept().await.unwrap();
-            match unsolicited {
-                Some(bytes) => prepared.write_all(bytes).await.unwrap(),
-                None => drop(prepared),
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
+        let _slot = exclusive().await;
+        for spent_budget in [false, true] {
+            for unsolicited in [None, Some(b"x")] {
+                let (listener, port) = bind("127.0.0.1").await.unwrap();
+                let url = url("ws", "127.0.0.1", port);
+                prepare(&url).await.unwrap();
+                let (mut prepared, _) = listener.accept().await.unwrap();
+                match unsolicited {
+                    Some(bytes) => prepared.write_all(bytes).await.unwrap(),
+                    None => drop(prepared),
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
 
-            let server =
-                tokio::spawn(
-                    async move { accept_upgrade(listener.accept().await.unwrap().0).await },
-                );
-            connect(&slot, &url).await.unwrap();
-            server.await.unwrap();
+                let server = serve_next(listener);
+                let connecting = connect(&url, 5000);
+                let result = if spent_budget {
+                    with_spent_budget(connecting).await
+                } else {
+                    connecting.await
+                };
+                result.unwrap_or_else(|e| panic!("{unsolicited:?}, {spent_budget}: {e}"));
+                let (listener, upgrades) = server.await.unwrap();
+
+                assert_eq!(upgrades, 1);
+                assert!(no_other_connection(&listener).await);
+            }
         }
+    }
+
+    /// A server that never answers the upgrade: the connect times out after one request, on the
+    /// prepared connection.
+    #[tokio::test]
+    async fn a_stalled_upgrade_times_out_after_one_request() {
+        let _slot = exclusive().await;
+        let (listener, port) = bind("127.0.0.1").await.unwrap();
+        let url = url("ws", "127.0.0.1", port);
+        prepare(&url).await.unwrap();
+        let (mut prepared, _) = listener.accept().await.unwrap();
+
+        let server = tokio::spawn(async move {
+            let mut received = Vec::new();
+            let _ = prepared.read_to_end(&mut received).await;
+            received
+        });
+        let result = connect(&url, 300).await;
+        let received = server.await.unwrap();
+
+        assert!(matches!(result, Err(TransportError::Timeout)), "{result:?}");
+        assert_eq!(received.windows(9).filter(|bytes| bytes == b"GET /rtc ").count(), 1);
+        assert!(no_other_connection(&listener).await);
     }
 
     /// A failure after the request is written reaches the caller, on the prepared connection
     /// and without a second one.
     #[tokio::test]
     async fn a_failure_after_the_request_is_not_retried() {
+        let _slot = exclusive().await;
         for status in [None, Some("401 Unauthorized")] {
-            let (listener, url) = listener().await;
-            let slot = PreparedSlot::default();
-            slot.prepare(&url).await.unwrap();
+            let (listener, port) = bind("127.0.0.1").await.unwrap();
+            let url = url("ws", "127.0.0.1", port);
+            prepare(&url).await.unwrap();
             let (mut prepared, _) = listener.accept().await.unwrap();
 
             let server = tokio::spawn(async move {
@@ -437,11 +461,9 @@ mod tests {
                     let answer = format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\n\r\n");
                     prepared.write_all(answer.as_bytes()).await.unwrap();
                 }
-                drop(prepared);
-                listener
             });
-            let result = connect(&slot, &url).await;
-            let listener = server.await.unwrap();
+            let result = connect(&url, 5000).await;
+            server.await.unwrap();
 
             match status {
                 Some(_) => assert!(matches!(result, Err(TransportError::Http { status: 401 }))),
@@ -449,6 +471,167 @@ mod tests {
             }
             assert!(no_other_connection(&listener).await);
         }
+    }
+
+    #[tokio::test]
+    async fn an_untaken_connection_is_closed_at_its_deadline() {
+        let _slot = exclusive().await;
+        let (listener, port) = bind("127.0.0.1").await.unwrap();
+        SLOT.prepare(&url("ws", "127.0.0.1", port), Duration::from_millis(50)).await.unwrap();
+        let (mut prepared, _) = listener.accept().await.unwrap();
+
+        assert!(closed(&mut prepared).await, "the expired connection stayed open");
+        assert!(!is_parked());
+    }
+
+    /// The take checks both clocks itself, so a connection whose timer has not run yet is
+    /// refused.
+    #[tokio::test]
+    async fn an_expired_connection_is_not_taken_before_its_timer() {
+        let _slot = exclusive().await;
+        for wall_clock in [false, true] {
+            let (listener, port) = bind("127.0.0.1").await.unwrap();
+            let url = url("ws", "127.0.0.1", port);
+            prepare(&url).await.unwrap();
+            let (mut prepared, _) = listener.accept().await.unwrap();
+            if let Some(parked) = SLOT.lock().parked.as_mut() {
+                match wall_clock {
+                    true => parked.wall_deadline = SystemTime::now(),
+                    false => parked.deadline = Instant::now(),
+                }
+            }
+
+            let server = serve_next(listener);
+            connect(&url, 5000).await.unwrap();
+            assert_eq!(server.await.unwrap().1, 1);
+            assert!(closed(&mut prepared).await);
+        }
+    }
+
+    /// An open that completes after its deadline, by either clock, is closed, not kept.
+    #[tokio::test]
+    async fn an_open_past_its_deadline_is_not_kept() {
+        let _slot = exclusive().await;
+        for wall_clock in [false, true] {
+            let (listener, port) = bind("127.0.0.1").await.unwrap();
+            let generation = SLOT.next_generation();
+            let mut late = plain(&url("ws", "127.0.0.1", port)).await;
+            match wall_clock {
+                true => late.wall_deadline = SystemTime::now(),
+                false => late.deadline = Instant::now(),
+            }
+            SLOT.publish(generation, late);
+            let (mut socket, _) = listener.accept().await.unwrap();
+
+            assert!(closed(&mut socket).await);
+            assert!(!is_parked());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_newer_prepare_closes_the_older_connection() {
+        let _slot = exclusive().await;
+        let (listener, port) = bind("127.0.0.1").await.unwrap();
+        let url = url("ws", "127.0.0.1", port);
+        prepare(&url).await.unwrap();
+        let (mut first, _) = listener.accept().await.unwrap();
+        prepare(&url).await.unwrap();
+        let (second, _) = listener.accept().await.unwrap();
+
+        assert!(closed(&mut first).await, "the replaced connection stayed open");
+
+        let upgrades = Arc::new(AtomicUsize::new(0));
+        let server = tokio::spawn(answer(second, Arc::clone(&upgrades)));
+        connect(&url, 5000).await.unwrap();
+        server.await.unwrap();
+        assert!(no_other_connection(&listener).await);
+    }
+
+    /// Two prepares in flight: the later one is kept, whichever of them finishes first.
+    #[tokio::test]
+    async fn the_later_prepare_wins_in_either_completion_order() {
+        let _slot = exclusive().await;
+        for later_finishes_first in [false, true] {
+            let (earlier_listener, earlier_port) = bind("127.0.0.1").await.unwrap();
+            let (later_listener, later_port) = bind("127.0.0.1").await.unwrap();
+            let (earlier_url, later_url) =
+                (url("ws", "127.0.0.1", earlier_port), url("ws", "127.0.0.1", later_port));
+
+            let earlier = SLOT.next_generation();
+            let later = SLOT.next_generation();
+            let (earlier_stream, later_stream) =
+                (plain(&earlier_url).await, plain(&later_url).await);
+            if later_finishes_first {
+                SLOT.publish(later, later_stream);
+                SLOT.publish(earlier, earlier_stream);
+            } else {
+                SLOT.publish(earlier, earlier_stream);
+                SLOT.publish(later, later_stream);
+            }
+
+            let (mut earlier_socket, _) = earlier_listener.accept().await.unwrap();
+            let (mut later_socket, _) = later_listener.accept().await.unwrap();
+            assert!(closed(&mut earlier_socket).await);
+            assert!(!closed(&mut later_socket).await);
+            let later = Endpoint::try_from(&later_url).unwrap();
+            assert!(SLOT.lock().parked.as_ref().is_some_and(|parked| parked.endpoint == later));
+            SLOT.cancel();
+        }
+    }
+
+    /// A cancel closes the connection of a prepare in flight, and one already kept.
+    #[tokio::test]
+    async fn a_cancel_closes_the_connection_before_or_after_its_publish() {
+        let _slot = exclusive().await;
+        let (listener, port) = bind("127.0.0.1").await.unwrap();
+        let url = url("ws", "127.0.0.1", port);
+
+        let generation = SLOT.next_generation();
+        let in_flight = plain(&url).await;
+        crate::cancel_prepared_ws_connection();
+        SLOT.publish(generation, in_flight);
+        let (mut socket, _) = listener.accept().await.unwrap();
+        assert!(closed(&mut socket).await, "a prepare cancelled in flight kept its connection");
+        assert!(!is_parked());
+
+        prepare(&url).await.unwrap();
+        let (mut socket, _) = listener.accept().await.unwrap();
+        crate::cancel_prepared_ws_connection();
+        assert!(closed(&mut socket).await, "the cancel left the kept connection open");
+        assert!(!is_parked());
+    }
+
+    #[test]
+    fn the_expiry_timer_clears_the_slot_when_its_runtime_shuts_down() {
+        use std::io::Read;
+
+        let _slot = EXCLUSIVE.blocking_lock();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = url("ws", "127.0.0.1", listener.local_addr().unwrap().port());
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(prepare(&url)).unwrap();
+        let (mut prepared, _) = listener.accept().unwrap();
+
+        drop(runtime);
+
+        assert!(!is_parked(), "the slot kept a connection of a stopped runtime");
+        prepared.set_read_timeout(Some(PATIENCE)).unwrap();
+        assert_eq!(prepared.read(&mut [0u8; 1]).unwrap(), 0);
+    }
+
+    /// Without the SDK's own TLS a `wss` connect runs another TLS, so nothing is prepared.
+    #[tokio::test]
+    async fn a_wss_prepare_without_the_sdk_tls_opens_nothing() {
+        if tls::ENABLED {
+            return;
+        }
+        let _slot = exclusive().await;
+        let (listener, port) = bind("127.0.0.1").await.unwrap();
+
+        prepare(&url("wss", "127.0.0.1", port)).await.unwrap();
+
+        assert!(no_other_connection(&listener).await);
+        assert!(!is_parked());
     }
 
     #[test]

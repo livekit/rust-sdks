@@ -206,9 +206,11 @@ impl RegionUrlProvider {
         Ok(())
     }
 
-    /// Undoes [`Self::prepare`] for `url`'s host: stops its refresh, and the next connect starts
-    /// at `url`.
+    /// Undoes [`Self::prepare`] for `url`'s host: stops its refresh, so the next connect starts
+    /// at `url`. Also closes the connection that the prepare opened, for any `url`, with
+    /// [`livekit_net::cancel_prepared_ws_connection`].
     pub fn cancel_prepared(url: &str) {
+        livekit_net::cancel_prepared_ws_connection();
         let Ok(host) = region_host(url) else { return };
         if let Some(refresh) = prepared_refreshes().lock().remove(&host) {
             refresh.abort();
@@ -593,20 +595,26 @@ mod tests {
         assert_eq!(RegionUrlProvider::take_prepared(URL), None, "the prepare was not undone");
     }
 
-    /// `prepare` opens the connection to the region it picks, and to the URL itself when there
-    /// is no region, with the scheme the connect uses.
+    /// The connection that `prepare` opens goes to the region it picked, or to the URL itself
+    /// when there is none, with the scheme the connect uses. `tests/prepare_connection.rs`
+    /// runs the real prepare and cancel: a registered client, as the mock is, turns them off.
     #[tokio::test]
-    async fn prepare_opens_the_connection_the_connect_dials() {
-        crate::test_transport::install_mock_transport();
+    async fn the_prepared_connection_goes_where_the_connect_dials() {
         const URL: &str = "https://prepare-first-url.livekit.cloud";
+        let host = region_host(URL).unwrap();
 
         assert_eq!(
             first_signal_url(URL).as_deref(),
             Some("wss://prepare-first-url.livekit.cloud/")
         );
-        RegionUrlProvider::prepare(URL, "tok").await.expect("prepare");
-        assert_eq!(first_signal_url(URL).as_deref(), Some("wss://us-mock.livekit.cloud/"));
+        region_cache().insert(host.clone(), vec!["wss://first-url.livekit.cloud".into()], None);
+        prepared_refreshes().lock().insert(host, tokio::spawn(std::future::pending()));
+        assert_eq!(first_signal_url(URL).as_deref(), Some("wss://first-url.livekit.cloud/"));
         RegionUrlProvider::cancel_prepared(URL);
+        assert_eq!(
+            first_signal_url(URL).as_deref(),
+            Some("wss://prepare-first-url.livekit.cloud/")
+        );
 
         assert_eq!(
             first_signal_url("http://localhost:7880").as_deref(),

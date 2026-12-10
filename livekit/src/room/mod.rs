@@ -639,7 +639,9 @@ impl Room {
     ///
     /// Then opens the TCP and TLS connection that the connect's signal WebSocket uses, to that
     /// region or to `url`. The connect sends its WebSocket upgrade on it at once. One connection
-    /// is kept per process, and it is closed when no connect takes it within 30 s.
+    /// is kept per process, and it is closed when no connect takes it within 30 s. A `wss` URL
+    /// gets this only with the `rustls-tls-native-roots` TLS feature, and no URL gets it when a
+    /// proxy is set.
     ///
     /// Best effort: a failure is logged, and the next connect starts at `url` as usual.
     pub async fn prepare_connection(url: &str, token: &str) {
@@ -648,8 +650,8 @@ impl Room {
         }
     }
 
-    /// Undoes [`Room::prepare_connection`] for `url`: stops its background refresh, and the next
-    /// connect to `url` starts at `url`.
+    /// Undoes [`Room::prepare_connection`] for `url`: stops its background refresh, so the next
+    /// connect to `url` starts at `url`, and closes the connection it opened.
     pub fn cancel_prepared_connection(url: &str) {
         RegionUrlProvider::cancel_prepared(url);
     }

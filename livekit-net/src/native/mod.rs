@@ -16,6 +16,7 @@ mod connection;
 mod direct;
 mod prepared;
 mod proxy;
+mod tls;
 
 use crate::{
     Header, HttpClient, HttpMethod, HttpResponse, TransportError, WsClient, WsConnectResult,
@@ -40,7 +41,6 @@ pub struct NativeTransport {
     // reqwest pools connections per client, so a per-request client would redo
     // TCP/TLS setup (and root-store loading) on every call.
     http: reqwest::Client,
-    prepared: prepared::PreparedSlot,
 }
 
 impl NativeTransport {
@@ -50,7 +50,7 @@ impl NativeTransport {
             .build()
             // `reqwest::Client::new` panics the same way.
             .expect("the TLS backend initializes");
-        Self { http, prepared: Default::default() }
+        Self { http }
     }
 }
 
@@ -79,7 +79,7 @@ fn downgrades(from: &url::Url, to: &url::Url) -> bool {
 /// The shared default transport behind the registry fallback. Memoized because
 /// consumers resolve a client per request: a fresh transport per resolution
 /// would defeat its connection pooling.
-pub(crate) fn default_transport() -> Arc<NativeTransport> {
+fn default_transport() -> Arc<NativeTransport> {
     use std::sync::OnceLock;
     static DEFAULT: OnceLock<Arc<NativeTransport>> = OnceLock::new();
     Arc::clone(DEFAULT.get_or_init(|| Arc::new(NativeTransport::new())))
@@ -142,10 +142,16 @@ impl WsClient for NativeTransport {
         }
 
         let connect_fut = async {
-            if let Some(upgraded) = self.prepared.upgrade(request.clone(), &parsed).await {
-                return upgraded;
+            // Read once, so that a proxy set after the prepare never sees the prepared direct
+            // connection used.
+            let proxy = self::proxy::proxy_for(&parsed)?;
+            if proxy.is_none() {
+                if let Some(stream) = prepared::SLOT.take(&parsed).await {
+                    log::debug!("sending the upgrade on the prepared connection");
+                    return self::direct::handshake(request, stream).await;
+                }
             }
-            self::proxy::connect_ws(request, &parsed).await
+            self::proxy::connect_ws(request, &parsed, proxy).await
         };
 
         let ws = tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), connect_fut)
@@ -156,16 +162,20 @@ impl WsClient for NativeTransport {
     }
 }
 
-impl NativeTransport {
-    /// Opens the connection that the next WebSocket connect to `url`'s endpoint uses. Without
-    /// effect when a proxy is configured for `url`, as that connect goes through the proxy.
-    pub(crate) async fn prepare_ws(&self, url: &str) -> Result<(), TransportError> {
-        let url = url::Url::parse(url).map_err(|e| TransportError::Connection(e.to_string()))?;
-        if self::proxy::proxy_env(&url).is_ok_and(|proxy| !proxy.is_empty()) {
-            return Ok(());
-        }
-        self.prepared.prepare(&url).await
+/// Opens the connection that the next direct WebSocket connect to `url`'s endpoint takes. Builds
+/// no [`NativeTransport`]: its reqwest client needs a crypto provider that the build can lack.
+pub(crate) async fn prepare_ws(url: &str) -> Result<(), TransportError> {
+    let url = url::Url::parse(url).map_err(|e| TransportError::Connection(e.to_string()))?;
+    if self::proxy::proxy_for(&url)?.is_some() {
+        // That connect goes through the proxy, so it takes nothing.
+        prepared::SLOT.cancel();
+        return Ok(());
     }
+    prepared::SLOT.prepare(&url, prepared::LIFETIME).await
+}
+
+pub(crate) fn cancel_prepared_ws() {
+    prepared::SLOT.cancel();
 }
 
 #[async_trait::async_trait]
