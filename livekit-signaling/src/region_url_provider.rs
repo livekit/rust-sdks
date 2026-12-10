@@ -209,8 +209,9 @@ impl RegionUrlProvider {
     }
 
     /// Undoes [`Self::prepare`] for `url`'s host: stops its refresh, so the next connect starts
-    /// at `url`. Also closes the connection that the prepare opened, for any `url`, with
-    /// [`livekit_net::cancel_prepared_ws_connection`].
+    /// at `url`. Also keeps a socket from being parked, for any `url`, with
+    /// [`livekit_net::cancel_prepared_ws_connection`]. A region lookup in flight still starts
+    /// its refresh when it ends, as before.
     pub fn cancel_prepared(url: &str) {
         livekit_net::cancel_prepared_ws_connection();
         let Ok(host) = region_host(url) else { return };

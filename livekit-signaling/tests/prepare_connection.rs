@@ -25,6 +25,12 @@ use tokio::{io::AsyncReadExt, net::TcpListener};
 /// the cancel closes.
 #[tokio::test]
 async fn cancel_prepared_closes_the_connection_to_a_self_hosted_url() {
+    for name in ["HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy"] {
+        std::env::remove_var(name);
+    }
+    for name in ["ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy"] {
+        std::env::remove_var(name);
+    }
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
 

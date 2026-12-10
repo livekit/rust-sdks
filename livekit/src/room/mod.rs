@@ -643,10 +643,15 @@ impl Room {
     /// connect takes it within 30 s of this call. No URL gets this when a proxy is set.
     ///
     /// A `wss` URL gets this only when `rustls-tls-native-roots` is the only TLS feature. The
-    /// prepared TLS trusts the native roots only. A connect without a prepared connection keeps
-    /// the TLS of `tokio-tungstenite`, which also trusts the roots of any other TLS feature that
-    /// another crate enables on it. A server that only those roots verify fails the
-    /// preparation, and the connect opens its own connection as usual.
+    /// prepared connection uses the SDK's rustls with the platform's native roots, from
+    /// `rustls-native-certs`, which reads `SSL_CERT_FILE` when it is set.
+    ///
+    /// - Warning: A connect without a prepared connection uses the TLS of `tokio-tungstenite`.
+    ///   When another crate in the app enables its `native-tls` feature, that is native TLS,
+    ///   which can trust other CAs. For example, on Windows with `SSL_CERT_FILE` set, rustls
+    ///   trusts that file and Schannel the system store. A prepared connect can then succeed
+    ///   against a server that a fresh connect rejects. Both paths always verify the server. An
+    ///   app that needs the exact policy of a fresh connect can skip `prepare_connection`.
     ///
     /// Best effort: a failure is logged, and the next connect starts at `url` as usual.
     pub async fn prepare_connection(url: &str, token: &str) {
@@ -656,10 +661,11 @@ impl Room {
     }
 
     /// Undoes [`Room::prepare_connection`] for `url`: stops its background refresh, so the next
-    /// connect to `url` starts at `url`. Also closes the prepared connection, whichever URL it
-    /// is for, because the process keeps one, and keeps a preparation in flight from keeping
-    /// one. A TLS handshake in flight is not stopped: it ends within 3 s, and its connection is
-    /// then closed.
+    /// connect to `url` starts at `url`. Also keeps a socket from being parked: the prepared
+    /// connection is closed, whichever URL it is for, because the process keeps one, and a
+    /// `prepare_connection` that began before this call parks nothing. A TLS handshake in flight
+    /// is not stopped: it ends within 3 s, and its connection is then closed. A region lookup in
+    /// flight is not stopped either: its refresh still starts when it ends, as before.
     pub fn cancel_prepared_connection(url: &str) {
         RegionUrlProvider::cancel_prepared(url);
     }

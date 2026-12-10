@@ -133,8 +133,8 @@ impl WsPreparation {
     ///
     /// The connection is closed when no connect takes it within 30 s of
     /// [`begin_ws_preparation`]. A connect does not take it once the server closed it or sent
-    /// anything on it, when the connect runs on another Tokio runtime, or when a proxy is set
-    /// for the connect.
+    /// anything on it, when the connect runs on another Tokio runtime, when the process
+    /// installed another default crypto provider since, or when a proxy is set for the connect.
     ///
     /// Best effort: only the built-in transport uses it, so this does nothing when a host
     /// registered its own client with [`set_ws_client`], when a proxy is set for `url`, or
@@ -142,11 +142,15 @@ impl WsPreparation {
     /// every connect of the built-in transport does.
     ///
     /// A `wss` URL is prepared only when `rustls-tls-native-roots` is the only TLS feature of
-    /// this crate. The prepared TLS trusts the native roots only, and builds its rustls
-    /// configuration for each preparation. A fresh connect keeps the TLS of
-    /// `tokio-tungstenite`, which also trusts the roots of any other TLS feature that another
-    /// crate enables on it. A server that only those roots verify fails the preparation, and
-    /// the connect opens its own connection as usual.
+    /// this crate. The prepared connection uses the SDK's rustls with the platform's native
+    /// roots, from `rustls-native-certs`, which reads `SSL_CERT_FILE` when it is set.
+    ///
+    /// - Warning: A connect without a prepared connection uses the TLS of `tokio-tungstenite`.
+    ///   When another crate in the app enables its `native-tls` feature, that is native TLS,
+    ///   which can trust other CAs. For example, on Windows with `SSL_CERT_FILE` set, rustls
+    ///   trusts that file and Schannel the system store. A prepared connect can then succeed
+    ///   against a server that a fresh connect rejects. Both paths always verify the server. An
+    ///   app that needs the exact policy of a fresh connect can skip the preparation.
     ///
     /// A failure is returned for logging, and the next connect opens its own connection.
     pub async fn open(self, url: &str) -> Result<(), TransportError> {
@@ -165,10 +169,10 @@ impl WsPreparation {
     }
 }
 
-/// Keeps no prepared connection: the connection that [`WsPreparation::open`] kept is closed, and
-/// a preparation in flight keeps nothing, whichever URL either is for, because the process has
-/// one. A TLS handshake in flight is not stopped: it runs until it ends, at most 3 s, and its
-/// connection is then closed.
+/// Keeps a socket from being parked: closes the one that [`WsPreparation::open`] parked, and a
+/// preparation that began before this call parks nothing, whichever URL either is for, because
+/// the process has one. A TLS handshake in flight is not stopped: it runs until it ends, at most
+/// 3 s, and its connection is then closed.
 pub fn cancel_prepared_ws_connection() {
     #[cfg(feature = "native")]
     native::cancel_prepared_ws();

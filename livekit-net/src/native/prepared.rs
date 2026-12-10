@@ -87,6 +87,8 @@ pub(crate) struct Ticket {
 struct Prepared {
     endpoint: Endpoint,
     stream: Stream,
+    /// The crypto provider of a `wss` stream.
+    provider: Option<tls::Provider>,
     /// The runtime whose I/O driver the stream is registered with.
     runtime: runtime::Id,
     deadline: Instant,
@@ -155,18 +157,20 @@ impl PreparedSlot {
         };
         let open = async {
             if secure {
-                tls::connect(&endpoint.host, endpoint.port).await
+                let (stream, provider) = tls::connect(&endpoint.host, endpoint.port).await?;
+                Ok((stream, Some(provider)))
             } else {
-                connect_tcp(&endpoint.host, endpoint.port).await.map(Stream::Plain)
+                connect_tcp(&endpoint.host, endpoint.port).await.map(|s| (Stream::Plain(s), None))
             }
         };
         let left = ticket.deadline.saturating_duration_since(Instant::now());
-        let stream = tokio::time::timeout(OPEN_TIMEOUT.min(left), open)
+        let (stream, provider) = tokio::time::timeout(OPEN_TIMEOUT.min(left), open)
             .await
             .map_err(|_| TransportError::Timeout)??;
         let Ticket { generation, deadline, wall_deadline } = ticket;
         let runtime = runtime.id();
-        self.publish(generation, Prepared { endpoint, stream, runtime, deadline, wall_deadline });
+        let prepared = Prepared { endpoint, stream, provider, runtime, deadline, wall_deadline };
+        self.publish(generation, prepared);
         Ok(())
     }
 
@@ -206,14 +210,16 @@ impl PreparedSlot {
     }
 
     /// Takes the prepared connection when it goes to `url`'s endpoint, was opened on the
-    /// current runtime, and is fresh and idle. A connection that fails a check is closed before
+    /// current runtime with the crypto provider the process still has, and is fresh and idle. A connection that fails a check is closed before
     /// anything is written on it; one to another endpoint is kept.
     pub(super) async fn take(&self, url: &url::Url) -> Option<Stream> {
         let endpoint = Endpoint::try_from(url).ok()?;
         let runtime = Handle::try_current().ok()?.id();
         let mut prepared = self.lock().parked.take_if(|prepared| prepared.endpoint == endpoint)?;
         // Another runtime's stream is not polled at all: its driver can be idle.
-        let usable = prepared.runtime == runtime && prepared.is_fresh();
+        let usable = prepared.runtime == runtime
+            && prepared.provider.as_ref().is_none_or(tls::Provider::is_current)
+            && prepared.is_fresh();
         (usable && prepared.is_idle().await).then_some(prepared.stream)
     }
 
@@ -404,7 +410,7 @@ pub(super) mod tests {
         let stream = Stream::Plain(connect_tcp(&endpoint.host, endpoint.port).await.unwrap());
         let (deadline, wall_deadline) = (Instant::now() + LIFETIME, SystemTime::now() + LIFETIME);
         let runtime = Handle::current().id();
-        Prepared { endpoint, stream, runtime, deadline, wall_deadline }
+        Prepared { endpoint, stream, provider: None, runtime, deadline, wall_deadline }
     }
 
     fn is_parked() -> bool {
