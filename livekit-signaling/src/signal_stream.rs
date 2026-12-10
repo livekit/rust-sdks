@@ -26,6 +26,16 @@ use super::{SignalError, SignalResult};
 /// that never answers must not hold the stream lock hostage.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// Upper bound for a single write, applied here rather than only in the transport so
+/// host-provided transports are covered too.
+///
+/// A write to a peer that has silently gone away otherwise parks until the transport gives
+/// up, which for a native socket means waiting out the kernel's TCP retransmits. The writer
+/// is serial, so that one write stalls every message behind it, and callers that park in
+/// [`SignalStream::send`] cannot act on the failure while it does — the heartbeat in
+/// particular cannot reach its own deadline to start recovery.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+
 #[derive(Debug)]
 enum InternalMessage {
     Signal {
@@ -151,21 +161,47 @@ impl SignalStream {
                 InternalMessage::Signal { signal, response_chn } => {
                     let data = proto::SignalRequest { message: Some(signal) }.encode_to_vec();
 
-                    if let Err(err) = conn.send(data).await {
+                    let sent = match tokio::time::timeout(WRITE_TIMEOUT, conn.send(data)).await {
                         // A send failure is a broken/closed socket, not a timeout —
                         // map it through the shared taxonomy so callers branching on
                         // Connection vs Timeout take the right path.
-                        let _ = response_chn.send(Err(err.into()));
+                        Ok(result) => result.map_err(SignalError::from),
+                        Err(_) => Err(SignalError::Timeout(
+                            "timed out writing to the signal transport".into(),
+                        )),
+                    };
+
+                    let failed = sent.is_err();
+                    let _ = response_chn.send(sent);
+                    if failed {
                         break;
                     }
-
-                    let _ = response_chn.send(Ok(()));
                 }
                 InternalMessage::Close => break,
             }
         }
 
-        conn.close().await;
+        // Fail everything already queued *before* touching the transport.
+        //
+        // These senders would otherwise only resolve when this task returns and drops the
+        // receiver, which is after the cleanup below. Cleanup can block on the very
+        // transport that just failed — closing it may try to flush the socket that
+        // stalled — and until it returns, every caller parked in `send` stays parked. The
+        // heartbeat is one of them, and it cannot reach the deadline that would start a
+        // reconnect while it waits on a write that will never land.
+        internal_rx.close();
+        while let Some(msg) = internal_rx.recv().await {
+            if let InternalMessage::Signal { response_chn, .. } = msg {
+                let _ = response_chn.send(Err(SignalError::SendError));
+            }
+        }
+
+        // Bounded for the same reason: this is the failed transport's own cleanup, so it
+        // cannot be trusted to return. Nothing waits on the socket after this point, so
+        // abandoning the close only leaks the connection object until it is dropped.
+        if tokio::time::timeout(CLOSE_TIMEOUT, conn.close()).await.is_err() {
+            log::warn!("timed out closing the signal transport; abandoning it");
+        }
     }
 
     /// This task is used to read incoming messages from the websocket
@@ -267,6 +303,60 @@ mod tests {
         })
         .await
         .expect("a stream task still holds the connection");
+    }
+
+    /// Fails every write and then never finishes closing — the shape of a transport whose
+    /// peer has silently gone away.
+    struct FailedWriteStalledCloseConn;
+
+    #[async_trait::async_trait]
+    impl WsConnection for FailedWriteStalledCloseConn {
+        async fn send(&self, _frame: Vec<u8>) -> Result<(), TransportError> {
+            Err(TransportError::Timeout)
+        }
+        async fn recv(&self) -> Result<Option<Vec<u8>>, TransportError> {
+            std::future::pending().await
+        }
+        async fn close(&self) {
+            std::future::pending::<()>().await
+        }
+    }
+
+    /// A caller queued behind a failed write must not wait for the transport's cleanup.
+    ///
+    /// The writer is serial, so a failed write leaves whatever it had already accepted
+    /// sitting in its channel. Those senders used to resolve only when the writer returned
+    /// and dropped its receiver — after an unbounded `close()` on the transport that just
+    /// failed. The heartbeat is one such caller, and while it waits it cannot reach the
+    /// deadline that starts a reconnect, so a stalled close kept the session from
+    /// recovering at all.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_write_resolves_the_sends_queued_behind_it() {
+        let (stream, _events) = SignalStream::spawn(Arc::new(FailedWriteStalledCloseConn));
+        let stream = Arc::new(stream);
+
+        let queued: Vec<_> = (0..4)
+            .map(|_| {
+                let stream = stream.clone();
+                tokio::spawn(async move {
+                    let ping = proto::signal_request::Message::PingReq(proto::Ping {
+                        timestamp: 0,
+                        rtt: 0,
+                    });
+                    stream.send(ping).await
+                })
+            })
+            .collect();
+
+        // The first write fails; the rest are either queued behind it or rejected outright.
+        // Either way every one of them must come back, and without waiting out `close()`.
+        for task in queued {
+            let result = tokio::time::timeout(CLOSE_TIMEOUT + Duration::from_secs(2), task)
+                .await
+                .expect("a send queued behind a failed write never resolved")
+                .expect("send task panicked");
+            assert!(result.is_err(), "a failed write reported success");
+        }
     }
 
     #[tokio::test]

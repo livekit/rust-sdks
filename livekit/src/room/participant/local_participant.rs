@@ -594,94 +594,72 @@ impl LocalParticipant {
         publication
     }
 
-    pub async fn set_metadata(&self, metadata: String) -> RoomResult<()> {
-        if let Ok(response) = timeout(REQUEST_TIMEOUT, {
-            let request_id = self.inner.rtc_engine.session().signal_client().next_request_id();
-            self.inner
-                .rtc_engine
-                .send_request(proto::signal_request::Message::UpdateMetadata(
-                    proto::UpdateParticipantMetadata {
-                        metadata,
-                        name: self.name(),
-                        attributes: Default::default(),
-                        request_id,
-                        ..Default::default()
-                    },
-                ))
-                .await;
-            self.inner.rtc_engine.get_response(request_id)
-        })
-        .await
-        {
-            match response.reason() {
+    /// Sends an `UpdateMetadata` request and waits for the server to answer it.
+    ///
+    /// Both the send and the wait are inside the timeout. The signal send goes through the
+    /// signal write task, which can block on a socket whose peer has gone away, so leaving
+    /// it outside leaves the caller unbounded even though the response wait is bounded.
+    ///
+    /// The waiter is registered before the send, so a response that comes back faster than
+    /// the send call returns still finds somewhere to land.
+    async fn update_participant_metadata(
+        &self,
+        request: impl FnOnce(u32) -> proto::UpdateParticipantMetadata,
+    ) -> RoomResult<()> {
+        // Keep ID allocation, response registration and sending on the same session,
+        // even if a full reconnect replaces the engine's session in between.
+        let session = self.inner.rtc_engine.session();
+        let signal = session.signal_client();
+        let request_id = signal.next_request_id();
+        let waiter = session.register_response(request_id);
+        let exchange = async {
+            signal.send(proto::signal_request::Message::UpdateMetadata(request(request_id))).await;
+            waiter.recv().await
+        };
+
+        match timeout(REQUEST_TIMEOUT, exchange).await {
+            Ok(Ok(response)) => match response.reason() {
                 Reason::Ok => Ok(()),
                 reason => Err(RoomError::Request { reason, message: response.message }),
-            }
-        } else {
-            Err(RoomError::Engine(EngineError::Signal(SignalError::Timeout(
+            },
+            Ok(Err(error)) => Err(RoomError::Engine(error)),
+            Err(_) => Err(RoomError::Engine(EngineError::Signal(SignalError::Timeout(
                 "request timeout".into(),
-            ))))
+            )))),
         }
+    }
+
+    pub async fn set_metadata(&self, metadata: String) -> RoomResult<()> {
+        self.update_participant_metadata(|request_id| proto::UpdateParticipantMetadata {
+            metadata,
+            name: self.name(),
+            attributes: Default::default(),
+            request_id,
+            ..Default::default()
+        })
+        .await
     }
 
     pub async fn set_attributes(&self, attributes: HashMap<String, String>) -> RoomResult<()> {
-        if let Ok(response) = timeout(REQUEST_TIMEOUT, {
-            let request_id = self.inner.rtc_engine.session().signal_client().next_request_id();
-            self.inner
-                .rtc_engine
-                .send_request(proto::signal_request::Message::UpdateMetadata(
-                    proto::UpdateParticipantMetadata {
-                        attributes,
-                        metadata: self.metadata(),
-                        name: self.name(),
-                        request_id,
-                        ..Default::default()
-                    },
-                ))
-                .await;
-            self.inner.rtc_engine.get_response(request_id)
+        self.update_participant_metadata(|request_id| proto::UpdateParticipantMetadata {
+            attributes,
+            metadata: self.metadata(),
+            name: self.name(),
+            request_id,
+            ..Default::default()
         })
         .await
-        {
-            match response.reason() {
-                Reason::Ok => Ok(()),
-                reason => Err(RoomError::Request { reason, message: response.message }),
-            }
-        } else {
-            Err(RoomError::Engine(EngineError::Signal(SignalError::Timeout(
-                "request timeout".into(),
-            ))))
-        }
     }
 
     pub async fn set_name(&self, name: String) -> RoomResult<()> {
-        if let Ok(response) = timeout(REQUEST_TIMEOUT, {
-            let request_id = self.inner.rtc_engine.session().signal_client().next_request_id();
-            self.inner
-                .rtc_engine
-                .send_request(proto::signal_request::Message::UpdateMetadata(
-                    proto::UpdateParticipantMetadata {
-                        name,
-                        metadata: self.metadata(),
-                        attributes: Default::default(),
-                        request_id,
-                        ..Default::default()
-                    },
-                ))
-                .await;
-            self.inner.rtc_engine.get_response(request_id)
+        self.update_participant_metadata(|request_id| proto::UpdateParticipantMetadata {
+            name,
+            metadata: self.metadata(),
+            attributes: Default::default(),
+            request_id,
+            ..Default::default()
         })
         .await
-        {
-            match response.reason() {
-                Reason::Ok => Ok(()),
-                reason => Err(RoomError::Request { reason, message: response.message }),
-            }
-        } else {
-            Err(RoomError::Engine(EngineError::Signal(SignalError::Timeout(
-                "request timeout".into(),
-            ))))
-        }
     }
 
     pub async fn send_chat_message(
@@ -1208,24 +1186,29 @@ impl LocalParticipant {
         let request_id = session.signal_client().next_request_id();
 
         // Success is reported via `StoreDataBlobResponse` and error via `RequestResponse`;
-        // both carry the request id, so both paths are correlated by it.
-        let store_ok_response = session.store_data_blob_response(request_id);
-        let store_error_response = session.get_response(request_id);
+        // both carry the request id, so both paths are correlated by it. Registering both
+        // here, rather than when the futures below are first polled, means a response that
+        // beats the send call's return still finds a waiter.
+        let store_ok_response = session.register_store_data_blob_response(request_id);
+        let store_error_response = session.register_response(request_id);
 
         let request = proto::StoreDataBlobRequest { blob: Some(blob), request_id };
-        self.inner
-            .rtc_engine
-            .send_request(proto::signal_request::Message::StoreDataBlobRequest(request))
-            .await;
 
+        // The send is inside the timeout: it goes through the signal write task, which can
+        // block on a socket whose peer has gone away.
         timeout(Self::DATA_BLOB_REQUEST_TIMEOUT, async {
+            session
+                .signal_client()
+                .send(proto::signal_request::Message::StoreDataBlobRequest(request))
+                .await;
             tokio::select! {
-                _ = store_ok_response => Ok(()),
-                error = store_error_response => Err(error),
+                result = store_ok_response.recv() => result.map(|_| Ok(())),
+                error = store_error_response.recv() => error.map(Err),
             }
         })
         .await
         .map_err(|_| RoomError::Internal("store data blob timed out".into()))?
+        .map_err(RoomError::Engine)?
         .map_err(|error| {
             RoomError::Internal(format!(
                 "store data blob request failed ({:?}): {}",
@@ -1245,28 +1228,34 @@ impl LocalParticipant {
         let request_id = session.signal_client().next_request_id();
 
         // Success is reported via `GetDataBlobResponse` and error via `RequestResponse`;
-        // both carry the request id, so both paths are correlated by it.
-        let get_ok_response = session.get_data_blob_response(request_id);
-        let get_error_response = session.get_response(request_id);
+        // both carry the request id, so both paths are correlated by it. Registering both
+        // here, rather than when the futures below are first polled, means a response that
+        // beats the send call's return still finds a waiter.
+        let get_ok_response = session.register_get_data_blob_response(request_id);
+        let get_error_response = session.register_response(request_id);
 
         let request = proto::GetDataBlobRequest {
             key: Some(key),
             participant_identity: participant.0,
             request_id,
         };
-        self.inner
-            .rtc_engine
-            .send_request(proto::signal_request::Message::GetDataBlobRequest(request))
-            .await;
 
+        // The send is inside the timeout: it goes through the signal write task, which can
+        // block on a socket whose peer has gone away.
         let response = timeout(Self::DATA_BLOB_REQUEST_TIMEOUT, async {
+            session
+                .signal_client()
+                .send(proto::signal_request::Message::GetDataBlobRequest(request))
+                .await;
             tokio::select! {
-                response = get_ok_response => Ok(response),
-                error = get_error_response => Err(error),
+                response = get_ok_response.recv() => response.map(Ok),
+                error = get_error_response.recv() => error.map(Err),
             }
         })
         .await
-        .map_err(|_| EngineError::Signal(SignalError::Timeout("get data blob timed out".into())))?;
+        .map_err(|_| {
+            EngineError::Signal(SignalError::Timeout("get data blob timed out".into()))
+        })??;
 
         match response {
             Ok(response) => {

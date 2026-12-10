@@ -18,7 +18,7 @@ use std::{
     fmt::Debug,
     future::Future,
     sync::{
-        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering},
         Arc,
     },
     time::{Duration, Instant},
@@ -87,6 +87,14 @@ pub struct PcGenerationSnapshot {
 
 pub const ICE_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 pub const TRACK_PUBLISH_TIMEOUT: Duration = Duration::from_secs(10);
+/// Bounds how long a queued data packet may wait for the data-channel task to dispatch it.
+///
+/// The transport is already known to be connected by the time a packet is queued (see
+/// [`SessionInner::ensure_publisher_connected`]), so this only covers the backpressure
+/// drain. It must stay bounded because the caller holds the engine's reconnect read lock
+/// for the whole wait: an unbounded wait here blocks the reconnect that would recover the
+/// very transport the packet is waiting on.
+pub const PUBLISH_DATA_TIMEOUT: Duration = Duration::from_secs(30);
 /// The server confirms join-time tracks before it answers the join offer, so the confirmation
 /// has normally arrived once the connection is up; this only bounds a missing one.
 const JOIN_TRACK_CONFIRM_TIMEOUT: Duration = Duration::from_secs(1);
@@ -287,6 +295,9 @@ struct PublishPacketRequest {
 
     /// Notifies the caller once the request has been fulfilled.
     completion_tx: oneshot::Sender<Result<(), EngineError>>,
+
+    /// Arbitrates dispatch against timeout and cancellation.
+    dispatch: Arc<PacketDispatch>,
 }
 
 #[derive(Debug)]
@@ -294,11 +305,56 @@ struct PublishDataRequest {
     /// Encoded data packet.
     encoded_packet: EncodedPacket,
 
-    /// Notifies the caller once the request has been fulfilled.
-    ///
-    /// For retries, this will be `None`.
-    ///
+    /// Notifies the caller once the request has been fulfilled; absent for retries.
     completion_tx: Option<oneshot::Sender<Result<(), EngineError>>>,
+
+    /// Arbitrates initial dispatch against cancellation; retries are already committed.
+    dispatch: Option<Arc<PacketDispatch>>,
+}
+
+/// Atomically decides whether cancellation or dispatch owns a pending packet.
+#[derive(Debug, Default)]
+struct PacketDispatch(AtomicU8);
+
+impl PacketDispatch {
+    const PENDING: u8 = 0;
+    const DISPATCHING: u8 = 1;
+    const CANCELLED: u8 = 2;
+    const REJECTED: u8 = 3;
+
+    /// Claims the packet for sending unless its publisher cancelled it first.
+    fn try_dispatch(&self) -> bool {
+        self.0
+            .compare_exchange(Self::PENDING, Self::DISPATCHING, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    /// Records that the data channel definitively refused a claimed packet.
+    fn reject(&self) {
+        self.0.store(Self::REJECTED, Ordering::Release);
+    }
+
+    /// Cancels a pending packet, returning whether it is guaranteed not to be sent.
+    fn cancel(&self) -> bool {
+        match self.0.compare_exchange(
+            Self::PENDING,
+            Self::CANCELLED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => true,
+            Err(state) => matches!(state, Self::CANCELLED | Self::REJECTED),
+        }
+    }
+}
+
+/// Cancels an undispatched packet when its publishing future is dropped.
+struct CancelPendingPacket(Arc<PacketDispatch>);
+
+impl Drop for CancelPendingPacket {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
 }
 
 #[derive(Debug)]
@@ -1222,17 +1278,60 @@ impl RtcSession {
         self.inner.data_channel_receive_states()
     }
 
-    pub async fn get_response(&self, request_id: u32) -> proto::RequestResponse {
+    pub async fn get_response(&self, request_id: u32) -> EngineResult<proto::RequestResponse> {
         self.inner.get_response(request_id).await
     }
 
+    /// Registers interest in the response to `request_id` now, so the caller can register
+    /// before sending the request. See [`ResponseWaiter`].
+    pub fn register_response(&self, request_id: u32) -> ResponseWaiter<proto::RequestResponse> {
+        ResponseWaiter::register(
+            self.inner.clone(),
+            request_id,
+            |session| &session.pending_requests,
+            "request",
+        )
+    }
+
+    /// As [`Self::register_response`], for the `GetDataBlob` success response.
+    pub fn register_get_data_blob_response(
+        &self,
+        request_id: u32,
+    ) -> ResponseWaiter<proto::GetDataBlobResponse> {
+        ResponseWaiter::register(
+            self.inner.clone(),
+            request_id,
+            |session| &session.pending_get_data_blob_requests,
+            "get data blob",
+        )
+    }
+
+    /// As [`Self::register_response`], for the `StoreDataBlob` success response.
+    pub fn register_store_data_blob_response(
+        &self,
+        request_id: u32,
+    ) -> ResponseWaiter<proto::StoreDataBlobResponse> {
+        ResponseWaiter::register(
+            self.inner.clone(),
+            request_id,
+            |session| &session.pending_store_data_blob_requests,
+            "store data blob",
+        )
+    }
+
     /// Awaits the successful [`GetDataBlobResponse`][proto::GetDataBlobResponse] for `request_id`.
-    pub async fn get_data_blob_response(&self, request_id: u32) -> proto::GetDataBlobResponse {
+    pub async fn get_data_blob_response(
+        &self,
+        request_id: u32,
+    ) -> EngineResult<proto::GetDataBlobResponse> {
         self.inner.get_data_blob_response(request_id).await
     }
 
     /// Awaits the successful [`StoreDataBlobResponse`][proto::StoreDataBlobResponse] for `request_id`.
-    pub async fn store_data_blob_response(&self, request_id: u32) -> proto::StoreDataBlobResponse {
+    pub async fn store_data_blob_response(
+        &self,
+        request_id: u32,
+    ) -> EngineResult<proto::StoreDataBlobResponse> {
         self.inner.store_data_blob_response(request_id).await
     }
 }
@@ -1371,10 +1470,8 @@ impl SessionInner {
         mut close_rx: watch::Receiver<bool>,
     ) {
         let mut lossy_buffered_amount = 0;
-        let mut reliable_buffered_amount = 0;
         let mut lossy_queue = VecDeque::new();
-        let mut reliable_queue = VecDeque::new();
-        let mut retry_queue = TxQueue::new();
+        let mut reliable = ReliableDataQueue::new();
 
         loop {
             tokio::select! {
@@ -1413,6 +1510,7 @@ impl SessionInner {
                                 detail: DataChannelEventDetail::PublishData(PublishDataRequest {
                                     encoded_packet,
                                     completion_tx: request.completion_tx.into(),
+                                    dispatch: Some(request.dispatch),
                                 })
                             };
                             if let Err(err) = self.dc_emitter.send(ev) {
@@ -1424,12 +1522,12 @@ impl SessionInner {
                                 DataPacketKind::Lossy => {
                                     lossy_queue.push_back(request);
                                     let threshold = self.lossy_dc_buffered_amount_low_threshold.load(Ordering::Relaxed);
-                                    self._send_until_threshold(DataPacketKind::Lossy, threshold, &mut lossy_buffered_amount, &mut lossy_queue, &mut retry_queue);
+                                    self._send_until_threshold(DataPacketKind::Lossy, threshold, &mut lossy_buffered_amount, &mut lossy_queue, &mut reliable.replay);
                                 }
                                 DataPacketKind::Reliable => {
-                                    reliable_queue.push_back(request);
+                                    reliable.pending.push_back(request);
                                     let threshold = self.reliable_dc_buffered_amount_low_threshold.load(Ordering::Relaxed);
-                                    self._send_until_threshold(DataPacketKind::Reliable, threshold, &mut reliable_buffered_amount, &mut reliable_queue, &mut retry_queue);
+                                    reliable.dispatch(threshold, |data| self.send_data_packet(DataPacketKind::Reliable, data));
                                 }
                             }
                         }
@@ -1444,24 +1542,17 @@ impl SessionInner {
                                         lossy_buffered_amount -= sent;
                                     }
                                     let threshold = self.lossy_dc_buffered_amount_low_threshold.load(Ordering::Relaxed);
-                                    self._send_until_threshold(DataPacketKind::Lossy, threshold, &mut lossy_buffered_amount, &mut lossy_queue, &mut retry_queue);
+                                    self._send_until_threshold(DataPacketKind::Lossy, threshold, &mut lossy_buffered_amount, &mut lossy_queue, &mut reliable.replay);
                                 }
                                 DataPacketKind::Reliable => {
-                                    if reliable_buffered_amount < sent {
-                                        log::error!("unexpected buffer size detected: reliable_buffered_amount={}, sent={}", reliable_buffered_amount, sent);
-                                        reliable_buffered_amount = 0;
-                                    } else {
-                                        reliable_buffered_amount -= sent;
-                                    }
                                     let threshold = self.reliable_dc_buffered_amount_low_threshold.load(Ordering::Relaxed);
-                                    self._send_until_threshold(DataPacketKind::Reliable, threshold, &mut reliable_buffered_amount, &mut reliable_queue, &mut retry_queue);
-                                    retry_queue.trim(reliable_buffered_amount as usize);
+                                    reliable.on_bytes_sent(sent, threshold, |data| self.send_data_packet(DataPacketKind::Reliable, data));
                                 }
                             }
                         }
                         DataChannelEventDetail::RetryFrom(last_sequence) => {
                             assert!(event.kind == DataPacketKind::Reliable);
-                            self._enqueue_for_retry_from(last_sequence, &mut retry_queue);
+                            self._enqueue_for_retry_from(last_sequence, &mut reliable.replay);
                         }
                     }
                 },
@@ -1483,27 +1574,19 @@ impl SessionInner {
         request_queue: &mut VecDeque<PublishDataRequest>,
         retry_queue: &mut TxQueue<EncodedPacket>,
     ) {
-        while *buffered_amount <= threshold {
-            let Some(request) = request_queue.pop_front() else {
-                break;
-            };
+        send_queued_packets(kind, threshold, buffered_amount, request_queue, retry_queue, |data| {
+            self.send_data_packet(kind, data)
+        });
+    }
 
-            *buffered_amount += request.encoded_packet.data.len() as u64;
-            let result = self
-                .data_channel(SignalTarget::Publisher, kind)
-                .unwrap()
-                .send(&request.encoded_packet.data, true)
-                .map_err(|err| {
-                    EngineError::Internal(format!("failed to send data packet: {:?}", err).into())
-                });
-
-            if let Some(completion_tx) = request.completion_tx {
-                _ = completion_tx.send(result);
-            }
-            if kind == DataPacketKind::Reliable {
-                retry_queue.enqueue(request.encoded_packet);
-            }
-        }
+    /// Sends one packet to the native publisher channel for its reliability kind.
+    fn send_data_packet(&self, kind: DataPacketKind, data: &[u8]) -> EngineResult<()> {
+        self.data_channel(SignalTarget::Publisher, kind)
+            .expect("publisher data channel must exist")
+            .send(data, true)
+            .map_err(|err| {
+                EngineError::Internal(format!("failed to send data packet: {:?}", err).into())
+            })
     }
 
     fn _enqueue_for_retry_from(
@@ -1531,6 +1614,8 @@ impl SessionInner {
                 detail: DataChannelEventDetail::PublishData(PublishDataRequest {
                     encoded_packet,
                     completion_tx: None,
+                    // A retry has no publisher left to report back to.
+                    dispatch: None,
                 }),
             };
             if let Err(err) = self.dc_emitter.send(ev) {
@@ -2569,11 +2654,13 @@ impl SessionInner {
 
         // Send through the queue with backpressure
         let (completion_tx, completion_rx) = oneshot::channel();
+        let pending = CancelPendingPacket(Arc::new(PacketDispatch::default()));
         let ev = DataChannelEvent {
             kind,
             detail: DataChannelEventDetail::PublishPacket(PublishPacketRequest {
                 packet,
                 completion_tx,
+                dispatch: pending.0.clone(),
             }),
         };
         if let Err(err) = self.dc_emitter.send(ev) {
@@ -2581,9 +2668,23 @@ impl SessionInner {
                 format!("Failed to enqueue publish packet request: {:?}", err).into(),
             ));
         };
-        completion_rx.await.map_err(|e| {
-            EngineError::Internal(format!("failed to receive data from dc_task: {:?}", e).into())
-        })?
+        match tokio::time::timeout(PUBLISH_DATA_TIMEOUT, completion_rx).await {
+            Ok(result) => result.map_err(|e| {
+                EngineError::Internal(
+                    format!("failed to receive data from dc_task: {:?}", e).into(),
+                )
+            })?,
+            Err(_) => {
+                let not_sent = pending.0.cancel();
+                let reason = if not_sent {
+                    "timed out waiting for the data channel to accept the packet; it was not sent"
+                } else {
+                    "timed out after dispatch started; the packet may or may not have been \
+                     delivered, so resending it may duplicate the operation"
+                };
+                Err(EngineError::Connection(reason.into()))
+            }
+        }
     }
 
     /// This reconnection if more seemless compared to the full reconnection implemented in
@@ -3002,25 +3103,41 @@ impl SessionInner {
             .collect()
     }
 
-    async fn get_response(&self, request_id: u32) -> proto::RequestResponse {
+    // The pending-request senders are dropped when the session is torn down, which is a
+    // normal race against any in-flight request. Report that as an error rather than
+    // panicking: these run inside FFI request tasks, where a panic means the request's
+    // callback is never sent and the caller waits forever.
+    async fn get_response(&self, request_id: u32) -> EngineResult<proto::RequestResponse> {
         let (tx, rx) = oneshot::channel();
         self.pending_requests.lock().insert(request_id, tx);
         let _guard = PendingResponseGuard::new(&self.pending_requests, request_id);
-        rx.await.unwrap()
+        rx.await.map_err(|_| Self::response_sender_dropped("request"))
     }
 
-    async fn get_data_blob_response(&self, request_id: u32) -> proto::GetDataBlobResponse {
+    async fn get_data_blob_response(
+        &self,
+        request_id: u32,
+    ) -> EngineResult<proto::GetDataBlobResponse> {
         let (tx, rx) = oneshot::channel();
         self.pending_get_data_blob_requests.lock().insert(request_id, tx);
         let _guard = PendingResponseGuard::new(&self.pending_get_data_blob_requests, request_id);
-        rx.await.expect("data blob response sender dropped")
+        rx.await.map_err(|_| Self::response_sender_dropped("get data blob"))
     }
 
-    async fn store_data_blob_response(&self, request_id: u32) -> proto::StoreDataBlobResponse {
+    async fn store_data_blob_response(
+        &self,
+        request_id: u32,
+    ) -> EngineResult<proto::StoreDataBlobResponse> {
         let (tx, rx) = oneshot::channel();
         self.pending_store_data_blob_requests.lock().insert(request_id, tx);
         let _guard = PendingResponseGuard::new(&self.pending_store_data_blob_requests, request_id);
-        rx.await.expect("store data blob response sender dropped")
+        rx.await.map_err(|_| Self::response_sender_dropped("store data blob"))
+    }
+
+    fn response_sender_dropped(what: &str) -> EngineError {
+        EngineError::Connection(
+            format!("the session ended before the server answered the {what}").into(),
+        )
     }
 }
 
@@ -3030,6 +3147,163 @@ fn parse_sdp_max_message_size(sdp: &str) -> Option<u64> {
     sdp.lines()
         .find_map(|line| line.trim().strip_prefix("a=max-message-size:"))
         .and_then(|value| value.trim().parse::<u64>().ok())
+}
+
+/// Dispatches queued packets while maintaining accepted-byte and reliable replay accounting.
+fn send_queued_packets(
+    kind: DataPacketKind,
+    threshold: u64,
+    buffered_amount: &mut u64,
+    request_queue: &mut VecDeque<PublishDataRequest>,
+    retry_queue: &mut TxQueue<EncodedPacket>,
+    mut send: impl FnMut(&[u8]) -> EngineResult<()>,
+) {
+    while *buffered_amount <= threshold {
+        let Some(request) = request_queue.pop_front() else {
+            break;
+        };
+
+        // Dispatch and cancellation must claim the same state atomically. Checking
+        // receiver closure separately would let a timeout report "not sent" just
+        // before this task transmits the packet.
+        if request.dispatch.as_ref().is_some_and(|dispatch| !dispatch.try_dispatch()) {
+            continue;
+        }
+
+        let len = request.encoded_packet.data.len() as u64;
+        *buffered_amount += len;
+        let result = send(&request.encoded_packet.data);
+
+        let accepted = result.is_ok();
+        if !accepted {
+            if let Some(dispatch) = &request.dispatch {
+                dispatch.reject();
+            }
+            // The bytes never reached the data channel, so no BufferedAmountChange
+            // will ever account for them. Leaving them counted permanently inflates
+            // `buffered_amount`; once it exceeds `threshold` this loop stops popping
+            // and every later request waits on a drain event that cannot arrive.
+            *buffered_amount -= len;
+        }
+
+        if let Some(completion_tx) = request.completion_tx {
+            _ = completion_tx.send(result);
+        }
+
+        // Only packets the data channel accepted may enter the replay queue. That
+        // queue is trimmed against `buffered_amount`, so an entry with no bytes behind
+        // it makes the queue outgrow the counter and the trim then discards packets
+        // that have not drained yet — dropping them from a replay that still needs
+        // them. A rejected packet also has nothing to replay: it never went out, and
+        // its sender has already been told so.
+        if accepted && kind == DataPacketKind::Reliable {
+            retry_queue.enqueue(request.encoded_packet);
+        }
+    }
+
+    // Every byte in the replay queue must still be counted in `buffered_amount`,
+    // because the queue is trimmed against that counter: an entry with no buffered
+    // bytes behind it makes the queue outgrow the counter, and the trim then discards
+    // packets that have not drained yet.
+    debug_assert!(
+        kind != DataPacketKind::Reliable || retry_queue.buffered_size() as u64 <= *buffered_amount,
+        "replay queue ({} bytes) outgrew the data channel's buffered amount ({} bytes)",
+        retry_queue.buffered_size(),
+        *buffered_amount,
+    );
+}
+
+/// Owns reliable packet buffering and replay through enqueue, drain and retry events.
+struct ReliableDataQueue {
+    buffered_amount: u64,
+    pending: VecDeque<PublishDataRequest>,
+    replay: TxQueue<EncodedPacket>,
+}
+
+impl ReliableDataQueue {
+    /// Creates an empty reliable sender queue.
+    fn new() -> Self {
+        Self { buffered_amount: 0, pending: VecDeque::new(), replay: TxQueue::new() }
+    }
+
+    /// Sends pending packets while the native channel has buffer headroom.
+    fn dispatch(&mut self, threshold: u64, send: impl FnMut(&[u8]) -> EngineResult<()>) {
+        send_queued_packets(
+            DataPacketKind::Reliable,
+            threshold,
+            &mut self.buffered_amount,
+            &mut self.pending,
+            &mut self.replay,
+            send,
+        );
+    }
+
+    /// Accounts for a native drain before dispatching the next queued packets.
+    fn on_bytes_sent(
+        &mut self,
+        sent: u64,
+        threshold: u64,
+        send: impl FnMut(&[u8]) -> EngineResult<()>,
+    ) {
+        if self.buffered_amount < sent {
+            log::error!(
+                "unexpected reliable buffer size: buffered={}, sent={}",
+                self.buffered_amount,
+                sent,
+            );
+        }
+        self.buffered_amount = self.buffered_amount.saturating_sub(sent);
+        self.replay.trim(self.buffered_amount as usize);
+        self.dispatch(threshold, send);
+    }
+}
+
+/// A registered interest in the server's response to a signalling request.
+///
+/// Exists so a caller can register *before* sending. [`SessionInner::get_response`] is an
+/// `async fn`, so it only inserts its waiter when the returned future is first polled,
+/// which is necessarily after the send has completed. A response that arrives in that
+/// window finds no waiter and is discarded, and the caller then waits out its entire
+/// timeout for a reply the server already sent.
+pub struct ResponseWaiter<T> {
+    session: Arc<SessionInner>,
+    request_id: u32,
+    rx: oneshot::Receiver<T>,
+    /// Selects which pending-request map this waiter is registered in, so the
+    /// registration can be released without the caller knowing where it lives.
+    map: fn(&SessionInner) -> &Mutex<HashMap<u32, oneshot::Sender<T>>>,
+    /// Names the request in the error reported when the session ends first.
+    what: &'static str,
+}
+
+impl<T> ResponseWaiter<T> {
+    fn register(
+        session: Arc<SessionInner>,
+        request_id: u32,
+        map: fn(&SessionInner) -> &Mutex<HashMap<u32, oneshot::Sender<T>>>,
+        what: &'static str,
+    ) -> Self {
+        let (tx, rx) = oneshot::channel();
+        map(&session).lock().insert(request_id, tx);
+        Self { session, request_id, rx, map, what }
+    }
+
+    /// Waits for the response. The registration is released either way.
+    pub async fn recv(mut self) -> EngineResult<T> {
+        // Take the receiver out so `Drop` still releases the registration afterwards.
+        let (_, rx) = oneshot::channel();
+        let rx = std::mem::replace(&mut self.rx, rx);
+        rx.await.map_err(|_| SessionInner::response_sender_dropped(self.what))
+    }
+}
+
+impl<T> Drop for ResponseWaiter<T> {
+    fn drop(&mut self) {
+        // Covers both ends of the wait: a response that already arrived removed the entry
+        // on delivery, and abandoning the wait (a timeout, a losing `select!` branch, or
+        // never calling `recv` at all) must not leave a stale one behind.
+        (self.map)(&self.session).lock().remove(&self.request_id);
+    }
 }
 
 /// Removes a pending response registration when dropped.
@@ -3197,6 +3471,148 @@ mod tests {
         assert!(is_retained_auxiliary_codec("video/rtx", false));
         assert!(is_retained_auxiliary_codec("video/rtx", true));
         assert!(!is_retained_auxiliary_codec("video/red", false));
+    }
+
+    /// Builds a reliable packet for exercising the production send queue without a transport.
+    fn queued_packet(sequence: u32) -> super::PublishDataRequest {
+        super::PublishDataRequest {
+            encoded_packet: super::EncodedPacket { data: vec![sequence as u8; 100], sequence },
+            completion_tx: None,
+            dispatch: None,
+        }
+    }
+
+    /// Exercises the production drain operation with a packet waiting behind backpressure.
+    #[test]
+    fn reliable_drain_trims_replay_before_dispatching_more_packets() {
+        use super::*;
+        let mut queue = ReliableDataQueue::new();
+        queue.pending.extend([queued_packet(1), queued_packet(2)]);
+        let mut sent = Vec::new();
+        queue.dispatch(0, |data| {
+            sent.push(data[0]);
+            Ok(())
+        });
+        assert_eq!(sent, vec![1]);
+        assert_eq!(queue.replay.peek().unwrap().sequence, 1);
+
+        // This is the same entry point used by BufferedAmountChange. Moving the
+        // trim below dispatch inside it triggers the sender assertion here.
+        queue.on_bytes_sent(100, 0, |data| {
+            sent.push(data[0]);
+            Ok(())
+        });
+        assert_eq!(sent, vec![1, 2]);
+        assert_eq!(queue.replay.peek().unwrap().sequence, 2);
+        queue.on_bytes_sent(100, 0, |_| panic!("queue is empty"));
+        assert_eq!(queue.buffered_amount, 0);
+        assert_eq!(queue.replay.buffered_size(), 0);
+    }
+
+    /// Rejected bytes must not evict accepted packets from reliable replay.
+    #[test]
+    fn rejected_packet_does_not_displace_accepted_replay() {
+        use super::*;
+        let mut queue = ReliableDataQueue::new();
+        queue.pending.extend([queued_packet(1), queued_packet(2), queued_packet(3)]);
+        queue.dispatch(1000, |data| {
+            if data[0] == 3 {
+                Err(EngineError::Connection("rejected".into()))
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(queue.buffered_amount, 200);
+        assert_eq!(queue.replay.len(), 2);
+        queue.on_bytes_sent(100, 1000, |_| panic!("queue is empty"));
+        assert_eq!(queue.replay.peek().unwrap().sequence, 2);
+    }
+
+    /// A native rejection leaves a terminal unsent state even after dispatch was claimed.
+    #[test]
+    fn rejected_dispatch_is_definitively_unsent_and_cannot_dispatch_again() {
+        use super::*;
+        let pending = CancelPendingPacket(Arc::new(PacketDispatch::default()));
+        let (completion_tx, completion_rx) = oneshot::channel();
+        let mut packet = queued_packet(1);
+        packet.dispatch = Some(pending.0.clone());
+        packet.completion_tx = Some(completion_tx);
+        let mut queue = ReliableDataQueue::new();
+        queue.pending.push_back(packet);
+        drop(completion_rx);
+        queue.dispatch(1000, |_| {
+            assert!(!pending.0.cancel(), "outcome is unknown while native send is executing");
+            Err(EngineError::Connection("rejected".into()))
+        });
+        assert!(pending.0.cancel(), "a known rejection is safe to classify as unsent");
+        assert!(!pending.0.try_dispatch(), "rejection must not restore the pending state");
+        assert_eq!(queue.buffered_amount, 0);
+        assert_eq!(queue.replay.len(), 0);
+    }
+
+    /// Dropping the publisher must prevent dispatch and release queued request state.
+    #[test]
+    fn cancelled_packet_is_skipped_and_released() {
+        use super::*;
+        let pending = CancelPendingPacket(Arc::new(PacketDispatch::default()));
+        let dropped = Arc::downgrade(&pending.0);
+        let mut packet = queued_packet(1);
+        packet.dispatch = Some(pending.0.clone());
+        let mut queued = VecDeque::from([packet]);
+        drop(pending);
+        send_queued_packets(
+            DataPacketKind::Reliable,
+            1000,
+            &mut 0,
+            &mut queued,
+            &mut TxQueue::new(),
+            |_| panic!("cancelled packet must never be sent"),
+        );
+        assert!(queued.is_empty());
+        assert!(dropped.upgrade().is_none());
+    }
+
+    /// A concurrent timeout and dispatch must never both claim a pending packet.
+    #[test]
+    fn dispatch_and_timeout_have_exactly_one_winner() {
+        use super::PacketDispatch;
+        use std::{sync::Barrier, thread};
+        for _ in 0..64 {
+            let state = Arc::new(PacketDispatch::default());
+            let barrier = Arc::new(Barrier::new(2));
+            let dispatch_state = state.clone();
+            let dispatch_barrier = barrier.clone();
+            let sender = thread::spawn(move || {
+                dispatch_barrier.wait();
+                dispatch_state.try_dispatch()
+            });
+            barrier.wait();
+            let not_sent = state.cancel();
+            let sent = sender.join().unwrap();
+            assert_ne!(sent, not_sent, "a timeout must never claim not-sent when dispatch wins");
+            assert!(!state.try_dispatch(), "a packet cannot be dispatched twice");
+        }
+    }
+
+    /// A timeout cannot promise non-delivery once dispatch owns the packet.
+    #[test]
+    fn timeout_after_dispatch_claim_reports_unknown_outcome() {
+        use super::*;
+        let pending = CancelPendingPacket(Arc::new(PacketDispatch::default()));
+        let mut packet = queued_packet(1);
+        packet.dispatch = Some(pending.0.clone());
+        let mut queued = VecDeque::from([packet]);
+        send_queued_packets(
+            DataPacketKind::Reliable,
+            1000,
+            &mut 0,
+            &mut queued,
+            &mut TxQueue::new(),
+            |_| {
+                assert!(!pending.0.cancel(), "dispatch already owns this packet");
+                Ok(())
+            },
+        );
     }
 
     /// The server picks negotiated data channels from the protocol the client advertised, so a
