@@ -31,8 +31,12 @@ async fn a_proxy_set_after_the_prepare_takes_the_proxy_route() {
     let target_addr = target.local_addr().unwrap();
     let url = format!("ws://{target_addr}/rtc");
 
-    livekit_net::prepare_ws_connection(&url).await.unwrap();
-    let (mut prepared, _) = target.accept().await.unwrap();
+    for name in ["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy"] {
+        std::env::remove_var(name);
+    }
+    livekit_net::begin_ws_preparation().open(&url).await.unwrap();
+    let accepted = tokio::time::timeout(Duration::from_secs(5), target.accept()).await;
+    let (mut prepared, _) = accepted.expect("the prepare opened no connection").unwrap();
     // The only test of this binary, and the prepare's address lookup is done.
     std::env::set_var("HTTP_PROXY", format!("http://{}", proxy.local_addr().unwrap()));
 

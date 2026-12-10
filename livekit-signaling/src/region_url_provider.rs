@@ -181,12 +181,14 @@ impl RegionUrlProvider {
     /// the server rejects `token`, for example once it expires.
     ///
     /// For any `url`, then opens the connection that the connect's WebSocket uses, to the
-    /// region it dials or to `url`, with [`livekit_net::prepare_ws_connection`]. That part is
-    /// best effort, and its failure is only logged.
+    /// region it dials or to `url`, with [`livekit_net::begin_ws_preparation`]. The
+    /// preparation begins before the region lookup, so a later `prepare` or a cancel during
+    /// the lookup outdates it. That part is best effort, and its failure is only logged.
     pub async fn prepare(url: &str, token: &str) -> SignalResult<()> {
+        let preparation = livekit_net::begin_ws_preparation();
         let regions = Self::prepare_regions(url, token).await;
         if let Some(first_url) = first_signal_url(url) {
-            if let Err(err) = livekit_net::prepare_ws_connection(&first_url).await {
+            if let Err(err) = preparation.open(&first_url).await {
                 log::debug!("could not open the signal connection ahead of the connect: {err}");
             }
         }

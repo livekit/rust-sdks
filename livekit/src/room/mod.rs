@@ -638,10 +638,15 @@ impl Room {
     /// until a later `prepare_connection` to the same project, or until `token` expires.
     ///
     /// Then opens the TCP and TLS connection that the connect's signal WebSocket uses, to that
-    /// region or to `url`. The connect sends its WebSocket upgrade on it at once. One connection
-    /// is kept per process, and it is closed when no connect takes it within 30 s. A `wss` URL
-    /// gets this only with the `rustls-tls-native-roots` TLS feature, and no URL gets it when a
-    /// proxy is set.
+    /// region or to `url`. The connect sends its WebSocket upgrade on it at once, when it runs on
+    /// the same Tokio runtime. One connection is kept per process, and it is closed when no
+    /// connect takes it within 30 s of this call. No URL gets this when a proxy is set.
+    ///
+    /// A `wss` URL gets this only when `rustls-tls-native-roots` is the only TLS feature. The
+    /// prepared TLS trusts the native roots only. A connect without a prepared connection keeps
+    /// the TLS of `tokio-tungstenite`, which also trusts the roots of any other TLS feature that
+    /// another crate enables on it. A server that only those roots verify fails the
+    /// preparation, and the connect opens its own connection as usual.
     ///
     /// Best effort: a failure is logged, and the next connect starts at `url` as usual.
     pub async fn prepare_connection(url: &str, token: &str) {
@@ -651,7 +656,10 @@ impl Room {
     }
 
     /// Undoes [`Room::prepare_connection`] for `url`: stops its background refresh, so the next
-    /// connect to `url` starts at `url`, and closes the connection it opened.
+    /// connect to `url` starts at `url`. Also closes the prepared connection, whichever URL it
+    /// is for, because the process keeps one, and keeps a preparation in flight from keeping
+    /// one. A TLS handshake in flight is not stopped: it ends within 3 s, and its connection is
+    /// then closed.
     pub fn cancel_prepared_connection(url: &str) {
         RegionUrlProvider::cancel_prepared(url);
     }

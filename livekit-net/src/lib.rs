@@ -103,36 +103,72 @@ pub fn has_ws_client() -> bool {
     WS.get().is_some()
 }
 
-/// Opens the connection that the next WebSocket connect to `url`'s scheme, host and port uses,
-/// so that connect sends its upgrade request at once. `url` is a `ws` or `wss` URL; its path
-/// and query are ignored.
+/// Starts preparing the connection that the next WebSocket connect uses, so that the connect
+/// sends its upgrade request at once. [`WsPreparation::open`] then opens it.
 ///
-/// One connection is kept per process: a later call replaces and closes it, and so does
-/// [`cancel_prepared_ws_connection`]. It is closed when no connect takes it within 30 s of the
-/// call. A connect does not take it once the server closed it or sent anything on it, or when
-/// a proxy is set for the connect.
-///
-/// Best effort: only the built-in transport uses it, so this does nothing when a host
-/// registered its own client with [`set_ws_client`]. A `wss` URL is prepared only with the
-/// `rustls-tls-native-roots` TLS feature. A failure is returned for logging, and the next
-/// connect opens its own connection as usual.
-pub async fn prepare_ws_connection(url: &str) -> Result<(), TransportError> {
-    if WS.get().is_some() {
-        return Ok(());
-    }
-    #[cfg(feature = "native")]
-    {
-        native::prepare_ws(url).await
-    }
-    #[cfg(not(feature = "native"))]
-    {
-        let _ = url;
-        Ok(())
+/// Call this before any slow step that picks the URL, such as a region lookup. One connection
+/// is kept per process: this closes the connection that an earlier preparation kept, and an
+/// earlier preparation still in flight keeps nothing. So does
+/// [`cancel_prepared_ws_connection`].
+pub fn begin_ws_preparation() -> WsPreparation {
+    WsPreparation {
+        #[cfg(feature = "native")]
+        ticket: native::begin_prepare_ws(),
     }
 }
 
-/// Closes the connection that [`prepare_ws_connection`] opened, and stops one it is still opening,
-/// whichever URL it is for: there is one per process.
+/// A preparation that [`begin_ws_preparation`] started.
+#[derive(Debug)]
+#[must_use = "a preparation opens nothing until `open` runs"]
+pub struct WsPreparation {
+    #[cfg(feature = "native")]
+    ticket: native::Ticket,
+}
+
+impl WsPreparation {
+    /// Opens TCP, and TLS for `wss`, to `url`'s scheme, host and port, and keeps the connection
+    /// for the next WebSocket connect to them. `url` is a `ws` or `wss` URL; its path and query
+    /// are ignored. The connection is kept only when no later preparation or cancel started
+    /// first.
+    ///
+    /// The connection is closed when no connect takes it within 30 s of
+    /// [`begin_ws_preparation`]. A connect does not take it once the server closed it or sent
+    /// anything on it, when the connect runs on another Tokio runtime, or when a proxy is set
+    /// for the connect.
+    ///
+    /// Best effort: only the built-in transport uses it, so this does nothing when a host
+    /// registered its own client with [`set_ws_client`], when a proxy is set for `url`, or
+    /// outside a Tokio runtime. On a Tokio runtime without its I/O or time driver it panics, as
+    /// every connect of the built-in transport does.
+    ///
+    /// A `wss` URL is prepared only when `rustls-tls-native-roots` is the only TLS feature of
+    /// this crate. The prepared TLS trusts the native roots only, and builds its rustls
+    /// configuration for each preparation. A fresh connect keeps the TLS of
+    /// `tokio-tungstenite`, which also trusts the roots of any other TLS feature that another
+    /// crate enables on it. A server that only those roots verify fails the preparation, and
+    /// the connect opens its own connection as usual.
+    ///
+    /// A failure is returned for logging, and the next connect opens its own connection.
+    pub async fn open(self, url: &str) -> Result<(), TransportError> {
+        if WS.get().is_some() {
+            return Ok(());
+        }
+        #[cfg(feature = "native")]
+        {
+            native::prepare_ws(self.ticket, url).await
+        }
+        #[cfg(not(feature = "native"))]
+        {
+            let _ = url;
+            Ok(())
+        }
+    }
+}
+
+/// Keeps no prepared connection: the connection that [`WsPreparation::open`] kept is closed, and
+/// a preparation in flight keeps nothing, whichever URL either is for, because the process has
+/// one. A TLS handshake in flight is not stopped: it runs until it ends, at most 3 s, and its
+/// connection is then closed.
 pub fn cancel_prepared_ws_connection() {
     #[cfg(feature = "native")]
     native::cancel_prepared_ws();

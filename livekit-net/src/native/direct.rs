@@ -53,9 +53,6 @@ pub(super) async fn connect_direct(
     let port = url
         .port_or_known_default()
         .ok_or_else(|| TransportError::Connection("URL has no port".into()))?;
-    if url.scheme() == "wss" && super::tls::ENABLED {
-        return handshake(request, super::tls::connect(host, port).await?).await;
-    }
     let socket = connect_tcp(host, port).await?;
 
     // Every TLS feature of this crate is listed: each one enables a TLS backend in
@@ -90,17 +87,6 @@ pub(super) async fn connect_direct(
     };
 
     let (ws_stream, _) = upgraded.map_err(map_ws_err)?;
-    Ok(ws_stream)
-}
-
-/// Sends the upgrade `request` on a connection that is open, with TLS for `wss`.
-pub(super) async fn handshake(
-    request: http::Request<()>,
-    stream: MaybeTlsStream<TcpStream>,
-) -> Result<WebSocketStream<MaybeTlsStream<TcpStream>>, TransportError> {
-    let (ws_stream, _) = tokio_tungstenite::client_async_with_config(request, stream, None)
-        .await
-        .map_err(map_ws_err)?;
     Ok(ws_stream)
 }
 

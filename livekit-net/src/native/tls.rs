@@ -12,12 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! TLS for a direct `wss` connect that the SDK runs itself, so that a fresh connection and one
-//! opened ahead of time get the same backend, roots and server name from one place.
+//! TLS for a prepared `wss` connection. A fresh connect keeps the TLS of `tokio-tungstenite`.
 //!
-//! Only when `rustls-tls-native-roots` is the TLS feature, which needs no dependency beyond the
-//! ones that feature already brings. With any other TLS feature, [`ENABLED`] is `false`: a fresh
-//! connect leaves TLS to `tokio-tungstenite` as before, and a `wss` connection is not prepared.
+//! Only when `rustls-tls-native-roots` is the only TLS feature of this crate, which needs no
+//! dependency beyond the ones that feature already brings. With any other TLS feature,
+//! [`ENABLED`] is `false` and a `wss` connection is not prepared.
+//!
+//! The prepared TLS trusts the native roots only. A fresh connect also trusts the roots of any
+//! other TLS feature that another crate enables on `tokio-tungstenite`, so the prepared TLS is
+//! never the weaker one. A server that only those roots verify fails the preparation, and the
+//! connect opens its own connection.
 
 use tokio::net::TcpStream;
 use tokio_tungstenite::MaybeTlsStream;
@@ -52,8 +56,8 @@ mod imp {
 
     pub(in super::super) const ENABLED: bool = true;
 
-    /// Opens TCP and TLS to `host`, as [`url::Url::host_str`] gives it, and `port`. Loads the
-    /// root store while TCP connects, on the first call only.
+    /// Opens TCP and TLS to `host`, as [`url::Url::host_str`] gives it, and `port`. Builds the
+    /// client configuration while TCP connects.
     pub(in super::super) async fn connect(host: &str, port: u16) -> Result<Stream, TransportError> {
         let (socket, config) = tokio::try_join!(connect_tcp(host, port), config())?;
         // As `tokio-tungstenite` does for rustls: the server name of an IPv6 literal has no
@@ -68,24 +72,32 @@ mod imp {
         Ok(MaybeTlsStream::Rustls(stream))
     }
 
-    /// The client configuration, built once per process.
-    // ponytail: a root added to the system store later is not seen until the process restarts,
-    // as with the reqwest client. Rebuild on a schedule if that matters.
+    /// A client configuration for one preparation, built off the executor, as
+    /// `tokio-tungstenite` builds one for each connect. Not cached: the native roots and the
+    /// process provider are read at each preparation.
     async fn config() -> Result<Arc<ClientConfig>, TransportError> {
-        static CONFIG: tokio::sync::OnceCell<Arc<ClientConfig>> =
-            tokio::sync::OnceCell::const_new();
-        let built = || async {
-            tokio::task::spawn_blocking(build)
-                .await
-                .map_err(|e| TransportError::Connection(format!("TLS setup failed: {e}")))?
-        };
-        CONFIG.get_or_try_init(built).await.cloned()
+        tokio::task::spawn_blocking(build)
+            .await
+            .map_err(|e| TransportError::Connection(format!("TLS setup failed: {e}")))?
     }
 
     /// The configuration `tokio-tungstenite` builds for `rustls-tls-native-roots`, with the
     /// provider reqwest picks: the process default when one is installed, otherwise ring. This
     /// never installs a process default, and never panics on an ambiguous provider.
     fn build() -> Result<Arc<ClientConfig>, TransportError> {
+        let provider = CryptoProvider::get_default()
+            .cloned()
+            .unwrap_or_else(|| Arc::new(ring::default_provider()));
+        let config = ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|e| TransportError::Connection(format!("TLS setup failed: {e}")))?
+            .with_root_certificates(roots()?)
+            .with_no_client_auth();
+        Ok(Arc::new(config))
+    }
+
+    #[cfg(not(test))]
+    fn roots() -> Result<RootCertStore, TransportError> {
         let native = rustls_native_certs::load_native_certs();
         if native.certs.is_empty() {
             return Err(TransportError::Connection(format!(
@@ -95,18 +107,15 @@ mod imp {
         }
         let mut roots = RootCertStore::empty();
         roots.add_parsable_certificates(native.certs);
-        #[cfg(test)]
-        roots.add(test_identity().cert.der().clone()).expect("the test certificate parses");
+        Ok(roots)
+    }
 
-        let provider = CryptoProvider::get_default()
-            .cloned()
-            .unwrap_or_else(|| Arc::new(ring::default_provider()));
-        let config = ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .map_err(|e| TransportError::Connection(format!("TLS setup failed: {e}")))?
-            .with_root_certificates(roots)
-            .with_no_client_auth();
-        Ok(Arc::new(config))
+    /// Only [`test_identity`], so the tests pass on a machine with an empty native store.
+    #[cfg(test)]
+    fn roots() -> Result<RootCertStore, TransportError> {
+        let mut roots = RootCertStore::empty();
+        roots.add(test_identity().cert.der().clone()).expect("the test certificate parses");
+        Ok(roots)
     }
 
     /// A self-signed certificate for `localhost`, `127.0.0.1` and `::1`. The client of a test
@@ -124,6 +133,11 @@ mod imp {
     /// tickets after the handshake.
     #[cfg(test)]
     fn test_acceptor() -> tokio_rustls::TlsAcceptor {
+        test_server_config().into()
+    }
+
+    #[cfg(test)]
+    fn test_server_config() -> Arc<tokio_rustls::rustls::ServerConfig> {
         use tokio_rustls::rustls::{pki_types::PrivatePkcs8KeyDer, ServerConfig};
 
         let identity = test_identity();
@@ -136,7 +150,7 @@ mod imp {
                     .with_single_cert(vec![identity.cert.der().clone()], key.into())
             })
             .expect("a test server configuration");
-        Arc::new(config).into()
+        Arc::new(config)
     }
 
     /// The `wss` connects of the built-in transport against a loopback TLS server.
@@ -149,7 +163,7 @@ mod imp {
 
         use tokio::{io::AsyncWriteExt, net::TcpListener};
 
-        use super::{super::super::prepared::tests::*, test_acceptor};
+        use super::{super::super::prepared::tests::*, test_acceptor, test_server_config};
         use crate::TransportError;
 
         /// A session ticket that arrives after the handshake leaves the connection idle, so the
@@ -159,7 +173,7 @@ mod imp {
             let _slot = exclusive().await;
             let (listener, port) = bind("127.0.0.1").await.unwrap();
             let url = url("wss", "127.0.0.1", port);
-            let accepting = async { test_acceptor().accept(listener.accept().await?.0).await };
+            let accepting = async { test_acceptor().accept(accept(&listener).await).await };
             let (prepared, tls) = tokio::join!(prepare(&url), accepting);
             prepared.unwrap();
             let mut tls = tls.unwrap();
@@ -176,9 +190,13 @@ mod imp {
         }
 
         /// The server name that a fresh and a prepared `wss` connect send, for a DNS name and for
-        /// an IPv6 literal, which the URL brackets and TLS must not.
+        /// an IPv6 literal, which the URL brackets and TLS must not. The fresh connect trusts
+        /// only the machine's roots, so the server reads its name from the ClientHello, and the
+        /// fresh connect then fails.
         #[tokio::test]
         async fn fresh_and_prepared_wss_send_the_same_server_name() {
+            use tokio_rustls::{rustls::server::Acceptor, LazyConfigAcceptor};
+
             let _slot = exclusive().await;
             for (ip, host, expected) in
                 [("127.0.0.1", "localhost", Some("localhost")), ("::1", "[::1]", None)]
@@ -188,25 +206,27 @@ mod imp {
                     continue;
                 };
                 let url = url("wss", host, port);
-                let server_name = |listener: TcpListener| async move {
-                    let socket = listener.accept().await.unwrap().0;
-                    let tls = test_acceptor().accept(socket).await.unwrap();
-                    let name = tls.get_ref().1.server_name().map(str::to_owned);
-                    (listener, tls, name)
+                let hello = |listener: TcpListener| async move {
+                    let socket = accept(&listener).await;
+                    let start = LazyConfigAcceptor::new(Acceptor::default(), socket).await.unwrap();
+                    let name = start.client_hello().server_name().map(str::to_owned);
+                    (listener, start, name)
                 };
 
                 crate::cancel_prepared_ws_connection();
-                let fresh = tokio::spawn(async move {
-                    let (listener, tls, name) = server_name(listener).await;
-                    answer(tls, Arc::default()).await;
+                let server = tokio::spawn(async move {
+                    let (listener, _, name) = hello(listener).await;
                     (listener, name)
                 });
-                connect(&url, 5000).await.unwrap_or_else(|e| panic!("fresh {host}: {e}"));
-                let (listener, fresh) = fresh.await.unwrap();
+                let _ = connect(&url, 5000).await;
+                let (listener, fresh) = server.await.unwrap();
 
-                let (result, (listener, tls, prepared)) =
-                    tokio::join!(prepare(&url), server_name(listener));
-                result.unwrap_or_else(|e| panic!("prepare {host}: {e}"));
+                let server = tokio::spawn(async move {
+                    let (listener, start, name) = hello(listener).await;
+                    (listener, start.into_stream(test_server_config()).await.unwrap(), name)
+                });
+                prepare(&url).await.unwrap_or_else(|e| panic!("prepare {host}: {e}"));
+                let (listener, tls, prepared) = server.await.unwrap();
                 let server = tokio::spawn(answer(tls, Arc::default()));
                 connect(&url, 5000).await.unwrap_or_else(|e| panic!("prepared {host}: {e}"));
                 server.await.unwrap();
@@ -224,9 +244,8 @@ mod imp {
             let (_listener, port) = bind("127.0.0.1").await.unwrap();
             let started = Instant::now();
 
-            let result = crate::native::prepared::SLOT
-                .prepare(&url("wss", "127.0.0.1", port), Duration::from_millis(100))
-                .await;
+            let result =
+                prepare_for(&url("wss", "127.0.0.1", port), Duration::from_millis(100)).await;
 
             assert!(matches!(result, Err(TransportError::Timeout)), "{result:?}");
             assert!(started.elapsed() < Duration::from_secs(2));
