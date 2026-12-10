@@ -1,0 +1,50 @@
+namespace livekit_ffi {};
+
+// Core handles retain identity and terminal observations without a second object model.
+[Remote]
+interface FfiParticipant {
+    NativeParticipantState observation();
+    ParticipantIdentity identity();
+    float audio_level();
+    boolean is_local();
+};
+// Effective mute samples the live local child; observation retains stored publication mute.
+[Remote]
+interface FfiTrackPublication {
+    NativePublicationState observation();
+    TrackSid sid();
+    boolean is_muted();
+    boolean is_remote();
+};
+// Enabled/codec are native live queries, outside state revisions.
+[Remote]
+interface FfiTrack {
+    NativeTrackState observation();
+    boolean is_enabled();
+    boolean is_remote();
+    u32? codec_clock_rate();
+};
+
+[Custom="livekit_ffi"] typedef string ParticipantSid;
+[Custom="livekit_ffi"] typedef string ParticipantIdentity;
+[Custom="livekit"] typedef string TrackSid;
+[External="livekit_ffi"] typedef record ParticipantPermission;
+[External="livekit_ffi"] typedef record TrackPublishOptions;
+[External="livekit_common"] typedef enum ClientCapability;
+[External="livekit_ffi"] typedef enum ParticipantState;
+[External="livekit_ffi"] typedef enum ParticipantKind;
+[External="livekit_ffi"] typedef enum ParticipantKindDetail;
+[External="livekit_ffi"] typedef enum ConnectionQuality;
+[External="livekit_ffi"] typedef enum DisconnectReason;
+[External="livekit"] typedef enum TrackKind;
+[External="livekit"] typedef enum TrackSource;
+[External="livekit_ffi"] typedef enum EncryptionType;
+[External="livekit"] typedef enum AudioTrackFeature;
+[External="livekit_ffi"] typedef enum PacketTrailerFeature;
+[External="livekit"] typedef enum StreamState;
+[External="livekit_ffi"] typedef enum SubscriptionStatus;
+[External="livekit_ffi"] typedef enum PermissionStatus;
+
+[External="livekit_ffi"] typedef record NativeParticipantState;
+[External="livekit_ffi"] typedef record NativePublicationState;
+[External="livekit_ffi"] typedef record NativeTrackState;

@@ -21,21 +21,15 @@ use std::{
 };
 
 use livekit_protocol::{self as proto, AudioTrackFeature, PacketTrailerFeature};
-use parking_lot::Mutex;
 
 use super::TrackPublicationInner;
 use crate::{e2ee::EncryptionType, options::TrackPublishOptions, prelude::*};
 
-#[derive(Default)]
-struct LocalInfo {
-    publish_options: Mutex<TrackPublishOptions>,
-    unpublished_for_republish: AtomicBool,
-}
-
 #[derive(Clone)]
 pub struct LocalTrackPublication {
-    inner: Arc<TrackPublicationInner>,
-    local: Arc<LocalInfo>,
+    pub(super) inner: Arc<TrackPublicationInner>,
+    // Republish cause survives retirement; publish options remain solely in PublicationInfo.
+    pub(super) unpublished_for_republish: Arc<AtomicBool>,
 }
 
 impl Debug for LocalTrackPublication {
@@ -50,10 +44,9 @@ impl Debug for LocalTrackPublication {
 
 impl LocalTrackPublication {
     pub(crate) fn new(info: proto::TrackInfo, track: LocalTrack) -> Self {
-        Self {
-            inner: super::new_inner(info, Some(track.into())),
-            local: Arc::new(LocalInfo::default()),
-        }
+        let inner = super::new_inner(info, Some(track.into()));
+        inner.info.write().publish_options = Some(TrackPublishOptions::default());
+        Self { inner, unpublished_for_republish: Arc::new(AtomicBool::new(false)) }
     }
 
     pub(crate) fn on_muted(&self, f: impl Fn(TrackPublication) + Send + 'static) {
@@ -69,13 +62,13 @@ impl LocalTrackPublication {
     }
 
     pub(crate) fn mark_unpublished_for_republish(&self) {
-        self.local.unpublished_for_republish.store(true, Ordering::Relaxed);
+        self.unpublished_for_republish.store(true, Ordering::Relaxed);
     }
 
     /// Returns whether this publication's unpublish event came from automatic republish.
     #[doc(hidden)]
     pub fn was_unpublished_for_republish(&self) -> bool {
-        self.local.unpublished_for_republish.load(Ordering::Relaxed)
+        self.unpublished_for_republish.load(Ordering::Relaxed)
     }
 
     pub(crate) fn proto_info(&self) -> proto::TrackInfo {
@@ -88,14 +81,20 @@ impl LocalTrackPublication {
     }
 
     pub(crate) fn update_publish_options(&self, opts: TrackPublishOptions) {
-        *self.local.publish_options.lock() = opts;
+        let mut info = self.inner.info.write();
+        if !self.inner.revision.is_terminal() {
+            info.publish_options = Some(opts);
+        }
     }
 
     pub fn publish_options(&self) -> TrackPublishOptions {
-        self.local.publish_options.lock().clone()
+        self.inner.info.read().publish_options.clone().unwrap_or_default()
     }
 
     pub fn mute(&self) {
+        if self.inner.revision.is_terminal() {
+            return;
+        }
         if let Some(track) = self.track() {
             track.mute();
         }
@@ -106,6 +105,9 @@ impl LocalTrackPublication {
     }
 
     pub fn unmute(&self) {
+        if self.inner.revision.is_terminal() {
+            return;
+        }
         if let Some(track) = self.track() {
             track.unmute();
         }

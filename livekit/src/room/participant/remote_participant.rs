@@ -58,7 +58,7 @@ struct RemoteInfo {
 
 #[derive(Clone)]
 pub struct RemoteParticipant {
-    inner: Arc<ParticipantInner>,
+    pub(super) inner: Arc<ParticipantInner>,
     remote: Arc<RemoteInfo>,
 }
 
@@ -115,7 +115,7 @@ impl RemoteParticipant {
     }
 
     pub(crate) fn internal_track_publications(&self) -> HashMap<TrackSid, TrackPublication> {
-        self.inner.track_publications.read().clone()
+        self.inner.state.read().value.track_publications.clone()
     }
 
     /// Silently unlinks publication callbacks and prevents in-flight updates from restoring them.
@@ -141,7 +141,9 @@ impl RemoteParticipant {
                 track.disable();
             }
             publication.set_track(None);
+            TrackPublication::Remote(publication).finish_observation();
         }
+        Participant::Remote(self.clone()).finish_observation();
     }
 
     /// Test-only: returns a probe that reports whether this participant's state has been
@@ -264,6 +266,7 @@ impl RemoteParticipant {
             }
 
             self.remove_publication_inner(sid);
+            TrackPublication::Remote(publication.clone()).finish_observation();
 
             if let Some(track_unpublished) = self.remote.events.track_unpublished.lock().as_ref() {
                 track_unpublished(self.clone(), publication);
@@ -299,7 +302,7 @@ impl RemoteParticipant {
         }
 
         // remove tracks that are no longer valid
-        let tracks = self.inner.track_publications.read().clone();
+        let tracks = self.inner.state.read().value.track_publications.clone();
         for sid in tracks.keys() {
             if valid_tracks.contains(sid) {
                 continue;
@@ -595,7 +598,7 @@ impl RemoteParticipant {
     }
 
     pub fn get_track_publication(&self, sid: &TrackSid) -> Option<RemoteTrackPublication> {
-        self.inner.track_publications.read().get(sid).map(|track| {
+        self.inner.state.read().value.track_publications.get(sid).map(|track| {
             if let TrackPublication::Remote(remote) = track {
                 return remote.clone();
             }
@@ -604,37 +607,39 @@ impl RemoteParticipant {
     }
 
     pub fn sid(&self) -> ParticipantSid {
-        self.inner.info.read().sid.clone()
+        self.inner.state.read().value.info.sid.clone()
     }
 
     pub fn identity(&self) -> ParticipantIdentity {
-        self.inner.info.read().identity.clone()
+        self.inner.state.read().value.info.identity.clone()
     }
 
     pub fn name(&self) -> String {
-        self.inner.info.read().name.clone()
+        self.inner.state.read().value.info.name.clone()
     }
 
     pub fn state(&self) -> ParticipantState {
-        self.inner.info.read().state
+        self.inner.state.read().value.info.state
     }
 
     pub fn metadata(&self) -> String {
-        self.inner.info.read().metadata.clone()
+        self.inner.state.read().value.info.metadata.clone()
     }
 
     pub fn attributes(&self) -> HashMap<String, String> {
-        self.inner.info.read().attributes.clone()
+        self.inner.state.read().value.info.attributes.clone()
     }
 
     pub fn is_speaking(&self) -> bool {
-        self.inner.info.read().speaking
+        self.inner.state.read().value.info.speaking
     }
 
     pub fn track_publications(&self) -> HashMap<TrackSid, RemoteTrackPublication> {
         self.inner
-            .track_publications
+            .state
             .read()
+            .value
+            .track_publications
             .clone()
             .into_iter()
             .map(|(sid, track)| {
@@ -647,44 +652,44 @@ impl RemoteParticipant {
     }
 
     pub fn audio_level(&self) -> f32 {
-        self.inner.info.read().audio_level
+        self.inner.state.read().value.info.audio_level
     }
 
     pub fn connection_quality(&self) -> ConnectionQuality {
-        self.inner.info.read().connection_quality
+        self.inner.state.read().value.info.connection_quality
     }
 
     pub fn kind(&self) -> ParticipantKind {
-        self.inner.info.read().kind
+        self.inner.state.read().value.info.kind
     }
 
     pub fn kind_details(&self) -> Vec<ParticipantKindDetail> {
-        self.inner.info.read().kind_details.clone()
+        self.inner.state.read().value.info.kind_details.clone()
     }
 
     pub fn disconnect_reason(&self) -> DisconnectReason {
-        self.inner.info.read().disconnect_reason
+        self.inner.state.read().value.info.disconnect_reason
     }
 
     pub fn joined_at(&self) -> i64 {
-        self.inner.info.read().joined_at
+        self.inner.state.read().value.info.joined_at
     }
 
     pub fn permission(&self) -> Option<proto::ParticipantPermission> {
-        self.inner.info.read().permission.clone()
+        self.inner.state.read().value.info.permission.clone()
     }
 
     pub fn client_protocol(&self) -> i32 {
-        self.inner.info.read().client_protocol
+        self.inner.state.read().value.info.client_protocol
     }
 
     /// The capabilities this remote participant's client advertised at join.
     pub fn capabilities(&self) -> Vec<ClientCapability> {
-        self.inner.info.read().capabilities.clone()
+        self.inner.state.read().value.info.capabilities.clone()
     }
 
     pub fn is_encrypted(&self) -> bool {
-        *self.inner.is_encrypted.read()
+        self.inner.state.read().value.info.is_encrypted
     }
 
     #[doc(hidden)]

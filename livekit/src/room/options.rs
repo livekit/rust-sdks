@@ -90,6 +90,7 @@ pub struct AudioPreset {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct FrameMetadataFeatures {
     pub user_timestamp: bool,
     pub frame_id: bool,
@@ -129,6 +130,7 @@ impl AudioPreset {
 /// How proactive FlexFEC protection is controlled for a published video track.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 pub enum FecProtectionMode {
     /// Send no repair packets.
     #[default]
@@ -148,6 +150,7 @@ pub enum FecProtectionMode {
 /// Proactive FlexFEC protection preset.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 pub enum FecProtectionLevel {
     /// Request one repair packet per ~6.7 media packets (ratio 0.15).
     #[default]
@@ -187,6 +190,7 @@ impl FecProtectionLevel {
 /// assert_eq!(FecProtection::default().mode, FecProtectionMode::Disabled);
 /// ```
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct FecProtection {
     /// How the protection rate is derived.
     pub mode: FecProtectionMode,

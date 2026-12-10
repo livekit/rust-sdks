@@ -10,8 +10,8 @@ Pod::Spec.new do |spec|
   spec.homepage = "https://github.com/{{ SPM_HOSTING_REPO }}"
   spec.author = "LiveKit"
 
-  spec.ios.deployment_target = "13.0"
-  spec.osx.deployment_target = "10.15"
+  spec.ios.deployment_target = "{{ SPM_IOS_MIN }}"
+  spec.osx.deployment_target = "{{ SPM_MACOS_MIN }}"
   spec.swift_versions = ['5.0']
 
   spec.source = {

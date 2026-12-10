@@ -209,6 +209,11 @@ struct ManagerInner {
 }
 
 impl Manager {
+    /// Resolves the stream payload cap for both receiver enforcement and configuration inspection.
+    pub fn effective_max_payload_byte_length(value: Option<usize>) -> usize {
+        value.unwrap_or(DEFAULT_MAX_PAYLOAD_BYTE_LENGTH)
+    }
+
     pub fn new(
         max_payload_byte_length: Option<usize>,
     ) -> (Self, ManagerInput, UnboundedReceiver<OutputEvent>) {
@@ -221,8 +226,9 @@ impl Manager {
             input_rx,
             closes: FuturesUnordered::new(),
 
-            max_payload_byte_length: max_payload_byte_length
-                .unwrap_or(DEFAULT_MAX_PAYLOAD_BYTE_LENGTH),
+            max_payload_byte_length: Self::effective_max_payload_byte_length(
+                max_payload_byte_length,
+            ),
         };
         (manager, ManagerInput::new(input_tx), output_rx)
     }
