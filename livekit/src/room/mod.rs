@@ -1254,7 +1254,6 @@ impl RoomSession {
         loop {
             tokio::select! {
                 Some(event) = engine_events.recv() => {
-                    let debug = format!("{:?}", event);
                     let inner = self.clone();
                     let (tx, rx) = oneshot::channel();
                     let task = tokio::spawn(async move {
@@ -1268,7 +1267,7 @@ impl RoomSession {
                     tokio::select! {
                         _ = rx => {},
                         _ = tokio::time::sleep(Duration::from_secs(10)) => {
-                            log::error!("engine_event is taking too much time: {}", debug);
+                            log::error!("engine_event is taking too much time");
                         }
                     }
 
