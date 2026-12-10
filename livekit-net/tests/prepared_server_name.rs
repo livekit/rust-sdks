@@ -49,7 +49,8 @@ fn fresh_and_prepared_wss_send_the_same_server_name() {
 
 /// A server that closes the prepared `wss` connection between two `block_on` calls of a
 /// current-thread runtime, with and without session tickets before the close: the connect polls
-/// the take before the I/O driver records anything, and still opens a fresh connection.
+/// the take before the I/O driver records the close, and still opens a fresh connection. Also
+/// when the driver recorded the tickets before the close.
 #[test]
 fn a_peer_close_between_two_block_on_calls_opens_a_fresh_wss_connection() {
     run_in_child("peer_close");
@@ -82,31 +83,27 @@ fn run_in_child(name: &str) {
     assert!(stdout.contains("1 passed"), "the child ran no test: {stdout}{stderr}");
 }
 
-/// The server configuration of the child process, from the certificate and key of
-/// [`run_in_child`]. `None` outside that child.
-fn server_config() -> Option<ServerConfig> {
-    let (Some(cert), Some(key)) = (std::env::var_os("SSL_CERT_FILE"), std::env::var_os(KEY_FILE))
-    else {
-        eprintln!("skipped: only a test of this binary runs it, in a child process");
-        return None;
-    };
+/// The server configuration of the child process, from the certificate and key that
+/// [`run_in_child`] passes. Panics without them, so a wrong launch cannot pass.
+fn server_config() -> ServerConfig {
+    let var = |name| std::env::var_os(name).unwrap_or_else(|| panic!("{name} is not set"));
+    let (cert, key) = (var("SSL_CERT_FILE"), var(KEY_FILE));
     let cert = CertificateDer::from_pem_slice(&std::fs::read(cert).unwrap()).unwrap();
     let key = PrivateKeyDer::from_pem_slice(&std::fs::read(key).unwrap()).unwrap();
-    let server = ServerConfig::builder_with_provider(Arc::new(ring::default_provider()))
+    ServerConfig::builder_with_provider(Arc::new(ring::default_provider()))
         .with_safe_default_protocol_versions()
         .unwrap()
         .with_no_client_auth()
         .with_single_cert(vec![cert], key)
-        .unwrap();
-    Some(server)
+        .unwrap()
 }
 
 #[test]
 #[ignore = "the child process of a_peer_close_between_two_block_on_calls_opens_a_fresh_wss_connection"]
 fn peer_close() {
-    let Some(server) = server_config() else { return };
+    let server = server_config();
     let ws = livekit_net::ws_client().unwrap();
-    for tickets in [0, 2] {
+    for (tickets, driver_runs) in [(0, false), (2, false), (0, true), (2, true)] {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let mut config = server.clone();
         config.send_tls13_tickets = tickets;
@@ -121,9 +118,12 @@ fn peer_close() {
             };
             let (prepared, tls) =
                 tokio::join!(livekit_net::begin_ws_preparation().open(&url), accepting);
-            prepared.unwrap_or_else(|e| panic!("prepare, {tickets} tickets: {e}"));
+            prepared.unwrap_or_else(|e| panic!("prepare, {tickets} tickets, {driver_runs}: {e}"));
             let mut tls = tls.unwrap();
             tls.flush().await.unwrap();
+            if driver_runs {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
             (listener, url, tls)
         });
         drop(tls);
@@ -137,7 +137,7 @@ fn peer_close() {
                     .unwrap();
             });
             let connected = ws.connect(url, vec![], 5000).await;
-            connected.unwrap_or_else(|e| panic!("connect, {tickets} tickets: {e}"));
+            connected.unwrap_or_else(|e| panic!("connect, {tickets} tickets, {driver_runs}: {e}"));
             server.await.unwrap();
         });
     }
@@ -146,16 +146,19 @@ fn peer_close() {
 #[tokio::test]
 #[ignore = "the child process of fresh_and_prepared_wss_send_the_same_server_name"]
 async fn server_names() {
-    let Some(server) = server_config() else { return };
-    let server = Arc::new(server);
+    let server = Arc::new(server_config());
     let ws = livekit_net::ws_client().unwrap();
 
     for (ip, host, expected) in
         [("127.0.0.1", "localhost", Some("localhost")), ("::1", "[::1]", None)]
     {
-        let Ok(listener) = TcpListener::bind((ip, 0)).await else {
-            eprintln!("skipped {host}: cannot listen on {ip}");
-            continue;
+        let listener = match TcpListener::bind((ip, 0)).await {
+            Ok(listener) => listener,
+            Err(e) if ip == "::1" => {
+                eprintln!("skipped {host}: cannot listen on {ip}: {e}");
+                continue;
+            }
+            Err(e) => panic!("cannot listen on {ip}: {e}"),
         };
         let url = format!("wss://{host}:{}/rtc", listener.local_addr().unwrap().port());
         // Reads the server name of the next ClientHello, then answers the upgrade.

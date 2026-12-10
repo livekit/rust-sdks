@@ -108,10 +108,11 @@ impl Prepared {
     /// A TLS stream processes the records the server sends after the handshake, such as
     /// session tickets, and still reads nothing.
     ///
-    /// The socket is asked first: tokio reads only what its I/O driver recorded, and a
-    /// current-thread runtime polls the connect before its driver runs.
+    /// The socket is asked before and after the stream reads: tokio reads only what its I/O
+    /// driver recorded, a current-thread runtime polls the connect before its driver runs, and
+    /// a short read clears the readiness that a later close would need.
     async fn is_idle(&mut self) -> bool {
-        let Some(tcp) = tls::tcp(&self.stream) else { return false };
+        let tcp = self.stream.get_ref();
         match peek(tcp) {
             Err(e) if e.kind() == ErrorKind::WouldBlock => {}
             // Wait until the driver records the bytes, so the stream below reads them.
@@ -128,10 +129,11 @@ impl Prepared {
         let stream = &mut self.stream;
         // Without the coop budget: once a task spent it, tokio answers `Pending` before it looks
         // at the socket, and a closed or written connection would pass as idle.
-        tokio::task::unconstrained(poll_fn(|cx| {
+        let pending = tokio::task::unconstrained(poll_fn(|cx| {
             Poll::Ready(Pin::new(&mut *stream).poll_read(cx, &mut buf).is_pending())
         }))
-        .await
+        .await;
+        pending && peek(self.stream.get_ref()).is_err_and(|e| e.kind() == ErrorKind::WouldBlock)
     }
 }
 
