@@ -14,6 +14,7 @@
 
 //! Its own binary, because it installs the process default crypto provider.
 #![cfg(all(
+    feature = "native",
     feature = "rustls-tls-native-roots",
     not(any(
         feature = "native-tls",
@@ -24,7 +25,6 @@
 
 use std::{sync::Arc, time::Duration};
 
-use base64::{engine::general_purpose::STANDARD, Engine};
 use tokio::{
     io::AsyncReadExt,
     net::{TcpListener, TcpStream},
@@ -48,14 +48,9 @@ async fn a_provider_installed_after_the_prepare_discards_the_connection() {
     }
     let identity = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_owned()]).unwrap();
     // Both TLS paths read the machine's roots from this file in place of the platform store.
-    let base64 = STANDARD.encode(identity.cert.der());
-    let lines: Vec<&str> =
-        base64.as_bytes().chunks(64).map(|line| std::str::from_utf8(line).unwrap()).collect();
-    let pem =
-        format!("-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n", lines.join("\n"));
     let path =
         std::env::temp_dir().join(format!("livekit-net-provider-{}.pem", std::process::id()));
-    std::fs::write(&path, pem).unwrap();
+    std::fs::write(&path, identity.cert.pem()).unwrap();
     std::env::set_var("SSL_CERT_FILE", &path);
 
     let key = PrivatePkcs8KeyDer::from(identity.signing_key.serialize_der());

@@ -40,6 +40,11 @@ use tokio::net::TcpStream;
 
 /// The proxy for `url` from `HTTPS_PROXY` or `HTTP_PROXY`. An empty value means no proxy.
 pub(super) fn proxy_env(url: &url::Url) -> Result<String, env::VarError> {
+    // ponytail: the unit tests stay on the direct route without changing the environment of
+    // their shared process; tests/prepared_proxy.rs covers the variables.
+    if cfg!(test) {
+        return Err(env::VarError::NotPresent);
+    }
     // Check for HTTP_PROXY or HTTPS_PROXY environment variables
     if url.scheme() == "wss" {
         env::var("HTTPS_PROXY").or_else(|_| env::var("https_proxy"))

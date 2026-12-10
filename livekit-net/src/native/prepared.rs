@@ -267,30 +267,13 @@ pub(super) mod tests {
 
     static EXCLUSIVE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-    /// Serializes the tests that use the slot of the process, and keeps their connects on the
-    /// direct route.
+    /// Serializes the tests that use the slot of the process.
     pub(in super::super) async fn exclusive() -> MutexGuard<'static, ()> {
-        direct_route();
         EXCLUSIVE.lock().await
     }
 
     fn exclusive_blocking() -> MutexGuard<'static, ()> {
-        direct_route();
         EXCLUSIVE.blocking_lock()
-    }
-
-    /// Removes the proxy variables of the environment, once and only when one is set.
-    fn direct_route() {
-        static ONCE: std::sync::Once = std::sync::Once::new();
-        ONCE.call_once(|| {
-            let names = ["HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy"];
-            for name in names.into_iter().chain(["ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy"])
-            {
-                if std::env::var_os(name).is_some() {
-                    std::env::remove_var(name);
-                }
-            }
-        });
     }
 
     /// The next connection to `listener`, within 5 s, for a test without a runtime.

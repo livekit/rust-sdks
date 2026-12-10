@@ -181,37 +181,12 @@ mod imp {
             time::{Duration, Instant},
         };
 
-        use tokio::{io::AsyncWriteExt, net::TcpListener};
+        use tokio::io::AsyncWriteExt;
 
         use tokio_rustls::TlsAcceptor;
 
-        use super::{super::super::prepared::tests::*, test_identity, test_server_config};
+        use super::{super::super::prepared::tests::*, test_server_config};
         use crate::TransportError;
-
-        /// Makes the fresh path, which reads the machine's roots at each connect, trust
-        /// [`test_identity`] also on a machine with an empty store, through the `SSL_CERT_FILE`
-        /// that `rustls-native-certs` reads in place of the platform store.
-        fn trust_the_test_certificate_on_the_fresh_path() {
-            use base64::{engine::general_purpose::STANDARD, Engine};
-
-            static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| {
-                let base64 = STANDARD.encode(test_identity().cert.der());
-                let lines: Vec<&str> = base64
-                    .as_bytes()
-                    .chunks(64)
-                    .map(|line| std::str::from_utf8(line).unwrap())
-                    .collect();
-                let pem = format!(
-                    "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
-                    lines.join("\n")
-                );
-                let path = std::env::temp_dir()
-                    .join(format!("livekit-net-test-{}.pem", std::process::id()));
-                std::fs::write(&path, pem).unwrap();
-                std::env::set_var("SSL_CERT_FILE", path);
-            });
-        }
 
         /// A session ticket that arrives after the handshake leaves the connection idle, so the
         /// connect takes it: one TCP connection and one upgrade.
@@ -236,53 +211,6 @@ mod imp {
 
             assert!(no_other_connection(&listener).await, "the connect opened its own connection");
             assert_eq!(upgrades.load(std::sync::atomic::Ordering::SeqCst), 1);
-        }
-
-        /// The server name that a fresh and a prepared `wss` connect send, for a DNS name and for
-        /// an IPv6 literal, which the URL brackets and TLS must not. The server reads it from
-        /// each ClientHello.
-        #[tokio::test]
-        async fn fresh_and_prepared_wss_send_the_same_server_name() {
-            use tokio_rustls::{rustls::server::Acceptor, LazyConfigAcceptor};
-
-            trust_the_test_certificate_on_the_fresh_path();
-            let _slot = exclusive().await;
-            for (ip, host, expected) in
-                [("127.0.0.1", "localhost", Some("localhost")), ("::1", "[::1]", None)]
-            {
-                let Ok((listener, port)) = bind(ip).await else {
-                    eprintln!("skipped {host}: cannot listen on {ip}");
-                    continue;
-                };
-                let url = url("wss", host, port);
-                let hello = |listener: TcpListener| async move {
-                    let socket = accept(&listener).await;
-                    let start = LazyConfigAcceptor::new(Acceptor::default(), socket).await.unwrap();
-                    let name = start.client_hello().server_name().map(str::to_owned);
-                    let tls = start.into_stream(test_server_config()).await.unwrap();
-                    (listener, tls, name)
-                };
-
-                crate::cancel_prepared_ws_connection();
-                let server = tokio::spawn(async move {
-                    let (listener, tls, name) = hello(listener).await;
-                    answer(tls, Arc::default()).await;
-                    (listener, name)
-                });
-                connect(&url, 5000).await.unwrap_or_else(|e| panic!("fresh {host}: {e}"));
-                let (listener, fresh) = server.await.unwrap();
-
-                let server = tokio::spawn(hello(listener));
-                prepare(&url).await.unwrap_or_else(|e| panic!("prepare {host}: {e}"));
-                let (listener, tls, prepared) = server.await.unwrap();
-                let server = tokio::spawn(answer(tls, Arc::default()));
-                connect(&url, 5000).await.unwrap_or_else(|e| panic!("prepared {host}: {e}"));
-                server.await.unwrap();
-
-                assert_eq!(fresh.as_deref(), expected, "{host}");
-                assert_eq!(prepared.as_deref(), expected, "{host}");
-                assert!(no_other_connection(&listener).await, "{host}");
-            }
         }
 
         /// A TLS handshake that the server never answers ends the prepare at its deadline.

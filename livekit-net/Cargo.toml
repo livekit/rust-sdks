@@ -76,4 +76,4 @@ flate2 = "1"
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "net", "time", "macros", "io-util"] }
 tokio-tungstenite = { version = "0.29", features = ["url"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink"] }
-rcgen = { version = "0.14", default-features = false, features = ["ring"] }
+rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
