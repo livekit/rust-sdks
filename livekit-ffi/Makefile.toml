@@ -140,6 +140,13 @@ env = { TARGET = "aarch64-unknown-linux-gnu", LK_PLATFORM = "dart" }
 extend = "build"
 env = { TARGET = "x86_64-unknown-linux-gnu", LK_PLATFORM = "dart" }
 
+# Not a published target. CI builds it to run the Dart package tests on a
+# 32-bit target under emulation, since 32-bit Android (armeabi-v7a) is shipped
+# but no 32-bit device runs in CI. Needs arm-linux-gnueabihf-gcc as linker.
+[tasks.build-linux-armv7]
+extend = "build"
+env = { TARGET = "armv7-unknown-linux-gnueabihf", LK_PLATFORM = "dart" }
+
 [tasks.build-android-aarch64]
 private = false
 extend = "build-android"
