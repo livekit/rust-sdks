@@ -29,6 +29,9 @@ const SAMPLE_WAIT: gst::ClockTime = gst::ClockTime::from_mseconds(50);
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct GStreamerAudioSourceConfig {
     /// Launch description containing `appsink name=lk_audio_appsink`.
+    ///
+    /// A full appsink queue applies backpressure by default. For live inputs
+    /// that prefer lower latency, set `drop=true` on the appsink to discard old buffers.
     pub pipeline: String,
     /// Required output sample rate.
     pub sample_rate: u32,
@@ -77,7 +80,6 @@ impl GStreamerAudioSource {
         .map_err(|error| GStreamerAudioSourceError::Pipeline(format!("invalid caps: {error}")))?;
         appsink.set_caps(Some(&caps));
         appsink.set_property("max-buffers", 8u32);
-        appsink.set_property("drop", true);
         appsink.set_property("sync", false);
         let bus = pipeline
             .bus()
@@ -90,7 +92,7 @@ impl GStreamerAudioSource {
             bus,
             appsink,
             format,
-            queued_samples: VecDeque::with_capacity(format.samples_per_frame() * 2),
+            queued_samples: VecDeque::new(),
             next_timestamp_ns: None,
         })
     }
@@ -167,7 +169,7 @@ impl PcmAudioSource for GStreamerAudioSource {
 
 impl Drop for GStreamerAudioSource {
     fn drop(&mut self) {
-        let _ = self.pipeline.send_event(gst::event::Eos::new());
+        // Flush queued audio even when nobody is reading from the appsink.
         let _ = self.pipeline.set_state(gst::State::Null);
     }
 }
@@ -212,6 +214,11 @@ pub enum GStreamerAudioSourceError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{
+        sync::mpsc,
+        thread,
+        time::{Duration, Instant},
+    };
 
     #[test]
     fn synthetic_pipeline_yields_fixed_ten_ms_frames_and_eos() {
@@ -231,5 +238,60 @@ mod tests {
         assert_eq!(frames.len(), 3);
         assert!(frames.iter().all(|frame| frame.data.len() == 480));
         assert_eq!(frames[1].timestamp_ns - frames[0].timestamp_ns, 10_000_000);
+    }
+
+    /// Verifies a finite producer can send more frames than the appsink can queue.
+    #[test]
+    fn finite_source_preserves_audio_beyond_queue_capacity() {
+        let source = GStreamerAudioSource::new(GStreamerAudioSourceConfig {
+            pipeline: "audiotestsrc num-buffers=24 samplesperbuffer=480 ! \
+                       appsink name=lk_audio_appsink"
+                .into(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(!source.appsink.property::<bool>("drop"));
+
+        let stats = crate::audio::AudioPump::new(source).unwrap().run().unwrap();
+        assert_eq!(stats.frames_captured, 24);
+        assert_eq!(stats.exit, crate::pump::PumpExit::EndOfStream);
+    }
+
+    /// Verifies teardown completes with audio queued at end of stream.
+    #[test]
+    fn dropping_source_with_unread_audio_at_eos_finishes() {
+        let timeout = Duration::from_secs(2);
+        let source = GStreamerAudioSource::new(GStreamerAudioSourceConfig {
+            pipeline: "audiotestsrc name=input num-buffers=3 samplesperbuffer=480 ! \
+                       appsink name=lk_audio_appsink"
+                .into(),
+            ..Default::default()
+        })
+        .unwrap();
+        let pipeline = source.pipeline.clone();
+        let input_pad = pipeline.by_name("input").unwrap().static_pad("src").unwrap();
+        let deadline = Instant::now() + timeout;
+        while input_pad.sticky_event::<gst::event::Eos>(0).is_none() {
+            if Instant::now() >= deadline {
+                pipeline.set_state(gst::State::Null).unwrap();
+                panic!("finite source did not send EOS");
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+
+        let appsink = source.appsink.clone();
+        let (dropped_tx, dropped_rx) = mpsc::sync_channel(1);
+        let drop_thread = thread::spawn(move || {
+            drop(source);
+            let _ = dropped_tx.send(());
+        });
+        let dropped = dropped_rx.recv_timeout(timeout);
+        if dropped.is_err() {
+            // Release the appsink's EOS wait so the test can join the drop thread.
+            while appsink.try_pull_sample(gst::ClockTime::ZERO).is_some() {}
+        }
+        drop_thread.join().unwrap();
+        dropped.expect("dropping the source stalled with unread audio at EOS");
+        assert_eq!(pipeline.current_state(), gst::State::Null);
     }
 }

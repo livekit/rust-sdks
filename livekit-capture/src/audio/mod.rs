@@ -19,4 +19,4 @@ mod pump;
 pub mod primitive;
 pub mod sources;
 
-pub use pump::AudioPump;
+pub use pump::{AudioPump, AudioPumpError};
