@@ -19,6 +19,23 @@ use livekit::{
 };
 use std::{borrow::Cow, fmt, io, time::Duration};
 
+/// Maximum interleaved sample count in WebRTC's native AudioFrame.
+const MAX_RTC_FRAME_SAMPLES: u32 = 7_680;
+
+/// Error returned when creating an audio pump.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum AudioPumpError {
+    /// A 10 ms PCM frame exceeds the capacity of a WebRTC audio frame.
+    #[error("PCM frame exceeds WebRTC's limit of {MAX_RTC_FRAME_SAMPLES} samples per 10 ms")]
+    UnsupportedAudioFormat,
+    /// The queue duration or its sample count is unsupported by the native source.
+    #[error(
+        "RTC audio queue duration must be a multiple of 10 ms and fit the native queue limits"
+    )]
+    InvalidQueueSize,
+}
+
 /// Pumps fixed-format PCM audio into a [`NativeAudioSource`].
 pub struct AudioPump<S: PcmAudioSource> {
     source: S,
@@ -28,23 +45,48 @@ pub struct AudioPump<S: PcmAudioSource> {
 
 impl<S: PcmAudioSource> AudioPump<S> {
     /// Creates a pump with a bounded 100 ms RTC input queue.
-    pub fn new(source: S) -> Self {
+    pub fn new(source: S) -> Result<Self, AudioPumpError> {
         Self::with_queue_size(source, Duration::from_millis(100))
     }
 
     /// Creates a pump with the requested RTC input queue duration.
     ///
-    /// `queue_size` must be a multiple of 10. A bounded queue applies
+    /// `queue_size` must be a multiple of 10 ms. A bounded queue applies
     /// backpressure to the producer rather than accumulating audio.
-    pub fn with_queue_size(source: S, queue_size: Duration) -> Self {
+    ///
+    /// Returns [`AudioPumpError::UnsupportedAudioFormat`] if a frame exceeds WebRTC's capacity.
+    /// Returns [`AudioPumpError::InvalidQueueSize`] for an unsupported queue duration.
+    pub fn with_queue_size(source: S, queue_size: Duration) -> Result<Self, AudioPumpError> {
         let format = source.format();
+        let sample_rate = format.sample_rate();
+        let num_channels = format.num_channels();
+        if format
+            .samples_per_channel()
+            .checked_mul(num_channels)
+            .is_none_or(|samples| samples > MAX_RTC_FRAME_SAMPLES)
+        {
+            return Err(AudioPumpError::UnsupportedAudioFormat);
+        }
+        let Ok(queue_size_ms) = u32::try_from(queue_size.as_millis()) else {
+            return Err(AudioPumpError::InvalidQueueSize);
+        };
+        // The native wrapper multiplies in u32 before dividing by 1000.
+        // This bound also keeps the signed millisecond value and doubled sample capacity in range.
+        if !queue_size.as_nanos().is_multiple_of(format.frame_duration().as_nanos())
+            || queue_size_ms
+                .checked_mul(sample_rate)
+                .and_then(|n| n.checked_mul(num_channels))
+                .is_none()
+        {
+            return Err(AudioPumpError::InvalidQueueSize);
+        }
         let rtc_source = NativeAudioSource::new(
             AudioSourceOptions::default(),
-            format.sample_rate(),
-            format.num_channels(),
-            u32::try_from(queue_size.as_millis()).unwrap_or(u32::MAX),
+            sample_rate,
+            num_channels,
+            queue_size_ms,
         );
-        Self { source, rtc_source, stop: PumpStop::new() }
+        Ok(Self { source, rtc_source, stop: PumpStop::new() })
     }
 
     /// Returns the RTC source used to create a local audio track.
@@ -148,11 +190,11 @@ mod tests {
     use crate::audio::primitive::{AudioFormat, PcmAudioFrame, PcmAudioSource};
     use std::collections::VecDeque;
 
-    struct FakeSource(VecDeque<PcmAudioFrame<'static>>);
+    struct FakeSource(VecDeque<PcmAudioFrame<'static>>, AudioFormat);
 
     impl PcmAudioSource for FakeSource {
         fn format(&self) -> AudioFormat {
-            AudioFormat::default()
+            self.1
         }
 
         fn next_frame(
@@ -167,9 +209,13 @@ mod tests {
     async fn pump_counts_ten_ms_frames() {
         let frames = [0, 10_000_000, 20_000_000]
             .map(|timestamp_ns| PcmAudioFrame { data: vec![1; 480].into(), timestamp_ns });
-        let pump = AudioPump::with_queue_size(FakeSource(frames.into()), Duration::from_millis(0))
-            .spawn()
-            .unwrap();
+        let pump = AudioPump::with_queue_size(
+            FakeSource(frames.into(), AudioFormat::default()),
+            Duration::ZERO,
+        )
+        .unwrap()
+        .spawn()
+        .unwrap();
         let stats = pump.join().await.unwrap();
         assert_eq!(stats.frames_captured, 3);
         assert_eq!(stats.exit, PumpExit::EndOfStream);
@@ -179,8 +225,43 @@ mod tests {
     fn pump_rejects_twenty_ms_frames() {
         // 960 samples at 48kHz is 20ms
         let frame = PcmAudioFrame { data: vec![1; 960].into(), timestamp_ns: 0 };
-        let result =
-            AudioPump::with_queue_size(FakeSource([frame].into()), Duration::from_millis(0)).run();
+        let source = FakeSource([frame].into(), AudioFormat::default());
+        let result = AudioPump::with_queue_size(source, Duration::ZERO).unwrap().run();
         assert!(matches!(result, Err(PumpError::Source(_))));
+    }
+
+    /// Tests the native frame limit and rejects formats whose frame size overflows.
+    #[test]
+    fn pump_validates_rtc_frame_capacity() {
+        let source =
+            |channels| FakeSource(VecDeque::new(), AudioFormat::new(192_000, channels).unwrap());
+        assert!(AudioPump::new(source(4)).is_ok());
+        for channels in [6, u32::MAX] {
+            assert!(matches!(
+                AudioPump::new(source(channels)),
+                Err(AudioPumpError::UnsupportedAudioFormat)
+            ));
+        }
+    }
+
+    /// Tests queue durations before conversion and native allocation.
+    #[test]
+    fn pump_validates_rtc_queue_size() {
+        let source = || FakeSource(VecDeque::new(), AudioFormat::new(48_000, 2).unwrap());
+        for duration in [Duration::ZERO, Duration::from_millis(10), Duration::from_millis(100)] {
+            assert!(AudioPump::with_queue_size(source(), duration).is_ok());
+        }
+        for duration in [
+            Duration::from_micros(500),
+            Duration::from_millis(10) + Duration::from_nanos(1),
+            Duration::from_millis(15),
+            Duration::from_secs(90),
+            Duration::MAX,
+        ] {
+            assert!(matches!(
+                AudioPump::with_queue_size(source(), duration),
+                Err(AudioPumpError::InvalidQueueSize)
+            ));
+        }
     }
 }

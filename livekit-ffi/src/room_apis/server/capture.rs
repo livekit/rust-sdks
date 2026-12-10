@@ -156,21 +156,39 @@ pub fn on_new_audio_capture_source(
                 num_channels: config.num_channels.unwrap_or(1),
             },
         )
-        .map(|source| {
+        .map_err(|error| error.to_string())
+        .and_then(|source| {
             let source: Box<dyn PcmAudioSource> = Box::new(source);
-            register_audio_capture_source(server, AudioPump::new(source))
+            AudioPump::new(source).map_err(|error| error.to_string())
         });
-        let message = match result {
-            Ok(source) => proto::new_audio_capture_source_callback::Message::Source(source),
-            Err(error) => {
-                proto::new_audio_capture_source_callback::Message::Error(error.to_string())
-            }
-        };
-        let _ = server.send_event(proto::ffi_event::Message::NewAudioCaptureSource(
-            proto::NewAudioCaptureSourceCallback { async_id, message: Some(message) },
-        ));
+        let _ = finish_audio_capture_creation(server, async_id, result);
     });
     Ok(proto::NewAudioCaptureSourceResponse { async_id })
+}
+
+/// Delivers an audio creation result and releases handles the client could not receive.
+#[cfg(feature = "capture-gstreamer")]
+fn finish_audio_capture_creation(
+    server: &'static FfiServer,
+    async_id: u64,
+    result: Result<AudioPump<Box<dyn PcmAudioSource>>, String>,
+) -> FfiResult<()> {
+    let (message, handles) = match result {
+        Ok(pump) => {
+            let source = register_audio_capture_source(server, pump);
+            let handles = (source.handle.id, source.info.audio_source.handle.id);
+            (proto::new_audio_capture_source_callback::Message::Source(source), Some(handles))
+        }
+        Err(error) => (proto::new_audio_capture_source_callback::Message::Error(error), None),
+    };
+    let delivery = server.send_event(proto::ffi_event::Message::NewAudioCaptureSource(
+        proto::NewAudioCaptureSourceCallback { async_id, message: Some(message) },
+    ));
+    if let (Err(_), Some((capture, audio))) = (&delivery, handles) {
+        server.drop_handle(capture);
+        server.drop_handle(audio);
+    }
+    delivery
 }
 
 #[cfg(feature = "capture-gstreamer")]
@@ -432,6 +450,57 @@ mod tests {
 
     fn server() -> &'static FfiServer {
         &FFI_SERVER
+    }
+
+    /// Observes whether the pending audio pump still owns its source.
+    #[cfg(feature = "capture-gstreamer")]
+    struct TrackedAudioSource {
+        _lifetime: Arc<()>,
+    }
+
+    #[cfg(feature = "capture-gstreamer")]
+    impl PcmAudioSource for TrackedAudioSource {
+        fn format(&self) -> livekit_capture::audio::primitive::AudioFormat {
+            Default::default()
+        }
+
+        fn next_frame(
+            &mut self,
+            _stop: &PumpStop,
+        ) -> Result<Option<livekit_capture::audio::primitive::PcmAudioFrame<'static>>, SourceError>
+        {
+            Ok(None)
+        }
+    }
+
+    /// Verifies both handles are released when creation completes after disposal.
+    #[cfg(feature = "capture-gstreamer")]
+    #[serial_test::serial]
+    #[test]
+    fn audio_capture_releases_handles_when_callback_cannot_be_delivered() {
+        let server = server();
+        for async_id in 1..=2 {
+            server.setup(FfiConfig {
+                callback_fn: Arc::new(|_| {}),
+                capture_logs: false,
+                sdk: "livekit-ffi-test".into(),
+                sdk_version: "test".into(),
+            });
+
+            let lifetime = Arc::new(());
+            let weak = Arc::downgrade(&lifetime);
+            let source: Box<dyn PcmAudioSource> =
+                Box::new(TrackedAudioSource { _lifetime: lifetime });
+            let pump = AudioPump::new(source).unwrap();
+            server.async_runtime.block_on(server.dispose());
+
+            assert!(matches!(
+                finish_audio_capture_creation(server, async_id, Ok(pump)),
+                Err(FfiError::NotConfigured)
+            ));
+            assert!(weak.upgrade().is_none());
+            assert!(server.ffi_handles.is_empty());
+        }
     }
 
     struct DropObservedSource {
