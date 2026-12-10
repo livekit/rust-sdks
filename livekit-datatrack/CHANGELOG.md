@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.3
+
+### Patch Changes
+
+- Expose error when data track publish limit reached - [#1795](https://github.com/livekit/rust-sdks/pull/1795) ([@ladvoc](https://github.com/ladvoc))
+- Updated dependencies: livekit-common@0.2.3, livekit-protocol@0.12.0
+
 ## 0.3.2
 
 ### Patch Changes

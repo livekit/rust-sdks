@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.13.1
+
+### Patch Changes
+
+- Allow a `KeyProvider` key ring of up to 256 keys again, so key index 255 can be set and read, as in the JavaScript SDK and LiveKit's WebRTC fork. - [#1779](https://github.com/livekit/rust-sdks/pull/1779) ([@NabiBukhsh-AI](https://github.com/NabiBukhsh-AI))
+- Updated dependencies: libwebrtc@0.5.1, livekit-api@0.12.2, livekit-common@0.2.3, livekit-data-stream@0.3.3, livekit-datatrack@0.3.3, livekit-protocol@0.12.0, livekit-rpc@0.4.3, livekit-signaling@0.4.2, livekit-token@0.6.2
+
 ## 0.13.0
 
 ### Minor Changes

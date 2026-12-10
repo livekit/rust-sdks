@@ -9,6 +9,12 @@
 - AgentDB wire errors carry a numeric code with its name and description, and Hello carries the client version.
 - Update dependent SDK packages for the Agents 2.0 protocol and service client changes.
 
+## 0.2.3
+
+### Patch Changes
+
+- Updated dependencies: livekit-protocol@0.12.0
+
 ## 0.2.2
 
 ### Patch Changes

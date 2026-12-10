@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.4.2
+
+### Patch Changes
+
+- Send the server time of the last pong on a signal resume, so the server can replay the participant disconnects that the client missed while offline. - [#1804](https://github.com/livekit/rust-sdks/pull/1804) ([@lukasIO](https://github.com/lukasIO))
+- Updated dependencies: livekit-common@0.2.3, livekit-net@0.2.1, livekit-protocol@0.12.0, livekit-token@0.6.2
+
 ## 0.4.1
 
 ### Patch Changes

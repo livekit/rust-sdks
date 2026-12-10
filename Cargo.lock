@@ -3659,7 +3659,7 @@ dependencies = [
 
 [[package]]
 name = "libwebrtc"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "cxx",
  "env_logger 0.11.11",
@@ -3776,7 +3776,7 @@ checksum = "11d3d7f243d5c5a8b9bb5d6dd2b1602c0cb0b9db1621bafc7ed66e35ff9fe092"
 
 [[package]]
 name = "livekit"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "anyhow",
  "bmrng",
@@ -3811,7 +3811,7 @@ dependencies = [
 
 [[package]]
 name = "livekit-api"
-version = "0.12.1"
+version = "0.12.2"
 dependencies = [
  "async-trait",
  "base64 0.21.7",
@@ -3840,7 +3840,7 @@ dependencies = [
 
 [[package]]
 name = "livekit-capture"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "bytes",
  "chrono",
@@ -3859,7 +3859,7 @@ dependencies = [
 
 [[package]]
 name = "livekit-common"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "bytes",
  "livekit-protocol",
@@ -3868,7 +3868,7 @@ dependencies = [
 
 [[package]]
 name = "livekit-data-stream"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "async-compression",
  "bmrng",
@@ -3891,7 +3891,7 @@ dependencies = [
 
 [[package]]
 name = "livekit-datatrack"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "anyhow",
  "bytes",
@@ -3913,7 +3913,7 @@ dependencies = [
 
 [[package]]
 name = "livekit-ffi"
-version = "0.18.0"
+version = "0.18.1"
 dependencies = [
  "async-trait",
  "bytes",
@@ -3956,7 +3956,7 @@ dependencies = [
 
 [[package]]
 name = "livekit-net"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "async-trait",
  "base64 0.21.7",
@@ -3976,7 +3976,7 @@ dependencies = [
 
 [[package]]
 name = "livekit-protocol"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "pbjson",
  "pbjson-types",
@@ -3993,7 +3993,7 @@ dependencies = [
 
 [[package]]
 name = "livekit-rpc"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "bytes",
  "chrono",
@@ -4010,7 +4010,7 @@ dependencies = [
 
 [[package]]
 name = "livekit-session"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4028,7 +4028,7 @@ dependencies = [
 
 [[package]]
 name = "livekit-signaling"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "async-trait",
  "base64 0.21.7",
@@ -4053,7 +4053,7 @@ dependencies = [
 
 [[package]]
 name = "livekit-telemetry"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -4074,7 +4074,7 @@ dependencies = [
 
 [[package]]
 name = "livekit-token"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "hmac",
  "jsonwebtoken",
@@ -4088,7 +4088,7 @@ dependencies = [
 
 [[package]]
 name = "livekit-token-source"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "async-trait",
  "base64 0.21.7",
@@ -8756,7 +8756,7 @@ dependencies = [
 
 [[package]]
 name = "webrtc-sys"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "cc",
  "cxx",
