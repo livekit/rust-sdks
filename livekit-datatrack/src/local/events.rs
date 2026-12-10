@@ -67,7 +67,7 @@ pub struct PublishRequest {
     pub(super) result_tx: oneshot::Sender<Result<LocalDataTrack, PublishError>>,
 }
 
-/// Client request to publish a track has been cancelled (internal).
+/// Legacy notification that a caller cancelled a publish request (internal).
 #[derive(Debug)]
 pub struct PublishCancelled {
     /// Publisher handle of the pending publication.
@@ -77,8 +77,8 @@ pub struct PublishCancelled {
 /// Client request to unpublish a track (internal).
 #[derive(Debug)]
 pub struct UnpublishRequest {
-    /// Publisher handle of the track to unpublish.
-    pub(super) handle: Handle,
+    /// Identity of the track task that stopped sending frames.
+    pub(super) info: Arc<DataTrackInfo>,
 }
 
 /// Get information about all currently published tracks.

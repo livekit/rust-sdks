@@ -23,7 +23,7 @@ use crate::{
     local::LocalDataTrack,
     packet::{self, Handle},
 };
-use anyhow::{anyhow, Context};
+use anyhow::Context;
 use futures_core::Stream;
 use std::{
     collections::HashMap,
@@ -92,7 +92,12 @@ impl Manager {
             log::debug!("Input event: {:?}", event);
             match event {
                 InputEvent::PublishRequest(event) => self.on_publish_request(event).await,
-                InputEvent::PublishCancelled(event) => self.on_publish_cancelled(event).await,
+                InputEvent::PublishCancelled(event) => {
+                    log::debug!(
+                        "Holding cancelled publication {} until the SFU responds",
+                        event.handle
+                    );
+                }
                 InputEvent::QueryPublished(event) => self.on_query_published(event).await,
                 InputEvent::UnpublishRequest(event) => self.on_unpublish_request(event).await,
                 InputEvent::SfuPublishResponse(event) => self.on_sfu_publish_response(event).await,
@@ -116,27 +121,12 @@ impl Manager {
             return;
         }
 
-        let Some(handle) = self.handle_allocator.get() else {
+        let Some(handle) = self.handle_allocator.get(|h| self.descriptors.contains_key(&h)) else {
             _ = event.result_tx.send(Err(PublishError::LimitReached));
             return;
         };
 
-        if self.descriptors.contains_key(&handle) {
-            _ = event.result_tx.send(Err(PublishError::Internal(
-                anyhow!("Descriptor for handle already exists").into(),
-            )));
-            return;
-        }
-
-        let (result_tx, result_rx) = oneshot::channel();
-        self.descriptors.insert(handle, Descriptor::Pending(result_tx));
-
-        tokio::spawn(Self::forward_publish_result(
-            handle,
-            result_rx,
-            event.result_tx,
-            self.event_in_tx.downgrade(),
-        ));
+        self.descriptors.insert(handle, Descriptor::Pending(event.result_tx));
 
         let event = SfuPublishRequest {
             handle,
@@ -148,95 +138,74 @@ impl Manager {
         _ = self.event_out_tx.send(event.into()).await;
     }
 
-    /// Task that awaits a pending publish result.
-    ///
-    /// Forwards the result to the user, or notifies the manager if the receiver
-    /// is dropped (e.g., due to timeout) so it can remove the pending publication.
-    ///
-    async fn forward_publish_result(
-        handle: Handle,
-        result_rx: oneshot::Receiver<Result<LocalDataTrack, PublishError>>,
-        mut forward_result_tx: oneshot::Sender<Result<LocalDataTrack, PublishError>>,
-        event_in_tx: mpsc::WeakSender<InputEvent>,
-    ) {
-        tokio::select! {
-            biased;
-            Ok(result) = result_rx => {
-                _ = forward_result_tx.send(result);
-            }
-            _ = forward_result_tx.closed() => {
-                let Some(tx) = event_in_tx.upgrade() else { return };
-                let event = PublishCancelled { handle };
-                _ = tx.try_send(event.into());
-            }
-        }
-    }
-
-    async fn on_publish_cancelled(&mut self, event: PublishCancelled) {
-        if self.descriptors.remove(&event.handle).is_none() {
-            log::warn!("No descriptor for {}", event.handle);
-        }
-    }
-
     async fn on_query_published(&self, event: QueryPublished) {
         let published_info: Vec<_> = self
             .descriptors
             .iter()
             .filter_map(|descriptor| {
-                let (_, Descriptor::Active { info, .. }) = descriptor else {
+                let (_, Descriptor::Active { info, state_tx, .. }) = descriptor else {
                     return None;
                 };
-                info.clone().into()
+                (*state_tx.borrow() != PublishState::Unpublished).then(|| info.clone())
             })
             .collect();
         _ = event.result_tx.send(published_info);
     }
 
     async fn on_unpublish_request(&mut self, event: UnpublishRequest) {
-        self.remove_descriptor(event.handle);
-
-        let event = SfuUnpublishRequest { handle: event.handle };
-        _ = self.event_out_tx.send(event.into()).await;
+        let handle = event.info.pub_handle;
+        let Some(Descriptor::Active { info, .. }) = self.descriptors.get(&handle) else { return };
+        if !Arc::ptr_eq(info, &event.info) {
+            return;
+        }
+        if let Some(Descriptor::Active { task_handle, .. }) = self.descriptors.remove(&handle) {
+            // The track task has already queued this event and has no more work to send.
+            _ = task_handle.await;
+            self.retire_handle(handle).await;
+        }
     }
 
     async fn on_sfu_publish_response(&mut self, event: SfuPublishResponse) {
         let Some(descriptor) = self.descriptors.remove(&event.handle) else {
-            // This can occur if a publish request is cancelled before the SFU responds,
-            // send an unpublish request to ensure consistent SFU state.
-            _ = self.event_out_tx.send(SfuUnpublishRequest { handle: event.handle }.into()).await;
             return;
         };
         match descriptor {
             Descriptor::Pending(result_tx) => {
-                // SFU accepted initial publication request
                 if result_tx.is_closed() {
+                    // Cancellation only closes the caller's channel. A successful publish still
+                    // needs to be torn down on the SFU before we can reuse the handle.
+                    if event.result.is_ok() {
+                        self.retire_handle(event.handle).await;
+                    }
                     return;
                 }
                 let result = event.result.map(|track_info| self.create_local_track(track_info));
                 _ = result_tx.send(result);
-                return;
             }
-            Descriptor::Active { ref state_tx, ref info, .. } => {
-                if *state_tx.borrow() != PublishState::Republishing {
-                    log::warn!("Track {} already active", event.handle);
+            Descriptor::Active { info, state_tx, task_handle } => {
+                if *state_tx.borrow() == PublishState::Published {
+                    self.descriptors
+                        .insert(event.handle, Descriptor::Active { info, state_tx, task_handle });
                     return;
                 }
                 let updated_info = match event.result {
                     Ok(info) => info,
                     Err(err) => {
                         log::warn!("Republish failed for track {}: {}", event.handle, err);
-                        _ = state_tx.send(PublishState::Unpublished);
+                        Self::stop_track(state_tx, task_handle).await;
+                        self.retire_handle(event.handle).await;
                         return;
                     }
                 };
 
                 log::debug!("Track {} republished", event.handle);
-                {
-                    let mut sid = info.sid.write().unwrap();
-                    *sid = updated_info.sid();
-                }
-                _ = state_tx.send(PublishState::Published);
-                self.descriptors.insert(event.handle, descriptor);
+                *info.sid.write().expect("Data track SID lock poisoned") = updated_info.sid();
+                Self::set_live_state(&state_tx, PublishState::Published);
+                self.descriptors
+                    .insert(event.handle, Descriptor::Active { info, state_tx, task_handle });
+            }
+            Descriptor::Retiring => {
+                self.descriptors.insert(event.handle, Descriptor::Retiring);
             }
         }
     }
@@ -272,19 +241,43 @@ impl Manager {
     }
 
     async fn on_sfu_unpublish_response(&mut self, event: SfuUnpublishResponse) {
-        self.remove_descriptor(event.handle);
+        match self.descriptors.remove(&event.handle) {
+            Some(Descriptor::Active { state_tx, task_handle, .. }) => {
+                // The SFU can initiate an unpublish while the local track task is still running.
+                Self::stop_track(state_tx, task_handle).await;
+            }
+            Some(pending @ Descriptor::Pending(_)) => {
+                self.descriptors.insert(event.handle, pending);
+            }
+            Some(Descriptor::Retiring) | None => {}
+        }
     }
 
-    fn remove_descriptor(&mut self, handle: Handle) {
-        let Some(descriptor) = self.descriptors.remove(&handle) else {
-            return;
-        };
-        let Descriptor::Active { state_tx, .. } = descriptor else {
-            return;
-        };
-        if *state_tx.borrow() != PublishState::Unpublished {
-            _ = state_tx.send(PublishState::Unpublished);
-        }
+    /// Reserves a handle until the SFU confirms that the publication is gone.
+    async fn retire_handle(&mut self, handle: Handle) {
+        self.descriptors.insert(handle, Descriptor::Retiring);
+        _ = self.event_out_tx.send(SfuUnpublishRequest { handle }.into()).await;
+    }
+
+    /// Updates the state without reviving a track that the application unpublished.
+    fn set_live_state(state_tx: &watch::Sender<PublishState>, next: PublishState) {
+        state_tx.send_if_modified(|state| {
+            if *state == PublishState::Unpublished || *state == next {
+                return false;
+            }
+            *state = next;
+            true
+        });
+    }
+
+    /// Stops the track task, including when it is waiting to send into the manager's input queue.
+    async fn stop_track(
+        state_tx: watch::Sender<PublishState>,
+        task_handle: tokio::task::JoinHandle<()>,
+    ) {
+        state_tx.send_replace(PublishState::Unpublished);
+        task_handle.abort();
+        _ = task_handle.await;
     }
 
     async fn on_republish_tracks(&mut self) {
@@ -294,8 +287,15 @@ impl Manager {
                 Descriptor::Pending(result_tx) => {
                     // TODO: support republish for pending publications
                     _ = result_tx.send(Err(PublishError::Disconnected));
+                    self.retire_handle(handle).await;
                 }
-                Descriptor::Active { ref info, ref state_tx, .. } => {
+                Descriptor::Active { info, state_tx, task_handle } => {
+                    Self::set_live_state(&state_tx, PublishState::Republishing);
+                    if *state_tx.borrow() == PublishState::Unpublished {
+                        Self::stop_track(state_tx, task_handle).await;
+                        self.retire_handle(handle).await;
+                        continue;
+                    }
                     let event = SfuPublishRequest {
                         handle: info.pub_handle,
                         name: info.name.clone(),
@@ -303,9 +303,14 @@ impl Manager {
                         schema: info.schema.clone(),
                         frame_encoding: info.frame_encoding.clone(),
                     };
-                    _ = state_tx.send(PublishState::Republishing);
                     _ = self.event_out_tx.send(event.into()).await;
-                    self.descriptors.insert(handle, descriptor);
+                    self.descriptors
+                        .insert(handle, Descriptor::Active { info, state_tx, task_handle });
+                }
+                Descriptor::Retiring => {
+                    // An earlier request may still be queued in the transport. Confirm absence
+                    // on the new session as well before handing the handle out again.
+                    self.retire_handle(handle).await;
                 }
             }
         }
@@ -319,9 +324,9 @@ impl Manager {
                     _ = result_tx.send(Err(PublishError::Disconnected))
                 }
                 Descriptor::Active { state_tx, task_handle, .. } => {
-                    _ = state_tx.send(PublishState::Unpublished);
-                    let _ = task_handle.await;
+                    Self::stop_track(state_tx, task_handle).await;
                 }
+                Descriptor::Retiring => {}
             }
         }
     }
@@ -367,7 +372,7 @@ impl TrackTask {
             }
         }
 
-        let event = UnpublishRequest { handle: self.info.pub_handle };
+        let event = UnpublishRequest { info: self.info };
         _ = self.event_in_tx.send(event.into()).await;
 
         log::debug!("Track task ended: sid={}", sid);
@@ -406,6 +411,8 @@ enum Descriptor {
         state_tx: watch::Sender<PublishState>,
         task_handle: tokio::task::JoinHandle<()>,
     },
+    /// Locally unpublished, with SFU teardown still outstanding.
+    Retiring,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -634,7 +641,6 @@ mod tests {
 
         // Caller drops receiver before SFU responds
         drop(result_rx);
-        sleep(Duration::from_millis(50)).await;
 
         // Late SFU response arrives after cancellation
         let track_sid: DataTrackSid = Faker.fake();
@@ -652,6 +658,78 @@ mod tests {
         // Manager sends unpublish for the orphaned handle
         let event = expect_event!(output, OutputEvent::SfuUnpublishRequest);
         assert_eq!(event.handle, handle);
+    }
+
+    #[tokio::test]
+    async fn test_wrapping_skips_retiring_handle_until_acknowledged() {
+        let options = ManagerOptions { encryption_provider: None };
+        let (mut manager, input, mut output) = Manager::new(options);
+        let mut info: DataTrackInfo = Faker.fake();
+        let handle = manager.handle_allocator.get(|_| false).unwrap();
+        info.pub_handle = handle;
+        info.uses_e2ee = false;
+        let track = manager.create_local_track(info);
+        let old_info = Arc::downgrade(&track.info);
+        for _ in 1..u16::MAX {
+            manager.handle_allocator.get(|_| false).unwrap();
+        }
+        let task = tokio::spawn(manager.run());
+
+        track.unpublish();
+        drop(track);
+        let request = expect_event!(output, OutputEvent::SfuUnpublishRequest);
+        assert_eq!(request.handle, handle);
+        assert!(old_info.upgrade().is_none());
+        assert!(input.query_tracks().await.is_empty());
+
+        let (result_tx, result_rx) = oneshot::channel();
+        let request = PublishRequest { options: DataTrackOptions::new("next"), result_tx };
+        input.send(request.into()).unwrap();
+        let request = expect_event!(output, OutputEvent::SfuPublishRequest);
+        assert_eq!(u16::from(request.handle), 2);
+
+        input.send(SfuUnpublishResponse { handle }.into()).unwrap();
+        let mut info: DataTrackInfo = Faker.fake();
+        info.pub_handle = request.handle;
+        info.uses_e2ee = false;
+        input.send(SfuPublishResponse { handle: request.handle, result: Ok(info) }.into()).unwrap();
+        let track = result_rx.await.unwrap().unwrap();
+        assert!(track.is_published());
+
+        input.send(InputEvent::Shutdown).unwrap();
+        timeout(Duration::from_secs(1), task).await.unwrap().unwrap();
+        assert!(!track.is_published());
+    }
+
+    #[tokio::test]
+    async fn test_reconnect_retries_teardown_and_releases_confirmed_handle() {
+        let options = ManagerOptions { encryption_provider: None };
+        let (mut manager, _input, mut output) = Manager::new(options);
+        let handle = manager.handle_allocator.get(|_| false).unwrap();
+        manager.retire_handle(handle).await;
+        let request = expect_event!(output, OutputEvent::SfuUnpublishRequest);
+        assert_eq!(request.handle, handle);
+
+        manager.on_republish_tracks().await;
+        let retry = expect_event!(output, OutputEvent::SfuUnpublishRequest);
+        assert_eq!(retry.handle, handle);
+        assert!(manager.descriptors.contains_key(&handle));
+
+        manager.on_sfu_unpublish_response(SfuUnpublishResponse { handle }).await;
+        for _ in 1..u16::MAX {
+            manager.handle_allocator.get(|_| false).unwrap();
+        }
+        let (result_tx, _result_rx) = oneshot::channel();
+        manager
+            .on_publish_request(PublishRequest {
+                options: DataTrackOptions::new("next"),
+                result_tx,
+            })
+            .await;
+        let request = expect_event!(output, OutputEvent::SfuPublishRequest);
+        assert_eq!(request.handle, handle);
+
+        manager.shutdown().await;
     }
 
     #[tokio::test]
