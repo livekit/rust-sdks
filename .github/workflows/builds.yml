@@ -30,13 +30,13 @@ env:
   # sccache objects that the runs on main save.
   CARGO_PROFILE_RELEASE_LTO: "false"
   CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
-  # sccache caches rustc invocations across runs (key: source hash + flags).
-  # RUSTC_WRAPPER is intentionally NOT set at workflow scope — see the probe
-  # step below for why (transient GHA cache backend errors should not fail
-  # the whole build). We do NOT wrap CC/CXX in this workflow because the
-  # matrix includes cross-compile targets (iOS, Android, Windows-arm64)
-  # where wrapping is fragile.
-  SCCACHE_GHA_ENABLED: "true"
+  # sccache writes to a local folder, and actions/cache moves that folder as
+  # one file for each macOS job. Only main saves it, once for each Cargo.lock. The
+  # GitHub backend of sccache uploads one cache entry for each compiled crate,
+  # and GitHub allows 200 uploads per minute for a repository. Above that
+  # limit sccache stored nothing.
+  # CC/CXX are not wrapped here: the matrix has cross-compile targets (iOS,
+  # Android, Windows-arm64), where the wrapper is fragile.
 
 jobs:
   build:
@@ -128,22 +128,31 @@ jobs:
       - name: Setup sccache
         uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
 
-      - name: Enable sccache wrapping (probe first)
+      - name: Enable sccache with a local folder
         shell: bash
         run: |
-          # Probe the GHA cache backend by starting the sccache server. If it
-          # fails (transient HTTP 400 from actions.githubusercontent.com has
-          # been seen in practice), skip exporting RUSTC_WRAPPER so the build
-          # falls back to vanilla rustc instead of erroring out.
-          if sccache --start-server >/dev/null 2>&1; then
-            echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
-            echo "::notice::sccache enabled (RUSTC_WRAPPER=sccache)"
-          else
-            echo "::warning::sccache backend unreachable; building without compile cache this run"
-          fi
+          echo "SCCACHE_DIR=$RUNNER_TEMP/sccache" >> "$GITHUB_ENV"
+          echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
 
-      - name: Cache cargo registry
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      # Main restores only the exact key. A new Cargo.lock then builds from
+      # zero there and saves a folder without the objects of older locks.
+      #
+      # Only the macOS jobs keep a folder. The folders of all 11 build jobs and
+      # the 3 test jobs are 9.0 GiB, and a repository can keep 10 GB. The macOS
+      # jobs are the slowest build jobs. The other jobs use sccache only inside
+      # one run.
+      - name: Restore sccache folder
+        if: ${{ runner.os == 'macOS' }}
+        id: sccache-restore
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ runner.temp }}/sccache
+          key: sccache-builds-${{ matrix.target }}-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: ${{ github.ref != 'refs/heads/main' && format('sccache-builds-{0}-', matrix.target) || '' }}
+
+      - name: Restore cargo registry
+        id: registry-restore
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: |
             ~/.cargo/registry/index/
@@ -155,8 +164,7 @@ jobs:
 
       # No cache of `target/`. One run saved a `target/` cache for each job, more
       # in total than the 10 GB that a repository can keep. GitHub then evicted
-      # every cache within minutes, the sccache objects too, so each job built
-      # from zero. sccache alone fits in the limit.
+      # every cache within minutes, so each job built from zero.
 
       - name: Build (Cargo)
         if: ${{ !contains(matrix.target, 'android') }}
@@ -196,3 +204,27 @@ jobs:
           # livekit-ffi/Cargo.toml.
           cargo ndk --target ${{ matrix.target }} build --release -p livekit-ffi \
             --no-default-features --features core-modules
+
+      - name: Report sccache folder size
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          echo "sccache folder: $(du -sh "$SCCACHE_DIR" 2>/dev/null | cut -f1)" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Save sccache folder
+        if: ${{ runner.os == 'macOS' && github.ref == 'refs/heads/main' && steps.sccache-restore.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ runner.temp }}/sccache
+          key: ${{ steps.sccache-restore.outputs.cache-primary-key }}
+
+      # Only main saves, so a PR adds no copy for its own Cargo.lock.
+      - name: Save cargo registry
+        if: ${{ !cancelled() && github.ref == 'refs/heads/main' && steps.registry-restore.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+          key: ${{ steps.registry-restore.outputs.cache-primary-key }}
