@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.18.0
+
+### Minor Changes
+
+- Negotiate FlexFEC for every published video track and choose send-side protection per track with a mode (disabled, adaptive, fixed, or minimum) and a level (low, medium, or high) that mirror `FECProtection` in the LiveKit protocol, applied through the new `RtpParameters::fec_protection` sender policy; simulcast tracks do not negotiate FlexFEC. - [#1424](https://github.com/livekit/rust-sdks/pull/1424) ([@chenosaurus](https://github.com/chenosaurus))
+
+### Patch Changes
+
+- Add `SetRemoteTrackPublicationFecProtectionRequest` so FFI clients can request FlexFEC repair packets for a subscribed video track. - [#1765](https://github.com/livekit/rust-sdks/pull/1765) ([@cloudwebrtc](https://github.com/cloudwebrtc))
+- Updated dependencies: livekit@0.13.0, livekit-capture@0.3.3, livekit-common@0.2.2, livekit-data-stream@0.3.2, livekit-datatrack@0.3.2, livekit-protocol@0.11.0, livekit-signaling@0.4.1, livekit-telemetry@0.3.2, livekit-token@0.6.1, webrtc-sys@0.4.0
+
 ## 0.17.0
 
 ### Minor Changes

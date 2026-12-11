@@ -19,6 +19,7 @@
 
 import type { BinaryReadOptions, FieldList, JsonReadOptions, JsonValue, PartialMessage, PlainMessage } from "@bufbuild/protobuf";
 import { Message, proto2 } from "@bufbuild/protobuf";
+import type { FecProtection } from "./room_pb.js";
 
 /**
  * Video quality for simulcasted tracks.
@@ -195,5 +196,56 @@ export declare class SetRemoteTrackPublicationQualityResponse extends Message<Se
   static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): SetRemoteTrackPublicationQualityResponse;
 
   static equals(a: SetRemoteTrackPublicationQualityResponse | PlainMessage<SetRemoteTrackPublicationQualityResponse> | undefined, b: SetRemoteTrackPublicationQualityResponse | PlainMessage<SetRemoteTrackPublicationQualityResponse> | undefined): boolean;
+}
+
+/**
+ * Request FlexFEC repair packets from the SFU for a subscribed video track.
+ * The protection is kept across resubscriptions and takes effect without renegotiation.
+ *
+ * @generated from message livekit.proto.SetRemoteTrackPublicationFecProtectionRequest
+ */
+export declare class SetRemoteTrackPublicationFecProtectionRequest extends Message<SetRemoteTrackPublicationFecProtectionRequest> {
+  /**
+   * @generated from field: required uint64 track_publication_handle = 1;
+   */
+  trackPublicationHandle?: bigint;
+
+  /**
+   * @generated from field: required livekit.proto.FecProtection protection = 2;
+   */
+  protection?: FecProtection;
+
+  constructor(data?: PartialMessage<SetRemoteTrackPublicationFecProtectionRequest>);
+
+  static readonly runtime: typeof proto2;
+  static readonly typeName = "livekit.proto.SetRemoteTrackPublicationFecProtectionRequest";
+  static readonly fields: FieldList;
+
+  static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): SetRemoteTrackPublicationFecProtectionRequest;
+
+  static fromJson(jsonValue: JsonValue, options?: Partial<JsonReadOptions>): SetRemoteTrackPublicationFecProtectionRequest;
+
+  static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): SetRemoteTrackPublicationFecProtectionRequest;
+
+  static equals(a: SetRemoteTrackPublicationFecProtectionRequest | PlainMessage<SetRemoteTrackPublicationFecProtectionRequest> | undefined, b: SetRemoteTrackPublicationFecProtectionRequest | PlainMessage<SetRemoteTrackPublicationFecProtectionRequest> | undefined): boolean;
+}
+
+/**
+ * @generated from message livekit.proto.SetRemoteTrackPublicationFecProtectionResponse
+ */
+export declare class SetRemoteTrackPublicationFecProtectionResponse extends Message<SetRemoteTrackPublicationFecProtectionResponse> {
+  constructor(data?: PartialMessage<SetRemoteTrackPublicationFecProtectionResponse>);
+
+  static readonly runtime: typeof proto2;
+  static readonly typeName = "livekit.proto.SetRemoteTrackPublicationFecProtectionResponse";
+  static readonly fields: FieldList;
+
+  static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): SetRemoteTrackPublicationFecProtectionResponse;
+
+  static fromJson(jsonValue: JsonValue, options?: Partial<JsonReadOptions>): SetRemoteTrackPublicationFecProtectionResponse;
+
+  static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): SetRemoteTrackPublicationFecProtectionResponse;
+
+  static equals(a: SetRemoteTrackPublicationFecProtectionResponse | PlainMessage<SetRemoteTrackPublicationFecProtectionResponse> | undefined, b: SetRemoteTrackPublicationFecProtectionResponse | PlainMessage<SetRemoteTrackPublicationFecProtectionResponse> | undefined): boolean;
 }
 

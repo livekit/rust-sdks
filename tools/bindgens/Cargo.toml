@@ -18,12 +18,14 @@ uniffi = { workspace = true, features = ["cli"] }
 # above, or it cannot read the compiled metadata.
 #
 # Pinned to upstream main rather than a release: the newest release
-# (v0.2.1+v0.31.2) predates the three fixes this needs -- custom types leaking
+# (v0.2.1+v0.31.2) predates the four fixes this needs -- custom types leaking
 # into FFI signatures (#154), object converter statics colliding with Rust
-# methods named `write` (#156), and each crate re-declaring the runtime
-# scaffolding, which kept livekit-datatrack's types from crossing over (#150).
+# methods named `write` (#156), each crate re-declaring the runtime
+# scaffolding, which kept livekit-datatrack's types from crossing over (#150),
+# and UniFFI handles declared pointer-sized instead of 64-bit, which broke
+# every handle call on 32-bit targets such as armeabi-v7a (#190).
 # Move to a version requirement once a release carries them.
-uniffi-dart = { git = "https://github.com/Uniffi-Dart/uniffi-dart", rev = "304bae0604c4735d130b989a3708b5f01a343430", optional = true }
+uniffi-dart = { git = "https://github.com/Uniffi-Dart/uniffi-dart", rev = "dde1fa08016286c3060fa8315a75b50934c3267c", optional = true }
 camino = { version = "1", optional = true }
 
 [features]
