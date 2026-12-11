@@ -60,20 +60,18 @@ named `source-<module>`. Each module documents its source.
 | Feature            | Source                 | Type  | Subtype |
 | ------------------ | ---------------------- | ----- | ------- |
 | `source-gstreamer` | `GStreamerVideoSource` | Video | encoded |
-| `source-gstreamer` | `GStreamerAudioSource` | Audio | PCM     |
-| `source-tone`      | `ToneSource`           | Audio | PCM     |
 | `source-pattern`   | `PatternVideoSource`   | Video | pixel   |
 | `source-clock`     | `ClockVideoSource`     | Video | pixel   |
+| `source-gstreamer` | `GStreamerAudioSource` | Audio | PCM     |
+| `source-tone`      | `ToneSource`           | Audio | PCM     |
 
 ## Custom sources
 
-Implement `audio::PcmAudioSource` for audio, `video::pixel::PixelVideoSource` for raw frames or
-`video::encoded::EncodedVideoSource` for pre-encoded access units. A source is
-constructed from its own config struct and is driven by the matching pump —
-no other integration is needed.
-
-`pump::PumpStats` reports accepted frames and the exit reason. An audio frame
-is always 10 ms, regardless of the input backend’s buffer size.
+Implement `video::pixel::PixelVideoSource` for raw frames,
+`video::encoded::EncodedVideoSource` for pre-encoded access units, or
+`audio::PcmAudioSource` for audi. A source is constructed from its own 
+config struct and is driven by the matching pump — no other integration 
+is needed.
 
 Two conventions keep a source easy to consume:
 
