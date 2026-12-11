@@ -84,7 +84,6 @@ enum LocalDataTrackTryPushErrorCode {
   LOCAL_DATA_TRACK_TRY_PUSH_ERROR_CODE_TRACK_UNPUBLISHED = 2;
   LOCAL_DATA_TRACK_TRY_PUSH_ERROR_CODE_QUEUE_FULL = 3;
   LOCAL_DATA_TRACK_TRY_PUSH_ERROR_CODE_INTERNAL = 4;
-  LOCAL_DATA_TRACK_TRY_PUSH_ERROR_CODE_NO_SUBSCRIBERS = 5;
 }
 
 message LocalDataTrackTryPushError {
@@ -159,6 +158,15 @@ message LocalDataTrackIsPublishedRequest {
 }
 message LocalDataTrackIsPublishedResponse {
   required bool is_published = 1;
+}
+
+// Checks if the track may have subscribers. False once the SFU has reported that no
+// participant subscribes to the track (data track dynacast): pushed frames are then dropped.
+message LocalDataTrackHasSubscribersRequest {
+  required uint64 track_handle = 1;
+}
+message LocalDataTrackHasSubscribersResponse {
+  required bool has_subscribers = 1;
 }
 
 // Unpublishes the track.

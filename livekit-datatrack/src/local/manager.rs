@@ -857,19 +857,24 @@ mod tests {
 
         let track = result_rx.await.unwrap().unwrap();
 
-        // Demand not yet reported, pushes succeed
+        // Demand not yet reported: the frame is sent
+        assert!(track.has_subscribers());
         assert!(track.try_push(vec![0xFF].into()).is_ok());
+        expect_event!(output, OutputEvent::PacketsAvailable);
 
-        // SFU reports no subscribers, pushes fail
+        // SFU reports no subscribers: the push succeeds, but nothing is sent
         input.send(SfuDemandUpdate { handle, has_subscribers: false }.into()).unwrap();
         sleep(Duration::from_millis(50)).await;
-        let err = track.try_push(vec![0xFF].into()).unwrap_err();
-        assert!(matches!(err.reason(), PushFrameErrorReason::NoSubscribers));
+        assert!(!track.has_subscribers());
+        assert!(track.try_push(vec![0xFF].into()).is_ok());
+        assert!(timeout(Duration::from_millis(100), output.next()).await.is_err());
 
-        // SFU reports subscribers, pushes succeed again
+        // SFU reports subscribers: frames are sent again
         input.send(SfuDemandUpdate { handle, has_subscribers: true }.into()).unwrap();
         sleep(Duration::from_millis(50)).await;
+        assert!(track.has_subscribers());
         assert!(track.try_push(vec![0xFF].into()).is_ok());
+        expect_event!(output, OutputEvent::PacketsAvailable);
     }
 
     #[tokio::test]

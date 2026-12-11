@@ -73,6 +73,12 @@ impl DataTrack<Local> {
     ///
     /// See [`DataTrackFrame`] for more ways to construct a frame and how to attach metadata.
     ///
+    /// # Dynacast
+    ///
+    /// When the SFU reports that the track has no subscribers, the frame is accepted and
+    /// dropped instead of being sent. Use [`Self::has_subscribers`] to skip producing frames
+    /// nobody will receive.
+    ///
     /// # Errors
     ///
     /// Pushing a frame can fail for several reasons:
@@ -90,8 +96,9 @@ impl DataTrack<Local> {
                 return Err(PushFrameError::new(frame, PushFrameErrorReason::TrackUnpublished))?;
             }
             manager::PublishState::Published { has_subscribers: Some(false) } => {
-                // Only if there are known to be no subscribers.
-                return Err(PushFrameError::new(frame, PushFrameErrorReason::NoSubscribers))?;
+                // Dynacast: the SFU reported that no one subscribes, so there is no one to
+                // send the frame to.
+                return Ok(());
             }
             manager::PublishState::Published { .. } => {}
         }
@@ -99,6 +106,19 @@ impl DataTrack<Local> {
             .frame_tx
             .try_send(frame)
             .map_err(|err| PushFrameError::new(err.into_inner(), PushFrameErrorReason::QueueFull))
+    }
+
+    /// Whether the track may have subscribers.
+    ///
+    /// Returns `false` only once the SFU has reported that no participant subscribes to the
+    /// track, in which case [`Self::try_push`] drops frames instead of sending them. Until the
+    /// SFU reports, and with a server that does not support data track dynacast, this returns
+    /// `true`.
+    pub fn has_subscribers(&self) -> bool {
+        !matches!(
+            self.inner().publish_state(),
+            manager::PublishState::Published { has_subscribers: Some(false) }
+        )
     }
 
     /// Unpublishes the track.
@@ -277,8 +297,6 @@ pub enum PushFrameErrorReason {
     TrackUnpublished,
     /// Frame was dropped due to the pipeline queue being full.
     QueueFull,
-    /// Dynacast is enabled and the track currently has no remote subscribers.
-    NoSubscribers,
 }
 
 impl fmt::Display for PushFrameErrorReason {
@@ -286,7 +304,6 @@ impl fmt::Display for PushFrameErrorReason {
         match self {
             Self::TrackUnpublished => write!(f, "track unpublished"),
             Self::QueueFull => write!(f, "queue full"),
-            Self::NoSubscribers => write!(f, "no remote subscribers"),
         }
     }
 }

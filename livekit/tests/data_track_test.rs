@@ -488,56 +488,53 @@ async fn test_dynacast() -> Result<()> {
     let local_track = pub_room.local_participant().publish_data_track("my_track").await?;
     let remote_track = wait_for_remote_track(&mut sub_room_event_rx).await?;
 
-    timeout(Duration::from_secs(5), async {
-        loop {
-            match local_track.try_push(vec![0xFA; 64].into()) {
-                Err(err) if matches!(err.reason(), PushFrameErrorReason::NoSubscribers) => break,
-                _ => time::sleep(Duration::from_millis(50)).await,
-            }
-        }
-    })
-    .await
-    .expect("Pushes not rejected before subscribe");
+    // published, nobody subscribed
+    wait_for_demand(&local_track, false).await;
+    local_track.try_push(vec![0xFA; 64].into()).expect("push without subscribers failed");
 
     let mut stream = remote_track.subscribe().await?;
-    timeout(Duration::from_secs(5), async {
-        loop {
-            _ = local_track.try_push(vec![0xFA; 64].into());
-            let frame = timeout(Duration::from_millis(50), stream.next()).await;
-            if frame.is_ok_and(|frame| frame.is_some()) {
-                break;
-            }
-        }
-    })
-    .await
-    .expect("No frame received after subscribe");
+    wait_for_demand(&local_track, true).await;
+    expect_frame(&local_track, &mut stream).await;
 
+    // the SFU waits before reporting that the last subscriber left
     drop(stream);
-    timeout(Duration::from_secs(5), async {
-        loop {
-            match local_track.try_push(vec![0xFA; 64].into()) {
-                Err(err) if matches!(err.reason(), PushFrameErrorReason::NoSubscribers) => break,
-                _ => time::sleep(Duration::from_millis(50)).await,
-            }
-        }
-    })
-    .await
-    .expect("Pushes not rejected after unsubscribe");
+    wait_for_demand(&local_track, false).await;
 
     let mut stream = remote_track.subscribe().await?;
-    timeout(Duration::from_secs(5), async {
-        loop {
-            _ = local_track.try_push(vec![0xFA; 64].into());
-            let frame = timeout(Duration::from_millis(50), stream.next()).await;
-            if frame.is_ok_and(|frame| frame.is_some()) {
-                break;
-            }
-        }
-    })
-    .await
-    .expect("No frame received after resubscribe");
+    wait_for_demand(&local_track, true).await;
+    expect_frame(&local_track, &mut stream).await;
 
     Ok(())
+}
+
+/// Waits until the SFU's demand for a local data track is `expected`.
+#[cfg(feature = "__lk-e2e-test")]
+async fn wait_for_demand(track: &LocalDataTrack, expected: bool) {
+    timeout(Duration::from_secs(5), async {
+        while track.has_subscribers() != expected {
+            time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("has_subscribers did not become {expected}"));
+}
+
+/// Pushes frames until the subscriber receives one.
+#[cfg(feature = "__lk-e2e-test")]
+async fn expect_frame(track: &LocalDataTrack, stream: &mut DataTrackStream) {
+    timeout(Duration::from_secs(5), async {
+        loop {
+            // pushing with no subscribers succeeds, the frame is dropped
+            track.try_push(vec![0xFA; 64].into()).expect("push failed");
+            if let std::result::Result::Ok(Some(_)) =
+                timeout(Duration::from_millis(50), stream.next()).await
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("No frame received");
 }
 
 /// Waits for the first remote data track to be published.
