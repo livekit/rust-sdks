@@ -254,13 +254,11 @@ impl PeerTransport {
         }
         drop(inner);
 
-        let offer = self
-            .peer_connection
-            .create_offer(Self::single_pc_offer_options(OfferOptions::default()))
-            .await?;
+        let options = Self::single_pc_offer_options(OfferOptions::default());
+        let (offer, target) = self.create_offer_with_target(options).await?;
 
         let mut inner = self.inner.lock().await;
-        let munged = self.munge_offer(&inner, offer);
+        let munged = Self::munge_offer(&inner, offer, target);
         let offer = munged.offer.clone();
         inner.pending_initial_offer = Some(munged);
         Ok(Some(offer))
@@ -490,12 +488,7 @@ impl PeerTransport {
         };
         match self.peer_connection.set_bitrate(settings) {
             Ok(()) => {
-                log::info!(
-                    "Applied start bitrate {} kbps (target_bps={:?}, connection_setup_ms={:?})",
-                    start_kbps,
-                    self.bitrate_target.lock().bps,
-                    inner.connection_setup_time.map(|t| t.as_millis())
-                );
+                log::info!("Applied start bitrate {start_kbps} kbps");
                 inner.start_bitrate_applied = true;
             }
             Err(e) => log::warn!("Failed to apply start bitrate {start_kbps} kbps: {e:?}"),
@@ -509,8 +502,23 @@ impl PeerTransport {
         OfferOptions { offer_to_receive_audio: None, offer_to_receive_video: None, ..options }
     }
 
+    /// Snapshot the video target before libwebrtc starts creating the offer. A sender
+    /// added while we wait may be absent from this SDP and needs its own negotiation.
+    async fn create_offer_with_target(
+        &self,
+        options: OfferOptions,
+    ) -> EngineResult<(SessionDescription, VideoBitrateTarget)> {
+        let target = *self.bitrate_target.lock();
+        let offer = self.peer_connection.create_offer(options).await?;
+        Ok((offer, target))
+    }
+
     /// Applies the local SDP munging to a freshly created offer.
-    fn munge_offer(&self, inner: &TransportInner, mut offer: SessionDescription) -> MungedOffer {
+    fn munge_offer(
+        inner: &TransportInner,
+        mut offer: SessionDescription,
+        target: VideoBitrateTarget,
+    ) -> MungedOffer {
         if inner.single_pc_mode {
             // Apply stereo and Opus NACK munging for single PC mode
             let sdp = offer.to_string();
@@ -524,9 +532,7 @@ impl PeerTransport {
         }
 
         // The start bitrate is applied to the connection once the server's answer is accepted,
-        // never written into the SDP, see `apply_start_bitrate`. A target exists only once a
-        // video sender has been created on this connection.
-        let target = *self.bitrate_target.lock();
+        // never written into the SDP, see `apply_start_bitrate`.
         let start_bitrate_kbps = if inner.start_bitrate_applied {
             None
         } else {
@@ -570,8 +576,8 @@ impl PeerTransport {
 
         let options =
             if inner.single_pc_mode { Self::single_pc_offer_options(options) } else { options };
-        let offer = self.peer_connection.create_offer(options).await?;
-        let MungedOffer { offer, start_bitrate_kbps } = self.munge_offer(&inner, offer);
+        let (offer, target) = self.create_offer_with_target(options).await?;
+        let MungedOffer { offer, start_bitrate_kbps } = Self::munge_offer(&inner, offer, target);
 
         self.peer_connection.set_local_description(offer.clone()).await?;
         inner.pending_start_bitrate_kbps = start_bitrate_kbps;
@@ -817,6 +823,48 @@ mod tests {
         bob_pc.close();
     }
 
+    /// A video target published during a data-only offer belongs to the next negotiation.
+    #[tokio::test]
+    async fn in_flight_data_offer_does_not_consume_video_start_bitrate() {
+        use libwebrtc::prelude::DataChannelInit;
+
+        let factory = PeerConnectionFactory::default();
+        let pc = factory.create_peer_connection(RtcConfiguration::default()).unwrap();
+        let bob_pc = factory.create_peer_connection(RtcConfiguration::default()).unwrap();
+        let _dc = pc.create_data_channel("data", DataChannelInit::default()).unwrap();
+        let transport = PeerTransport::new(pc, proto::SignalTarget::Publisher, true);
+
+        let init = RtpTransceiverInit {
+            direction: RtpTransceiverDirection::SendOnly,
+            stream_ids: vec![],
+            send_encodings: vec![],
+        };
+
+        // Queue the target update between the two locks in create_initial_offer. This
+        // reproduces a sender finishing setup while the native offer is in flight.
+        let gate = transport.inner.lock().await;
+        let (offer, (), ()) = tokio::join!(
+            biased;
+            transport.create_initial_offer(),
+            async {
+                let _guard = transport.inner.lock().await;
+                transport.peer_connection().add_transceiver_for_media(MediaType::Video, init).unwrap();
+                transport.set_max_send_bitrate_bps(Some(3_000_000), true);
+            },
+            async { drop(gate) },
+        );
+        let offer = offer.unwrap().unwrap();
+        assert!(!offer.to_string().contains("m=video"));
+        transport.set_remote_description(answer(&bob_pc, offer).await).await.unwrap();
+        assert!(!transport.inner.lock().await.start_bitrate_applied);
+
+        transport.create_and_send_offer(OfferOptions::default()).await.unwrap();
+        assert_eq!(transport.inner.lock().await.pending_start_bitrate_kbps, Some(2700));
+
+        transport.close();
+        bob_pc.close();
+    }
+
     /// The start bitrate is held until the first video answer is applied, and never applied again
     /// on the same connection.
     #[tokio::test]
@@ -839,9 +887,11 @@ mod tests {
         let inner = transport.inner.lock().await;
         assert!(inner.start_bitrate_applied);
         assert_eq!(inner.pending_start_bitrate_kbps, None);
-        let again = transport.munge_offer(&inner, offers.lock()[0].clone());
-        assert_eq!(again.start_bitrate_kbps, None, "a later offer must not restart the estimate");
         drop(inner);
+
+        transport.create_and_send_offer(OfferOptions::default()).await.unwrap();
+        assert_eq!(offers.lock().len(), 2);
+        assert_eq!(transport.inner.lock().await.pending_start_bitrate_kbps, None);
 
         transport.close();
         bob_pc.close();
