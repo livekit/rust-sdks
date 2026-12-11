@@ -35,7 +35,7 @@ extern crate self as livekit_session;
 mod e2e_tests;
 
 pub use agent::{Agent, AgentActivity, AgentFailure, AgentState};
-pub use error::{MessageSendError, SessionStartError};
+pub use error::{EncryptionToggleError, MessageSendError, SessionStartError};
 pub use messages::{Message, MessageOrigin};
 pub use session::{
     Session, SessionConnectionState, SessionEvent, SessionEventStream, SessionOptions, SessionState,
