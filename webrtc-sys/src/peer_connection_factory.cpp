@@ -169,6 +169,17 @@ PeerConnectionFactory::PeerConnectionFactory(
     std::shared_ptr<RtcRuntime> rtc_runtime,
     bool zero_playout_delay,
     bool enable_warp)
+    : PeerConnectionFactory(std::move(rtc_runtime),
+                            zero_playout_delay,
+                            enable_warp,
+                            nullptr) {}
+
+PeerConnectionFactory::PeerConnectionFactory(
+    std::shared_ptr<RtcRuntime> rtc_runtime,
+    bool zero_playout_delay,
+    bool enable_warp,
+    std::unique_ptr<webrtc::NeuralResidualEchoEstimator>
+        neural_residual_echo_estimator)
     : rtc_runtime_(rtc_runtime),
       env_(CreateEnvironment(zero_playout_delay, enable_warp)) {
   webrtc::PeerConnectionFactoryDependencies dependencies;
@@ -208,7 +219,13 @@ PeerConnectionFactory::PeerConnectionFactory(
       std::move(std::make_unique<livekit_ffi::VideoDecoderFactory>());
   dependencies.audio_encoder_factory = webrtc::CreateBuiltinAudioEncoderFactory();
   dependencies.audio_decoder_factory = webrtc::CreateBuiltinAudioDecoderFactory();
-  dependencies.audio_processing_builder = std::make_unique<webrtc::BuiltinAudioProcessingBuilder>();
+  auto audio_processing_builder =
+      std::make_unique<webrtc::BuiltinAudioProcessingBuilder>();
+  if (neural_residual_echo_estimator) {
+    audio_processing_builder->SetNeuralResidualEchoEstimator(
+        std::move(neural_residual_echo_estimator));
+  }
+  dependencies.audio_processing_builder = std::move(audio_processing_builder);
 
   webrtc::EnableMedia(dependencies);
   peer_factory_ =
@@ -328,6 +345,24 @@ create_peer_connection_factory_with_options(bool zero_playout_delay,
   return std::make_shared<PeerConnectionFactory>(RtcRuntime::create(),
                                                  zero_playout_delay,
                                                  enable_warp);
+}
+
+std::shared_ptr<PeerConnectionFactory>
+create_peer_connection_factory_with_neural_residual_echo_model(
+    bool zero_playout_delay,
+    bool enable_warp,
+    const NeuralResidualEchoModel& model) {
+  std::unique_ptr<webrtc::NeuralResidualEchoEstimator> estimator =
+      model.create_estimator();
+  if (!estimator) {
+    RtcError error{RtcErrorType::InternalError,
+                   "unable to create a neural residual echo estimator",
+                   RtcErrorDetailType::None, false, 0};
+    throw BridgeException(serialize_error(error));
+  }
+  return std::make_shared<PeerConnectionFactory>(
+      RtcRuntime::create(), zero_playout_delay, enable_warp,
+      std::move(estimator));
 }
 
 }  // namespace livekit_ffi
