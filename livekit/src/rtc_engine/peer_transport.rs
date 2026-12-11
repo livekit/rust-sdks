@@ -35,11 +35,6 @@ struct TransportInner {
     renegotiate: bool,
     restarting_ice: bool,
     single_pc_mode: bool,
-    // Publish-side target bitrate (bps), the basis of the start bitrate
-    max_send_bitrate_bps: Option<u64>,
-    // Whether the target above belongs to a screen share, which is exempt from the
-    // start bitrate cap.
-    max_send_bitrate_is_screen_share: bool,
     // How long this peer connection took to set up, set once the initial connect succeeds.
     // `compute_start_bitrate_kbps` lowers the start bitrate for slow connections.
     connection_setup_time: Option<Duration>,
@@ -47,6 +42,14 @@ struct TransportInner {
     // peer connection, see `apply_start_bitrate`.
     start_bitrate_applied: bool,
     pending_initial_offer: Option<MungedOffer>,
+}
+
+/// Publish-side video bitrate target, stored under a leaf mutex so sender setup can update it
+/// synchronously without waiting on in-flight offer/answer operations.
+#[derive(Clone, Copy, Default)]
+struct VideoBitrateTarget {
+    bps: Option<u64>,
+    is_screen_share: bool,
 }
 
 /// An offer after local SDP munging, see [`PeerTransport::munge_offer`].
@@ -60,6 +63,7 @@ pub struct PeerTransport {
     signal_target: proto::SignalTarget,
     peer_connection: PeerConnection,
     on_offer_handler: Mutex<Option<OnOfferCreated>>,
+    bitrate_target: Mutex<VideoBitrateTarget>,
     inner: Arc<AsyncMutex<TransportInner>>,
 
     /// Counts entries into `Connected`; see [`Self::note_connection_state`].
@@ -85,13 +89,12 @@ impl PeerTransport {
             signal_target,
             peer_connection,
             on_offer_handler: Mutex::new(None),
+            bitrate_target: Mutex::new(VideoBitrateTarget::default()),
             inner: Arc::new(AsyncMutex::new(TransportInner {
                 pending_candidates: Vec::default(),
                 renegotiate: false,
                 restarting_ice: false,
                 single_pc_mode,
-                max_send_bitrate_bps: None,
-                max_send_bitrate_is_screen_share: false,
                 connection_setup_time: None,
                 start_bitrate_applied: false,
                 pending_initial_offer: None,
@@ -247,16 +250,20 @@ impl PeerTransport {
             .await?;
 
         let mut inner = self.inner.lock().await;
-        let munged = Self::munge_offer(&inner, offer);
+        let munged = self.munge_offer(&inner, offer);
         let offer = munged.offer.clone();
         inner.pending_initial_offer = Some(munged);
         Ok(Some(offer))
     }
 
-    pub async fn set_max_send_bitrate_bps(&self, bps: Option<u64>, is_screen_share: bool) {
-        let mut inner = self.inner.lock().await;
-        inner.max_send_bitrate_bps = bps;
-        inner.max_send_bitrate_is_screen_share = is_screen_share;
+    pub fn set_max_send_bitrate_bps(&self, bps: Option<u64>, is_screen_share: bool) {
+        *self.bitrate_target.lock() = VideoBitrateTarget { bps, is_screen_share };
+    }
+
+    /// Returns the video target available to the next offer.
+    #[cfg(test)]
+    pub(super) fn max_send_bitrate_bps(&self) -> Option<u64> {
+        self.bitrate_target.lock().bps
     }
 
     /// Maximum start bitrate (kbps).
@@ -476,7 +483,7 @@ impl PeerTransport {
                 log::info!(
                     "Applied start bitrate {} kbps (target_bps={:?}, connection_setup_ms={:?})",
                     start_kbps,
-                    inner.max_send_bitrate_bps,
+                    self.bitrate_target.lock().bps,
                     inner.connection_setup_time.map(|t| t.as_millis())
                 );
                 inner.start_bitrate_applied = true;
@@ -493,7 +500,7 @@ impl PeerTransport {
     }
 
     /// Applies the local SDP munging to a freshly created offer.
-    fn munge_offer(inner: &TransportInner, mut offer: SessionDescription) -> MungedOffer {
+    fn munge_offer(&self, inner: &TransportInner, mut offer: SessionDescription) -> MungedOffer {
         if inner.single_pc_mode {
             // Apply stereo and Opus NACK munging for single PC mode
             let sdp = offer.to_string();
@@ -509,12 +516,13 @@ impl PeerTransport {
         // The start bitrate is applied to the connection once the offer is accepted, never
         // written into the SDP, see `apply_start_bitrate`. A target exists only once a video
         // sender has been created on this connection.
+        let target = *self.bitrate_target.lock();
         let start_bitrate_kbps = if inner.start_bitrate_applied {
             None
         } else {
             Self::compute_start_bitrate_kbps(
-                inner.max_send_bitrate_bps,
-                inner.max_send_bitrate_is_screen_share,
+                target.bps,
+                target.is_screen_share,
                 inner.connection_setup_time,
             )
         };
@@ -553,7 +561,7 @@ impl PeerTransport {
         let options =
             if inner.single_pc_mode { Self::single_pc_offer_options(options) } else { options };
         let offer = self.peer_connection.create_offer(options).await?;
-        let MungedOffer { offer, start_bitrate_kbps } = Self::munge_offer(&inner, offer);
+        let MungedOffer { offer, start_bitrate_kbps } = self.munge_offer(&inner, offer);
 
         self.peer_connection.set_local_description(offer.clone()).await?;
         if let Some(start_kbps) = start_bitrate_kbps {
@@ -768,7 +776,7 @@ mod tests {
             proto::SignalTarget::Publisher,
             /* single_pc_mode= */ true,
         );
-        transport.set_max_send_bitrate_bps(Some(2_000_000), false).await;
+        transport.set_max_send_bitrate_bps(Some(2_000_000), false);
         (transport, bob_pc)
     }
 
@@ -814,7 +822,7 @@ mod tests {
         let offer = offers.lock().last().cloned().unwrap();
         transport.set_remote_description(answer(&bob_pc, offer).await).await.unwrap();
         let inner = transport.inner.lock().await;
-        let again = PeerTransport::munge_offer(&inner, offers.lock()[0].clone());
+        let again = transport.munge_offer(&inner, offers.lock()[0].clone());
         assert_eq!(again.start_bitrate_kbps, None, "a later offer must not restart the estimate");
     }
 

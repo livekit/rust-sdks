@@ -842,7 +842,7 @@ impl RtcSession {
             for (track, options) in publish_tracks {
                 let (request, encodings) = prepare_publish(track, options, encryption_type, None);
                 let transceiver =
-                    SessionInner::create_sender_for_pc(&pc, track, options, encodings).await?;
+                    SessionInner::create_sender_for_pc(&pc, track, options, encodings)?;
                 track.set_transceiver(Some(transceiver));
                 add_track_requests.push(request);
             }
@@ -2222,26 +2222,20 @@ impl SessionInner {
         options: TrackPublishOptions,
         encodings: Vec<RtpEncodingParameters>,
     ) -> EngineResult<RtpTransceiver> {
-        Self::create_sender_for_pc(&self.publisher_pc, &track, &options, encodings).await
+        Self::create_sender_for_pc(&self.publisher_pc, &track, &options, encodings)
     }
 
     /// Also used before the session exists, to add join-time tracks to the initial offer.
-    async fn create_sender_for_pc(
+    fn create_sender_for_pc(
         publisher_pc: &PeerTransport,
         track: &LocalTrack,
         options: &TrackPublishOptions,
         encodings: Vec<RtpEncodingParameters>,
     ) -> EngineResult<RtpTransceiver> {
-        // If video track, derive "ultimate" bitrate from encodings and stash it for offer munging.
-        // Must be done before encodings is moved into RtpTransceiverInit.
-        if track.kind() == TrackKind::Video {
-            let ultimate_bps: Option<u64> = {
-                let sum: u64 = encodings.iter().filter_map(|e| e.max_bitrate).sum();
-                (sum > 0).then_some(sum)
-            };
-            let is_screen_share = options.source == TrackSource::Screenshare;
-            publisher_pc.set_max_send_bitrate_bps(ultimate_bps, is_screen_share).await;
-        }
+        // Compute the target before moving the encodings, but only store it after sender
+        // setup succeeds. A failed publish must not seed the next unrelated offer.
+        let video_target = (track.kind() == TrackKind::Video)
+            .then(|| encodings.iter().filter_map(|e| e.max_bitrate).sum::<u64>());
 
         let init = RtpTransceiverInit {
             direction: RtpTransceiverDirection::SendOnly,
@@ -2303,6 +2297,12 @@ impl SessionInner {
 
         // Before the transceiver can be negotiated, so no frame is sent without these settings.
         configure_sender(track, options, &transceiver.sender());
+
+        if let Some(target_bps) = video_target {
+            let is_screen_share = options.source == TrackSource::Screenshare;
+            let target = (target_bps > 0).then_some(target_bps);
+            publisher_pc.set_max_send_bitrate_bps(target, is_screen_share);
+        }
 
         Ok(transceiver)
     }
@@ -3165,6 +3165,41 @@ mod tests {
         cancel_on_close, parse_sdp_max_message_size, recovery_decision,
         uses_negotiated_data_channels, DEFAULT_MAX_MESSAGE_SIZE,
     };
+
+    /// A rejected video sender must leave the next audio-only offer without a video target.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn rejected_video_sender_leaves_no_start_bitrate_target() {
+        use libwebrtc::{
+            prelude::{RtcVideoSource, RtpEncodingParameters, VideoResolution},
+            video_source::native::NativeVideoSource,
+        };
+
+        use super::{proto, LkRuntime, LocalTrack, PeerTransport, SessionInner};
+        use crate::track::LocalVideoTrack;
+
+        let runtime = LkRuntime::instance();
+        let pc = runtime.pc_factory().create_peer_connection(Default::default()).unwrap();
+        let publisher = PeerTransport::new(pc, proto::SignalTarget::Publisher, true);
+        let source = NativeVideoSource::new(VideoResolution { width: 64, height: 64 }, false);
+        let video = LocalVideoTrack::create_video_track("video", RtcVideoSource::Native(source));
+        let encoding = RtpEncodingParameters {
+            max_bitrate: Some(2_000_000),
+            // libwebrtc rejects scale factors below 1 when adding the transceiver.
+            scale_resolution_down_by: Some(0.5),
+            ..Default::default()
+        };
+        let result = SessionInner::create_sender_for_pc(
+            &publisher,
+            &LocalTrack::Video(video),
+            &Default::default(),
+            vec![encoding],
+        );
+        assert!(result.is_err());
+        assert!(publisher.peer_connection().transceivers().is_empty());
+        assert_eq!(publisher.max_send_bitrate_bps(), None);
+        publisher.close();
+    }
 
     /// The server picks negotiated data channels from the protocol the client advertised, so a
     /// client advertising 16 to a protocol 18 server must open them in-band, as the server does.
