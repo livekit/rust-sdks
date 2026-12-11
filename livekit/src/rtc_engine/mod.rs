@@ -273,6 +273,11 @@ struct EngineHandle {
     // failure that started the episode and not overwritten by later failures,
     // which are consequences of the first.
     reported_reconnect_reason: proto::ReconnectReason,
+
+    // True once the running resume attempt has reopened the signal link. Until then,
+    // a report that the signal transport closed is the old link going away, which
+    // the attempt is about to replace anyway (see `concurrent_failure_escalates`).
+    signal_reopened: bool,
     engine_task: Option<(JoinHandle<()>, oneshot::Sender<()>)>,
 }
 
@@ -578,6 +583,7 @@ impl EngineInner {
                             full_reconnect: false,
                             reconnect_reason: DisconnectReason::UnknownReason,
                             reported_reconnect_reason: proto::ReconnectReason::RrUnknown,
+                            signal_reopened: false,
                             engine_task: None,
                         }),
                         options,
@@ -924,6 +930,16 @@ impl EngineInner {
         }
 
         if running_handle.reconnecting {
+            if !concurrent_failure_escalates(
+                reported_reconnect_reason,
+                running_handle.signal_reopened,
+            ) {
+                log::debug!(
+                    "signal link closed before the reconnect attempt reopened it; not escalating"
+                );
+                return;
+            }
+
             // A new failure surfaced while we're already reconnecting. That means the
             // in-progress resume isn't holding — e.g. a PeerConnection moved to `Failed`
             // mid-resume, or a stale resume reported a false success and the transport
@@ -945,6 +961,7 @@ impl EngineInner {
         }
 
         running_handle.reconnecting = true;
+        running_handle.signal_reopened = false;
         // Never downgrade a sticky escalation: if a prior cycle decided we need a full
         // reconnect (a failed/false-successful resume), keep it. Cleared on a successful
         // full reconnect in `try_restart_connection`.
@@ -1117,6 +1134,7 @@ impl EngineInner {
                 }
 
                 log::error!("resuming connection... attempt: {}", i);
+                self.running_handle.write().signal_reopened = false;
                 match self.try_resume_connection().await {
                     Ok(()) => {
                         let (tx, rx) = oneshot::channel();
@@ -1281,6 +1299,9 @@ impl EngineInner {
         //    (`reconnecting=true`) so queueable mutations buffer until step 4.
         let reported_reason = self.running_handle.read().reported_reconnect_reason;
         let reconnect_response = session.restart(reported_reason).await?;
+        // From here on, a closed signal link is the new one failing, a real failure of
+        // this attempt.
+        self.running_handle.write().signal_reopened = true;
 
         // 2. Hand the ReconnectResponse to the room and wait until it has sent
         //    SyncState, which must precede the publisher re-offer.
@@ -1337,6 +1358,22 @@ impl From<livekit_datatrack::api::InternalError> for EngineError {
     }
 }
 
+/// Whether a failure reported while a reconnect is already running escalates the
+/// episode to a full reconnect.
+///
+/// Most do: a transport failing or the server asking to resume again means the
+/// resume is not holding. The exception is the signal link closing before the
+/// running attempt has reopened it. That is the link the attempt is replacing, not a
+/// new failure. It happens on every server-initiated resume, such as a move to
+/// another server: the server sends `Leave{Resume}` and then closes the WebSocket,
+/// and the close is reported as its own event.
+fn concurrent_failure_escalates(
+    reported_reconnect_reason: proto::ReconnectReason,
+    signal_reopened: bool,
+) -> bool {
+    signal_reopened || reported_reconnect_reason != proto::ReconnectReason::RrSignalDisconnected
+}
+
 /// Inspect a reconnect-attempt error and return the server-supplied disconnect
 /// reason iff the server sent `LeaveRequest{action: Disconnect}` while we were
 /// trying to (re)connect. In that case the reconnect loop should bail out
@@ -1377,6 +1414,32 @@ fn auth_failure_reason(err: &EngineError) -> Option<DisconnectReason> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn signal_close_before_reopen_does_not_escalate() {
+        // The old link closing after a server Leave{Resume}: the running attempt is
+        // about to reopen it, so the episode keeps resuming.
+        assert!(!concurrent_failure_escalates(proto::ReconnectReason::RrSignalDisconnected, false));
+        // Once the attempt has reopened the link, it closing again is a real failure.
+        assert!(concurrent_failure_escalates(proto::ReconnectReason::RrSignalDisconnected, true));
+    }
+
+    #[test]
+    fn other_concurrent_failures_escalate() {
+        for reason in [
+            proto::ReconnectReason::RrUnknown, // a server Leave
+            proto::ReconnectReason::RrPublisherFailed,
+            proto::ReconnectReason::RrSubscriberFailed,
+            proto::ReconnectReason::RrSwitchCandidate,
+        ] {
+            for reopened in [false, true] {
+                assert!(
+                    concurrent_failure_escalates(reason, reopened),
+                    "{reason:?} (signal reopened: {reopened}) must escalate"
+                );
+            }
+        }
+    }
 
     #[test]
     fn leave_disconnect_reason_returns_some_only_for_disconnect_action() {
