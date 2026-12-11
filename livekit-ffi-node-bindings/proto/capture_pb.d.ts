@@ -231,7 +231,7 @@ export declare class GstreamerVideoSourceConfig extends Message<GstreamerVideoSo
 }
 
 /**
- * PCM S16LE interleaved ingest from `appsink name=lk_audio_appsink`.
+ * PCM S16LE interleaved ingest in 10 ms frames from `appsink name=lk_audio_appsink`.
  *
  * @generated from message livekit.proto.GstreamerAudioSourceConfig
  */
@@ -264,6 +264,37 @@ export declare class GstreamerAudioSourceConfig extends Message<GstreamerAudioSo
   static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): GstreamerAudioSourceConfig;
 
   static equals(a: GstreamerAudioSourceConfig | PlainMessage<GstreamerAudioSourceConfig> | undefined, b: GstreamerAudioSourceConfig | PlainMessage<GstreamerAudioSourceConfig> | undefined): boolean;
+}
+
+/**
+ * Real-time sine tone with 48 kHz mono PCM output.
+ *
+ * @generated from message livekit.proto.ToneAudioSourceConfig
+ */
+export declare class ToneAudioSourceConfig extends Message<ToneAudioSourceConfig> {
+  /**
+   * @generated from field: optional double frequency_hz = 1 [default = 440];
+   */
+  frequencyHz?: number;
+
+  /**
+   * @generated from field: optional double amplitude = 2 [default = 0.25];
+   */
+  amplitude?: number;
+
+  constructor(data?: PartialMessage<ToneAudioSourceConfig>);
+
+  static readonly runtime: typeof proto2;
+  static readonly typeName = "livekit.proto.ToneAudioSourceConfig";
+  static readonly fields: FieldList;
+
+  static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): ToneAudioSourceConfig;
+
+  static fromJson(jsonValue: JsonValue, options?: Partial<JsonReadOptions>): ToneAudioSourceConfig;
+
+  static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): ToneAudioSourceConfig;
+
+  static equals(a: ToneAudioSourceConfig | PlainMessage<ToneAudioSourceConfig> | undefined, b: ToneAudioSourceConfig | PlainMessage<ToneAudioSourceConfig> | undefined): boolean;
 }
 
 /**
@@ -341,12 +372,24 @@ export declare class OwnedAudioCaptureSource extends Message<OwnedAudioCaptureSo
  */
 export declare class NewAudioCaptureSourceRequest extends Message<NewAudioCaptureSourceRequest> {
   /**
-   * @generated from field: required livekit.proto.GstreamerAudioSourceConfig gstreamer = 1;
+   * @generated from oneof livekit.proto.NewAudioCaptureSourceRequest.config
    */
-  gstreamer?: GstreamerAudioSourceConfig;
+  config: {
+    /**
+     * @generated from field: livekit.proto.GstreamerAudioSourceConfig gstreamer = 1;
+     */
+    value: GstreamerAudioSourceConfig;
+    case: "gstreamer";
+  } | {
+    /**
+     * @generated from field: livekit.proto.ToneAudioSourceConfig tone = 2;
+     */
+    value: ToneAudioSourceConfig;
+    case: "tone";
+  } | { case: undefined; value?: undefined };
 
   /**
-   * @generated from field: optional uint64 request_async_id = 2;
+   * @generated from field: optional uint64 request_async_id = 3;
    */
   requestAsyncId?: bigint;
 
