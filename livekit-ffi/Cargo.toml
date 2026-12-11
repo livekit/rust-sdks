@@ -75,6 +75,7 @@ capture = ["room-apis", "dep:livekit-capture"]
 capture-clock = ["capture", "livekit-capture/source-clock"]
 capture-gstreamer = ["capture", "livekit-capture/source-gstreamer"]
 capture-pattern = ["capture", "livekit-capture/source-pattern"]
+capture-tone = ["capture", "livekit-capture/source-tone"]
 
 # End-to-end tests against a LiveKit server, as in the `livekit` crate. These
 # drive the room-apis request surface, so they imply it.

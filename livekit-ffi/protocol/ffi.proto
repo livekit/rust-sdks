@@ -199,7 +199,9 @@ message FfiRequest {
 
     SetRemoteTrackPublicationFecProtectionRequest set_remote_track_publication_fec_protection = 94;
 
-    // NEXT_ID: 95
+    NewAudioCaptureSourceRequest new_audio_capture_source = 95;
+
+    // NEXT_ID: 96
   }
 }
 
@@ -342,7 +344,9 @@ message FfiResponse {
 
     SetRemoteTrackPublicationFecProtectionResponse set_remote_track_publication_fec_protection = 94;
 
-    // NEXT_ID: 95
+    NewAudioCaptureSourceResponse new_audio_capture_source = 95;
+
+    // NEXT_ID: 96
   }
 }
 
@@ -418,7 +422,9 @@ message FfiEvent {
 
     PrepareConnectionCallback prepare_connection = 50;
 
-    // NEXT_ID: 51
+    NewAudioCaptureSourceCallback new_audio_capture_source = 51;
+
+    // NEXT_ID: 52
   }
 }
 

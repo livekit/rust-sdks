@@ -15,8 +15,8 @@
 //! Pumps pixel frames from a capture source into an RTC video source.
 
 use crate::{
-    pixel::PixelVideoSource,
     pump::{spawn_pump, PumpError, PumpExit, PumpStats, PumpStop, RunningPump},
+    video::pixel::PixelVideoSource,
 };
 use livekit::{
     options::TrackPublishOptions,
@@ -91,7 +91,7 @@ impl<S: PixelVideoSource> PixelVideoPump<S> {
     /// applications instead use [`PixelVideoPump::spawn`], and reach for
     /// this only to run the pump on a thread they create themselves.
     pub fn run(mut self) -> Result<PumpStats, PumpError> {
-        let mut frames_captured = 0;
+        let mut frames_captured: u64 = 0;
         let exit = loop {
             if self.stop.is_stopped() {
                 break PumpExit::Stopped;
@@ -113,7 +113,7 @@ impl<S: PixelVideoSource> PixelVideoPump<S> {
             // TODO: the source can return `false` indicating it failed to capture the frame;
             // consider adding a reporting mechanism for this.
             self.rtc_source.capture_frame(&frame);
-            frames_captured += 1;
+            frames_captured = frames_captured.saturating_add(1);
         };
         Ok(PumpStats { frames_captured, exit })
     }
@@ -148,7 +148,7 @@ mod tests {
     use livekit::webrtc::video_frame::{I420Buffer, VideoFrame, VideoRotation};
 
     use super::*;
-    use crate::{error::SourceError, primitive::VideoResolution};
+    use crate::{error::SourceError, video::primitive::VideoResolution};
 
     const RESOLUTION: VideoResolution = VideoResolution { width: 64, height: 36 };
 
