@@ -166,8 +166,8 @@ async fn create_audio_pump(
         proto::new_audio_capture_source_request::Config::Gstreamer(config) => Ok(Box::new(
             GStreamerAudioSource::new(GStreamerAudioSourceConfig {
                 pipeline: config.pipeline,
-                sample_rate: config.sample_rate.unwrap_or(48_000),
-                num_channels: config.num_channels.unwrap_or(1),
+                sample_rate: config.sample_rate,
+                num_channels: config.num_channels,
             })
             .map_err(|error| error.to_string())?,
         )),
@@ -470,54 +470,6 @@ mod tests {
         &FFI_SERVER
     }
 
-    /// Observes whether the pending audio pump still owns its source.
-    struct TrackedAudioSource {
-        _lifetime: Arc<()>,
-    }
-
-    impl PcmAudioSource for TrackedAudioSource {
-        fn format(&self) -> livekit_capture::audio::primitive::AudioFormat {
-            Default::default()
-        }
-
-        fn next_frame(
-            &mut self,
-            _stop: &PumpStop,
-        ) -> Result<Option<livekit_capture::audio::primitive::PcmAudioFrame<'static>>, SourceError>
-        {
-            Ok(None)
-        }
-    }
-
-    /// Verifies both handles are released when creation completes after disposal.
-    #[serial_test::serial]
-    #[test]
-    fn audio_capture_releases_handles_when_callback_cannot_be_delivered() {
-        let server = server();
-        for async_id in 1..=2 {
-            server.setup(FfiConfig {
-                callback_fn: Arc::new(|_| {}),
-                capture_logs: false,
-                sdk: "livekit-ffi-test".into(),
-                sdk_version: "test".into(),
-            });
-
-            let lifetime = Arc::new(());
-            let weak = Arc::downgrade(&lifetime);
-            let source: Box<dyn PcmAudioSource> =
-                Box::new(TrackedAudioSource { _lifetime: lifetime });
-            let pump = AudioPump::new(source).unwrap();
-            server.async_runtime.block_on(server.dispose());
-
-            assert!(matches!(
-                finish_audio_capture_creation(server, async_id, Ok(pump)),
-                Err(FfiError::NotConfigured)
-            ));
-            assert!(weak.upgrade().is_none());
-            assert!(server.ffi_handles.is_empty());
-        }
-    }
-
     struct DropObservedSource {
         entered: Option<mpsc::Sender<()>>,
         dropped: mpsc::Sender<()>,
@@ -731,5 +683,53 @@ mod tests {
         server().drop_handle(capture_handle);
         server().drop_handle(source.info.video_source.handle.id);
         *server().config.lock() = None;
+    }
+
+    /// Observes whether the pending audio pump still owns its source.
+    struct TrackedAudioSource {
+        _lifetime: Arc<()>,
+    }
+
+    impl PcmAudioSource for TrackedAudioSource {
+        fn format(&self) -> livekit_capture::audio::primitive::AudioFormat {
+            Default::default()
+        }
+
+        fn next_frame(
+            &mut self,
+            _stop: &PumpStop,
+        ) -> Result<Option<livekit_capture::audio::primitive::PcmAudioFrame<'static>>, SourceError>
+        {
+            Ok(None)
+        }
+    }
+
+    /// Verifies both handles are released when creation completes after disposal.
+    #[serial_test::serial]
+    #[test]
+    fn audio_capture_releases_handles_when_callback_cannot_be_delivered() {
+        let server = server();
+        for async_id in 1..=2 {
+            server.setup(FfiConfig {
+                callback_fn: Arc::new(|_| {}),
+                capture_logs: false,
+                sdk: "livekit-ffi-test".into(),
+                sdk_version: "test".into(),
+            });
+
+            let lifetime = Arc::new(());
+            let weak = Arc::downgrade(&lifetime);
+            let source: Box<dyn PcmAudioSource> =
+                Box::new(TrackedAudioSource { _lifetime: lifetime });
+            let pump = AudioPump::new(source).unwrap();
+            server.async_runtime.block_on(server.dispose());
+
+            assert!(matches!(
+                finish_audio_capture_creation(server, async_id, Ok(pump)),
+                Err(FfiError::NotConfigured)
+            ));
+            assert!(weak.upgrade().is_none());
+            assert!(server.ffi_handles.is_empty());
+        }
     }
 }

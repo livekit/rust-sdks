@@ -79,8 +79,10 @@ message GstreamerVideoSourceConfig {
 // PCM S16LE interleaved ingest in 10 ms frames from `appsink name=lk_audio_appsink`.
 message GstreamerAudioSourceConfig {
   required string pipeline = 1;
-  optional uint32 sample_rate = 2 [default = 48000];
-  optional uint32 num_channels = 3 [default = 1];
+  // Output sample rate in Hz.
+  required uint32 sample_rate = 2;
+  // Number of interleaved output channels.
+  required uint32 num_channels = 3;
 }
 
 // Real-time sine tone with 48 kHz mono PCM output.

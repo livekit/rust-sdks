@@ -130,8 +130,8 @@ const GstreamerAudioSourceConfig = /*@__PURE__*/ proto2.makeMessageType(
   "livekit.proto.GstreamerAudioSourceConfig",
   () => [
     { no: 1, name: "pipeline", kind: "scalar", T: 9 /* ScalarType.STRING */, req: true },
-    { no: 2, name: "sample_rate", kind: "scalar", T: 13 /* ScalarType.UINT32 */, opt: true, default: 48000 },
-    { no: 3, name: "num_channels", kind: "scalar", T: 13 /* ScalarType.UINT32 */, opt: true, default: 1 },
+    { no: 2, name: "sample_rate", kind: "scalar", T: 13 /* ScalarType.UINT32 */, req: true },
+    { no: 3, name: "num_channels", kind: "scalar", T: 13 /* ScalarType.UINT32 */, req: true },
   ],
 );
 

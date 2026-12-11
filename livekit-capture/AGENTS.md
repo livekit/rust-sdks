@@ -20,8 +20,3 @@
   - NEVER add a source that is not consumable uniformly through one of these traits
   - Doing so would break API contract and break integration for consumers
 - Keep API surface minimal and hide implementation details
-
-Audio sources produce fixed-format 10 ms PCM frames. Keep backend-specific audio
-and video implementations in their respective media directories; a shared backend
-feature (such as `source-gstreamer`) enables both. Shared pump lifecycle and frame
-counts remain in `src/pump.rs`.
