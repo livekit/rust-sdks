@@ -15,9 +15,9 @@
 //! FFI bindings for livekit-capture sources.
 //!
 //! A capture source owns its producer (e.g. a GStreamer pipeline) and the
-//! pump that feeds an RTC video source, so frames never cross the FFI
-//! boundary. The RTC source is exposed as a regular [`FfiVideoSource`], so
-//! the existing `CreateVideoTrack`/`PublishTrack` requests work unchanged.
+//! pump that feeds an RTC audio or video source, so frames never cross the
+//! FFI boundary. Use the returned RTC source with the regular track creation
+//! and publishing requests.
 
 use livekit_capture::{
     audio::{primitive::PcmAudioSource, AudioPump},
@@ -28,7 +28,11 @@ use livekit_capture::{
 use parking_lot::Mutex;
 
 #[cfg(feature = "capture-gstreamer")]
-use livekit_capture::audio::sources::gstreamer::GStreamerAudioSource;
+use livekit_capture::audio::sources::gstreamer::{
+    GStreamerAudioSource, GStreamerAudioSourceConfig,
+};
+#[cfg(feature = "capture-tone")]
+use livekit_capture::audio::sources::tone::{ToneSource, ToneSourceConfig};
 #[cfg(feature = "capture-clock")]
 use livekit_capture::video::sources::clock::ClockVideoSource;
 #[cfg(feature = "capture-gstreamer")]
@@ -141,33 +145,48 @@ async fn create_capture_source(
     Ok(register_capture_source(server, pump))
 }
 
-#[cfg(feature = "capture-gstreamer")]
 pub fn on_new_audio_capture_source(
     server: &'static FfiServer,
     request: proto::NewAudioCaptureSourceRequest,
 ) -> FfiResult<proto::NewAudioCaptureSourceResponse> {
     let async_id = server.resolve_async_id(request.request_async_id);
     server.async_runtime.spawn(async move {
-        let config = request.gstreamer;
-        let result = GStreamerAudioSource::new(
-            livekit_capture::audio::sources::gstreamer::GStreamerAudioSourceConfig {
-                pipeline: config.pipeline,
-                sample_rate: config.sample_rate.unwrap_or(48_000),
-                num_channels: config.num_channels.unwrap_or(1),
-            },
-        )
-        .map_err(|error| error.to_string())
-        .and_then(|source| {
-            let source: Box<dyn PcmAudioSource> = Box::new(source);
-            AudioPump::new(source).map_err(|error| error.to_string())
-        });
+        let result = create_audio_pump(request).await;
         let _ = finish_audio_capture_creation(server, async_id, result);
     });
     Ok(proto::NewAudioCaptureSourceResponse { async_id })
 }
 
+async fn create_audio_pump(
+    request: proto::NewAudioCaptureSourceRequest,
+) -> Result<AudioPump<Box<dyn PcmAudioSource>>, String> {
+    let config = request.config.ok_or("missing audio capture source config")?;
+    let source: Result<Box<dyn PcmAudioSource>, String> = match config {
+        #[cfg(feature = "capture-gstreamer")]
+        proto::new_audio_capture_source_request::Config::Gstreamer(config) => Ok(Box::new(
+            GStreamerAudioSource::new(GStreamerAudioSourceConfig {
+                pipeline: config.pipeline,
+                sample_rate: config.sample_rate.unwrap_or(48_000),
+                num_channels: config.num_channels.unwrap_or(1),
+            })
+            .map_err(|error| error.to_string())?,
+        )),
+        #[cfg(feature = "capture-tone")]
+        proto::new_audio_capture_source_request::Config::Tone(config) => Ok(Box::new(
+            ToneSource::new(ToneSourceConfig {
+                frequency_hz: config.frequency_hz(),
+                amplitude: config.amplitude(),
+            })
+            .await
+            .map_err(|error| error.to_string())?,
+        )),
+        #[allow(unreachable_patterns)]
+        _ => Err("capture source is not enabled in this build".into()),
+    };
+    AudioPump::new(source?).map_err(|error| error.to_string())
+}
+
 /// Delivers an audio creation result and releases handles the client could not receive.
-#[cfg(feature = "capture-gstreamer")]
 fn finish_audio_capture_creation(
     server: &'static FfiServer,
     async_id: u64,
@@ -191,7 +210,6 @@ fn finish_audio_capture_creation(
     delivery
 }
 
-#[cfg(feature = "capture-gstreamer")]
 fn register_audio_capture_source(
     server: &'static FfiServer,
     pump: AudioPump<Box<dyn PcmAudioSource>>,
@@ -453,12 +471,10 @@ mod tests {
     }
 
     /// Observes whether the pending audio pump still owns its source.
-    #[cfg(feature = "capture-gstreamer")]
     struct TrackedAudioSource {
         _lifetime: Arc<()>,
     }
 
-    #[cfg(feature = "capture-gstreamer")]
     impl PcmAudioSource for TrackedAudioSource {
         fn format(&self) -> livekit_capture::audio::primitive::AudioFormat {
             Default::default()
@@ -474,7 +490,6 @@ mod tests {
     }
 
     /// Verifies both handles are released when creation completes after disposal.
-    #[cfg(feature = "capture-gstreamer")]
     #[serial_test::serial]
     #[test]
     fn audio_capture_releases_handles_when_callback_cannot_be_delivered() {

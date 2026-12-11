@@ -1588,7 +1588,7 @@ pub fn handle_request(
         Request::StopCapture(req) => capture::on_stop_capture(server, req)?.into(),
         #[cfg(feature = "capture")]
         Request::JoinCapture(req) => capture::on_join_capture(server, req)?.into(),
-        #[cfg(feature = "capture-gstreamer")]
+        #[cfg(feature = "capture")]
         Request::NewAudioCaptureSource(req) => {
             capture::on_new_audio_capture_source(server, req)?.into()
         }
@@ -1596,15 +1596,10 @@ pub fn handle_request(
         Request::NewCaptureSource(_)
         | Request::StartCapture(_)
         | Request::StopCapture(_)
-        | Request::JoinCapture(_) => {
+        | Request::JoinCapture(_)
+        | Request::NewAudioCaptureSource(_) => {
             return Err(FfiError::InvalidRequest(
                 "livekit-ffi was built without the 'capture' feature".into(),
-            ));
-        }
-        #[cfg(not(feature = "capture-gstreamer"))]
-        Request::NewAudioCaptureSource(_) => {
-            return Err(FfiError::InvalidRequest(
-                "livekit-ffi was built without the 'capture-gstreamer' feature".into(),
             ));
         }
     });
