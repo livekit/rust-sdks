@@ -57,13 +57,13 @@ let stats = running.stop_and_join().await?;
 Each source lives in its own module under `audio::sources` or `video::sources`, behind a Cargo feature
 named `source-<module>`. Each module documents its source.
 
-| Feature            | Source                 | Kind    |
-| ------------------ | ---------------------- | ------- |
-| `source-gstreamer` | `GStreamerVideoSource` | encoded |
-| `source-gstreamer` | `GStreamerAudioSource` | PCM audio |
-| `source-tone`      | `ToneSource`     | PCM audio |
-| `source-pattern`   | `PatternVideoSource`   | pixel   |
-| `source-clock`     | `ClockVideoSource`     | pixel   |
+| Feature            | Source                 | Type  | Subtype |
+| ------------------ | ---------------------- | ----- | ------- |
+| `source-gstreamer` | `GStreamerVideoSource` | Video | encoded |
+| `source-gstreamer` | `GStreamerAudioSource` | Audio | PCM     |
+| `source-tone`      | `ToneSource`           | Audio | PCM     |
+| `source-pattern`   | `PatternVideoSource`   | Video | pixel   |
+| `source-clock`     | `ClockVideoSource`     | Video | pixel   |
 
 ## Custom sources
 
