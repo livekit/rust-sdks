@@ -41,6 +41,9 @@ struct TransportInner {
     // Whether the bandwidth estimator has been given its start bitrate. That happens once per
     // peer connection, see `apply_start_bitrate`.
     start_bitrate_applied: bool,
+    // Start bitrate computed for the current local offer, applied once `set_remote_description`
+    // accepts the server's answer so libwebrtc has cleared its 2 Mbps factory default max first.
+    pending_start_bitrate_kbps: Option<u32>,
     pending_initial_offer: Option<MungedOffer>,
 }
 
@@ -55,7 +58,7 @@ struct VideoBitrateTarget {
 /// An offer after local SDP munging, see [`PeerTransport::munge_offer`].
 struct MungedOffer {
     offer: SessionDescription,
-    /// The start bitrate to give the bandwidth estimator once the offer is accepted locally.
+    /// The start bitrate to give the bandwidth estimator once the server's answer is applied.
     start_bitrate_kbps: Option<u32>,
 }
 
@@ -97,6 +100,7 @@ impl PeerTransport {
                 single_pc_mode,
                 connection_setup_time: None,
                 start_bitrate_applied: false,
+                pending_start_bitrate_kbps: None,
                 pending_initial_offer: None,
             })),
             connected_generation: AtomicU32::new(0),
@@ -148,6 +152,7 @@ impl PeerTransport {
     pub fn close(&self) {
         if let Ok(mut inner) = self.inner.try_lock() {
             inner.pending_initial_offer = None;
+            inner.pending_start_bitrate_kbps = None;
         }
         self.peer_connection.close();
     }
@@ -174,12 +179,17 @@ impl PeerTransport {
 
         if let Some(pending) = inner.pending_initial_offer.take() {
             self.peer_connection.set_local_description(pending.offer).await?;
-            if let Some(start_kbps) = pending.start_bitrate_kbps {
-                self.apply_start_bitrate(&mut inner, start_kbps);
-            }
+            inner.pending_start_bitrate_kbps = pending.start_bitrate_kbps;
         }
 
         self.peer_connection.set_remote_description(remote_description).await?;
+
+        // Apply after `set_remote_description` so libwebrtc's `SetSdpBitrateParameters` has
+        // already cleared `PeerConnectionFactory::CreateCall_w`'s 2 Mbps default max bitrate.
+        // Calling `set_bitrate` earlier clamps screen-share starts above 2 Mbps to 2 Mbps.
+        if let Some(start_kbps) = inner.pending_start_bitrate_kbps.take() {
+            self.apply_start_bitrate(&mut inner, start_kbps);
+        }
 
         // Apply every queued candidate, even if one fails. A candidate can be rejected on its
         // own merits — a malformed or stale line from the server — and that must not abort the
@@ -234,9 +244,9 @@ impl PeerTransport {
     /// The offer is stored as pending and will be applied when the server's answer arrives.
     ///
     /// It gets the same munging as [`Self::create_and_send_offer`], and join-time video tracks
-    /// give it a start bitrate, applied with the offer. That start is computed without a
-    /// connection setup time, since the connection does not exist yet, so it stays capped at
-    /// [`Self::MAX_START_BITRATE_KBPS`].
+    /// give it a start bitrate, applied once the answer is accepted. That start is computed
+    /// without a connection setup time, since the connection does not exist yet, so camera
+    /// tracks stay capped at [`Self::MAX_START_BITRATE_KBPS`].
     pub async fn create_initial_offer(&self) -> EngineResult<Option<SessionDescription>> {
         let inner = self.inner.lock().await;
         if !inner.single_pc_mode {
@@ -513,9 +523,9 @@ impl PeerTransport {
             }
         }
 
-        // The start bitrate is applied to the connection once the offer is accepted, never
-        // written into the SDP, see `apply_start_bitrate`. A target exists only once a video
-        // sender has been created on this connection.
+        // The start bitrate is applied to the connection once the server's answer is accepted,
+        // never written into the SDP, see `apply_start_bitrate`. A target exists only once a
+        // video sender has been created on this connection.
         let target = *self.bitrate_target.lock();
         let start_bitrate_kbps = if inner.start_bitrate_applied {
             None
@@ -564,9 +574,7 @@ impl PeerTransport {
         let MungedOffer { offer, start_bitrate_kbps } = self.munge_offer(&inner, offer);
 
         self.peer_connection.set_local_description(offer.clone()).await?;
-        if let Some(start_kbps) = start_bitrate_kbps {
-            self.apply_start_bitrate(&mut inner, start_kbps);
-        }
+        inner.pending_start_bitrate_kbps = start_bitrate_kbps;
 
         if let Some(handler) = self.on_offer_handler.lock().as_mut() {
             handler(offer);
@@ -788,7 +796,7 @@ mod tests {
     }
 
     /// Join-time video gives the initial offer a start bitrate, applied only once the server's
-    /// answer applies the offer as the local description. The SDP itself is left alone.
+    /// answer is applied. The SDP itself is left alone.
     #[tokio::test]
     async fn initial_offer_applies_start_bitrate_when_accepted() {
         let factory = PeerConnectionFactory::default();
@@ -804,10 +812,13 @@ mod tests {
         let answer = answer(&bob_pc, offer).await;
         transport.set_remote_description(answer).await.unwrap();
         assert!(transport.inner.lock().await.start_bitrate_applied);
+
+        transport.close();
+        bob_pc.close();
     }
 
-    /// The start bitrate is applied with the first offer carrying video, and never again on
-    /// the same connection.
+    /// The start bitrate is held until the first video answer is applied, and never applied again
+    /// on the same connection.
     #[tokio::test]
     async fn start_bitrate_is_applied_once_per_connection() {
         let factory = PeerConnectionFactory::default();
@@ -817,13 +828,68 @@ mod tests {
         transport.on_offer(Some(Box::new(move |offer| emitted.lock().push(offer))));
 
         transport.create_and_send_offer(OfferOptions::default()).await.unwrap();
-        assert!(transport.inner.lock().await.start_bitrate_applied);
+        {
+            let inner = transport.inner.lock().await;
+            assert_eq!(inner.pending_start_bitrate_kbps, Some(1000));
+            assert!(!inner.start_bitrate_applied);
+        }
 
         let offer = offers.lock().last().cloned().unwrap();
         transport.set_remote_description(answer(&bob_pc, offer).await).await.unwrap();
         let inner = transport.inner.lock().await;
+        assert!(inner.start_bitrate_applied);
+        assert_eq!(inner.pending_start_bitrate_kbps, None);
         let again = transport.munge_offer(&inner, offers.lock()[0].clone());
         assert_eq!(again.start_bitrate_kbps, None, "a later offer must not restart the estimate");
+        drop(inner);
+
+        transport.close();
+        bob_pc.close();
+    }
+
+    /// Screen-share start bitrates above 2 Mbps wait for `set_remote_description` so libwebrtc
+    /// has cleared its 2 Mbps factory default max bitrate before `set_bitrate` runs.
+    #[tokio::test]
+    async fn screen_share_start_bitrate_waits_for_answer() {
+        let factory = PeerConnectionFactory::default();
+        let (transport, bob_pc) = single_pc_publisher_with_video(&factory).await;
+        transport.set_max_send_bitrate_bps(Some(3_000_000), true);
+        let offers = Arc::new(Mutex::new(Vec::new()));
+        let emitted = offers.clone();
+        transport.on_offer(Some(Box::new(move |offer| emitted.lock().push(offer))));
+
+        transport.create_and_send_offer(OfferOptions::default()).await.unwrap();
+        {
+            let inner = transport.inner.lock().await;
+            assert_eq!(inner.pending_start_bitrate_kbps, Some(2700));
+            assert!(!inner.start_bitrate_applied);
+        }
+
+        let offer = offers.lock().last().cloned().unwrap();
+        transport.set_remote_description(answer(&bob_pc, offer).await).await.unwrap();
+        {
+            let inner = transport.inner.lock().await;
+            assert!(inner.start_bitrate_applied);
+            assert_eq!(inner.pending_start_bitrate_kbps, None);
+        }
+
+        transport.close();
+        bob_pc.close();
+    }
+
+    /// A failed `set_bitrate` call leaves `start_bitrate_applied` unset instead of latching it.
+    #[tokio::test]
+    async fn failed_set_bitrate_leaves_start_bitrate_unapplied() {
+        let factory = PeerConnectionFactory::default();
+        let (transport, bob_pc) = single_pc_publisher_with_video(&factory).await;
+        transport.close();
+
+        let mut inner = transport.inner.lock().await;
+        transport.apply_start_bitrate(&mut inner, 1000);
+        assert!(!inner.start_bitrate_applied);
+        drop(inner);
+
+        bob_pc.close();
     }
 
     /// The offer keeps libwebrtc's codec parameters. A start bitrate parameter on a payload
@@ -842,6 +908,9 @@ mod tests {
 
         transport.set_remote_description(answer(&bob_pc, offer).await).await.unwrap();
         assert!(transport.inner.lock().await.start_bitrate_applied);
+
+        transport.close();
+        bob_pc.close();
     }
 
     /// The two counters are the whole basis on which a resume decides a transport recovered,
