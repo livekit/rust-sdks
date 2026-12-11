@@ -46,7 +46,7 @@ use super::{rtc_events, EngineError, EngineOptions, EngineResult, SimulateScenar
 use crate::{
     e2ee::EncryptionType,
     id::ParticipantSid,
-    options::TrackPublishOptions,
+    options::{TrackPublishOptions, VideoCodec},
     prelude::TrackKind,
     room::{
         e2ee::manager::E2eeManager,
@@ -2268,48 +2268,12 @@ impl SessionInner {
             let is_producible = |mime_type: &str| {
                 producible.iter().any(|codec| mime_type == format!("video/{}", codec.as_str()))
             };
-            let requested_mime_type = format!("video/{}", options.video_codec.as_str());
-
-            let mut matched = Vec::new();
-            let mut partial_matched = Vec::new();
-            let mut producible_codecs = Vec::new();
-            let mut retained_codecs = Vec::new();
-
-            for codec in pc_factory.get_rtp_sender_capabilities(MediaType::Video).codecs {
-                let mime_type = codec.mime_type.to_lowercase();
-                if mime_type == requested_mime_type {
-                    if let Some(sdp_fmtp_line) = codec.sdp_fmtp_line.as_ref() {
-                        // for h264 codecs that have sdpFmtpLine available, use only if the
-                        // profile-level-id is 42e01f for cross-browser compatibility
-                        if sdp_fmtp_line.contains("profile-level-id=42e01f") {
-                            matched.push(codec);
-                            continue;
-                        }
-                    }
-                    partial_matched.push(codec);
-                } else if is_retained_auxiliary_codec(&mime_type, is_simulcast) {
-                    retained_codecs.push(codec);
-                } else if is_producible(&mime_type) {
-                    producible_codecs.push(codec);
-                }
-            }
-
-            matched.append(&mut partial_matched);
-            if matched.is_empty() {
-                log::warn!(
-                    "no sender capability for {requested_mime_type}; offering the codecs this sender can produce"
-                );
-                matched = producible_codecs;
-            }
-
-            // libwebrtc's codec preference matching drops any codec missing
-            // from the list and never re-adds flexfec. Retain rtx and, for
-            // single-layer senders, flexfec-03 so retransmissions and FEC
-            // negotiate. How much FEC is sent is set per track through
-            // RtpParameters::fec_protection.
-            matched.append(&mut retained_codecs);
-
-            transceiver.set_codec_preferences(matched)?;
+            transceiver.set_codec_preferences(preferred_video_codecs(
+                pc_factory.get_rtp_sender_capabilities(MediaType::Video).codecs,
+                options.video_codec,
+                is_simulcast,
+                is_producible,
+            ))?;
         }
 
         // Before the transceiver can be negotiated, so no frame is sent without these settings.
@@ -3148,6 +3112,55 @@ macro_rules! make_rtc_config {
 make_rtc_config!(make_rtc_config_join, proto::JoinResponse);
 make_rtc_config!(make_rtc_config_reconnect, proto::ReconnectResponse);
 
+/// Selects the requested codec, preferring browser-compatible H264 profiles.
+fn preferred_video_codecs(
+    codecs: Vec<RtpCodecCapability>,
+    video_codec: VideoCodec,
+    is_simulcast: bool,
+    is_producible: impl Fn(&str) -> bool,
+) -> Vec<RtpCodecCapability> {
+    let mut matched = Vec::new();
+    let mut partial_matched = Vec::new();
+    let mut producible_codecs = Vec::new();
+    let mut retained_codecs = Vec::new();
+    let requested_mime_type = format!("video/{}", video_codec.as_str());
+
+    for codec in codecs {
+        let mime_type = codec.mime_type.to_lowercase();
+        if mime_type == requested_mime_type {
+            if let Some(sdp_fmtp_line) = codec.sdp_fmtp_line.as_ref() {
+                // Prefer Constrained Baseline Level 3.1 for cross-browser compatibility.
+                if sdp_fmtp_line.contains("profile-level-id=42e01f") {
+                    matched.push(codec);
+                    continue;
+                }
+            }
+            partial_matched.push(codec);
+        } else if is_retained_auxiliary_codec(&mime_type, is_simulcast) {
+            retained_codecs.push(codec);
+        } else if is_producible(&mime_type) {
+            producible_codecs.push(codec);
+        }
+    }
+
+    if matched.is_empty() {
+        matched.append(&mut partial_matched);
+    }
+    if matched.is_empty() {
+        log::warn!(
+            "no sender capability for {requested_mime_type}; offering the codecs this sender can produce"
+        );
+        matched = producible_codecs;
+    }
+    // libwebrtc's codec preference matching drops any codec missing
+    // from the list and never re-adds flexfec. Retain rtx and, for
+    // single-layer senders, flexfec-03 so retransmissions and FEC
+    // negotiate. How much FEC is sent is set per track through
+    // RtpParameters::fec_protection.
+    matched.append(&mut retained_codecs);
+    matched
+}
+
 /// Whether the data channels are created as negotiated rather than opened in-band.
 ///
 /// Both sides must speak [`NEGOTIATED_DATA_CHANNELS_PROTOCOL`]: the server decides from the
@@ -3180,15 +3193,116 @@ fn is_retained_auxiliary_codec(mime_type: &str, is_simulcast: bool) -> bool {
 mod tests {
     use std::{future, sync::Arc, time::Duration};
 
+    use libwebrtc::rtp_parameters::RtpCodecCapability;
     use tokio::{
         sync::{oneshot, watch},
         time::timeout,
     };
 
+    use crate::options::VideoCodec;
+
     use super::{
         cancel_on_close, is_retained_auxiliary_codec, parse_sdp_max_message_size,
-        recovery_decision, uses_negotiated_data_channels, DEFAULT_MAX_MESSAGE_SIZE,
+        preferred_video_codecs, recovery_decision, uses_negotiated_data_channels,
+        DEFAULT_MAX_MESSAGE_SIZE,
     };
+
+    fn codec(mime_type: &str, fmtp: Option<&str>) -> RtpCodecCapability {
+        RtpCodecCapability {
+            channels: None,
+            clock_rate: Some(90_000),
+            mime_type: mime_type.into(),
+            sdp_fmtp_line: fmtp.map(String::from),
+        }
+    }
+
+    #[test]
+    fn h264_preferences_exclude_other_profiles_when_baseline_is_available() {
+        let baseline = [
+            "packetization-mode=0;profile-level-id=42e01f",
+            "packetization-mode=1;profile-level-id=42e01f",
+        ];
+        let selected = preferred_video_codecs(
+            vec![
+                codec("video/H264", Some("profile-level-id=64001f")),
+                codec("video/VP8", None),
+                codec("video/H264", Some(baseline[0])),
+                codec("video/h264", Some("profile-level-id=42001f")),
+                codec("video/H264", Some(baseline[1])),
+                codec("video/H264", None),
+            ],
+            VideoCodec::H264,
+            false,
+            |_| false,
+        );
+        assert_eq!(
+            selected.iter().map(|c| c.sdp_fmtp_line.as_deref()).collect::<Vec<_>>(),
+            baseline.map(Some),
+        );
+    }
+
+    #[test]
+    fn h264_preferences_fall_back_when_baseline_is_unavailable() {
+        let selected = preferred_video_codecs(
+            vec![
+                codec("video/H264", Some("profile-level-id=64001f")),
+                codec("video/VP8", None),
+                codec("video/H264", None),
+            ],
+            VideoCodec::H264,
+            false,
+            |_| false,
+        );
+        assert_eq!(selected.len(), 2);
+        assert_eq!(selected[0].sdp_fmtp_line.as_deref(), Some("profile-level-id=64001f"));
+        assert_eq!(selected[1].sdp_fmtp_line, None);
+    }
+
+    #[test]
+    fn video_preferences_keep_other_codec_profiles_and_empty_fallback() {
+        let codecs = vec![
+            codec("video/VP9", Some("profile-id=0")),
+            codec("video/H264", Some("profile-level-id=42e01f")),
+            codec("video/VP8", None),
+            codec("video/vp9", Some("profile-id=2")),
+        ];
+        let vp9 = preferred_video_codecs(codecs.clone(), VideoCodec::VP9, false, |_| false);
+        assert_eq!(vp9.len(), 2);
+        assert_eq!(vp9[0].sdp_fmtp_line.as_deref(), Some("profile-id=0"));
+        assert_eq!(vp9[1].sdp_fmtp_line.as_deref(), Some("profile-id=2"));
+        assert_eq!(
+            preferred_video_codecs(codecs.clone(), VideoCodec::VP8, false, |_| false).len(),
+            1
+        );
+        assert!(
+            preferred_video_codecs(codecs.clone(), VideoCodec::H265, false, |_| false).is_empty()
+        );
+        let fallback =
+            preferred_video_codecs(codecs, VideoCodec::H265, false, |mime| mime == "video/vp8");
+        assert_eq!(fallback.len(), 1);
+        assert_eq!(fallback[0].mime_type, "video/VP8");
+    }
+
+    #[test]
+    fn h264_preferences_keep_repair_codecs_for_the_sender() {
+        let codecs = vec![
+            codec("video/flexfec-03", None),
+            codec("video/H264", Some("profile-level-id=64001f")),
+            codec("video/rtx", None),
+            codec("video/H264", Some("profile-level-id=42e01f")),
+        ];
+        for simulcast in [false, true] {
+            let selected =
+                preferred_video_codecs(codecs.clone(), VideoCodec::H264, simulcast, |_| false);
+            assert_eq!(selected[0].sdp_fmtp_line.as_deref(), Some("profile-level-id=42e01f"));
+            let mime: Vec<_> = selected.iter().map(|c| c.mime_type.as_str()).collect();
+            if simulcast {
+                assert_eq!(mime, ["video/H264", "video/rtx"]);
+            } else {
+                assert_eq!(mime, ["video/H264", "video/flexfec-03", "video/rtx"]);
+            }
+        }
+    }
 
     #[test]
     fn simulcast_senders_do_not_offer_flexfec() {
