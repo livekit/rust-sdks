@@ -145,3 +145,62 @@ impl std::fmt::Display for VideoTestParams {
         )
     }
 }
+
+/// Tests that session stats put receiving stats in `subscriber_stats` and
+/// sending stats in `publisher_stats`, also with a single peer connection.
+#[cfg(feature = "__lk-e2e-test")]
+#[test_log::test(tokio::test)]
+async fn test_session_stats_directions() -> Result<()> {
+    use libwebrtc::stats::RtcStats;
+
+    let mut rooms = test_rooms(2).await?;
+    let (pub_room, _) = rooms.pop().unwrap();
+    let (sub_room, mut sub_room_events) = rooms.pop().unwrap();
+    let pub_room = Arc::new(pub_room);
+
+    let solid_params = SolidColorParams { width: 640, height: 360, luma: 128 };
+    let mut solid_track = SolidColorTrack::new(pub_room.clone(), solid_params);
+    solid_track.publish(VideoCodec::VP8, false).await?;
+
+    let track: RemoteTrack = timeout(Duration::from_secs(15), async {
+        loop {
+            let Some(event) = sub_room_events.recv().await else {
+                Err(anyhow!("Never received track"))?
+            };
+            if let RoomEvent::TrackSubscribed { track, .. } = event {
+                break Ok(track);
+            }
+        }
+    })
+    .await??;
+    let RemoteTrack::Video(track) = track else { Err(anyhow!("Expected video track"))? };
+    let mut stream = NativeVideoStream::new(track.rtc_track());
+    timeout(Duration::from_secs(30), stream.next())
+        .await?
+        .ok_or_else(|| anyhow!("Video stream ended before the first frame"))?;
+
+    log::info!("single peer connection: {}", sub_room.is_single_peer_connection_active());
+
+    let has_inbound_video = |stats: &[RtcStats]| {
+        stats.iter().any(|s| {
+            matches!(s, RtcStats::InboundRtp(s)
+                if s.stream.kind == "video" && s.received.packets_received > 0)
+        })
+    };
+    let has_inbound =
+        |stats: &[RtcStats]| stats.iter().any(|s| matches!(s, RtcStats::InboundRtp(_)));
+    let has_outbound_video = |stats: &[RtcStats]| {
+        stats.iter().any(|s| matches!(s, RtcStats::OutboundRtp(s) if s.stream.kind == "video"))
+    };
+    let has_outbound =
+        |stats: &[RtcStats]| stats.iter().any(|s| matches!(s, RtcStats::OutboundRtp(_)));
+
+    let sub_stats = sub_room.get_stats().await?;
+    assert!(has_inbound_video(&sub_stats.subscriber_stats), "subscriber_stats lacks inbound-rtp");
+    assert!(!has_inbound(&sub_stats.publisher_stats), "publisher_stats has inbound-rtp");
+
+    let pub_stats = pub_room.get_stats().await?;
+    assert!(has_outbound_video(&pub_stats.publisher_stats), "publisher_stats lacks outbound-rtp");
+    assert!(!has_outbound(&pub_stats.subscriber_stats), "subscriber_stats has outbound-rtp");
+    Ok(())
+}
