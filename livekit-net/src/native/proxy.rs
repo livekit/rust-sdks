@@ -48,9 +48,11 @@ pub(super) async fn connect_ws(
     } else {
         env::var("HTTP_PROXY").or_else(|_| env::var("http_proxy"))
     };
+    // Hosts listed in NO_PROXY connect directly, as reqwest already does for HTTP.
+    let proxy_env = proxy_env.ok().filter(|_| !bypasses_proxy(url));
 
     // Connect directly or through proxy
-    let ws_stream = if let Ok(proxy_url) = proxy_env {
+    let ws_stream = if let Some(proxy_url) = proxy_env {
         if !proxy_url.is_empty() {
             let proxy_url = url::Url::parse(&proxy_url)
                 .map_err(|e| TransportError::Connection(format!("Invalid proxy URL: {}", e)))?;
@@ -219,4 +221,60 @@ pub(super) async fn connect_ws(
     };
 
     Ok(ws_stream)
+}
+
+fn bypasses_proxy(url: &url::Url) -> bool {
+    env::var("NO_PROXY").or_else(|_| env::var("no_proxy")).is_ok_and(|v| no_proxy_matches(&v, url))
+}
+
+/// Matches `url` against a NO_PROXY list: `*`, exact hosts and domain suffixes
+/// (`example.com`, `.example.com`, `*.example.com`), each with an optional `:port`.
+fn no_proxy_matches(no_proxy: &str, url: &url::Url) -> bool {
+    let Some(host) = url.host_str() else { return false };
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    no_proxy.split(',').map(str::trim).filter(|e| !e.is_empty()).any(|entry| {
+        if entry == "*" {
+            return true;
+        }
+        let (name, port) = match entry.rsplit_once(':') {
+            Some((name, port)) if !name.contains(':') || name.ends_with(']') => {
+                (name, port.parse::<u16>().ok())
+            }
+            _ => (entry, None),
+        };
+        let name = name.trim_start_matches('[').trim_end_matches(']');
+        let name = name.trim_start_matches("*.").trim_start_matches('.');
+        let host_matches = host.eq_ignore_ascii_case(name)
+            || host.len() > name.len()
+                && host.as_bytes()[host.len() - name.len() - 1] == b'.'
+                && host[host.len() - name.len()..].eq_ignore_ascii_case(name);
+        host_matches && port.is_none_or(|p| url.port_or_known_default() == Some(p))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::no_proxy_matches;
+
+    fn matches(no_proxy: &str, url: &str) -> bool {
+        no_proxy_matches(no_proxy, &url::Url::parse(url).unwrap())
+    }
+
+    #[test]
+    fn no_proxy_matching() {
+        let url = "ws://livekit.default.svc:7880";
+        assert!(matches(".svc,.cluster.local", url));
+        assert!(matches("svc", url));
+        assert!(matches("*.svc", url));
+        assert!(matches("livekit.default.svc:7880", url));
+        assert!(matches("*", url));
+        assert!(!matches("livekit.default.svc:443", url));
+        assert!(!matches("default", url));
+        assert!(!matches("", url));
+        assert!(!matches("example.com", "wss://notexample.com"));
+        assert!(matches("example.com", "wss://EXAMPLE.com"));
+        assert!(matches("127.0.0.1", "ws://127.0.0.1:7880"));
+        assert!(matches("[::1]:7880", "ws://[::1]:7880"));
+        assert!(matches("::1", "ws://[::1]:7880"));
+    }
 }
