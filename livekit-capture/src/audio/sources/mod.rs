@@ -16,3 +16,5 @@
 
 #[cfg(feature = "source-gstreamer")]
 pub mod gstreamer;
+#[cfg(feature = "source-tone")]
+pub mod tone;

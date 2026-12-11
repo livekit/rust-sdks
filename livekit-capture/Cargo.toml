@@ -39,7 +39,7 @@ source-pattern = ["dep:pollster", "dep:wgpu", "dep:yuv-sys"]
 
 # Audio sources
 
-# <list audio-only sources here>
+source-tone = []
 
 # Dual sources
 
