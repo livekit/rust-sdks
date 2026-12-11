@@ -148,7 +148,7 @@ const FfiRequest = /*@__PURE__*/ proto2.makeMessageType(
     { no: 92, name: "join_capture", kind: "message", T: JoinCaptureRequest, oneof: "message" },
     { no: 93, name: "prepare_connection", kind: "message", T: PrepareConnectionRequest, oneof: "message" },
     { no: 94, name: "set_remote_track_publication_fec_protection", kind: "message", T: SetRemoteTrackPublicationFecProtectionRequest, oneof: "message" },
-    { no: 98, name: "new_audio_capture_source", kind: "message", T: NewAudioCaptureSourceRequest, oneof: "message" },
+    { no: 95, name: "new_audio_capture_source", kind: "message", T: NewAudioCaptureSourceRequest, oneof: "message" },
   ],
 );
 
@@ -252,7 +252,7 @@ const FfiResponse = /*@__PURE__*/ proto2.makeMessageType(
     { no: 92, name: "join_capture", kind: "message", T: JoinCaptureResponse, oneof: "message" },
     { no: 93, name: "prepare_connection", kind: "message", T: PrepareConnectionResponse, oneof: "message" },
     { no: 94, name: "set_remote_track_publication_fec_protection", kind: "message", T: SetRemoteTrackPublicationFecProtectionResponse, oneof: "message" },
-    { no: 98, name: "new_audio_capture_source", kind: "message", T: NewAudioCaptureSourceResponse, oneof: "message" },
+    { no: 95, name: "new_audio_capture_source", kind: "message", T: NewAudioCaptureSourceResponse, oneof: "message" },
   ],
 );
 
@@ -314,7 +314,7 @@ const FfiEvent = /*@__PURE__*/ proto2.makeMessageType(
     { no: 47, name: "new_capture_source", kind: "message", T: NewCaptureSourceCallback, oneof: "message" },
     { no: 49, name: "join_capture", kind: "message", T: JoinCaptureCallback, oneof: "message" },
     { no: 50, name: "prepare_connection", kind: "message", T: PrepareConnectionCallback, oneof: "message" },
-    { no: 54, name: "new_audio_capture_source", kind: "message", T: NewAudioCaptureSourceCallback, oneof: "message" },
+    { no: 51, name: "new_audio_capture_source", kind: "message", T: NewAudioCaptureSourceCallback, oneof: "message" },
   ],
 );
 

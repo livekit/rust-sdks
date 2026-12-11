@@ -122,7 +122,7 @@ const GstreamerVideoSourceConfig = /*@__PURE__*/ proto2.makeMessageType(
 );
 
 /**
- * PCM S16LE interleaved ingest from `appsink name=lk_audio_appsink`.
+ * PCM S16LE interleaved ingest in 10 ms frames from `appsink name=lk_audio_appsink`.
  *
  * @generated from message livekit.proto.GstreamerAudioSourceConfig
  */
@@ -132,6 +132,19 @@ const GstreamerAudioSourceConfig = /*@__PURE__*/ proto2.makeMessageType(
     { no: 1, name: "pipeline", kind: "scalar", T: 9 /* ScalarType.STRING */, req: true },
     { no: 2, name: "sample_rate", kind: "scalar", T: 13 /* ScalarType.UINT32 */, opt: true, default: 48000 },
     { no: 3, name: "num_channels", kind: "scalar", T: 13 /* ScalarType.UINT32 */, opt: true, default: 1 },
+  ],
+);
+
+/**
+ * Real-time sine tone with 48 kHz mono PCM output.
+ *
+ * @generated from message livekit.proto.ToneAudioSourceConfig
+ */
+const ToneAudioSourceConfig = /*@__PURE__*/ proto2.makeMessageType(
+  "livekit.proto.ToneAudioSourceConfig",
+  () => [
+    { no: 1, name: "frequency_hz", kind: "scalar", T: 1 /* ScalarType.DOUBLE */, opt: true, default: 440 },
+    { no: 2, name: "amplitude", kind: "scalar", T: 1 /* ScalarType.DOUBLE */, opt: true, default: 0.25 },
   ],
 );
 
@@ -165,8 +178,9 @@ const OwnedAudioCaptureSource = /*@__PURE__*/ proto2.makeMessageType(
 const NewAudioCaptureSourceRequest = /*@__PURE__*/ proto2.makeMessageType(
   "livekit.proto.NewAudioCaptureSourceRequest",
   () => [
-    { no: 1, name: "gstreamer", kind: "message", T: GstreamerAudioSourceConfig, req: true },
-    { no: 2, name: "request_async_id", kind: "scalar", T: 4 /* ScalarType.UINT64 */, opt: true },
+    { no: 1, name: "gstreamer", kind: "message", T: GstreamerAudioSourceConfig, oneof: "config" },
+    { no: 2, name: "tone", kind: "message", T: ToneAudioSourceConfig, oneof: "config" },
+    { no: 3, name: "request_async_id", kind: "scalar", T: 4 /* ScalarType.UINT64 */, opt: true },
   ],
 );
 
@@ -400,6 +414,7 @@ exports.CaptureErrorKind = CaptureErrorKind;
 exports.GstreamerRateControl = GstreamerRateControl;
 exports.GstreamerVideoSourceConfig = GstreamerVideoSourceConfig;
 exports.GstreamerAudioSourceConfig = GstreamerAudioSourceConfig;
+exports.ToneAudioSourceConfig = ToneAudioSourceConfig;
 exports.AudioCaptureSourceInfo = AudioCaptureSourceInfo;
 exports.OwnedAudioCaptureSource = OwnedAudioCaptureSource;
 exports.NewAudioCaptureSourceRequest = NewAudioCaptureSourceRequest;

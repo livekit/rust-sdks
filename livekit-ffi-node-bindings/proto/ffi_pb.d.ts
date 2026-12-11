@@ -666,7 +666,7 @@ export declare class FfiRequest extends Message<FfiRequest> {
     case: "setRemoteTrackPublicationFecProtection";
   } | {
     /**
-     * @generated from field: livekit.proto.NewAudioCaptureSourceRequest new_audio_capture_source = 98;
+     * @generated from field: livekit.proto.NewAudioCaptureSourceRequest new_audio_capture_source = 95;
      */
     value: NewAudioCaptureSourceRequest;
     case: "newAudioCaptureSource";
@@ -1286,7 +1286,7 @@ export declare class FfiResponse extends Message<FfiResponse> {
     case: "setRemoteTrackPublicationFecProtection";
   } | {
     /**
-     * @generated from field: livekit.proto.NewAudioCaptureSourceResponse new_audio_capture_source = 98;
+     * @generated from field: livekit.proto.NewAudioCaptureSourceResponse new_audio_capture_source = 95;
      */
     value: NewAudioCaptureSourceResponse;
     case: "newAudioCaptureSource";
@@ -1620,7 +1620,7 @@ export declare class FfiEvent extends Message<FfiEvent> {
     case: "prepareConnection";
   } | {
     /**
-     * @generated from field: livekit.proto.NewAudioCaptureSourceCallback new_audio_capture_source = 54;
+     * @generated from field: livekit.proto.NewAudioCaptureSourceCallback new_audio_capture_source = 51;
      */
     value: NewAudioCaptureSourceCallback;
     case: "newAudioCaptureSource";
