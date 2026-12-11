@@ -171,6 +171,79 @@ export declare enum DegradationPreference {
 }
 
 /**
+ * How proactive FlexFEC protection is controlled for a published video track.
+ * Values match livekit.FECProtectionMode in the LiveKit protocol.
+ *
+ * @generated from enum livekit.proto.FecProtectionMode
+ */
+export declare enum FecProtectionMode {
+  /**
+   * No proactive FEC.
+   *
+   * @generated from enum value: FEC_MODE_DISABLED = 0;
+   */
+  FEC_MODE_DISABLED = 0,
+
+  /**
+   * Protection follows observed packet loss. Level is ignored.
+   *
+   * @generated from enum value: FEC_MODE_ADAPTIVE = 1;
+   */
+  FEC_MODE_ADAPTIVE = 1,
+
+  /**
+   * Constant protection at the given level, regardless of packet loss.
+   *
+   * @generated from enum value: FEC_MODE_FIXED = 2;
+   */
+  FEC_MODE_FIXED = 2,
+
+  /**
+   * Protection never drops below the given level; it rises adaptively under
+   * higher packet loss and returns to that floor once loss subsides.
+   *
+   * @generated from enum value: FEC_MODE_MINIMUM = 3;
+   */
+  FEC_MODE_MINIMUM = 3,
+}
+
+/**
+ * Proactive FlexFEC presets. Values match livekit.FECProtectionLevel in the
+ * LiveKit protocol.
+ *
+ * @generated from enum livekit.proto.FecProtectionLevel
+ */
+export declare enum FecProtectionLevel {
+  /**
+   * SDK default, currently FEC_LEVEL_LOW.
+   *
+   * @generated from enum value: FEC_LEVEL_UNSPECIFIED = 0;
+   */
+  FEC_LEVEL_UNSPECIFIED = 0,
+
+  /**
+   * approximately 15% repair packet overhead
+   *
+   * @generated from enum value: FEC_LEVEL_LOW = 1;
+   */
+  FEC_LEVEL_LOW = 1,
+
+  /**
+   * approximately 25% repair packet overhead
+   *
+   * @generated from enum value: FEC_LEVEL_MEDIUM = 2;
+   */
+  FEC_LEVEL_MEDIUM = 2,
+
+  /**
+   * approximately 35% repair packet overhead
+   *
+   * @generated from enum value: FEC_LEVEL_HIGH = 3;
+   */
+  FEC_LEVEL_HIGH = 3,
+}
+
+/**
  * @generated from enum livekit.proto.IceTransportType
  */
 export declare enum IceTransportType {
@@ -519,6 +592,94 @@ export declare class DisconnectCallback extends Message<DisconnectCallback> {
   static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): DisconnectCallback;
 
   static equals(a: DisconnectCallback | PlainMessage<DisconnectCallback> | undefined, b: DisconnectCallback | PlainMessage<DisconnectCallback> | undefined): boolean;
+}
+
+/**
+ * Pick the best region of a LiveKit Cloud project before connecting, so that
+ * the next ConnectRequest to the same URL dials that region directly. The
+ * region list is refreshed in the background until that connect, until a
+ * later PrepareConnectionRequest to the same URL, or until the token expires.
+ * Best effort: the callback carries no error.
+ *
+ * @generated from message livekit.proto.PrepareConnectionRequest
+ */
+export declare class PrepareConnectionRequest extends Message<PrepareConnectionRequest> {
+  /**
+   * @generated from field: required string url = 1;
+   */
+  url?: string;
+
+  /**
+   * @generated from field: required string token = 2;
+   */
+  token?: string;
+
+  /**
+   * @generated from field: optional uint64 request_async_id = 3;
+   */
+  requestAsyncId?: bigint;
+
+  constructor(data?: PartialMessage<PrepareConnectionRequest>);
+
+  static readonly runtime: typeof proto2;
+  static readonly typeName = "livekit.proto.PrepareConnectionRequest";
+  static readonly fields: FieldList;
+
+  static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): PrepareConnectionRequest;
+
+  static fromJson(jsonValue: JsonValue, options?: Partial<JsonReadOptions>): PrepareConnectionRequest;
+
+  static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): PrepareConnectionRequest;
+
+  static equals(a: PrepareConnectionRequest | PlainMessage<PrepareConnectionRequest> | undefined, b: PrepareConnectionRequest | PlainMessage<PrepareConnectionRequest> | undefined): boolean;
+}
+
+/**
+ * @generated from message livekit.proto.PrepareConnectionResponse
+ */
+export declare class PrepareConnectionResponse extends Message<PrepareConnectionResponse> {
+  /**
+   * @generated from field: required uint64 async_id = 1;
+   */
+  asyncId?: bigint;
+
+  constructor(data?: PartialMessage<PrepareConnectionResponse>);
+
+  static readonly runtime: typeof proto2;
+  static readonly typeName = "livekit.proto.PrepareConnectionResponse";
+  static readonly fields: FieldList;
+
+  static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): PrepareConnectionResponse;
+
+  static fromJson(jsonValue: JsonValue, options?: Partial<JsonReadOptions>): PrepareConnectionResponse;
+
+  static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): PrepareConnectionResponse;
+
+  static equals(a: PrepareConnectionResponse | PlainMessage<PrepareConnectionResponse> | undefined, b: PrepareConnectionResponse | PlainMessage<PrepareConnectionResponse> | undefined): boolean;
+}
+
+/**
+ * @generated from message livekit.proto.PrepareConnectionCallback
+ */
+export declare class PrepareConnectionCallback extends Message<PrepareConnectionCallback> {
+  /**
+   * @generated from field: required uint64 async_id = 1;
+   */
+  asyncId?: bigint;
+
+  constructor(data?: PartialMessage<PrepareConnectionCallback>);
+
+  static readonly runtime: typeof proto2;
+  static readonly typeName = "livekit.proto.PrepareConnectionCallback";
+  static readonly fields: FieldList;
+
+  static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): PrepareConnectionCallback;
+
+  static fromJson(jsonValue: JsonValue, options?: Partial<JsonReadOptions>): PrepareConnectionCallback;
+
+  static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): PrepareConnectionCallback;
+
+  static equals(a: PrepareConnectionCallback | PlainMessage<PrepareConnectionCallback> | undefined, b: PrepareConnectionCallback | PlainMessage<PrepareConnectionCallback> | undefined): boolean;
 }
 
 /**
@@ -1924,6 +2085,13 @@ export declare class TrackPublishOptions extends Message<TrackPublishOptions> {
    */
   degradationPreference?: DegradationPreference;
 
+  /**
+   * Proactive FlexFEC protection for a video track. Defaults to disabled.
+   *
+   * @generated from field: optional livekit.proto.FecProtection fec = 14;
+   */
+  fec?: FecProtection;
+
   constructor(data?: PartialMessage<TrackPublishOptions>);
 
   static readonly runtime: typeof proto2;
@@ -1937,6 +2105,40 @@ export declare class TrackPublishOptions extends Message<TrackPublishOptions> {
   static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): TrackPublishOptions;
 
   static equals(a: TrackPublishOptions | PlainMessage<TrackPublishOptions> | undefined, b: TrackPublishOptions | PlainMessage<TrackPublishOptions> | undefined): boolean;
+}
+
+/**
+ * @generated from message livekit.proto.FecProtection
+ */
+export declare class FecProtection extends Message<FecProtection> {
+  /**
+   * Unset or unknown modes are treated as FEC_MODE_DISABLED.
+   *
+   * @generated from field: optional livekit.proto.FecProtectionMode mode = 1;
+   */
+  mode?: FecProtectionMode;
+
+  /**
+   * Used by FEC_MODE_FIXED and FEC_MODE_MINIMUM; ignored otherwise.
+   * Unset or unknown levels are treated as FEC_LEVEL_UNSPECIFIED.
+   *
+   * @generated from field: optional livekit.proto.FecProtectionLevel level = 2;
+   */
+  level?: FecProtectionLevel;
+
+  constructor(data?: PartialMessage<FecProtection>);
+
+  static readonly runtime: typeof proto2;
+  static readonly typeName = "livekit.proto.FecProtection";
+  static readonly fields: FieldList;
+
+  static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): FecProtection;
+
+  static fromJson(jsonValue: JsonValue, options?: Partial<JsonReadOptions>): FecProtection;
+
+  static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): FecProtection;
+
+  static equals(a: FecProtection | PlainMessage<FecProtection> | undefined, b: FecProtection | PlainMessage<FecProtection> | undefined): boolean;
 }
 
 /**

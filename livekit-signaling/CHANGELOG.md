@@ -5,6 +5,53 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.4.1
+
+### Patch Changes
+
+- Updated dependencies: livekit-common@0.2.2, livekit-protocol@0.11.0, livekit-token@0.6.1
+
+## 0.4.0
+
+### Minor Changes
+
+- Add `Room::prepare_connection` and the FFI `PrepareConnectionRequest`, which pick the best region of a LiveKit Cloud project before connecting and keep the region list fresh until then, so that the next connect to the same URL dials that region directly; `Room::cancel_prepared_connection` undoes it, and `livekit-signaling` adds `RegionUrlProvider::prepare` and `RegionUrlProvider::cancel_prepared` for the same purpose. - [#1711](https://github.com/livekit/rust-sdks/pull/1711) ([@lukasIO](https://github.com/lukasIO))
+- The region list that a LiveKit Cloud server sends with a leave request now goes into the region cache, and a full reconnect fails over through the regions of the project URL, so the reconnect that follows a leave can fail over without fetching the list first; `livekit-signaling` adds `SignalOptions::initial_region_url` and `SignalClient::project_url` for this. - [#1709](https://github.com/livekit/rust-sdks/pull/1709) ([@lukasIO](https://github.com/lukasIO))
+
+### Patch Changes
+
+- Fix a cancelled `Room::connect` leaving its signalling connection open: dropping a `SignalClient`, or a connect that is still waiting for the server, now closes the WebSocket instead of leaving the participant in the room until the server gives up on it. - [#1745](https://github.com/livekit/rust-sdks/pull/1745) ([@MaxHeimbrock](https://github.com/MaxHeimbrock))
+- A connect that the server rejects with a 401 no longer retries on the other regions of a LiveKit Cloud project, and an expired region list is no longer used after the region endpoint rejects the token. - [#1707](https://github.com/livekit/rust-sdks/pull/1707) ([@lukasIO](https://github.com/lukasIO))
+- `SignalClient::connect` on a LiveKit Cloud URL now fetches the region list during the first connection attempt, so a region failover no longer waits for the fetch after that attempt fails. - [#1708](https://github.com/livekit/rust-sdks/pull/1708) ([@lukasIO](https://github.com/lukasIO))
+- A connected signal session on a LiveKit Cloud URL now refetches the region list whenever it goes stale, using the latest token, so a region failover after a long call does not wait for a fetch. - [#1710](https://github.com/livekit/rust-sdks/pull/1710) ([@lukasIO](https://github.com/lukasIO))
+- Updated dependencies: livekit-common@0.2.1, livekit-protocol@0.10.0, livekit-region@0.1.2, livekit-token@0.6.0
+
+## 0.3.0 (2026-11-18)
+
+### Breaking Changes
+
+- Add `semconv`, the telemetry names and enum values generated from the protocol's Weaver registry, and move the protocol submodule to `538dd3f0`, the merged registry. This is a breaking upgrade of the generated Rust source, taken as a minor bump before 1.0 with no compatibility alias: `DataTrackExtensionId::DteiParticipantSidLow` is gone and value 1 is now `DteiE2ee` (JSON name `DTEI_E2EE`, so the old name no longer parses), `media_source::Video` gains the `Videos` variant, `media_source::Video`, `StreamOutput`, `UpdateStreamRequest` and `MigrateJobRequest` lose `Eq` and `Hash`, `simulation_run::job_metrics::Turn` loses `Copy`, and request messages such as `UpdateStreamRequest` and `TransferSipParticipantRequest` gain fields, so exhaustive matches and struct literals in downstream code need `..Default::default()` or new arms. `livekit-common`, `livekit-data-stream`, `livekit-datatrack`, `livekit-rpc`, `livekit-token`, `livekit-signaling` and `livekit` expose protocol types in their public API, and `livekit-capture` exposes `livekit` types, so each takes the same break.
+
+### Features
+
+- Add `RoomOptions::publish_tracks`, a list of tracks and their publish options published while connecting and sent with the join request in single peer connection mode to save the round trips of a separate `AddTrackRequest` and SDP negotiation; `livekit-signaling`'s `SignalClient::connect` now takes an `InitialPublish` instead of a bare publisher offer, and `RtcEngine::connect` takes the tracks to publish with the join. Local tracks now keep the WebRTC runtime that created them alive, so tracks created before connecting stay usable in the room; call `enable_zero_playout_delay` before creating local tracks, since it fails once the runtime is active. Publishing a track now fails as soon as the server refuses it instead of after the publish timeout, and a track muted before or while it is published stays muted instead of being re-enabled.
+
+### Fixes
+
+- AgentDB wire errors carry a numeric code with its name and description, and Hello carries the client version.
+- Update dependent SDK packages for the Agents 2.0 protocol and service client changes.
+
+## 0.2.0 (2026-11-13)
+
+### Breaking Changes
+
+- Add an opt-in decoded HTTP response limit, used by telemetry export, that reports an oversized response as the new `TransportError::ResponseTooLarge` variant. Code that matches `TransportError` exhaustively, in Rust or in the generated Swift and Kotlin bindings, needs a case for it.
+
+### Fixes
+
+- Scope agent database access to a thread or a database: `AgentThreadGrants` gains `sql`, and the new `agentDatabase` claim (`AgentDatabaseGrants`) grants `read`, `write` and `delete` on listed databases plus project-wide `create` and `list`. `AgentGrants::database_admin` is removed, and `DatabaseClient` signs each call with only the grant it needs. A thread's database id is its thread id, so `Thread::database_id` is gone.
+- Report the .NET SDK as `ClientInfo.SDK.DOTNET` in the join request. The `dotnet` SDK name fell through to `UNKNOWN` on the single peer connection path. - #1669 (@MaxHeimbrock)
+
 ## 0.1.9 (2026-11-04)
 
 ### Fixes

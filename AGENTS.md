@@ -93,6 +93,20 @@ Several crates export items to Swift/Kotlin/Python through UniFFI — `livekit-f
   - Applies to the error type of any `#[uniffi::export(with_foreign)]` trait or callback interface, since foreign code implements the method. `flat_error` is correct only for an error that travels Rust → foreign exclusively, e.g. `PublishError` in `livekit-datatrack/src/local/mod.rs`
   - Give a host-thrown error a single `Failed { reason: String }` variant plus `From<uniffi::UnexpectedUniFFICallbackError>`, so an undeclared exception surfaces as an error rather than aborting — see `PacketDeliveryError` in `livekit-ffi/src/core_modules/data_stream/common.rs`
 
+## CI workflow structure
+
+`.github/workflows/ci.yml` is the pull request, `main` push, and manual-dispatch aggregator. It computes path changes once and calls the validation workflows through `workflow_call`; repository rulesets should require only its final `CI` job.
+
+- Keep build and test implementation details in their reusable workflows. The aggregator owns event handling, path filters, and the final dependency list.
+- Manual runs intentionally execute every aggregated stage, including stages skipped by normal path filters.
+- Pull requests use path filters, while every `main` push runs builds, tests, feature-combination checks, and Dart tests.
+- Formatting, API tests, and license checks retain their broad existing coverage. The changeset check runs only for pull requests and responds to label changes.
+- The protobuf generation workflows remain standalone because they write generated changes back to pull request branches. Release and package-publishing workflows are also outside the review aggregate.
+- When adding or renaming files that affect a filtered stage, update the corresponding filter in `ci.yml` in the same change.
+- The `core` filter of `ci.yml` lists the files that no build, test or feature-combination job reads. Add a file there only if that holds: a file that is not listed runs these jobs.
+- Do not cache `target/` with `actions/cache`. One run of the build matrix saves more than the 10 GB that a repository can keep, and GitHub then evicts every cache, the sccache objects too. Use sccache.
+- When adding a new pull request validation workflow, make it reusable, call it from `ci.yml`, and add it to the final `CI` job's `needs` list. Retain `workflow_dispatch` when standalone diagnostics are useful.
+
 ## Feature combinations
 
 `.github/workflows/feature-combinations-curated.yml` is the only job in CI that exercises features in *combination*. A `dep:` that one feature pulls in but the code uses unconditionally, or a `?/` forward that silently no-ops, compiles fine under default features and breaks only for the caller who picks a particular set — nothing else catches that.
@@ -115,13 +129,13 @@ check = [
 ]
 ```
 
-A crate with no such table is not feature-checked at all. Today eleven crates are `"powerset"`, `livekit` and `livekit-api` are `"curated"`, and `livekit-ffi` deliberately declares nothing.
+A crate with no such table is not feature-checked at all. Today twelve crates are `"powerset"`, `livekit`, `livekit-api` and `livekit-session` are `"curated"`, and `livekit-ffi` deliberately declares nothing.
 
 - **When adding a workspace crate**, give it `mode = "powerset"` and stop there
   - Its features are then picked up automatically as they are added, and no CI file changes
   - Reach for `"curated"` only when the powerset is genuinely too expensive — that is a real loss of coverage, so it needs a reason recorded next to the table
   - cargo-hack only varies the features of packages it is given. A crate with no table still gets built as a dependency, which makes it easy to assume it is covered when it is not
-- **When adding a feature to a `"curated"` crate** (`livekit`, `livekit-api`), add the configurations a user would plausibly select to that crate's `check` list
+- **When adding a feature to a `"curated"` crate** (`livekit`, `livekit-api`, `livekit-session`), add the configurations a user would plausibly select to that crate's `check` list
   - A curated crate's new feature is invisible to this job until it is listed there — this is the standing cost of `"curated"`
   - Each entry is a complete feature set, run as `--no-default-features --features <entry joined by commas>`. Spell defaults as `"default"`, since a bare `[]` already means "no features at all"
   - Pair the feature with what it realistically ships alongside (a TLS backend together with `native`, say) rather than listing it on its own
@@ -142,12 +156,18 @@ A crate with no such table is not feature-checked at all. Today eleven crates ar
 
 ## Documenting changes
 
-- Changes are documented using [_knope_](https://knope.tech)
-- Every PR needs a changeset
-- Changeset must list any crates which need to be bumped stemming from the change
-- Document changes interactively from the CLI with `knope document-change` or create manually in `/.changeset`
+- Releases are managed by [_verwalter_](https://github.com/livekit/verwalter), configured in `verwalter.toml`
+- The release steps and the recovery commands are in [`RELEASING.md`](RELEASING.md)
+- Every PR that changes a crate needs a changeset; a PR that needs no release takes the `internal` label instead
+- Write the changeset with `verwalter changeset --level <patch|minor|major>` or create it manually in `/.changeset`
+- List only the crates whose own behavior changed
+  - A crate that depends on a bumped crate gets a `patch` bump automatically, so it needs no entry
+- Choose the level by the public API. Every crate here is `0.x`, where a breaking change is `minor` and an addition or a fix is `patch`
+  - verwalter applies the level as written: `minor` on `0.2.0` gives `0.3.0`
+  - The changeset check runs `cargo semver-checks` for each changed crate with a changeset, and fails the PR if the level is below what the API change of that PR needs. It uses default features only, and `livekit-ffi` has no check (`[check].api` in `verwalter.toml`)
 - Write the changeset summary as a single unwrapped line of plain prose
-  - knope renders a one-line summary as a changelog bullet. A summary spanning more than one line is instead promoted to a `####` heading, with everything after the first line left as loose body text below it — that mix of bullets and headings is what makes the release page look inconsistent
-  - A hard line wrap alone triggers this, with no Markdown involved: a summary wrapped at 80 columns produced the heading `#### Add agent guidance for detecting and preventing memory-lifecycle regressions in`, stranding the rest of the sentence underneath it
-  - So no Markdown blocks — headings, bullet lists, tables, code fences, blockquotes, or bold-led paragraphs. Inline backticks are fine and render correctly
+  - No Markdown blocks — headings, bullet lists, tables, code fences, blockquotes, or bold-led paragraphs. Inline backticks are fine
+  - Do not add the PR number or the author: verwalter adds both to the changelog entry
   - Keep it to a sentence or two written for someone reading the release notes; rationale, alternatives, and migration detail belong in the PR description
+- Never edit a version or the release PR (`release/main`) by hand; a push to `main` regenerates it
+- A new published workspace crate needs its directory in `[workspace] members` of `verwalter.toml`; the changeset check fails the PR until it is there

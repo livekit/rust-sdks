@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::e2ee::EncryptionType;
 pub use crate::utils::take_cell::TakeCell;
 use bmrng::unbounded::UnboundedRequestReceiver;
 use futures_util::StreamExt;
@@ -31,9 +32,10 @@ use livekit_rpc::backend::{
     HandleRequestOptions, RpcClientManager, RpcServerManager, RPC_REQUEST_TOPIC, RPC_RESPONSE_TOPIC,
 };
 use livekit_signaling::{
-    SignalOptions, SignalSdkOptions, CLIENT_PROTOCOL_DEFAULT, SIGNAL_CONNECT_TIMEOUT,
+    RegionUrlProvider, SignalOptions, SignalSdkOptions, CLIENT_PROTOCOL_DEFAULT,
+    SIGNAL_CONNECT_TIMEOUT,
 };
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 pub use proto::DisconnectReason;
 use proto::SignalTarget;
 use std::{
@@ -451,6 +453,14 @@ pub struct RoomOptions {
     /// Timeout for each individual signal connection attempt
     pub connect_timeout: Duration,
     pub data_stream: RoomDataStreamOptions,
+    /// Tracks to publish while connecting, with their publish options.
+    ///
+    /// With `single_peer_connection`, they are sent with the join request, saving the round
+    /// trips of publishing after [`Room::connect`] returns. Otherwise, with end-to-end
+    /// encryption enabled, or if the server does not support it, they are published normally
+    /// before `connect` returns. If any of them fails to publish, the room is closed and
+    /// `connect` returns the error. Each track may be listed only once.
+    pub publish_tracks: Vec<(LocalTrack, TrackPublishOptions)>,
 }
 
 impl Default for RoomOptions {
@@ -469,6 +479,7 @@ impl Default for RoomOptions {
             single_peer_connection: true,
             connect_timeout: SIGNAL_CONNECT_TIMEOUT,
             data_stream: Default::default(),
+            publish_tracks: Vec::new(),
         }
     }
 }
@@ -536,6 +547,16 @@ pub(crate) struct RoomSession {
     disconnected: AtomicBool,
     /// Set under the remote participant map's write lock before teardown drains it.
     closing: AtomicBool,
+    /// Publication events received while `connect` registers the join-time publications they
+    /// may refer to; `None` once they are handled directly.
+    deferred_publication_events: Mutex<Option<Vec<PublicationEvent>>>,
+}
+
+/// A server event about a local track publication.
+enum PublicationEvent {
+    Subscribed { track_sid: String },
+    Muted { sid: String, muted: bool },
+    QualityUpdate { update: proto::SubscribedQualityUpdate },
 }
 
 struct Handle {
@@ -561,7 +582,73 @@ impl Debug for RoomSession {
     }
 }
 
+/// Restores the join-time tracks' transceivers when `connect` fails or is cancelled, so the
+/// tracks neither keep the abandoned peer connection alive nor lose a sender that another room
+/// publishes them with.
+struct RestoreOnDrop(Option<Vec<(LocalTrack, Option<RtpTransceiver>)>>);
+
+impl RestoreOnDrop {
+    fn new(tracks: &[(LocalTrack, TrackPublishOptions)]) -> Self {
+        Self(Some(tracks.iter().map(|(track, _)| (track.clone(), track.transceiver())).collect()))
+    }
+
+    fn disarm(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for RestoreOnDrop {
+    fn drop(&mut self) {
+        for (track, transceiver) in self.0.take().unwrap_or_default() {
+            track.set_transceiver(transceiver);
+        }
+    }
+}
+
+/// Closes a room whose `connect` is cancelled before returning it to the caller, restoring the
+/// join-time tracks once the room is closed.
+struct CloseOnDrop(Option<(Arc<RoomSession>, RestoreOnDrop)>);
+
+impl CloseOnDrop {
+    fn disarm(mut self) -> (Arc<RoomSession>, RestoreOnDrop) {
+        self.0.take().expect("CloseOnDrop disarmed twice")
+    }
+}
+
+impl Drop for CloseOnDrop {
+    fn drop(&mut self) {
+        let Some((inner, restore)) = self.0.take() else { return };
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            log::error!("connect cancelled outside a tokio runtime, cannot close the room");
+            return;
+        };
+        runtime.spawn(async move {
+            let _ = inner.close(DisconnectReason::JoinFailure).await;
+            drop(restore);
+        });
+    }
+}
+
 impl Room {
+    /// Picks the best region of a LiveKit Cloud project before [`Room::connect`], so that the
+    /// next connect to `url` dials that region directly. Does nothing for other URLs.
+    ///
+    /// The region list is refreshed in the background until that connect, until a later
+    /// `prepare_connection` to the same project, or until `token` expires.
+    ///
+    /// Best effort: a failure is logged, and the next connect starts at `url` as usual.
+    pub async fn prepare_connection(url: &str, token: &str) {
+        if let Err(err) = RegionUrlProvider::prepare(url, token).await {
+            log::warn!("could not prepare the connection to {url}: {err}");
+        }
+    }
+
+    /// Undoes [`Room::prepare_connection`] for `url`: stops its background refresh, and the next
+    /// connect to `url` starts at `url`.
+    pub fn cancel_prepared_connection(url: &str) {
+        RegionUrlProvider::cancel_prepared(url);
+    }
+
     pub async fn connect(
         url: &str,
         token: &str,
@@ -579,7 +666,31 @@ impl Room {
         signal_options.adaptive_stream = options.adaptive_stream;
         signal_options.single_peer_connection = options.single_peer_connection;
         signal_options.connect_timeout = options.connect_timeout;
-        let (rtc_engine, join_response, engine_events) = RtcEngine::connect(
+
+        let encryption_type = e2ee_manager.encryption_type();
+        let mut publish_tracks = std::mem::take(&mut options.publish_tracks);
+        // Requests and their responses are matched by track cid.
+        let mut cids = HashSet::new();
+        if !publish_tracks.iter().all(|(track, _)| cids.insert(track.rtc_track().id())) {
+            return Err(RoomError::Internal(
+                "publish_tracks contains the same track more than once".into(),
+            ));
+        }
+        for (track, options) in &mut publish_tracks {
+            if let LocalTrack::Video(_) = track {
+                options.video_codec = participant::negotiable_video_codec(options)?;
+            }
+        }
+
+        let restore_on_failure = RestoreOnDrop::new(&publish_tracks);
+        // A join-time sender can send media as soon as the connection is up, before the E2EE
+        // frame cryptor (which needs the identity from the join response) is attached. Encrypted
+        // rooms therefore publish these tracks normally instead.
+        let join_publish_tracks: &[(LocalTrack, TrackPublishOptions)] = match encryption_type {
+            EncryptionType::None => &publish_tracks,
+            _ => &[],
+        };
+        let (rtc_engine, join_response, engine_events, pre_publish_receivers) = RtcEngine::connect(
             url,
             token,
             EngineOptions {
@@ -589,6 +700,7 @@ impl Room {
                 single_peer_connection: options.single_peer_connection,
             },
             Some(e2ee_manager.clone()),
+            join_publish_tracks,
         )
         .await?;
         let rtc_engine = Arc::new(rtc_engine);
@@ -756,6 +868,7 @@ impl Room {
             handle: Default::default(),
             disconnected: AtomicBool::new(false),
             closing: AtomicBool::new(false),
+            deferred_publication_events: Mutex::new((!publish_tracks.is_empty()).then(Vec::new)),
         });
         inner.local_participant.set_session(Arc::downgrade(&inner));
 
@@ -869,7 +982,62 @@ impl Room {
         };
         inner.handle.lock().await.replace(handle);
 
-        Ok((Self { inner }, events))
+        let room = Self { inner };
+        let close_on_cancel = CloseOnDrop(Some((room.inner.clone(), restore_on_failure)));
+        let published = room.complete_pre_publish(publish_tracks, pre_publish_receivers).await;
+        let (inner, restore_on_failure) = close_on_cancel.disarm();
+        if let Err(err) = published {
+            // Spawned so that cancelling `connect` cannot interrupt the cleanup. Restored after
+            // the close, which detaches the tracks it unpublishes.
+            let closed = tokio::spawn(async move {
+                let closed = inner.close(DisconnectReason::JoinFailure).await;
+                drop(restore_on_failure);
+                closed
+            });
+            if let Ok(Err(close_err)) = closed.await {
+                log::warn!("failed to close the room after a failed join: {close_err}");
+            }
+            return Err(err);
+        }
+        restore_on_failure.disarm();
+        room.inner.replay_deferred_publication_events();
+
+        Ok((room, events))
+    }
+
+    /// Completes the join-time publishes; tracks the server never saw are published normally.
+    async fn complete_pre_publish(
+        &self,
+        tracks: Vec<(LocalTrack, TrackPublishOptions)>,
+        receivers: Vec<(String, oneshot::Receiver<EngineResult<proto::TrackInfo>>)>,
+    ) -> RoomResult<()> {
+        let mut receivers: HashMap<_, _> = receivers.into_iter().collect();
+        let local_participant = &self.inner.local_participant;
+        for (track, options) in tracks {
+            let cid = track.rtc_track().id();
+            let Some(rx) = receivers.remove(&cid) else {
+                local_participant.publish_track(track, options).await?;
+                continue;
+            };
+            let completed = self
+                .inner
+                .rtc_engine
+                .complete_join_track(cid, rx, |track_info| {
+                    local_participant.complete_publish(track.clone(), options.clone(), track_info);
+                })
+                .await;
+            match completed {
+                Ok(true) => {}
+                Ok(false) => {
+                    local_participant.publish_track(track, options).await?;
+                }
+                Err(err) => {
+                    log::error!("failed to publish track {} with join: {}", track.name(), err);
+                    return Err(err.into());
+                }
+            }
+        }
+        Ok(())
     }
 
     pub async fn close(&self) -> RoomResult<()> {
@@ -1155,7 +1323,7 @@ impl RoomSession {
                 self.handle_connection_quality_update(updates)
             }
             EngineEvent::LocalTrackSubscribed { track_sid } => {
-                self.handle_track_subscribed(track_sid)
+                self.handle_publication_event(PublicationEvent::Subscribed { track_sid })
             }
             EngineEvent::DataStreamHeader { header, participant_identity, encryption_type } => {
                 self.handle_data_stream_header(header, participant_identity, encryption_type);
@@ -1173,10 +1341,10 @@ impl RoomSession {
                 self.handle_refresh_token(url, token);
             }
             EngineEvent::TrackMuted { sid, muted } => {
-                self.handle_server_initiated_mute_track(sid, muted);
+                self.handle_publication_event(PublicationEvent::Muted { sid, muted });
             }
             EngineEvent::SubscribedQualityUpdate { update } => {
-                self.handle_subscribed_quality_update(update);
+                self.handle_publication_event(PublicationEvent::QualityUpdate { update });
             }
             EngineEvent::RefreshPublishingLayers => {
                 if self.options.dynacast {
@@ -1522,6 +1690,38 @@ impl RoomSession {
         }
     }
 
+    /// Handles `event`, or defers it while `connect` registers the join-time publications.
+    fn handle_publication_event(&self, event: PublicationEvent) {
+        let mut deferred = self.deferred_publication_events.lock();
+        if let Some(deferred) = deferred.as_mut() {
+            deferred.push(event);
+            return;
+        }
+        drop(deferred);
+        self.dispatch_publication_event(event);
+    }
+
+    /// Handles the events deferred during `connect` and stops deferring.
+    fn replay_deferred_publication_events(&self) {
+        // Held while replaying so that newer events are handled after the deferred ones.
+        let mut deferred = self.deferred_publication_events.lock();
+        for event in deferred.take().unwrap_or_default() {
+            self.dispatch_publication_event(event);
+        }
+    }
+
+    fn dispatch_publication_event(&self, event: PublicationEvent) {
+        match event {
+            PublicationEvent::Subscribed { track_sid } => self.handle_track_subscribed(track_sid),
+            PublicationEvent::Muted { sid, muted } => {
+                self.handle_server_initiated_mute_track(sid, muted)
+            }
+            PublicationEvent::QualityUpdate { update } => {
+                self.handle_subscribed_quality_update(update)
+            }
+        }
+    }
+
     /// Handle the first time a participant subscribes to a track
     /// Pass this event forward
     fn handle_track_subscribed(&self, track_sid: String) {
@@ -1761,14 +1961,16 @@ impl RoomSession {
     }
 
     fn handle_restarting(self: &Arc<Self>, tx: oneshot::Sender<()>) {
+        // Report Reconnecting first, so observers can tell the participant
+        // removals below apart from participants actually leaving.
+        if self.update_connection_state(ConnectionState::Reconnecting) {
+            self.dispatcher.dispatch(&RoomEvent::Reconnecting);
+        }
+
         // Remove existing participants/subscriptions on full reconnect
         let participants = self.remote_participants.read().clone();
         for (_, participant) in participants.iter() {
             self.clone().handle_participant_disconnect(participant.clone());
-        }
-
-        if self.update_connection_state(ConnectionState::Reconnecting) {
-            self.dispatcher.dispatch(&RoomEvent::Reconnecting);
         }
 
         let _ = tx.send(());
@@ -1797,9 +1999,7 @@ impl RoomSession {
             async move {
                 let mut set = tokio::task::JoinSet::new();
 
-                for (_, publication) in published_tracks {
-                    let track = publication.track().unwrap();
-
+                for previous_sid in published_tracks.into_keys() {
                     let lp = session.local_participant.clone();
                     let republish_session = session.clone();
                     let republish = async move {
@@ -1810,9 +2010,11 @@ impl RoomSession {
                         // it through to the FFI layer / language bindings,
                         // which use it to find the existing publication
                         // object and update it in place.
-                        let previous_sid = publication.sid();
-                        let _ = lp.unpublish_track(&previous_sid).await;
-                        match lp.publish_track(track.clone(), publication.publish_options()).await {
+                        let Some((track, options)) = lp.take_track_for_republish(&previous_sid)
+                        else {
+                            return;
+                        };
+                        match lp.publish_track(track.clone(), options).await {
                             Ok(new_publication) => {
                                 republish_session.dispatcher.dispatch(
                                     &RoomEvent::LocalTrackRepublished {

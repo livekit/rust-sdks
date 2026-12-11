@@ -85,6 +85,38 @@ const DegradationPreference = /*@__PURE__*/ proto2.makeEnum(
 );
 
 /**
+ * How proactive FlexFEC protection is controlled for a published video track.
+ * Values match livekit.FECProtectionMode in the LiveKit protocol.
+ *
+ * @generated from enum livekit.proto.FecProtectionMode
+ */
+const FecProtectionMode = /*@__PURE__*/ proto2.makeEnum(
+  "livekit.proto.FecProtectionMode",
+  [
+    {no: 0, name: "FEC_MODE_DISABLED"},
+    {no: 1, name: "FEC_MODE_ADAPTIVE"},
+    {no: 2, name: "FEC_MODE_FIXED"},
+    {no: 3, name: "FEC_MODE_MINIMUM"},
+  ],
+);
+
+/**
+ * Proactive FlexFEC presets. Values match livekit.FECProtectionLevel in the
+ * LiveKit protocol.
+ *
+ * @generated from enum livekit.proto.FecProtectionLevel
+ */
+const FecProtectionLevel = /*@__PURE__*/ proto2.makeEnum(
+  "livekit.proto.FecProtectionLevel",
+  [
+    {no: 0, name: "FEC_LEVEL_UNSPECIFIED"},
+    {no: 1, name: "FEC_LEVEL_LOW"},
+    {no: 2, name: "FEC_LEVEL_MEDIUM"},
+    {no: 3, name: "FEC_LEVEL_HIGH"},
+  ],
+);
+
+/**
  * @generated from enum livekit.proto.IceTransportType
  */
 const IceTransportType = /*@__PURE__*/ proto2.makeEnum(
@@ -234,6 +266,44 @@ const DisconnectResponse = /*@__PURE__*/ proto2.makeMessageType(
  */
 const DisconnectCallback = /*@__PURE__*/ proto2.makeMessageType(
   "livekit.proto.DisconnectCallback",
+  () => [
+    { no: 1, name: "async_id", kind: "scalar", T: 4 /* ScalarType.UINT64 */, req: true },
+  ],
+);
+
+/**
+ * Pick the best region of a LiveKit Cloud project before connecting, so that
+ * the next ConnectRequest to the same URL dials that region directly. The
+ * region list is refreshed in the background until that connect, until a
+ * later PrepareConnectionRequest to the same URL, or until the token expires.
+ * Best effort: the callback carries no error.
+ *
+ * @generated from message livekit.proto.PrepareConnectionRequest
+ */
+const PrepareConnectionRequest = /*@__PURE__*/ proto2.makeMessageType(
+  "livekit.proto.PrepareConnectionRequest",
+  () => [
+    { no: 1, name: "url", kind: "scalar", T: 9 /* ScalarType.STRING */, req: true },
+    { no: 2, name: "token", kind: "scalar", T: 9 /* ScalarType.STRING */, req: true },
+    { no: 3, name: "request_async_id", kind: "scalar", T: 4 /* ScalarType.UINT64 */, opt: true },
+  ],
+);
+
+/**
+ * @generated from message livekit.proto.PrepareConnectionResponse
+ */
+const PrepareConnectionResponse = /*@__PURE__*/ proto2.makeMessageType(
+  "livekit.proto.PrepareConnectionResponse",
+  () => [
+    { no: 1, name: "async_id", kind: "scalar", T: 4 /* ScalarType.UINT64 */, req: true },
+  ],
+);
+
+/**
+ * @generated from message livekit.proto.PrepareConnectionCallback
+ */
+const PrepareConnectionCallback = /*@__PURE__*/ proto2.makeMessageType(
+  "livekit.proto.PrepareConnectionCallback",
   () => [
     { no: 1, name: "async_id", kind: "scalar", T: 4 /* ScalarType.UINT64 */, req: true },
   ],
@@ -750,6 +820,18 @@ const TrackPublishOptions = /*@__PURE__*/ proto2.makeMessageType(
     { no: 11, name: "scalability_mode", kind: "scalar", T: 9 /* ScalarType.STRING */, opt: true },
     { no: 12, name: "video_encoder", kind: "enum", T: proto2.getEnumType(VideoEncoderBackend), opt: true },
     { no: 13, name: "degradation_preference", kind: "enum", T: proto2.getEnumType(DegradationPreference), opt: true },
+    { no: 14, name: "fec", kind: "message", T: FecProtection, opt: true },
+  ],
+);
+
+/**
+ * @generated from message livekit.proto.FecProtection
+ */
+const FecProtection = /*@__PURE__*/ proto2.makeMessageType(
+  "livekit.proto.FecProtection",
+  () => [
+    { no: 1, name: "mode", kind: "enum", T: proto2.getEnumType(FecProtectionMode), opt: true },
+    { no: 2, name: "level", kind: "enum", T: proto2.getEnumType(FecProtectionLevel), opt: true },
   ],
 );
 
@@ -1668,6 +1750,8 @@ const DataTrackUnpublished = /*@__PURE__*/ proto2.makeMessageType(
 exports.SimulateScenarioKind = SimulateScenarioKind;
 exports.VideoEncoderBackend = VideoEncoderBackend;
 exports.DegradationPreference = DegradationPreference;
+exports.FecProtectionMode = FecProtectionMode;
+exports.FecProtectionLevel = FecProtectionLevel;
 exports.IceTransportType = IceTransportType;
 exports.ContinualGatheringPolicy = ContinualGatheringPolicy;
 exports.ConnectionQuality = ConnectionQuality;
@@ -1681,6 +1765,9 @@ exports.ConnectCallback_Result = ConnectCallback_Result;
 exports.DisconnectRequest = DisconnectRequest;
 exports.DisconnectResponse = DisconnectResponse;
 exports.DisconnectCallback = DisconnectCallback;
+exports.PrepareConnectionRequest = PrepareConnectionRequest;
+exports.PrepareConnectionResponse = PrepareConnectionResponse;
+exports.PrepareConnectionCallback = PrepareConnectionCallback;
 exports.SimulateScenarioRequest = SimulateScenarioRequest;
 exports.SimulateScenarioResponse = SimulateScenarioResponse;
 exports.SimulateScenarioCallback = SimulateScenarioCallback;
@@ -1724,6 +1811,7 @@ exports.GetSessionStatsCallback_Result = GetSessionStatsCallback_Result;
 exports.VideoEncoding = VideoEncoding;
 exports.AudioEncoding = AudioEncoding;
 exports.TrackPublishOptions = TrackPublishOptions;
+exports.FecProtection = FecProtection;
 exports.IceServer = IceServer;
 exports.RtcConfig = RtcConfig;
 exports.RoomDataStreamOptions = RoomDataStreamOptions;
