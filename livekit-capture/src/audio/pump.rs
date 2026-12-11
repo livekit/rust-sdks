@@ -221,6 +221,58 @@ mod tests {
         assert_eq!(stats.exit, PumpExit::EndOfStream);
     }
 
+    /// Verifies caller-initiated shutdown while the audio source is waiting for input.
+    #[tokio::test]
+    async fn pump_stops_and_releases_waiting_audio_source() {
+        use std::{sync::Arc, thread, time::Instant};
+        use tokio::{sync::oneshot, time::timeout};
+
+        /// A source that waits for cancellation without producing any frames.
+        struct WaitingSource {
+            entered: Option<oneshot::Sender<()>>,
+            _lifetime: Arc<()>,
+        }
+
+        impl PcmAudioSource for WaitingSource {
+            fn format(&self) -> AudioFormat {
+                AudioFormat::default()
+            }
+
+            fn next_frame(
+                &mut self,
+                stop: &PumpStop,
+            ) -> Result<Option<PcmAudioFrame<'static>>, crate::error::SourceError> {
+                self.entered.take().unwrap().send(()).unwrap();
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while !stop.is_stopped() {
+                    assert!(Instant::now() < deadline, "audio source never received stop");
+                    thread::sleep(Duration::from_millis(1));
+                }
+                Ok(None)
+            }
+        }
+
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let lifetime = Arc::new(());
+        let source_lifetime = Arc::downgrade(&lifetime);
+        let source = WaitingSource { entered: Some(entered_tx), _lifetime: lifetime };
+        let running = AudioPump::new(source).unwrap().spawn().unwrap();
+
+        let deadline = Duration::from_secs(2);
+        timeout(deadline, entered_rx)
+            .await
+            .expect("audio source never entered next_frame")
+            .unwrap();
+        let stats = timeout(deadline, running.stop_and_join())
+            .await
+            .expect("audio pump did not shut down in time")
+            .unwrap();
+
+        assert_eq!(stats.exit, PumpExit::Stopped);
+        assert_eq!(stats.frames_captured, 0);
+        assert!(source_lifetime.upgrade().is_none());
+    }
+
     #[test]
     fn pump_rejects_twenty_ms_frames() {
         // 960 samples at 48kHz is 20ms

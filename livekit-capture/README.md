@@ -61,6 +61,7 @@ named `source-<module>`. Each module documents its source.
 | ------------------ | ---------------------- | ------- |
 | `source-gstreamer` | `GStreamerVideoSource` | encoded |
 | `source-gstreamer` | `GStreamerAudioSource` | PCM audio |
+| `source-tone`      | `ToneSource`     | PCM audio |
 | `source-pattern`   | `PatternVideoSource`   | pixel   |
 | `source-clock`     | `ClockVideoSource`     | pixel   |
 
