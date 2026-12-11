@@ -104,4 +104,10 @@ create_peer_connection_factory_with_zero_playout_delay();
 std::shared_ptr<PeerConnectionFactory>
 create_peer_connection_factory_with_options(bool zero_playout_delay,
                                             bool enable_warp);
+
+#ifdef LIVEKIT_TEST
+// Creates one live audio track and `dropped_tracks` tracks that are dropped
+// right away, then returns the size of the runtime's track list.
+size_t media_stream_track_count_for_test(uint32_t dropped_tracks);
+#endif
 }  // namespace livekit_ffi

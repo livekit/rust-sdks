@@ -69,6 +69,10 @@ class RtcRuntime : public std::enable_shared_from_this<RtcRuntime> {
   std::shared_ptr<VideoTrack> get_or_create_video_track(
       webrtc::scoped_refptr<webrtc::VideoTrackInterface> track);
 
+#ifdef LIVEKIT_TEST
+  size_t media_stream_track_count_for_test();
+#endif
+
  private:
   RtcRuntime();
 

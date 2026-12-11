@@ -104,7 +104,13 @@ webrtc::Thread* RtcRuntime::signaling_thread() const {
 std::shared_ptr<MediaStreamTrack> RtcRuntime::get_or_create_media_stream_track(
     webrtc::scoped_refptr<webrtc::MediaStreamTrackInterface> rtc_track) {
   webrtc::MutexLock lock(&mutex_);
-  for (std::weak_ptr<MediaStreamTrack> weak_existing_track :
+  // Drop wrappers that no longer exist, so the list stays bounded by the live
+  // tracks rather than every track the process has ever seen.
+  std::erase_if(media_stream_tracks_,
+                [](const std::weak_ptr<MediaStreamTrack>& weak_track) {
+                  return weak_track.expired();
+                });
+  for (const std::weak_ptr<MediaStreamTrack>& weak_existing_track :
        media_stream_tracks_) {
     if (std::shared_ptr<MediaStreamTrack> existing_track =
             weak_existing_track.lock()) {
@@ -136,6 +142,13 @@ std::shared_ptr<MediaStreamTrack> RtcRuntime::get_or_create_media_stream_track(
     return audio_track;
   }
 }
+
+#ifdef LIVEKIT_TEST
+size_t RtcRuntime::media_stream_track_count_for_test() {
+  webrtc::MutexLock lock(&mutex_);
+  return media_stream_tracks_.size();
+}
+#endif
 
 std::shared_ptr<AudioTrack> RtcRuntime::get_or_create_audio_track(
     webrtc::scoped_refptr<webrtc::AudioTrackInterface> track) {
