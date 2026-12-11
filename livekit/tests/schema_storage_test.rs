@@ -15,8 +15,9 @@
 #[cfg(feature = "__lk-e2e-test")]
 use {
     anyhow::{Ok, Result},
-    common::test_rooms,
+    common::{test_rooms, test_rooms_with_options, TestRoomOptions},
     livekit::data_track::{DataTrackSchemaEncoding, DataTrackSchemaId},
+    livekit_token::VideoGrants,
     test_case::test_case,
 };
 
@@ -30,7 +31,12 @@ const MAX_SCHEMA_DEFINITION_SIZE: usize = 60_000;
 #[test_case(DataTrackSchemaEncoding::Custom("a".to_string()) ; "custom")]
 #[test_log::test(tokio::test)]
 async fn test_define_schema(encoding: DataTrackSchemaEncoding) -> Result<()> {
-    let mut rooms = test_rooms(2).await?;
+    let mut rooms = test_rooms_with_options([
+        TestRoomOptions::default(),
+        VideoGrants { room_join: true, can_update_own_metadata: Some(true), ..Default::default() }
+            .into(),
+    ])
+    .await?;
     let (pub_room, _) = rooms.pop().unwrap();
     let (sub_room, _) = rooms.pop().unwrap();
     let identity = pub_room.local_participant().identity();
@@ -49,7 +55,15 @@ async fn test_define_schema(encoding: DataTrackSchemaEncoding) -> Result<()> {
 #[cfg(feature = "__lk-e2e-test")]
 #[test_log::test(tokio::test)]
 async fn test_define_schema_over_limit() -> Result<()> {
-    let (room, _) = test_rooms(1).await?.pop().unwrap();
+    let (room, _) = test_rooms_with_options([VideoGrants {
+        room_join: true,
+        can_update_own_metadata: Some(true),
+        ..Default::default()
+    }
+    .into()])
+    .await?
+    .pop()
+    .unwrap();
 
     let id = DataTrackSchemaId::new("some_schema", DataTrackSchemaEncoding::JsonSchema);
     let definition = "a".repeat(2 * MAX_SCHEMA_DEFINITION_SIZE); // Deliberately over size limit
@@ -63,7 +77,15 @@ async fn test_define_schema_over_limit() -> Result<()> {
 #[cfg(feature = "__lk-e2e-test")]
 #[test_log::test(tokio::test)]
 async fn test_define_schema_duplicate() -> Result<()> {
-    let (room, _) = test_rooms(1).await?.pop().unwrap();
+    let (room, _) = test_rooms_with_options([VideoGrants {
+        room_join: true,
+        can_update_own_metadata: Some(true),
+        ..Default::default()
+    }
+    .into()])
+    .await?
+    .pop()
+    .unwrap();
 
     let id = DataTrackSchemaId::new("some_schema", DataTrackSchemaEncoding::JsonSchema);
     let definition = "a".repeat(MAX_SCHEMA_DEFINITION_SIZE);
