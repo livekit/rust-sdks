@@ -242,12 +242,16 @@ export declare class GstreamerAudioSourceConfig extends Message<GstreamerAudioSo
   pipeline?: string;
 
   /**
-   * @generated from field: optional uint32 sample_rate = 2 [default = 48000];
+   * Output sample rate in Hz.
+   *
+   * @generated from field: required uint32 sample_rate = 2;
    */
   sampleRate?: number;
 
   /**
-   * @generated from field: optional uint32 num_channels = 3 [default = 1];
+   * Number of interleaved output channels.
+   *
+   * @generated from field: required uint32 num_channels = 3;
    */
   numChannels?: number;
 
