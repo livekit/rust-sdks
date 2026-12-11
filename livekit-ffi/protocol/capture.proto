@@ -17,15 +17,15 @@ syntax = "proto2";
 package livekit.proto;
 option csharp_namespace = "LiveKit.Proto";
 
-import "handle.proto";
 import "audio_frame.proto";
+import "handle.proto";
 import "room.proto";
 import "video_frame.proto";
 
 // Capture sources (livekit-capture)
 //
 // A capture source owns a media producer (e.g. a GStreamer pipeline) and the
-// pump that forwards its frames into an RTC video source, so no per-frame
+// pump that forwards its frames into an RTC audio or video source, so no per-frame
 // FFI traffic is needed. These requests are only served when the FFI server
 // is built with the `capture` feature; otherwise they fail with an error.
 //
@@ -34,6 +34,8 @@ import "video_frame.proto";
 //    discovers stream settings, and returns an OwnedCaptureSource. Its info
 //    embeds an OwnedVideoSource for the existing CreateVideoTrackRequest and
 //    the recommended TrackPublishOptions for PublishTrackRequest.
+//    NewAudioCaptureSourceRequest returns an OwnedAudioCaptureSource with
+//    the PCM format and an OwnedAudioSource for CreateAudioTrackRequest.
 // 2. StartCaptureRequest: starts pumping frames into the RTC source.
 // 3. StopCaptureRequest signals the pump to stop without waiting.
 // 4. JoinCaptureRequest consumes the running pump and completes asynchronously
@@ -74,12 +76,17 @@ message GstreamerVideoSourceConfig {
   optional GstreamerRateControl rate_control = 4;
 }
 
-// PCM S16LE interleaved ingest from `appsink name=lk_audio_appsink`.
+// PCM S16LE interleaved ingest in 10 ms frames from `appsink name=lk_audio_appsink`.
 message GstreamerAudioSourceConfig {
   required string pipeline = 1;
   optional uint32 sample_rate = 2 [default = 48000];
   optional uint32 num_channels = 3 [default = 1];
-  reserved 4; // Audio frames are always 10 ms.
+}
+
+// Real-time sine tone with 48 kHz mono PCM output.
+message ToneAudioSourceConfig {
+  optional double frequency_hz = 1 [default = 440];
+  optional double amplitude = 2 [default = 0.25];
 }
 
 message AudioCaptureSourceInfo {
@@ -96,8 +103,11 @@ message OwnedAudioCaptureSource {
 }
 
 message NewAudioCaptureSourceRequest {
-  required GstreamerAudioSourceConfig gstreamer = 1;
-  optional uint64 request_async_id = 2;
+  oneof config {
+    GstreamerAudioSourceConfig gstreamer = 1;
+    ToneAudioSourceConfig tone = 2;
+  }
+  optional uint64 request_async_id = 3;
 }
 message NewAudioCaptureSourceResponse { required uint64 async_id = 1; }
 message NewAudioCaptureSourceCallback {
@@ -214,7 +224,6 @@ message CaptureFinished {
   // Accepted 10 ms PCM frames for audio; pixel frames or access units for video.
   required uint64 frames_captured = 1;
   required CaptureExit exit = 2;
-  reserved 3 to 6;
 }
 
 // Why a capture ended with an error.
