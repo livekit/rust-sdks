@@ -471,7 +471,7 @@ struct SessionInner {
     sub_data_track_dc: Mutex<Option<DataChannel>>,
 
     /// Drop-oldest queue for handing data-track packets to the sender task.
-    dt_packet_tx: DataTrackSendQueue,
+    dt_packet_tx: DataTrackSendQueue<dt::local::TrackKey>,
 
     closed: AtomicBool,
     // Set on a terminal disconnect (server `Leave{Disconnect}`) so the publisher
@@ -1144,7 +1144,7 @@ impl RtcSession {
                     .send(proto::signal_request::Message::UnpublishDataTrackRequest(event.into()))
                     .await
             }
-            OutputEvent::PacketsAvailable(packets) => self.try_send_data_track_packets(packets),
+            OutputEvent::PacketsAvailable(event) => self.try_send_data_track_packets(event),
         }
     }
 
@@ -1165,13 +1165,14 @@ impl RtcSession {
     ///
     /// All packets belong to one application frame and are enqueued atomically
     /// so a partial frame is never queued or evicted; drop-oldest applies at
-    /// whole-frame granularity.
-    fn try_send_data_track_packets(&self, packets: Vec<Bytes>) {
+    /// whole-frame granularity per track.
+    fn try_send_data_track_packets(&self, event: dt::local::PacketsAvailable) {
+        let dt::local::PacketsAvailable { key, packets } = event;
         if packets.is_empty() {
             return;
         }
         let packet_count = packets.len();
-        if let Some(stale) = self.inner.dt_packet_tx.send(packets) {
+        if let Some(stale) = self.inner.dt_packet_tx.send(key, packets) {
             let stale_bytes: usize = stale.iter().map(|p| p.len()).sum();
             log::trace!(
                 "evicted oldest queued data-track frame ({} packets / {} total bytes) in favor of newer {}-packet frame",

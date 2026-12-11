@@ -381,10 +381,11 @@ impl TrackTask {
         else {
             return;
         };
-        let packets: Vec<_> = packets.into_iter().map(|packet| packet.serialize()).collect();
+        let packets = packets.into_iter().map(|packet| packet.serialize()).collect();
+        let event = PacketsAvailable { key: TrackKey(self.info.pub_handle), packets };
         _ = self
             .event_out_tx
-            .try_send(packets.into())
+            .try_send(event.into())
             .inspect_err(|err| log::debug!("Cannot send packets to transport: {}", err));
     }
 }
@@ -568,8 +569,8 @@ mod tests {
                         let event = SfuPublishResponse { handle: event.handle, result: Ok(info) };
                         _ = input.send(event.into());
                     }
-                    OutputEvent::PacketsAvailable(packets) => {
-                        let packet = packets.into_iter().nth(0).unwrap();
+                    OutputEvent::PacketsAvailable(event) => {
+                        let packet = event.packets.into_iter().nth(0).unwrap();
                         let payload = Packet::deserialize(packet).unwrap().payload;
                         assert_eq!(payload.len(), payload_size);
                         packets_sent += 1;
@@ -687,8 +688,8 @@ mod tests {
         // Push a frame and verify encryption was applied
         track.try_push(vec![1, 2, 3, 4, 5].into()).unwrap();
 
-        let packets = expect_event!(output, OutputEvent::PacketsAvailable);
-        let packet = Packet::deserialize(packets.into_iter().next().unwrap()).unwrap();
+        let event = expect_event!(output, OutputEvent::PacketsAvailable);
+        let packet = Packet::deserialize(event.packets.into_iter().next().unwrap()).unwrap();
         assert_eq!(&packet.payload[..4], &[0xDE, 0xAD, 0xBE, 0xEF]);
         assert_eq!(&packet.payload[4..], &[1, 2, 3, 4, 5]);
         assert!(packet.header.extensions.e2ee.is_some());

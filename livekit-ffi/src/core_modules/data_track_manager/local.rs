@@ -152,8 +152,8 @@ impl DelegateForwardTask {
 
     fn forward_event(&self, event: local::OutputEvent) {
         match event {
-            local::OutputEvent::PacketsAvailable(packets) => {
-                self.delegate.on_packets_available(packets)
+            local::OutputEvent::PacketsAvailable(event) => {
+                self.delegate.on_packets_available(event.packets)
             }
             local::OutputEvent::SfuPublishRequest(req) => {
                 let req = proto::signal_request::Message::PublishDataTrackRequest(req.into());
