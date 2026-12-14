@@ -97,7 +97,9 @@ async fn test_data_track(payload_len: usize) {
 #[cfg(feature = "__lk-e2e-test")]
 #[test_log::test(tokio::test)]
 async fn test_publish_many_tracks() -> Result<()> {
-    const TRACK_COUNT: usize = 256;
+    // livekit-server v1.14.0 limits a participant to 20 data tracks by default
+    // (`limit.max_data_tracks_per_participant`).
+    const TRACK_COUNT: usize = 20;
 
     let (room, _) = test_rooms(1).await?.pop().unwrap();
 
