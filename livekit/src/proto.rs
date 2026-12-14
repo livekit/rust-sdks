@@ -14,7 +14,11 @@
 
 use livekit_protocol::*;
 
-use crate::{participant, room::ChatMessage as RoomChatMessage, track, DataPacketKind};
+use crate::{
+    participant,
+    room::{ChatMessage as RoomChatMessage, ServerEdition, ServerInfo as RoomServerInfo},
+    track, DataPacketKind,
+};
 
 // Conversions
 impl From<ConnectionQuality> for participant::ConnectionQuality {
@@ -236,6 +240,30 @@ impl From<TrackPermission> for participant::ParticipantTrackPermission {
                 .into_iter()
                 .map(|sid| sid.try_into().unwrap())
                 .collect(),
+        }
+    }
+}
+
+impl From<server_info::Edition> for ServerEdition {
+    fn from(value: server_info::Edition) -> Self {
+        match value {
+            server_info::Edition::Standard => Self::Standard,
+            server_info::Edition::Cloud => Self::Cloud,
+        }
+    }
+}
+
+impl From<ServerInfo> for RoomServerInfo {
+    fn from(info: ServerInfo) -> Self {
+        let edition = info.edition().into();
+        RoomServerInfo {
+            edition,
+            version: info.version,
+            protocol: info.protocol,
+            region: info.region,
+            node_id: info.node_id,
+            debug_info: info.debug_info,
+            agent_protocol: info.agent_protocol,
         }
     }
 }

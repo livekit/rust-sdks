@@ -530,10 +530,41 @@ impl Default for DataChannelOptions {
     }
 }
 
+/// Deployment edition of the connected LiveKit server.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ServerEdition {
+    /// Self-hosted open-source LiveKit server.
+    Standard,
+    /// LiveKit Cloud.
+    Cloud,
+}
+
+/// Server metadata reported by LiveKit for the active room connection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ServerInfo {
+    /// Deployment edition of the server.
+    pub edition: ServerEdition,
+    /// Server version string, empty if omitted by the server.
+    pub version: String,
+    /// Signaling protocol version supported by the server.
+    pub protocol: i32,
+    /// Region hosting the connected server node, empty if omitted by the server.
+    pub region: String,
+    /// Identifier of the server node handling this connection, empty if omitted by the server.
+    pub node_id: String,
+    /// Additional debugging information sent when the server runs in development mode.
+    pub debug_info: String,
+    /// Agent protocol version supported by the server.
+    pub agent_protocol: i32,
+}
+
 pub(crate) struct RoomSession {
     rtc_engine: Arc<RtcEngine>,
     sid_promise: Promise<RoomSid>,
     info: RwLock<RoomInfo>,
+    server_info: RwLock<Option<ServerInfo>>,
     dispatcher: Dispatcher<RoomEvent>,
     options: RoomOptions,
     active_speakers: RwLock<Vec<Participant>>,
@@ -877,6 +908,7 @@ impl Room {
                 lossy_dc_options: Default::default(),
                 reliable_dc_options: Default::default(),
             }),
+            server_info: RwLock::new(join_response.server_info.map(Into::into)),
             remote_participants: Default::default(),
             active_speakers: Default::default(),
             options: options.clone(),
@@ -1192,6 +1224,16 @@ impl Room {
         self.inner.info.read().state
     }
 
+    /// Returns metadata reported by the LiveKit server for the active connection.
+    ///
+    /// Updated from `JoinResponse` on initial connect and full reconnect, and replaced
+    /// with `ReconnectResponse` on signal resume. Returns `None` while the room is not
+    /// [`ConnectionState::Connected`] or when the latest signaling response omitted server
+    /// metadata.
+    pub fn server_info(&self) -> Option<ServerInfo> {
+        self.inner.server_info()
+    }
+
     /// Returns whether the room is currently using single peer connection signaling.
     /// If requested but not supported by server, this will be false after v0 fallback.
     pub fn is_single_peer_connection_active(&self) -> bool {
@@ -1490,11 +1532,29 @@ impl RoomSession {
         }
         if state == ConnectionState::Disconnected {
             self.disconnected.store(true, Ordering::Relaxed);
+            *self.server_info.write() = None;
         }
 
         info.state = state;
         self.dispatcher.dispatch(&RoomEvent::ConnectionStateChanged(state));
         true
+    }
+
+    pub(crate) fn server_info(&self) -> Option<ServerInfo> {
+        let info = self.info.read();
+        if info.state != ConnectionState::Connected {
+            return None;
+        }
+        self.server_info.read().clone()
+    }
+
+    fn update_server_info(&self, server_info: Option<proto::ServerInfo>) {
+        let info = self.info.read();
+        if info.state == ConnectionState::Disconnected {
+            *self.server_info.write() = None;
+            return;
+        }
+        *self.server_info.write() = server_info.map(Into::into);
     }
 
     /// Synthesize the disconnection of every known remote participant missing
@@ -2002,9 +2062,10 @@ impl RoomSession {
 
     fn handle_signal_resumed(
         self: &Arc<Self>,
-        _reconnect_repsonse: proto::ReconnectResponse,
+        reconnect_response: proto::ReconnectResponse,
         tx: oneshot::Sender<()>,
     ) {
+        self.update_server_info(reconnect_response.server_info);
         tokio::spawn({
             let session = self.clone();
             async move {
@@ -2112,6 +2173,7 @@ impl RoomSession {
         join_response: proto::JoinResponse,
         tx: oneshot::Sender<()>,
     ) {
+        self.update_server_info(join_response.server_info);
         self.local_participant.update_info(join_response.participant.unwrap()); // The sid may have changed
 
         self.handle_participant_update(join_response.other_participants);
@@ -2859,5 +2921,48 @@ fn unpack_stream_id(stream_id: &str) -> Option<(&str, &str)> {
         Some((participant_sid, track_sid))
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn server_info_from_proto_preserves_fields() {
+        let raw = proto::ServerInfo {
+            edition: proto::server_info::Edition::Cloud as i32,
+            version: "1.9.1".into(),
+            protocol: 16,
+            region: "us-west-2".into(),
+            node_id: "ND_abc123".into(),
+            debug_info: "dev".into(),
+            agent_protocol: 2,
+        };
+
+        let info: ServerInfo = raw.into();
+        assert_eq!(info.edition, ServerEdition::Cloud);
+        assert_eq!(info.version, "1.9.1");
+        assert_eq!(info.protocol, 16);
+        assert_eq!(info.region, "us-west-2");
+        assert_eq!(info.node_id, "ND_abc123");
+        assert_eq!(info.debug_info, "dev");
+        assert_eq!(info.agent_protocol, 2);
+    }
+
+    #[test]
+    fn server_info_from_proto_maps_standard_and_unknown_edition() {
+        let standard: ServerInfo = proto::ServerInfo {
+            edition: proto::server_info::Edition::Standard as i32,
+            ..Default::default()
+        }
+        .into();
+        assert_eq!(standard.edition, ServerEdition::Standard);
+        assert!(standard.version.is_empty());
+        assert!(standard.region.is_empty());
+        assert!(standard.node_id.is_empty());
+
+        let unknown: ServerInfo = proto::ServerInfo { edition: 99, ..Default::default() }.into();
+        assert_eq!(unknown.edition, ServerEdition::Standard);
     }
 }
