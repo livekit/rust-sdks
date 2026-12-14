@@ -140,7 +140,7 @@ jobs:
             libglib2.0-dev
 
       - name: Run LiveKit dev server
-        uses: livekit/dev-server-action@61e2b4dcb170dd3591e0c9b0db3c3fe5db93b500
+        uses: livekit/dev-server-action@4db7c8a7a98cc5d600f65652bf1a45bbeb6440b2
         with:
           github-token: ${{ github.token }}
           config: |
