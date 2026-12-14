@@ -303,11 +303,15 @@ export declare class GstreamerAudioSourceConfig extends Message<GstreamerAudioSo
  */
 export declare class ToneAudioSourceConfig extends Message<ToneAudioSourceConfig> {
   /**
+   * Must be supplied by the caller.
+   *
    * @generated from field: optional double frequency_hz = 1;
    */
   frequencyHz?: number;
 
   /**
+   * Must be supplied by the caller. An explicit zero produces silence.
+   *
    * @generated from field: optional double amplitude = 2;
    */
   amplitude?: number;
@@ -1037,3 +1041,4 @@ export declare class JoinCaptureCallback extends Message<JoinCaptureCallback> {
 
   static equals(a: JoinCaptureCallback | PlainMessage<JoinCaptureCallback> | undefined, b: JoinCaptureCallback | PlainMessage<JoinCaptureCallback> | undefined): boolean;
 }
+
