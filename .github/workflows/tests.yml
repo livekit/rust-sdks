@@ -169,15 +169,17 @@ jobs:
           # resolved a package that the committed lock does not pin.
           fixture=livekit-net/tests/native-tls-sibling
           git show HEAD:Cargo.lock > $fixture/Cargo.lock
-          cargo test --verbose --target ${{ matrix.target }} --target-dir target \
-            --manifest-path $fixture/Cargo.toml
-          pins() { awk '/^\[\[package]]/ { if (n) print n, v, s; n = v = s = "" }
-            $1 == "name" { n = $3 } $1 == "version" { v = $3 } $1 == "source" { s = $3 }
-            END { print n, v, s }'; }
-          if pins < $fixture/Cargo.lock | grep -v '^"livekit-net-native-tls-sibling"' \
-            | grep -vxFf <(git show HEAD:Cargo.lock | pins); then
-            echo "::error::The fixture resolved versions that Cargo.lock does not pin"; exit 1
-          fi
+          HTTPS_PROXY= https_proxy= cargo test --verbose --target ${{ matrix.target }} \
+            --target-dir target --manifest-path $fixture/Cargo.toml
+          git show HEAD:Cargo.lock | python3 -c '
+          import sys, tomllib
+          def pins(lock):
+              return {(p["name"], p["version"], p.get("source")) for p in tomllib.load(lock)["package"]}
+          fixture, committed = pins(open(sys.argv[1], "rb")), pins(sys.stdin.buffer)
+          assert {"livekit-net", "livekit-net-native-tls-sibling"} <= {p[0] for p in fixture}, "no fixture entries"
+          drift = {p for p in fixture if p[0] != "livekit-net-native-tls-sibling"} - committed
+          sys.exit(f"::error::The fixture resolved versions that Cargo.lock does not pin: {drift}" if drift else None)
+          ' $fixture/Cargo.lock
 
       # These live behind livekit-ffi's non-default `core-modules` feature, so a
       # workspace-wide `cargo test` does not reach them. Before the
