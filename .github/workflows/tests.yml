@@ -146,6 +146,10 @@ jobs:
           config: |
             # TODO: Remove once this is enabled by default.
             enable_participant_data_blob: true
+            # Match LiveKit Cloud. Since v1.14.0 the server allows 20 data tracks per
+            # participant by default, and test_publish_many_tracks publishes 256.
+            limit:
+              max_data_tracks_per_participant: 300
       - name: Test
         env:
           RUST_LOG: info
