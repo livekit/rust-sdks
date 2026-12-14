@@ -1540,7 +1540,7 @@ impl RoomSession {
         true
     }
 
-    pub(crate) fn server_info(&self) -> Option<ServerInfo> {
+    fn server_info(&self) -> Option<ServerInfo> {
         let info = self.info.read();
         if info.state != ConnectionState::Connected {
             return None;

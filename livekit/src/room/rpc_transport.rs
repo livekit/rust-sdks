@@ -16,8 +16,8 @@
 //!
 //! The RPC implementation itself lives in the `livekit-rpc` crate; this is the bridge that
 //! backs it with a live [`RoomSession`](super::RoomSession) — the RTC engine for v1 packets,
-//! the outgoing data-stream manager for v2 streams, and the room session's current server info
-//! for the server version.
+//! the outgoing data-stream manager for v2 streams, and the signal client for the server
+//! version.
 
 use livekit_common::{ClientCapability, ParticipantIdentity, RemoteParticipantRegistry};
 use livekit_data_stream::api::{SendTextOptions, StreamResult, TextStreamInfo};
@@ -62,6 +62,12 @@ impl RpcTransport for SessionTransport {
     }
 
     fn server_version(&self) -> Option<String> {
-        self.0.server_info().and_then(|info| (!info.version.is_empty()).then_some(info.version))
+        self.0
+            .rtc_engine
+            .session()
+            .signal_client()
+            .join_response()
+            .server_info
+            .and_then(|info| (!info.version.is_empty()).then(|| info.version))
     }
 }
