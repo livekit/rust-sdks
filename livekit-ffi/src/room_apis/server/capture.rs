@@ -27,6 +27,8 @@ use livekit_capture::{
 };
 use parking_lot::Mutex;
 
+#[cfg(any(feature = "capture-gstreamer", feature = "capture-tone", test))]
+use livekit_capture::audio::primitive::AudioFormat;
 #[cfg(feature = "capture-gstreamer")]
 use livekit_capture::audio::sources::gstreamer::{
     GStreamerAudioSource, GStreamerAudioSourceConfig,
@@ -166,8 +168,7 @@ async fn create_audio_pump(
         proto::new_audio_capture_source_request::Config::Gstreamer(config) => Ok(Box::new(
             GStreamerAudioSource::new(GStreamerAudioSourceConfig {
                 pipeline: config.pipeline,
-                sample_rate: config.sample_rate,
-                num_channels: config.num_channels,
+                audio_format: AudioFormat::new(config.sample_rate, config.num_channels),
             })
             .map_err(|error| error.to_string())?,
         )),
@@ -176,6 +177,7 @@ async fn create_audio_pump(
             ToneSource::new(ToneSourceConfig {
                 frequency_hz: config.frequency_hz(),
                 amplitude: config.amplitude(),
+                audio_format: AudioFormat::new(config.sample_rate, config.num_channels),
             })
             .await
             .map_err(|error| error.to_string())?,
@@ -238,8 +240,8 @@ fn register_audio_capture_source(
     proto::OwnedAudioCaptureSource {
         handle: proto::FfiOwnedHandle { id: capture_handle },
         info: proto::AudioCaptureSourceInfo {
-            sample_rate: format.sample_rate(),
-            num_channels: format.num_channels(),
+            sample_rate: format.sample_rate,
+            num_channels: format.num_channels,
             samples_per_channel: format.samples_per_channel(),
             audio_source: proto::OwnedAudioSource {
                 handle: proto::FfiOwnedHandle { id: source_handle },
@@ -685,14 +687,33 @@ mod tests {
         *server().config.lock() = None;
     }
 
+    /// Checks that the tone pump uses the PCM format supplied in the request.
+    #[cfg(feature = "capture-tone")]
+    #[tokio::test]
+    async fn tone_capture_uses_requested_audio_format() {
+        let audio_format = AudioFormat::new(16_000, 2);
+        let request = proto::NewAudioCaptureSourceRequest {
+            config: Some(proto::new_audio_capture_source_request::Config::Tone(
+                proto::ToneAudioSourceConfig {
+                    sample_rate: audio_format.sample_rate,
+                    num_channels: audio_format.num_channels,
+                    frequency_hz: Some(440.0),
+                    amplitude: Some(0.25),
+                },
+            )),
+            request_async_id: None,
+        };
+        assert_eq!(create_audio_pump(request).await.unwrap().format(), audio_format);
+    }
+
     /// Observes whether the pending audio pump still owns its source.
     struct TrackedAudioSource {
         _lifetime: Arc<()>,
     }
 
     impl PcmAudioSource for TrackedAudioSource {
-        fn format(&self) -> livekit_capture::audio::primitive::AudioFormat {
-            Default::default()
+        fn format(&self) -> AudioFormat {
+            AudioFormat::new(48_000, 1)
         }
 
         fn next_frame(

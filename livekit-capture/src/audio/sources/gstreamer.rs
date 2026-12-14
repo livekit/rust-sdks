@@ -33,16 +33,8 @@ pub struct GStreamerAudioSourceConfig {
     /// A full appsink queue applies backpressure by default. For live inputs
     /// that prefer lower latency, set `drop=true` on the appsink to discard old buffers.
     pub pipeline: String,
-    /// Required output sample rate.
-    pub sample_rate: u32,
-    /// Required number of interleaved channels.
-    pub num_channels: u32,
-}
-
-impl Default for GStreamerAudioSourceConfig {
-    fn default() -> Self {
-        Self { pipeline: String::new(), sample_rate: 48_000, num_channels: 1 }
-    }
+    /// Required audio format (sample rate, number of channels).
+    pub audio_format: AudioFormat,
 }
 
 /// Fixed-format GStreamer PCM source.
@@ -60,8 +52,10 @@ impl GStreamerAudioSource {
     /// Builds and starts the configured pipeline.
     pub fn new(config: GStreamerAudioSourceConfig) -> Result<Self, GStreamerAudioSourceError> {
         gst::init().map_err(|error| GStreamerAudioSourceError::Pipeline(error.to_string()))?;
-        let format = AudioFormat::new(config.sample_rate, config.num_channels)
-            .ok_or(GStreamerAudioSourceError::InvalidFormat)?;
+        let format = config.audio_format;
+        if !format.is_valid() {
+            return Err(GStreamerAudioSourceError::InvalidFormat);
+        }
         let pipeline = gst::parse::launch(&config.pipeline)
             .map_err(|error| GStreamerAudioSourceError::Pipeline(error.to_string()))?
             .downcast::<gst::Pipeline>()
@@ -73,8 +67,7 @@ impl GStreamerAudioSource {
             .map_err(|_| GStreamerAudioSourceError::NotAnAppSink)?;
         let caps: gst::Caps = format!(
             "audio/x-raw,format=S16LE,layout=interleaved,rate={},channels={}",
-            format.sample_rate(),
-            format.num_channels()
+            format.sample_rate, format.num_channels
         )
         .parse()
         .map_err(|error| GStreamerAudioSourceError::Pipeline(format!("invalid caps: {error}")))?;
@@ -227,7 +220,7 @@ mod tests {
                        audio/x-raw,format=S16LE,layout=interleaved,rate=48000,channels=1 ! \
                        appsink name=lk_audio_appsink"
                 .into(),
-            ..Default::default()
+            audio_format: AudioFormat::new(48_000, 1),
         })
         .unwrap();
         let stop = PumpStop::new();
@@ -247,7 +240,7 @@ mod tests {
             pipeline: "audiotestsrc num-buffers=24 samplesperbuffer=480 ! \
                        appsink name=lk_audio_appsink"
                 .into(),
-            ..Default::default()
+            audio_format: AudioFormat::new(48_000, 1),
         })
         .unwrap();
         assert!(!source.appsink.property::<bool>("drop"));
@@ -265,7 +258,7 @@ mod tests {
             pipeline: "audiotestsrc name=input num-buffers=3 samplesperbuffer=480 ! \
                        appsink name=lk_audio_appsink"
                 .into(),
-            ..Default::default()
+            audio_format: AudioFormat::new(48_000, 1),
         })
         .unwrap();
         let pipeline = source.pipeline.clone();

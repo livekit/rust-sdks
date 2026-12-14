@@ -65,6 +65,9 @@ named `source-<module>`. Each module documents its source.
 | `source-gstreamer` | `GStreamerAudioSource` | Audio | PCM     |
 | `source-tone`      | `ToneSource`           | Audio | PCM     |
 
+Both audio sources require an explicit `AudioFormat` with a sample rate and
+channel count. The tone emits the same waveform on each channel.
+
 ## Custom sources
 
 Implement `video::pixel::PixelVideoSource` for raw frames,

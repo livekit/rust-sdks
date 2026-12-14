@@ -136,7 +136,7 @@ const GstreamerAudioSourceConfig = /*@__PURE__*/ proto2.makeMessageType(
 );
 
 /**
- * Real-time sine tone with 48 kHz mono PCM output.
+ * Real-time sine tone with a fixed PCM output format.
  *
  * @generated from message livekit.proto.ToneAudioSourceConfig
  */
@@ -145,6 +145,8 @@ const ToneAudioSourceConfig = /*@__PURE__*/ proto2.makeMessageType(
   () => [
     { no: 1, name: "frequency_hz", kind: "scalar", T: 1 /* ScalarType.DOUBLE */, opt: true, default: 440 },
     { no: 2, name: "amplitude", kind: "scalar", T: 1 /* ScalarType.DOUBLE */, opt: true, default: 0.25 },
+    { no: 3, name: "sample_rate", kind: "scalar", T: 13 /* ScalarType.UINT32 */, req: true },
+    { no: 4, name: "num_channels", kind: "scalar", T: 13 /* ScalarType.UINT32 */, req: true },
   ],
 );
 

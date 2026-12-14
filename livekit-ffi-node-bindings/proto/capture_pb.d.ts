@@ -271,7 +271,7 @@ export declare class GstreamerAudioSourceConfig extends Message<GstreamerAudioSo
 }
 
 /**
- * Real-time sine tone with 48 kHz mono PCM output.
+ * Real-time sine tone with a fixed PCM output format.
  *
  * @generated from message livekit.proto.ToneAudioSourceConfig
  */
@@ -285,6 +285,20 @@ export declare class ToneAudioSourceConfig extends Message<ToneAudioSourceConfig
    * @generated from field: optional double amplitude = 2 [default = 0.25];
    */
   amplitude?: number;
+
+  /**
+   * Output sample rate in Hz.
+   *
+   * @generated from field: required uint32 sample_rate = 3;
+   */
+  sampleRate?: number;
+
+  /**
+   * Number of interleaved output channels.
+   *
+   * @generated from field: required uint32 num_channels = 4;
+   */
+  numChannels?: number;
 
   constructor(data?: PartialMessage<ToneAudioSourceConfig>);
 

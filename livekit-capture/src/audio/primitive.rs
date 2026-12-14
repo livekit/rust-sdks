@@ -19,40 +19,35 @@ use std::borrow::Cow;
 use std::time::Duration;
 
 /// Fixed PCM format used by an audio source.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Hash, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct AudioFormat {
     /// Samples per second in each channel.
-    sample_rate: u32,
+    pub sample_rate: u32,
     /// Number of interleaved channels.
-    num_channels: u32,
-}
-
-impl Default for AudioFormat {
-    fn default() -> Self {
-        Self { sample_rate: 48_000, num_channels: 1 }
-    }
+    pub num_channels: u32,
 }
 
 impl AudioFormat {
     const FRAME_DURATION: Duration = Duration::from_nanos(10_000_000);
 
-    /// Creates a PCM format whose frames contain exactly 10 ms of audio.
-    ///
-    /// Returns `None` for zero channels or a sample rate that does not form
-    /// a whole, non-zero number of samples per 10 ms frame.
-    pub fn new(sample_rate: u32, num_channels: u32) -> Option<Self> {
-        (sample_rate > 0 && sample_rate.is_multiple_of(100) && num_channels > 0)
-            .then_some(Self { sample_rate, num_channels })
+    /// Creates a PCM format from a sample rate in Hz and a channel count.
+    pub const fn new(sample_rate: u32, num_channels: u32) -> Self {
+        Self { sample_rate, num_channels }
     }
 
-    /// Returns the samples per second rate.
-    pub fn sample_rate(self) -> u32 {
-        self.sample_rate
-    }
-
-    /// Returns number of interleaved channels.
-    pub fn num_channels(self) -> u32 {
-        self.num_channels
+    /// Checks whether the format can represent a complete 10 ms PCM frame.
+    pub(crate) fn is_valid(self) -> bool {
+        self.sample_rate > 0
+            && self.sample_rate.is_multiple_of(100)
+            && self.num_channels > 0
+            && u64::from(self.samples_per_channel()) * u64::from(self.num_channels)
+                <= (isize::MAX as u64) / std::mem::size_of::<i16>() as u64
     }
 
     /// Returns the number of samples per channel in each 10 ms frame.
@@ -89,7 +84,7 @@ impl PcmAudioFrame<'_> {
 
 /// Source of fixed-format, 10 ms interleaved signed 16-bit PCM frames.
 pub trait PcmAudioSource: Send {
-    /// Returns the immutable stream format, validated with [`AudioFormat::new`].
+    /// Returns the immutable stream format, with whole, nonempty 10 ms frames.
     fn format(&self) -> AudioFormat;
 
     /// Blocks until the next frame is available, returning `None` at EOS.
@@ -120,20 +115,15 @@ const _: () = {
 mod tests {
     use super::*;
 
+    /// Checks the sample counts for explicit mono and stereo formats.
     #[test]
-    fn default_format_is_ten_ms_48k_mono() {
-        let format = AudioFormat::default();
-        assert_eq!(format.samples_per_channel(), 480);
-        assert_eq!(format.samples_per_frame(), 480);
-        assert_eq!(format.frame_duration().as_nanos(), 10_000_000);
-    }
+    fn format_counts_ten_ms_of_samples() {
+        let mono = AudioFormat::new(48_000, 1);
+        assert_eq!(mono.samples_per_channel(), 480);
+        assert_eq!(mono.samples_per_frame(), 480);
+        assert_eq!(mono.frame_duration(), Duration::from_millis(10));
 
-    #[test]
-    fn format_rejects_fractional_frames() {
-        assert!(AudioFormat::new(44_101, 2).is_none());
-        assert!(AudioFormat::new(48_000, 0).is_none());
-        assert!(AudioFormat::new(0, 1).is_none());
-        let stereo = AudioFormat::new(44_100, 2).unwrap();
+        let stereo = AudioFormat::new(44_100, 2);
         assert_eq!(stereo.samples_per_channel(), 441);
         assert_eq!(stereo.samples_per_frame(), 882);
     }
