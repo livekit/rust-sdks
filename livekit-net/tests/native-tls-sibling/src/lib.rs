@@ -15,7 +15,7 @@
 //! A fresh `wss` connect of this build runs native-tls, so a prepare must not open a socket.
 #![cfg(test)]
 
-use std::time::Duration;
+use std::io::ErrorKind;
 
 use tokio::net::TcpListener;
 
@@ -23,14 +23,19 @@ use tokio::net::TcpListener;
 async fn a_wss_prepare_opens_no_socket() {
     // Compiles only when this build resolved native-tls in tokio-tungstenite.
     let _ = tokio_tungstenite::Connector::NativeTls;
+    // A proxy skips the prepare before the TLS check.
+    std::env::remove_var("HTTPS_PROXY");
+    std::env::remove_var("https_proxy");
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("wss://127.0.0.1:{}/rtc", listener.local_addr().unwrap().port());
 
-    let (prepared, accepted) = tokio::join!(
-        livekit_net::begin_ws_preparation().open(&url),
-        tokio::time::timeout(Duration::from_secs(1), listener.accept()),
-    );
+    let prepared = livekit_net::begin_ws_preparation().open(&url).await;
 
-    assert!(accepted.is_err(), "the wss prepare opened a socket");
+    // `open` awaits its own connect, so a socket it opened is already queued here.
+    let accepted = listener.into_std().unwrap().accept();
+    assert!(
+        accepted.is_err_and(|e| e.kind() == ErrorKind::WouldBlock),
+        "the wss prepare opened a socket"
+    );
     prepared.unwrap();
 }

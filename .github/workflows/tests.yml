@@ -165,10 +165,19 @@ jobs:
           # The https redirect test needs a TLS backend; native alone has none.
           cargo test --verbose --target ${{ matrix.target }} -p livekit-net --features native,rustls-tls-webpki-roots
           cargo test --verbose --target ${{ matrix.target }} -p livekit-signaling --features native
-          # Not a workspace member; the copied lock keeps the workspace's versions.
-          cp Cargo.lock livekit-net/tests/native-tls-sibling/
+          # Not a workspace member: seed its lock from the committed one, and fail when it
+          # resolved a package that the committed lock does not pin.
+          fixture=livekit-net/tests/native-tls-sibling
+          git show HEAD:Cargo.lock > $fixture/Cargo.lock
           cargo test --verbose --target ${{ matrix.target }} --target-dir target \
-            --manifest-path livekit-net/tests/native-tls-sibling/Cargo.toml
+            --manifest-path $fixture/Cargo.toml
+          pins() { awk '/^\[\[package]]/ { if (n) print n, v, s; n = v = s = "" }
+            $1 == "name" { n = $3 } $1 == "version" { v = $3 } $1 == "source" { s = $3 }
+            END { print n, v, s }'; }
+          if pins < $fixture/Cargo.lock | grep -v '^"livekit-net-native-tls-sibling"' \
+            | grep -vxFf <(git show HEAD:Cargo.lock | pins); then
+            echo "::error::The fixture resolved versions that Cargo.lock does not pin"; exit 1
+          fi
 
       # These live behind livekit-ffi's non-default `core-modules` feature, so a
       # workspace-wide `cargo test` does not reach them. Before the
