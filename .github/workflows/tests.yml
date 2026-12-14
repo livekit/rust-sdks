@@ -165,6 +165,10 @@ jobs:
           # The https redirect test needs a TLS backend; native alone has none.
           cargo test --verbose --target ${{ matrix.target }} -p livekit-net --features native,rustls-tls-webpki-roots
           cargo test --verbose --target ${{ matrix.target }} -p livekit-signaling --features native
+          # Not a workspace member; the copied lock keeps the workspace's versions.
+          cp Cargo.lock livekit-net/tests/native-tls-sibling/
+          cargo test --verbose --target ${{ matrix.target }} --target-dir target \
+            --manifest-path livekit-net/tests/native-tls-sibling/Cargo.toml
 
       # These live behind livekit-ffi's non-default `core-modules` feature, so a
       # workspace-wide `cargo test` does not reach them. Before the

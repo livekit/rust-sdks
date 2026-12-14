@@ -144,15 +144,12 @@ impl WsPreparation {
     /// every connect of the built-in transport does.
     ///
     /// A `wss` URL is prepared only when `rustls-tls-native-roots` is the only TLS feature of
-    /// this crate. The prepared connection uses the SDK's rustls with the platform's native
-    /// roots, from `rustls-native-certs`, which reads `SSL_CERT_FILE` when it is set.
-    ///
-    /// - Warning: A connect without a prepared connection uses the TLS of `tokio-tungstenite`.
-    ///   When another crate in the app enables its `native-tls` feature, that is native TLS,
-    ///   which can trust other CAs. For example, on Windows with `SSL_CERT_FILE` set, rustls
-    ///   trusts that file and Schannel the system store. A prepared connect can then succeed
-    ///   against a server that a fresh connect rejects. Both paths always verify the server. An
-    ///   app that needs the exact policy of a fresh connect can skip the preparation.
+    /// this crate and no crate in the build enables the `native-tls` feature of
+    /// `tokio-tungstenite`. Otherwise this skips a `wss` URL, and the connect is unchanged. The
+    /// prepared connection uses the SDK's rustls with the platform's native roots, from
+    /// `rustls-native-certs`, which reads `SSL_CERT_FILE` when it is set. When another crate
+    /// adds roots to the rustls of `tokio-tungstenite`, a prepare that fails TLS keeps nothing,
+    /// and the connect opens its own connection.
     ///
     /// A failure is returned for logging, and the next connect opens its own connection.
     pub async fn open(self, url: &str) -> Result<(), TransportError> {

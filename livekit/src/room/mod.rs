@@ -647,16 +647,11 @@ impl Room {
     /// monotonic and the wall clock. An untaken connection closes on a monotonic timer that needs
     /// the Tokio runtime to run, so in a suspended process it can close later.
     ///
-    /// A `wss` URL gets this only when `rustls-tls-native-roots` is the only TLS feature. The
-    /// prepared connection uses the SDK's rustls with the platform's native roots, from
-    /// `rustls-native-certs`, which reads `SSL_CERT_FILE` when it is set.
-    ///
-    /// - Warning: A connect without a prepared connection uses the TLS of `tokio-tungstenite`.
-    ///   When another crate in the app enables its `native-tls` feature, that is native TLS,
-    ///   which can trust other CAs. For example, on Windows with `SSL_CERT_FILE` set, rustls
-    ///   trusts that file and Schannel the system store. A prepared connect can then succeed
-    ///   against a server that a fresh connect rejects. Both paths always verify the server. An
-    ///   app that needs the exact policy of a fresh connect can skip `prepare_connection`.
+    /// A `wss` URL gets this only when `rustls-tls-native-roots` is the only TLS feature and no
+    /// crate in the build enables the `native-tls` feature of `tokio-tungstenite`. Otherwise
+    /// this skips the connection, and the connect is unchanged. The prepared connection uses
+    /// the SDK's rustls with the platform's native roots, from `rustls-native-certs`, which
+    /// reads `SSL_CERT_FILE` when it is set.
     ///
     /// Best effort: a failure is logged, and the next connect starts at `url` as usual.
     pub async fn prepare_connection(url: &str, token: &str) {

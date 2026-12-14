@@ -15,13 +15,9 @@
 //! TLS for a prepared `wss` connection. A fresh connect keeps the TLS of `tokio-tungstenite`.
 //!
 //! Only when `rustls-tls-native-roots` is the only TLS feature of this crate, which needs no
-//! dependency beyond the ones that feature already brings. With any other TLS feature,
-//! [`ENABLED`] is `false` and a `wss` connection is not prepared.
-//!
-//! The prepared TLS uses the platform's native roots from `rustls-native-certs`, which reads
-//! `SSL_CERT_FILE` when it is set. A fresh connect can use another TLS backend with other roots,
-//! for example native TLS when another crate enables it on `tokio-tungstenite`. Both verify the
-//! server. See [`crate::WsPreparation::open`].
+//! dependency beyond the ones that feature already brings, and `tokio-tungstenite` did not
+//! resolve native-tls. Otherwise [`ENABLED`] is `false` and a `wss` connection is not prepared.
+//! See [`crate::WsPreparation::open`].
 
 use tokio::net::TcpStream;
 use tokio_tungstenite::MaybeTlsStream;
@@ -54,7 +50,18 @@ mod imp {
     use super::{super::direct::connect_tcp, Stream};
     use crate::TransportError;
 
-    pub(in super::super) const ENABLED: bool = true;
+    /// `false` when `tokio-tungstenite` resolved native-tls, which its connect picks over rustls.
+    /// `cfg` cannot see the features of a dependency, so this probes for the variant: present,
+    /// `NativeTls` is a zero-sized constructor, otherwise it is the `u8` below.
+    pub(in super::super) const ENABLED: bool = {
+        #[allow(non_upper_case_globals, dead_code)]
+        const NativeTls: u8 = 0;
+        {
+            #[allow(unused_imports)]
+            use tokio_tungstenite::Connector::*;
+            core::mem::size_of_val(&NativeTls) != 0
+        }
+    };
 
     /// The crypto provider that a prepared connection was built with.
     #[derive(Debug)]
@@ -192,6 +199,7 @@ mod imp {
         /// connect takes it: one TCP connection and one upgrade.
         #[tokio::test]
         async fn a_session_ticket_leaves_the_prepared_connection_idle() {
+            const { assert!(super::ENABLED, "the probe found native-tls in tokio-tungstenite") };
             let _slot = exclusive().await;
             let (listener, port) = bind("127.0.0.1").await.unwrap();
             let url = url("wss", "127.0.0.1", port);

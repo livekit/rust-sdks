@@ -289,7 +289,7 @@ impl PreparedSlot {
         } else if !prepared.is_fresh() {
             "it expired"
         } else if !prepared.is_idle().await {
-            "the peer closed it, failed or sent data"
+            "the idle check failed"
         } else {
             return Some(prepared.stream);
         };
