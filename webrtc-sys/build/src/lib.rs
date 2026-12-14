@@ -12,14 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::path::PathBuf;
 use std::{
     collections::HashSet,
     env,
-    fs::{self, File},
+    ffi::OsString,
+    fs,
     io::{self, BufRead, Write},
-    path,
+    path::{self, Path, PathBuf},
     process::Command,
+    sync::Once,
 };
 
 use anyhow::{anyhow, Context, Result};
@@ -78,24 +79,127 @@ pub fn use_debug() -> bool {
 
 /// The location of the custom build is defined by the user
 pub fn custom_dir() -> Option<path::PathBuf> {
-    if let Ok(path) = env::var("LK_CUSTOM_WEBRTC") {
-        return Some(path::PathBuf::from(path));
+    non_empty_env_path(|key| env::var_os(key), "LK_CUSTOM_WEBRTC")
+}
+
+/// Location of the downloaded prebuilt libwebrtc binaries.
+///
+/// By default, binaries are stored in a version- and target-keyed persistent user cache
+/// directory (`<cache>/<WEBRTC_TAG>/<triple>`) so worktrees, separate repositories, and
+/// `cargo clean` reuse the archive instead of re-downloading it.
+///
+/// Set `LK_WEBRTC_CACHE_DIR` to choose a custom cache root, or set
+/// `LK_WEBRTC_DISABLE_CACHE=1` (or `true`) to fall back to Cargo's per-target `scratch`
+/// directory. If the cache directory is unavailable or not writable (and not already
+/// populated), this falls back automatically to `scratch`.
+pub fn prebuilt_dir() -> path::PathBuf {
+    let triple = webrtc_triple();
+    prebuilt_dir_with(|key| env::var_os(key), &triple, WEBRTC_TAG, &scratch::path(SCRATH_PATH))
+}
+
+fn non_empty_env_path(env: impl Fn(&str) -> Option<OsString>, key: &str) -> Option<PathBuf> {
+    let val = env(key)?;
+    (!val.is_empty()).then(|| PathBuf::from(val))
+}
+
+fn cache_disabled(env: impl Fn(&str) -> Option<OsString>) -> bool {
+    let Some(val) = env("LK_WEBRTC_DISABLE_CACHE") else {
+        return false;
+    };
+    let Some(val) = val.to_str() else {
+        return false;
+    };
+    val == "1" || val.eq_ignore_ascii_case("true")
+}
+
+/// Resolves the persistent cache root and reports whether it came from an explicit
+/// `LK_WEBRTC_CACHE_DIR` override.
+fn resolve_cache_root(env: impl Fn(&str) -> Option<OsString>) -> Option<(PathBuf, bool)> {
+    if let Some(dir) = non_empty_env_path(&env, "LK_WEBRTC_CACHE_DIR") {
+        return Some((dir, true));
     }
+
+    #[cfg(not(windows))]
+    {
+        if let Some(xdg) = non_empty_env_path(&env, "XDG_CACHE_HOME") {
+            if xdg.is_absolute() {
+                return Some((xdg.join("livekit-webrtc"), false));
+            }
+        }
+        if let Some(home) = non_empty_env_path(&env, "HOME") {
+            #[cfg(target_os = "macos")]
+            {
+                return Some((home.join("Library/Caches/livekit-webrtc"), false));
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                return Some((home.join(".cache/livekit-webrtc"), false));
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        if let Some(local) = non_empty_env_path(&env, "LOCALAPPDATA") {
+            return Some((local.join("livekit-webrtc"), false));
+        }
+        if let Some(profile) = non_empty_env_path(&env, "USERPROFILE") {
+            return Some((profile.join("AppData").join("Local").join("livekit-webrtc"), false));
+        }
+    }
+
     None
 }
 
-/// Location of the downloaded webrtc binaries
-/// The reason why we don't use OUT_DIR is because we sometimes need to share the same binaries
-/// across multiple crates without dependencies constraints
-/// This also has the benefit of not re-downloading the binaries for each crate
-pub fn prebuilt_dir() -> path::PathBuf {
-    let target_dir = scratch::path(SCRATH_PATH);
-    path::Path::new(&target_dir).join(format!(
-        "livekit/{}-{}/{}",
-        webrtc_triple(),
-        WEBRTC_TAG,
-        webrtc_triple()
-    ))
+fn scratch_prebuilt_dir(scratch_root: &Path, triple: &str, tag: &str) -> PathBuf {
+    scratch_root.join(format!("livekit/{triple}-{tag}/{triple}"))
+}
+
+fn is_complete_webrtc_dir(dir: &Path) -> bool {
+    dir.join("webrtc.ninja").is_file()
+        && dir.join("LICENSE.md").is_file()
+        && (dir.join("lib/libwebrtc.a").is_file() || dir.join("lib/webrtc.lib").is_file())
+}
+
+fn open_lock_file(lock_path: &Path) -> io::Result<fs::File> {
+    fs::OpenOptions::new().create(true).write(true).truncate(false).open(lock_path)
+}
+
+fn ensure_cache_parent_writable(tag_dir: &Path, triple: &str) -> bool {
+    if fs::create_dir_all(tag_dir).is_err() {
+        return false;
+    }
+    let lock_path = tag_dir.join(format!(".{triple}.lock"));
+    open_lock_file(&lock_path).is_ok()
+}
+
+fn prebuilt_dir_with(
+    env: impl Fn(&str) -> Option<OsString>,
+    triple: &str,
+    tag: &str,
+    scratch_root: &Path,
+) -> PathBuf {
+    if !cache_disabled(&env) {
+        if let Some((cache_root, is_explicit)) = resolve_cache_root(&env) {
+            let tag_dir = cache_root.join(tag);
+            let candidate = tag_dir.join(triple);
+            if is_complete_webrtc_dir(&candidate) || ensure_cache_parent_writable(&tag_dir, triple)
+            {
+                return candidate;
+            }
+            if is_explicit {
+                static WARNED_UNWRITABLE_CACHE: Once = Once::new();
+                WARNED_UNWRITABLE_CACHE.call_once(|| {
+                    println!(
+                        "cargo:warning=LK_WEBRTC_CACHE_DIR ({}) is not writable; falling back to cargo scratch dir",
+                        cache_root.display()
+                    );
+                });
+            }
+        }
+    }
+
+    scratch_prebuilt_dir(scratch_root, triple, tag)
 }
 
 pub fn download_url() -> String {
@@ -197,16 +301,42 @@ pub fn configure_jni_symbols() -> Result<()> {
 }
 
 pub fn download_webrtc() -> Result<()> {
-    let dir = scratch::path(SCRATH_PATH);
-    // temporary fix to avoid github workflow issue
-    fs::create_dir_all(&dir).context("Failed to create scratch_path")?;
-    let flock = File::create(dir.join(".lock"))
-        .context("Failed to create lock file for WebRTC download")?;
+    let custom = custom_dir();
+    let is_custom = custom.is_some();
+    let webrtc_dir = custom.unwrap_or_else(prebuilt_dir);
+
+    // Fast path without locking so already-populated (including read-only) caches work directly.
+    if is_custom {
+        if webrtc_dir.exists() {
+            return Ok(());
+        }
+    } else if is_complete_webrtc_dir(&webrtc_dir) {
+        return Ok(());
+    }
+
+    let triple = webrtc_triple();
+    let lock_dir =
+        webrtc_dir.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(lock_dir)
+        .with_context(|| format!("Failed to create WebRTC cache directory {lock_dir:?}"))?;
+    let flock = open_lock_file(&lock_dir.join(format!(".{triple}.lock")))
+        .context("Failed to open lock file for WebRTC download")?;
     flock.lock_exclusive().context("Failed to acquire exclusive lock for WebRTC download")?;
 
-    let webrtc_dir = webrtc_dir();
-    if webrtc_dir.exists() {
+    // Re-check under the exclusive lock in case a concurrent build finished populating it.
+    if is_custom {
+        if webrtc_dir.exists() {
+            return Ok(());
+        }
+    } else if is_complete_webrtc_dir(&webrtc_dir) {
         return Ok(());
+    } else if webrtc_dir.symlink_metadata().is_ok() {
+        if webrtc_dir.is_dir() {
+            fs::remove_dir_all(&webrtc_dir)
+                .context("Failed to remove incomplete WebRTC cache directory")?;
+        } else {
+            fs::remove_file(&webrtc_dir).context("Failed to remove invalid WebRTC cache entry")?;
+        }
     }
 
     let mut resp = reqwest::blocking::get(download_url());
@@ -235,14 +365,15 @@ pub fn download_webrtc() -> Result<()> {
         .write(true)
         .read(true)
         .create(true)
+        .truncate(true)
         .open(&tmp_path)
         .context("Failed to create temporary file for WebRTC download")?;
     resp.copy_to(&mut file).context("Failed to write WebRTC download to temporary file")?;
 
-    // Extract into a sibling temp dir, then atomically rename into place so concurrent
-    // observers see either no `webrtc_dir` or a fully-populated one — never the partially-
-    // extracted state that made `fs::copy(webrtc_dir/LICENSE.md, …)` in callers flaky.
-    let tmp_extract = webrtc_dir.parent().unwrap().join(format!(".{}.tmp", webrtc_triple()));
+    // Extract into a sibling temp dir, normalize permissions, then atomically rename into place
+    // so concurrent observers see either no `webrtc_dir` or a fully-populated, readable one —
+    // never the partially-extracted state that made `fs::copy(webrtc_dir/LICENSE.md, …)` flaky.
+    let tmp_extract = lock_dir.join(format!(".{triple}.tmp"));
     let _ = fs::remove_dir_all(&tmp_extract); // clean up leftover from a crashed build
     fs::create_dir_all(&tmp_extract).context("Failed to create temp extraction dir")?;
 
@@ -251,12 +382,12 @@ pub fn download_webrtc() -> Result<()> {
     drop(archive);
 
     // The zip root is `{triple}/`, so extracted content sits at `tmp_extract/{triple}/`.
-    fs::rename(tmp_extract.join(webrtc_triple()), &webrtc_dir)
-        .context("Failed to move extracted WebRTC into place")?;
-    let _ = fs::remove_dir_all(&tmp_extract);
-
+    let extracted = tmp_extract.join(&triple);
     #[cfg(unix)]
-    ensure_owner_readable(&webrtc_dir).context("Failed to normalize libwebrtc file permissions")?;
+    ensure_owner_readable(&extracted).context("Failed to normalize libwebrtc file permissions")?;
+
+    fs::rename(&extracted, &webrtc_dir).context("Failed to move extracted WebRTC into place")?;
+    let _ = fs::remove_dir_all(&tmp_extract);
 
     fs::remove_file(&tmp_path).context("Failed to remove temporary WebRTC zip file")?;
     Ok(())
@@ -367,5 +498,185 @@ fn host_os() -> Option<&'static str> {
         Some("windows")
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new(label: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let dir = env::temp_dir().join(format!(
+                "webrtc-sys-build-test-{}-{}-{id}",
+                std::process::id(),
+                label
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn populate_complete_dir(dir: &Path, lib_name: &str) {
+        fs::create_dir_all(dir.join("lib")).unwrap();
+        fs::write(dir.join("webrtc.ninja"), "defines = -DTEST\n").unwrap();
+        fs::write(dir.join("LICENSE.md"), "Apache-2.0\n").unwrap();
+        fs::write(dir.join("lib").join(lib_name), b"stub").unwrap();
+    }
+
+    fn map_env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<OsString> {
+        let map: HashMap<String, OsString> =
+            pairs.iter().map(|(k, v)| ((*k).to_string(), OsString::from(*v))).collect();
+        move |key| map.get(key).cloned()
+    }
+
+    #[test]
+    fn explicit_cache_dir_takes_precedence() {
+        let tmp = TestDir::new("explicit");
+        let cache = tmp.path().join("custom-cache");
+        let scratch = tmp.path().join("scratch");
+        let env = map_env(&[
+            ("LK_WEBRTC_CACHE_DIR", cache.to_str().unwrap()),
+            ("XDG_CACHE_HOME", tmp.path().join("xdg").to_str().unwrap()),
+            ("HOME", tmp.path().join("home").to_str().unwrap()),
+            ("LOCALAPPDATA", tmp.path().join("local").to_str().unwrap()),
+        ]);
+
+        let dir = prebuilt_dir_with(env, "linux-x64-release", "webrtc-test", &scratch);
+        assert_eq!(dir, cache.join("webrtc-test/linux-x64-release"));
+        assert!(cache.join("webrtc-test/.linux-x64-release.lock").is_file());
+    }
+
+    #[test]
+    fn disable_cache_uses_scratch() {
+        let tmp = TestDir::new("disabled");
+        let cache = tmp.path().join("cache");
+        let scratch = tmp.path().join("scratch");
+
+        for flag in ["1", "true", "TRUE"] {
+            let env = map_env(&[
+                ("LK_WEBRTC_CACHE_DIR", cache.to_str().unwrap()),
+                ("LK_WEBRTC_DISABLE_CACHE", flag),
+            ]);
+            let dir = prebuilt_dir_with(env, "mac-arm64-release", "webrtc-test", &scratch);
+            assert_eq!(dir, scratch_prebuilt_dir(&scratch, "mac-arm64-release", "webrtc-test"));
+        }
+    }
+
+    #[test]
+    fn unwritable_cache_root_falls_back_to_scratch() {
+        let tmp = TestDir::new("unwritable");
+        // A regular file as cache root makes `create_dir_all` fail portably on all OSes and UIDs.
+        let blocked = tmp.path().join("not-a-directory");
+        fs::write(&blocked, b"file").unwrap();
+        let scratch = tmp.path().join("scratch");
+
+        let env = map_env(&[("LK_WEBRTC_CACHE_DIR", blocked.to_str().unwrap())]);
+        let dir = prebuilt_dir_with(env, "linux-x64-release", "webrtc-test", &scratch);
+        assert_eq!(dir, scratch_prebuilt_dir(&scratch, "linux-x64-release", "webrtc-test"));
+    }
+
+    #[test]
+    fn complete_cache_dir_is_reused_for_unix_and_windows_layouts() {
+        let tmp = TestDir::new("complete");
+        let cache = tmp.path().join("cache");
+        let scratch = tmp.path().join("scratch");
+
+        let unix_dir = cache.join("webrtc-test/linux-x64-release");
+        populate_complete_dir(&unix_dir, "libwebrtc.a");
+        assert!(is_complete_webrtc_dir(&unix_dir));
+
+        let win_dir = cache.join("webrtc-test/win-x64-release");
+        populate_complete_dir(&win_dir, "webrtc.lib");
+        assert!(is_complete_webrtc_dir(&win_dir));
+
+        // Missing LICENSE.md or library must not be treated as complete.
+        let partial_dir = cache.join("webrtc-test/mac-arm64-release");
+        fs::create_dir_all(&partial_dir).unwrap();
+        fs::write(partial_dir.join("webrtc.ninja"), "defines = -DTEST\n").unwrap();
+        assert!(!is_complete_webrtc_dir(&partial_dir));
+
+        let env = map_env(&[("LK_WEBRTC_CACHE_DIR", cache.to_str().unwrap())]);
+        let resolved = prebuilt_dir_with(env, "linux-x64-release", "webrtc-test", &scratch);
+        assert_eq!(resolved, unix_dir);
+        // Complete cache hits must not write a lock file (supports read-only cache mounts).
+        assert!(!cache.join("webrtc-test/.linux-x64-release.lock").exists());
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn unix_default_cache_respects_absolute_xdg_and_falls_back_to_home() {
+        let tmp = TestDir::new("unix-defaults");
+        let xdg = tmp.path().join("xdg");
+        let home = tmp.path().join("home");
+
+        let (root, explicit) = resolve_cache_root(map_env(&[
+            ("XDG_CACHE_HOME", xdg.to_str().unwrap()),
+            ("HOME", home.to_str().unwrap()),
+        ]))
+        .unwrap();
+        assert!(!explicit);
+        assert_eq!(root, xdg.join("livekit-webrtc"));
+
+        // Per XDG spec, relative XDG_CACHE_HOME is ignored in favor of HOME.
+        let (root, explicit) = resolve_cache_root(map_env(&[
+            ("XDG_CACHE_HOME", "relative/cache"),
+            ("HOME", home.to_str().unwrap()),
+        ]))
+        .unwrap();
+        assert!(!explicit);
+        #[cfg(target_os = "macos")]
+        assert_eq!(root, home.join("Library/Caches/livekit-webrtc"));
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(root, home.join(".cache/livekit-webrtc"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_default_cache_uses_localappdata_then_userprofile() {
+        let tmp = TestDir::new("win-defaults");
+        let local = tmp.path().join("local");
+        let profile = tmp.path().join("profile");
+
+        let (root, explicit) = resolve_cache_root(map_env(&[
+            ("LOCALAPPDATA", local.to_str().unwrap()),
+            ("USERPROFILE", profile.to_str().unwrap()),
+        ]))
+        .unwrap();
+        assert!(!explicit);
+        assert_eq!(root, local.join("livekit-webrtc"));
+
+        let (root, explicit) =
+            resolve_cache_root(map_env(&[("USERPROFILE", profile.to_str().unwrap())])).unwrap();
+        assert!(!explicit);
+        assert_eq!(root, profile.join("AppData").join("Local").join("livekit-webrtc"));
+    }
+
+    #[test]
+    fn empty_env_paths_are_ignored() {
+        assert!(
+            non_empty_env_path(map_env(&[("LK_CUSTOM_WEBRTC", "")]), "LK_CUSTOM_WEBRTC").is_none()
+        );
+        assert_eq!(
+            non_empty_env_path(map_env(&[("LK_CUSTOM_WEBRTC", "/tmp/w")]), "LK_CUSTOM_WEBRTC"),
+            Some(PathBuf::from("/tmp/w"))
+        );
     }
 }

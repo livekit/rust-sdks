@@ -43,10 +43,11 @@ mod room_apis {
     }
 
     fn download_webrtc() {
-        let webrtc_dir = webrtc_sys_build::webrtc_dir();
-        if !webrtc_dir.exists() {
-            webrtc_sys_build::download_webrtc().unwrap();
-        }
+        println!("cargo:rerun-if-env-changed=LK_DEBUG_WEBRTC");
+        println!("cargo:rerun-if-env-changed=LK_CUSTOM_WEBRTC");
+        println!("cargo:rerun-if-env-changed=LK_WEBRTC_CACHE_DIR");
+        println!("cargo:rerun-if-env-changed=LK_WEBRTC_DISABLE_CACHE");
+        webrtc_sys_build::download_webrtc().unwrap();
     }
 
     /// Copy the webrtc license to `CARGO_MANIFEST_DIR`, used by the FFI release action.

@@ -27,6 +27,8 @@ fn main() {
 
     println!("cargo:rerun-if-env-changed=LK_DEBUG_WEBRTC");
     println!("cargo:rerun-if-env-changed=LK_CUSTOM_WEBRTC");
+    println!("cargo:rerun-if-env-changed=LK_WEBRTC_CACHE_DIR");
+    println!("cargo:rerun-if-env-changed=LK_WEBRTC_DISABLE_CACHE");
 
     let mut rust_files = vec![
         "src/peer_connection.rs",
@@ -105,13 +107,10 @@ fn main() {
         builder.file("src/desktop_capturer.cpp");
     }
 
+    webrtc_sys_build::download_webrtc().unwrap();
     let webrtc_dir = webrtc_sys_build::webrtc_dir();
     let webrtc_include = webrtc_dir.join("include");
     let webrtc_lib = webrtc_dir.join("lib");
-
-    if !webrtc_dir.exists() {
-        webrtc_sys_build::download_webrtc().unwrap();
-    }
 
     builder.includes(&[
         path::PathBuf::from("./include"),
