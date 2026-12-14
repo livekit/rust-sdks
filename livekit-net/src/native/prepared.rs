@@ -40,6 +40,7 @@ use tokio::{
     io::{AsyncRead, ReadBuf},
     net::TcpStream,
     runtime::{self, Handle},
+    task::AbortHandle,
 };
 
 use super::{direct::connect_tcp, tls, tls::Stream};
@@ -95,6 +96,17 @@ struct Prepared {
     runtime: runtime::Id,
     deadline: Instant,
     wall_deadline: SystemTime,
+    /// The task that closes the connection at its deadline, ended when the connection leaves
+    /// the slot.
+    expiry: Option<AbortOnDrop>,
+}
+
+struct AbortOnDrop(AbortHandle);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 impl Prepared {
@@ -199,7 +211,8 @@ impl PreparedSlot {
             .map_err(|_| TransportError::Timeout)??;
         let Ticket { generation, deadline, wall_deadline } = ticket;
         let runtime = runtime.id();
-        let prepared = Prepared { endpoint, stream, provider, runtime, deadline, wall_deadline };
+        let prepared =
+            Prepared { endpoint, stream, provider, runtime, deadline, wall_deadline, expiry: None };
         self.publish(generation, prepared);
         Ok(())
     }
@@ -233,24 +246,55 @@ impl PreparedSlot {
         // Moved into the task, so it clears the slot also when the runtime drops the task
         // before or while it sleeps.
         let expiry = Expiry { slot: self, generation };
-        tokio::spawn(async move {
-            let _expiry = expiry;
-            tokio::time::sleep_until(deadline.into()).await;
-        });
+        let task = AbortOnDrop(
+            tokio::spawn(async move {
+                let _expiry = expiry;
+                tokio::time::sleep_until(deadline.into()).await;
+            })
+            .abort_handle(),
+        );
+        // A generation publishes once, so a connection in the slot of `generation` is
+        // `prepared`. When a take or a newer generation came first, `task` ends after the guard
+        // drops.
+        let mut slot = self.lock();
+        if slot.generation == generation {
+            if let Some(parked) = &mut slot.parked {
+                parked.expiry = Some(task);
+            }
+        }
     }
 
     /// Takes the prepared connection when it goes to `url`'s endpoint, was opened on the
-    /// current runtime with the crypto provider the process still has, and is fresh and idle. A connection that fails a check is closed before
-    /// anything is written on it; one to another endpoint is kept.
+    /// current runtime with the crypto provider the process still has, and is fresh and idle. A
+    /// connection that fails a check is closed before anything is written on it; one to another
+    /// endpoint is kept. Logs why a connection in the slot is not taken.
     pub(super) async fn take(&self, url: &url::Url) -> Option<Stream> {
         let endpoint = Endpoint::try_from(url).ok()?;
         let runtime = Handle::try_current().ok()?.id();
-        let mut prepared = self.lock().parked.take_if(|prepared| prepared.endpoint == endpoint)?;
+        let (taken, elsewhere) = {
+            let mut slot = self.lock();
+            (slot.parked.take_if(|prepared| prepared.endpoint == endpoint), slot.parked.is_some())
+        };
+        let Some(mut prepared) = taken else {
+            if elsewhere {
+                log::debug!("not taking the prepared connection: it goes to another endpoint");
+            }
+            return None;
+        };
         // Another runtime's stream is not polled at all: its driver can be idle.
-        let usable = prepared.runtime == runtime
-            && prepared.provider.as_ref().is_none_or(tls::Provider::is_current)
-            && prepared.is_fresh();
-        (usable && prepared.is_idle().await).then_some(prepared.stream)
+        let reason = if prepared.runtime != runtime {
+            "it was opened on another runtime"
+        } else if !prepared.provider.as_ref().is_none_or(tls::Provider::is_current) {
+            "the process changed its crypto provider"
+        } else if !prepared.is_fresh() {
+            "it expired"
+        } else if !prepared.is_idle().await {
+            "the peer closed it, failed or sent data"
+        } else {
+            return Some(prepared.stream);
+        };
+        log::debug!("not taking the prepared connection: {reason}");
+        None
     }
 
     fn lock(&self) -> MutexGuard<'_, Slot> {
@@ -428,7 +472,15 @@ pub(super) mod tests {
         let stream = Stream::Plain(connect_tcp(&endpoint.host, endpoint.port).await.unwrap());
         let (deadline, wall_deadline) = (Instant::now() + LIFETIME, SystemTime::now() + LIFETIME);
         let runtime = Handle::current().id();
-        Prepared { endpoint, stream, provider: None, runtime, deadline, wall_deadline }
+        Prepared {
+            endpoint,
+            stream,
+            provider: None,
+            runtime,
+            deadline,
+            wall_deadline,
+            expiry: None,
+        }
     }
 
     fn is_parked() -> bool {
@@ -701,6 +753,28 @@ pub(super) mod tests {
         crate::cancel_prepared_ws_connection();
         assert!(closed(&mut socket).await, "the cancel left the kept connection open");
         assert!(!is_parked());
+    }
+
+    /// A cancel ends the expiry task of the connection it closes, before its deadline. A take and
+    /// a replace drop the connection the same way.
+    #[tokio::test]
+    async fn a_cancel_ends_the_expiry_task() {
+        let _slot = exclusive().await;
+        let (_listener, port) = bind("127.0.0.1").await.unwrap();
+        let url = url("ws", "127.0.0.1", port);
+        let metrics = Handle::current().metrics();
+        let baseline = metrics.num_alive_tasks();
+
+        for _ in 0..32 {
+            prepare(&url).await.unwrap();
+            SLOT.cancel();
+        }
+
+        let deadline = Instant::now() + PATIENCE;
+        while metrics.num_alive_tasks() > baseline && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(metrics.num_alive_tasks(), baseline, "expiry tasks outlived their connections");
     }
 
     #[test]

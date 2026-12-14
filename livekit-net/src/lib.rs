@@ -107,8 +107,9 @@ pub fn has_ws_client() -> bool {
 /// sends its upgrade request at once. [`WsPreparation::open`] then opens it.
 ///
 /// Call this before any slow step that picks the URL, such as a region lookup. One connection
-/// is kept per process: this closes the connection that an earlier preparation kept, and an
-/// earlier preparation still in flight keeps nothing. So does
+/// is kept per process: this closes at once the connection that an earlier preparation kept,
+/// before the slow step or the new connection setup ends, and an earlier preparation still in
+/// flight keeps nothing. So does
 /// [`cancel_prepared_ws_connection`].
 pub fn begin_ws_preparation() -> WsPreparation {
     WsPreparation {
@@ -131,8 +132,9 @@ impl WsPreparation {
     /// are ignored. The connection is kept only when no later preparation or cancel started
     /// first.
     ///
-    /// The connection is closed when no connect takes it within 30 s of
-    /// [`begin_ws_preparation`]. A connect does not take it once the server closed it or sent
+    /// A connect takes the connection only within 30 s of [`begin_ws_preparation`], checked on
+    /// both the monotonic and the wall clock. An untaken connection closes on a monotonic timer
+    /// that needs the Tokio runtime to run, so in a suspended process it can close later. A connect does not take it once the server closed it or sent
     /// anything on it, when the connect runs on another Tokio runtime, when the process
     /// installed another default crypto provider since, or when a proxy is set for the connect.
     ///

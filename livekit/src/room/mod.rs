@@ -639,8 +639,13 @@ impl Room {
     ///
     /// Then opens the TCP and TLS connection that the connect's signal WebSocket uses, to that
     /// region or to `url`. The connect sends its WebSocket upgrade on it at once, when it runs on
-    /// the same Tokio runtime. One connection is kept per process, and it is closed when no
-    /// connect takes it within 30 s of this call. No URL gets this when a proxy is set.
+    /// the same Tokio runtime. No URL gets this when a proxy is set.
+    ///
+    /// One connection is kept per process. A later `prepare_connection` closes the earlier
+    /// connection at once, also while its own region lookup or connection setup is still
+    /// pending. A connect takes the connection only within 30 s of this call, checked on both the
+    /// monotonic and the wall clock. An untaken connection closes on a monotonic timer that needs
+    /// the Tokio runtime to run, so in a suspended process it can close later.
     ///
     /// A `wss` URL gets this only when `rustls-tls-native-roots` is the only TLS feature. The
     /// prepared connection uses the SDK's rustls with the platform's native roots, from
