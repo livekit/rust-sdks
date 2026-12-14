@@ -176,8 +176,10 @@ jobs:
           def pins(lock):
               return {(p["name"], p["version"], p.get("source")) for p in tomllib.load(lock)["package"]}
           fixture, committed = pins(open(sys.argv[1], "rb")), pins(sys.stdin.buffer)
-          assert {"livekit-net", "livekit-net-native-tls-sibling"} <= {p[0] for p in fixture}, "no fixture entries"
-          drift = {p for p in fixture if p[0] != "livekit-net-native-tls-sibling"} - committed
+          own = ("livekit-net-native-tls-sibling", "0.0.0", None)
+          if own not in fixture or "livekit-net" not in {p[0] for p in fixture}:
+              sys.exit("::error::The fixture lock lacks its own or the livekit-net entry")
+          drift = fixture - {own} - committed
           sys.exit(f"::error::The fixture resolved versions that Cargo.lock does not pin: {drift}" if drift else None)
           ' $fixture/Cargo.lock
 
