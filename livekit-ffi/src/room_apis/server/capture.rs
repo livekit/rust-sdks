@@ -26,6 +26,7 @@ use livekit_capture::{
     video::pixel::{PixelVideoPump, PixelVideoSource},
 };
 use parking_lot::Mutex;
+use std::sync::{Arc, Weak};
 
 #[cfg(test)]
 use livekit_capture::audio::primitive::AudioFormat;
@@ -42,7 +43,9 @@ use livekit_capture::video::sources::gstreamer::GStreamerVideoSource;
 #[cfg(feature = "capture-pattern")]
 use livekit_capture::video::sources::pattern::PatternVideoSource;
 
-use super::{audio_source::FfiAudioSource, video_source::FfiVideoSource, FfiHandle, FfiServer};
+use super::{
+    audio_source::FfiAudioSource, video_source::FfiVideoSource, FfiConfig, FfiHandle, FfiServer,
+};
 #[cfg(feature = "capture-gstreamer")]
 use crate::conversion::capture::gstreamer_config_from_proto;
 #[cfg(feature = "capture-pattern")]
@@ -151,10 +154,12 @@ pub fn on_new_audio_capture_source(
     server: &'static FfiServer,
     request: proto::NewAudioCaptureSourceRequest,
 ) -> FfiResult<proto::NewAudioCaptureSourceResponse> {
+    let session =
+        server.config.lock().as_ref().map(Arc::downgrade).ok_or(FfiError::NotConfigured)?;
     let async_id = server.resolve_async_id(request.request_async_id);
     server.async_runtime.spawn(async move {
         let result = create_audio_pump(request).await;
-        let _ = finish_audio_capture_creation(server, async_id, result);
+        let _ = finish_audio_capture_creation(server, &session, async_id, result);
     });
     Ok(proto::NewAudioCaptureSourceResponse { async_id })
 }
@@ -188,28 +193,35 @@ async fn create_audio_pump(
     AudioPump::new(source?).map_err(|error| error.to_string())
 }
 
-/// Delivers an audio creation result and releases handles the client could not receive.
+/// Registers audio handles and delivers the result to the session that requested it.
 fn finish_audio_capture_creation(
     server: &'static FfiServer,
+    session: &Weak<FfiConfig>,
     async_id: u64,
     result: Result<AudioPump<Box<dyn PcmAudioSource>>, String>,
 ) -> FfiResult<()> {
-    let (message, handles) = match result {
-        Ok(pump) => {
-            let source = register_audio_capture_source(server, pump);
-            let handles = (source.handle.id, source.info.audio_source.handle.id);
-            (proto::new_audio_capture_source_callback::Message::Source(source), Some(handles))
+    let session = session.upgrade().ok_or(FfiError::NotConfigured)?;
+    let message = {
+        let config = server.config.lock();
+        if !config.as_ref().is_some_and(|active| Arc::ptr_eq(active, &session)) {
+            return Err(FfiError::NotConfigured);
         }
-        Err(error) => (proto::new_audio_capture_source_callback::Message::Error(error), None),
+
+        // Disposal clears the config under this lock before collecting handles.
+        match result {
+            Ok(pump) => proto::new_audio_capture_source_callback::Message::Source(
+                register_audio_capture_source(server, pump),
+            ),
+            Err(error) => proto::new_audio_capture_source_callback::Message::Error(error),
+        }
     };
-    let delivery = server.send_event(proto::ffi_event::Message::NewAudioCaptureSource(
-        proto::NewAudioCaptureSourceCallback { async_id, message: Some(message) },
-    ));
-    if let (Err(_), Some((capture, audio))) = (&delivery, handles) {
-        server.drop_handle(capture);
-        server.drop_handle(audio);
-    }
-    delivery
+
+    (session.callback_fn)(proto::FfiEvent {
+        message: Some(proto::ffi_event::Message::NewAudioCaptureSource(
+            proto::NewAudioCaptureSourceCallback { async_id, message: Some(message) },
+        )),
+    });
+    Ok(())
 }
 
 fn register_audio_capture_source(
@@ -744,18 +756,28 @@ mod tests {
         }
     }
 
-    /// Verifies both handles are released when creation completes after disposal.
+    /// Verifies late audio creation is discarded after disposal, including after setup runs again.
     #[serial_test::serial]
     #[test]
-    fn audio_capture_releases_handles_when_callback_cannot_be_delivered() {
+    fn audio_capture_discards_results_from_disposed_session() {
         let server = server();
-        for async_id in 1..=2 {
-            server.setup(FfiConfig {
-                callback_fn: Arc::new(|_| {}),
+        for reinitialize in [false, true] {
+            let (event_tx, event_rx) = mpsc::sync_channel(1);
+            let config = FfiConfig {
+                callback_fn: Arc::new(move |event| {
+                    if let Some(proto::ffi_event::Message::NewAudioCaptureSource(_)) = event.message
+                    {
+                        let _ = event_tx.try_send(());
+                    }
+                }),
                 capture_logs: false,
                 sdk: "livekit-ffi-test".into(),
                 sdk_version: "test".into(),
-            });
+            };
+            server.setup(config.clone());
+            // A concurrent completion may still hold the old configuration alive.
+            let starting_config = server.config.lock().as_ref().unwrap().clone();
+            let session = Arc::downgrade(&starting_config);
 
             let lifetime = Arc::new(());
             let weak = Arc::downgrade(&lifetime);
@@ -763,13 +785,22 @@ mod tests {
                 Box::new(TrackedAudioSource { _lifetime: lifetime });
             let pump = AudioPump::new(source).unwrap();
             server.async_runtime.block_on(server.dispose());
+            if reinitialize {
+                server.setup(config);
+            }
 
             assert!(matches!(
-                finish_audio_capture_creation(server, async_id, Ok(pump)),
+                finish_audio_capture_creation(server, &session, 1, Ok(pump)),
                 Err(FfiError::NotConfigured)
             ));
+            assert!(matches!(
+                finish_audio_capture_creation(server, &session, 2, Err("setup failed".into())),
+                Err(FfiError::NotConfigured)
+            ));
+            assert!(event_rx.try_recv().is_err());
             assert!(weak.upgrade().is_none());
             assert!(server.ffi_handles.is_empty());
+            server.async_runtime.block_on(server.dispose());
         }
     }
 }
