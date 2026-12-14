@@ -13,7 +13,10 @@
 // limitations under the License.
 
 use crate::proto;
-use livekit_capture::{video::encoded::EncodedVideoCodec, video::primitive::VideoResolution};
+use livekit_capture::{
+    audio::primitive::AudioFormat, video::encoded::EncodedVideoCodec,
+    video::primitive::VideoResolution,
+};
 
 #[cfg(any(feature = "capture-gstreamer", feature = "capture-pattern"))]
 use crate::{FfiError, FfiResult};
@@ -29,6 +32,18 @@ use livekit_capture::video::sources::pattern::{Pattern, PatternVideoSourceConfig
 impl From<proto::VideoSourceResolution> for VideoResolution {
     fn from(resolution: proto::VideoSourceResolution) -> Self {
         Self::new(resolution.width, resolution.height)
+    }
+}
+
+impl From<proto::AudioFormat> for AudioFormat {
+    fn from(format: proto::AudioFormat) -> Self {
+        Self::new(format.sample_rate, format.num_channels)
+    }
+}
+
+impl From<AudioFormat> for proto::AudioFormat {
+    fn from(format: AudioFormat) -> Self {
+        Self { sample_rate: format.sample_rate, num_channels: format.num_channels }
     }
 }
 

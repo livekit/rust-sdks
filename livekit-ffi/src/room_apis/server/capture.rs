@@ -27,7 +27,7 @@ use livekit_capture::{
 };
 use parking_lot::Mutex;
 
-#[cfg(any(feature = "capture-gstreamer", feature = "capture-tone", test))]
+#[cfg(test)]
 use livekit_capture::audio::primitive::AudioFormat;
 #[cfg(feature = "capture-gstreamer")]
 use livekit_capture::audio::sources::gstreamer::{
@@ -168,16 +168,16 @@ async fn create_audio_pump(
         proto::new_audio_capture_source_request::Config::Gstreamer(config) => Ok(Box::new(
             GStreamerAudioSource::new(GStreamerAudioSourceConfig {
                 pipeline: config.pipeline,
-                audio_format: AudioFormat::new(config.sample_rate, config.num_channels),
+                audio_format: config.audio_format.into(),
             })
             .map_err(|error| error.to_string())?,
         )),
         #[cfg(feature = "capture-tone")]
         proto::new_audio_capture_source_request::Config::Tone(config) => Ok(Box::new(
             ToneSource::new(ToneSourceConfig {
-                frequency_hz: config.frequency_hz(),
-                amplitude: config.amplitude(),
-                audio_format: AudioFormat::new(config.sample_rate, config.num_channels),
+                frequency_hz: config.frequency_hz.ok_or("missing tone frequency_hz")?,
+                amplitude: config.amplitude.ok_or("missing tone amplitude")?,
+                audio_format: config.audio_format.into(),
             })
             .await
             .map_err(|error| error.to_string())?,
@@ -216,7 +216,7 @@ fn register_audio_capture_source(
     server: &'static FfiServer,
     pump: AudioPump<Box<dyn PcmAudioSource>>,
 ) -> proto::OwnedAudioCaptureSource {
-    let format = pump.format();
+    let audio_format = pump.format().into();
     let stop = pump.stop_handle();
     let source_handle = server.next_id();
     let ffi_source = FfiAudioSource {
@@ -240,9 +240,7 @@ fn register_audio_capture_source(
     proto::OwnedAudioCaptureSource {
         handle: proto::FfiOwnedHandle { id: capture_handle },
         info: proto::AudioCaptureSourceInfo {
-            sample_rate: format.sample_rate,
-            num_channels: format.num_channels,
-            samples_per_channel: format.samples_per_channel(),
+            audio_format,
             audio_source: proto::OwnedAudioSource {
                 handle: proto::FfiOwnedHandle { id: source_handle },
                 info: source_info,
@@ -695,15 +693,36 @@ mod tests {
         let request = proto::NewAudioCaptureSourceRequest {
             config: Some(proto::new_audio_capture_source_request::Config::Tone(
                 proto::ToneAudioSourceConfig {
-                    sample_rate: audio_format.sample_rate,
-                    num_channels: audio_format.num_channels,
+                    audio_format: audio_format.into(),
                     frequency_hz: Some(440.0),
-                    amplitude: Some(0.25),
+                    amplitude: Some(0.0),
                 },
             )),
             request_async_id: None,
         };
         assert_eq!(create_audio_pump(request).await.unwrap().format(), audio_format);
+    }
+
+    /// Checks that omitted tone settings are rejected.
+    #[cfg(feature = "capture-tone")]
+    #[tokio::test]
+    async fn tone_capture_rejects_omitted_settings() {
+        for (frequency_hz, amplitude, error) in [
+            (None, Some(0.0), "missing tone frequency_hz"),
+            (Some(440.0), None, "missing tone amplitude"),
+        ] {
+            let request = proto::NewAudioCaptureSourceRequest {
+                config: Some(proto::new_audio_capture_source_request::Config::Tone(
+                    proto::ToneAudioSourceConfig {
+                        audio_format: AudioFormat::new(48_000, 1).into(),
+                        frequency_hz,
+                        amplitude,
+                    },
+                )),
+                request_async_id: None,
+            };
+            assert_eq!(create_audio_pump(request).await.unwrap_err(), error);
+        }
     }
 
     /// Observes whether the pending audio pump still owns its source.

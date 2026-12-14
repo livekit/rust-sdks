@@ -20,7 +20,7 @@ use livekit::{
 use std::{borrow::Cow, fmt, io, time::Duration};
 
 /// Maximum interleaved sample count in WebRTC's native AudioFrame.
-const MAX_RTC_FRAME_SAMPLES: u32 = 7_680;
+const MAX_RTC_FRAME_SAMPLES: usize = 7_680;
 
 /// Error returned when creating an audio pump.
 #[derive(Debug, thiserror::Error)]
@@ -62,18 +62,13 @@ impl<S: PcmAudioSource> AudioPump<S> {
     /// Returns [`AudioPumpError::InvalidQueueSize`] for an unsupported queue duration.
     pub fn with_queue_size(source: S, queue_size: Duration) -> Result<Self, AudioPumpError> {
         let format = source.format();
-        let sample_rate = format.sample_rate;
-        let num_channels = format.num_channels;
-        if format
-            .samples_per_channel()
-            .checked_mul(num_channels)
-            .is_none_or(|samples| samples > MAX_RTC_FRAME_SAMPLES)
-        {
-            return Err(AudioPumpError::UnsupportedAudioFormat);
-        }
         if !format.is_valid() {
             return Err(AudioPumpError::InvalidAudioFormat);
         }
+        if format.samples_per_frame() > MAX_RTC_FRAME_SAMPLES {
+            return Err(AudioPumpError::UnsupportedAudioFormat);
+        }
+        let AudioFormat { sample_rate, num_channels } = format;
         let Ok(queue_size_ms) = u32::try_from(queue_size.as_millis()) else {
             return Err(AudioPumpError::InvalidQueueSize);
         };
@@ -307,12 +302,8 @@ mod tests {
     fn pump_validates_rtc_frame_capacity() {
         let source = |channels| FakeSource(VecDeque::new(), AudioFormat::new(192_000, channels));
         assert!(AudioPump::new(source(4)).is_ok());
-        for channels in [6, u32::MAX] {
-            assert!(matches!(
-                AudioPump::new(source(channels)),
-                Err(AudioPumpError::UnsupportedAudioFormat)
-            ));
-        }
+        assert!(matches!(AudioPump::new(source(6)), Err(AudioPumpError::UnsupportedAudioFormat)));
+        assert!(AudioPump::new(source(u32::MAX)).is_err());
     }
 
     /// Tests queue durations before conversion and native allocation.

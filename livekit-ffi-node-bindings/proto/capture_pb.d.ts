@@ -231,6 +231,41 @@ export declare class GstreamerVideoSourceConfig extends Message<GstreamerVideoSo
 }
 
 /**
+ * Fixed PCM format for 10 ms audio capture frames.
+ *
+ * @generated from message livekit.proto.AudioFormat
+ */
+export declare class AudioFormat extends Message<AudioFormat> {
+  /**
+   * Samples per second in each channel.
+   *
+   * @generated from field: required uint32 sample_rate = 1;
+   */
+  sampleRate?: number;
+
+  /**
+   * Number of interleaved channels.
+   *
+   * @generated from field: required uint32 num_channels = 2;
+   */
+  numChannels?: number;
+
+  constructor(data?: PartialMessage<AudioFormat>);
+
+  static readonly runtime: typeof proto2;
+  static readonly typeName = "livekit.proto.AudioFormat";
+  static readonly fields: FieldList;
+
+  static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): AudioFormat;
+
+  static fromJson(jsonValue: JsonValue, options?: Partial<JsonReadOptions>): AudioFormat;
+
+  static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): AudioFormat;
+
+  static equals(a: AudioFormat | PlainMessage<AudioFormat> | undefined, b: AudioFormat | PlainMessage<AudioFormat> | undefined): boolean;
+}
+
+/**
  * PCM S16LE interleaved ingest in 10 ms frames from `appsink name=lk_audio_appsink`.
  *
  * @generated from message livekit.proto.GstreamerAudioSourceConfig
@@ -242,18 +277,9 @@ export declare class GstreamerAudioSourceConfig extends Message<GstreamerAudioSo
   pipeline?: string;
 
   /**
-   * Output sample rate in Hz.
-   *
-   * @generated from field: required uint32 sample_rate = 2;
+   * @generated from field: required livekit.proto.AudioFormat audio_format = 4;
    */
-  sampleRate?: number;
-
-  /**
-   * Number of interleaved output channels.
-   *
-   * @generated from field: required uint32 num_channels = 3;
-   */
-  numChannels?: number;
+  audioFormat?: AudioFormat;
 
   constructor(data?: PartialMessage<GstreamerAudioSourceConfig>);
 
@@ -277,28 +303,19 @@ export declare class GstreamerAudioSourceConfig extends Message<GstreamerAudioSo
  */
 export declare class ToneAudioSourceConfig extends Message<ToneAudioSourceConfig> {
   /**
-   * @generated from field: optional double frequency_hz = 1 [default = 440];
+   * @generated from field: optional double frequency_hz = 1;
    */
   frequencyHz?: number;
 
   /**
-   * @generated from field: optional double amplitude = 2 [default = 0.25];
+   * @generated from field: optional double amplitude = 2;
    */
   amplitude?: number;
 
   /**
-   * Output sample rate in Hz.
-   *
-   * @generated from field: required uint32 sample_rate = 3;
+   * @generated from field: required livekit.proto.AudioFormat audio_format = 5;
    */
-  sampleRate?: number;
-
-  /**
-   * Number of interleaved output channels.
-   *
-   * @generated from field: required uint32 num_channels = 4;
-   */
-  numChannels?: number;
+  audioFormat?: AudioFormat;
 
   constructor(data?: PartialMessage<ToneAudioSourceConfig>);
 
@@ -320,26 +337,16 @@ export declare class ToneAudioSourceConfig extends Message<ToneAudioSourceConfig
  */
 export declare class AudioCaptureSourceInfo extends Message<AudioCaptureSourceInfo> {
   /**
-   * @generated from field: required uint32 sample_rate = 1;
-   */
-  sampleRate?: number;
-
-  /**
-   * @generated from field: required uint32 num_channels = 2;
-   */
-  numChannels?: number;
-
-  /**
-   * @generated from field: required uint32 samples_per_channel = 3;
-   */
-  samplesPerChannel?: number;
-
-  /**
    * Pass this handle to CreateAudioTrackRequest.
    *
    * @generated from field: required livekit.proto.OwnedAudioSource audio_source = 4;
    */
   audioSource?: OwnedAudioSource;
+
+  /**
+   * @generated from field: required livekit.proto.AudioFormat audio_format = 5;
+   */
+  audioFormat?: AudioFormat;
 
   constructor(data?: PartialMessage<AudioCaptureSourceInfo>);
 
@@ -1030,4 +1037,3 @@ export declare class JoinCaptureCallback extends Message<JoinCaptureCallback> {
 
   static equals(a: JoinCaptureCallback | PlainMessage<JoinCaptureCallback> | undefined, b: JoinCaptureCallback | PlainMessage<JoinCaptureCallback> | undefined): boolean;
 }
-
