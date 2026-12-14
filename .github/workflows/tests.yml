@@ -139,6 +139,28 @@ jobs:
             libxcomposite-dev \
             libglib2.0-dev
 
+      - name: Test livekit-net with native-tls from a sibling crate
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          # Not a workspace member: seed its lock from the committed one, and fail when it
+          # resolved a package that the committed lock does not pin.
+          fixture=livekit-net/tests/native-tls-sibling
+          git show HEAD:Cargo.lock > $fixture/Cargo.lock
+          HTTPS_PROXY= https_proxy= cargo test --verbose --target ${{ matrix.target }} \
+            --target-dir target --manifest-path $fixture/Cargo.toml
+          git show HEAD:Cargo.lock | python3 -c '
+          import sys, tomllib
+          def pins(lock):
+              return {(p["name"], p["version"], p.get("source")) for p in tomllib.load(lock)["package"]}
+          fixture, committed = pins(open(sys.argv[1], "rb")), pins(sys.stdin.buffer)
+          own = ("livekit-net-native-tls-sibling", "0.0.0", None)
+          if own not in fixture or "livekit-net" not in {p[0] for p in fixture}:
+              sys.exit("::error::The fixture lock lacks its own or the livekit-net entry")
+          drift = fixture - {own} - committed
+          sys.exit(f"::error::The fixture resolved versions that Cargo.lock does not pin: {drift}" if drift else None)
+          ' $fixture/Cargo.lock
+
       - name: Run LiveKit dev server
         uses: livekit/dev-server-action@61e2b4dcb170dd3591e0c9b0db3c3fe5db93b500
         with:
@@ -165,23 +187,6 @@ jobs:
           # The https redirect test needs a TLS backend; native alone has none.
           cargo test --verbose --target ${{ matrix.target }} -p livekit-net --features native,rustls-tls-webpki-roots
           cargo test --verbose --target ${{ matrix.target }} -p livekit-signaling --features native
-          # Not a workspace member: seed its lock from the committed one, and fail when it
-          # resolved a package that the committed lock does not pin.
-          fixture=livekit-net/tests/native-tls-sibling
-          git show HEAD:Cargo.lock > $fixture/Cargo.lock
-          HTTPS_PROXY= https_proxy= cargo test --verbose --target ${{ matrix.target }} \
-            --target-dir target --manifest-path $fixture/Cargo.toml
-          git show HEAD:Cargo.lock | python3 -c '
-          import sys, tomllib
-          def pins(lock):
-              return {(p["name"], p["version"], p.get("source")) for p in tomllib.load(lock)["package"]}
-          fixture, committed = pins(open(sys.argv[1], "rb")), pins(sys.stdin.buffer)
-          own = ("livekit-net-native-tls-sibling", "0.0.0", None)
-          if own not in fixture or "livekit-net" not in {p[0] for p in fixture}:
-              sys.exit("::error::The fixture lock lacks its own or the livekit-net entry")
-          drift = fixture - {own} - committed
-          sys.exit(f"::error::The fixture resolved versions that Cargo.lock does not pin: {drift}" if drift else None)
-          ' $fixture/Cargo.lock
 
       # These live behind livekit-ffi's non-default `core-modules` feature, so a
       # workspace-wide `cargo test` does not reach them. Before the
