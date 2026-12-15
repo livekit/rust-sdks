@@ -25,11 +25,6 @@ fn main() {
     let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap();
     let is_desktop = target_os == "linux" || target_os == "windows" || target_os == "macos";
 
-    println!("cargo:rerun-if-env-changed=LK_DEBUG_WEBRTC");
-    println!("cargo:rerun-if-env-changed=LK_CUSTOM_WEBRTC");
-    println!("cargo:rerun-if-env-changed=LK_WEBRTC_CACHE_DIR");
-    println!("cargo:rerun-if-env-changed=LK_WEBRTC_DISABLE_CACHE");
-
     let mut rust_files = vec![
         "src/peer_connection.rs",
         "src/peer_connection_factory.rs",

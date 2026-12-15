@@ -43,10 +43,6 @@ mod room_apis {
     }
 
     fn download_webrtc() {
-        println!("cargo:rerun-if-env-changed=LK_DEBUG_WEBRTC");
-        println!("cargo:rerun-if-env-changed=LK_CUSTOM_WEBRTC");
-        println!("cargo:rerun-if-env-changed=LK_WEBRTC_CACHE_DIR");
-        println!("cargo:rerun-if-env-changed=LK_WEBRTC_DISABLE_CACHE");
         webrtc_sys_build::download_webrtc().unwrap();
     }
 
