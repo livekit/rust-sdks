@@ -60,6 +60,8 @@ pub use self::{
     e2ee::{manager::E2eeManager, E2eeOptions},
     participant::{ClientCapability, ParticipantKind, ParticipantKindDetail, ParticipantState},
 };
+#[cfg(feature = "__lk-e2e-test")]
+pub use crate::rtc_engine::HoldSignalCloses;
 pub use crate::rtc_engine::SimulateScenario;
 use crate::{
     e2ee::data_track::{DataTrackDecryptionProvider, DataTrackEncryptionProvider},
@@ -1095,6 +1097,32 @@ impl Room {
     #[cfg(feature = "__lk-e2e-test")]
     pub fn drop_disconnected_updates(&self, enabled: bool) {
         self.inner.rtc_engine.drop_disconnected_updates(enabled);
+    }
+
+    /// Test-only: hold back every signal close from now on, so it reaches the engine late.
+    /// See [`HoldSignalCloses`].
+    #[cfg(feature = "__lk-e2e-test")]
+    pub fn hold_signal_closes(&self, until: HoldSignalCloses) {
+        self.inner.rtc_engine.hold_signal_closes(until);
+    }
+
+    /// Test-only: how many signal closes are held.
+    #[cfg(feature = "__lk-e2e-test")]
+    pub fn held_signal_close_count(&self) -> usize {
+        self.inner.rtc_engine.held_signal_close_count()
+    }
+
+    /// Test-only: deliver the held signal closes now and stop holding.
+    #[cfg(feature = "__lk-e2e-test")]
+    pub fn release_held_signal_closes(&self) {
+        self.inner.rtc_engine.release_held_signal_closes();
+    }
+
+    /// Test-only: act as if the server sent `Leave{action: Resume}`, as it does when it
+    /// moves the participant to another server.
+    #[cfg(feature = "__lk-e2e-test")]
+    pub fn simulate_server_move(&self) {
+        self.inner.rtc_engine.simulate_server_move();
     }
 
     /// Test-only: the publisher transport's current connection state. Lets a test assert
