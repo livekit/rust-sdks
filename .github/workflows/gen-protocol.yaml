@@ -20,6 +20,9 @@ on:
     paths:
       - livekit-protocol/**
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
   PACKAGE_DIR: ./livekit-protocol
