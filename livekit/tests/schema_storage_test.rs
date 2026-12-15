@@ -73,15 +73,33 @@ async fn test_define_schema_over_limit() -> Result<()> {
 
 #[cfg(feature = "__lk-e2e-test")]
 #[test_log::test(tokio::test)]
-async fn test_define_schema_duplicate() -> Result<()> {
-    let (room, _) = test_rooms_with_options([schema_writer()]).await?.pop().unwrap();
+async fn test_define_schema_replace() -> Result<()> {
+    let mut rooms = test_rooms_with_options([TestRoomOptions::default(), schema_writer()]).await?;
+    let (pub_room, _) = rooms.pop().unwrap();
+    let (sub_room, _) = rooms.pop().unwrap();
+    let identity = pub_room.local_participant().identity();
+
+    let id = DataTrackSchemaId::new("some_schema", DataTrackSchemaEncoding::JsonSchema);
+    let initial = "a".repeat(MAX_SCHEMA_DEFINITION_SIZE);
+    let updated = "b".repeat(MAX_SCHEMA_DEFINITION_SIZE);
+
+    pub_room.local_participant().define_schema(id.clone(), initial).await?;
+    pub_room.local_participant().define_schema(id.clone(), updated.clone()).await?;
+
+    let retrieved = sub_room.local_participant().get_schema(id, identity).await?;
+    assert_eq!(retrieved, updated);
+
+    Ok(())
+}
+
+#[cfg(feature = "__lk-e2e-test")]
+#[test_log::test(tokio::test)]
+async fn test_define_schema_unauthorized() -> Result<()> {
+    let (room, _) = test_rooms(1).await?.pop().unwrap();
 
     let id = DataTrackSchemaId::new("some_schema", DataTrackSchemaEncoding::JsonSchema);
     let definition = "a".repeat(MAX_SCHEMA_DEFINITION_SIZE);
 
-    room.local_participant().define_schema(id.clone(), definition.clone()).await?;
-
-    // Define the same schema again
     let result = room.local_participant().define_schema(id, definition).await;
     assert!(result.is_err());
 
