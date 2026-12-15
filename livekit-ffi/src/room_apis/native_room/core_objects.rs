@@ -15,8 +15,23 @@
 //! Core handles preserve independent object identity and terminal state; traits adapt owned observations only.
 pub use livekit::{
     participant::Participant as FfiParticipant,
-    publication::TrackPublication as FfiTrackPublication, track::Track as FfiTrack,
+    publication::TrackPublication as FfiTrackPublication, track::Track as FfiTrack, Room,
 };
+
+pub(crate) trait RoomView {
+    /// Room values and live membership at one room revision.
+    fn observation(&self) -> super::NativeRoomObservation;
+    /// The local participant. It stays valid after the room closed.
+    fn local(&self) -> std::sync::Arc<FfiParticipant>;
+}
+impl RoomView for Room {
+    fn observation(&self) -> super::NativeRoomObservation {
+        self.observed_state().into()
+    }
+    fn local(&self) -> std::sync::Arc<FfiParticipant> {
+        std::sync::Arc::new(FfiParticipant::Local(self.local_participant()))
+    }
+}
 
 pub(crate) trait ParticipantView {
     /// A complete participant value and live children, each with its own observation clock.

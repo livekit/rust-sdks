@@ -115,6 +115,13 @@ use livekit::prelude::{ParticipantIdentity, ParticipantSid, TrackSid};
 use livekit_common::ClientCapability;
 #[cfg(feature = "room-apis")]
 use room_apis::native_room::{core_objects::*, *};
+// Types that the room commands of `core_objects.udl` name.
+#[cfg(feature = "room-apis")]
+use {
+    data_stream::{common::*, outgoing::*},
+    data_track::{common::DataTrackSchemaId, local::*},
+    livekit_datatrack::api::PublishError,
+};
 #[cfg(feature = "room-apis")]
 uniffi::include_scaffolding!("core_objects");
 #[cfg(feature = "core-modules")]

@@ -164,6 +164,11 @@ publication controls, data, streams, RPC and encryption. Capture devices, raw fr
 source/sink adapters, startup media inputs and typed RTC statistics are deferred to a
 separate media stack. Telemetry remains available. The legacy protobuf/C API is unchanged.
 
+`connect_room(url, token, options, cancel)` returns the two values of the core
+`Room::connect`, and the membership at that moment: the room, its events, and one state
+record. The exported room is the core `livekit::Room` under its own name. No struct of this
+crate wraps it.
+
 Use `default_room_options()` to obtain Rust defaults and edit the returned record.
 `None` clears encryption/layered SDKs or resets the stream-limit override. The effective
 stream-limit query uses the same core rule as the receiver; no host default table exists.
@@ -174,13 +179,13 @@ media stack; compiling this consumer is not a full-v2 compatibility claim.
 
 ## Native room controls
 
-`FfiRoom.publish_dtmf(code, digit, destination_identities)` sends through
+`Room.publish_dtmf(code, digit, destination_identities)` sends through
 public core's reliable DTMF path; empty destinations use core broadcast semantics.
 Core sends this packet without data E2EE even in encrypted rooms. Incoming packets
 appear as `NativeRoomEvent::DtmfReceived { code, digit, participant_identity }`;
-optional fields retain core absence. Event payloads count against cursor bounds.
+optional fields retain core absence.
 
-`FfiRoom.set_track_subscription_permissions(all_participants_allowed,
+`Room.set_track_subscription_permissions(all_participants_allowed,
 permissions)` accepts `NativeTrackPermission { participant_identity, allow_all,
 allowed_track_sids }`. Invalid SIDs fail with `InvalidState`; successful completion
 means core stored the desired permissions; it does not guarantee the signaling request
@@ -188,7 +193,7 @@ was sent or acknowledged by the SFU. Current core
 may retain stale permission/attached-track status after revoking an existing subscription;
 the wrapper does not synthesize status or callbacks to conceal that limit.
 
-`FfiRoom.set_publication_video_quality(publication, VideoQuality::{Low, Medium, High})`
+`Room.set_publication_video_quality(publication, VideoQuality::{Low, Medium, High})`
 requires a remote video publication and requests the highest acceptable simulcast
 layer. Core ignores requests for non-simulcast tracks and may select lower quality
 under bandwidth pressure. This does not add FPS, volume or server-layer diagnostics.
@@ -198,40 +203,40 @@ no command supervisor, admission queue or result-forwarding channel.
 No transcription export or private-core adapter is included.
 
 Reader `wait_closed` remains a room-apis-only export; core-modules retains the shipped
-reader protocols without new requirements. It observes closure independently and does
-not establish ordering against room event-cursor opens.
+reader protocols without new requirements. It observes closure independently of the room
+events.
 
 ### Thin typed room boundary
 
-`FfiRoom` is independently usable through generated UniFFI bindings. It owns the
-core connection and exposes commands without a native SDK wrapper. The separate
-protobuf `server::room::FfiRoom` is unchanged.
+The typed boundary exports the core room. It adds no room object, no state machine and no
+task of its own. The separate protobuf `server::room::FfiRoom` is unchanged. The Swift and
+Kotlin bindings name the core room `FfiRoom` through the rename table in `uniffi.toml`,
+because each mobile SDK has a public `Room` class.
 
-The one connect/event task is retained because dropping a core connect future has
-no documented transport-cleanup guarantee. Cancellation returns promptly while the driver retains a late connect result for cleanup. `disconnect` waits up
-to ten seconds for that driver and returns `ShutdownTimeout` if cleanup is still running.
-The room retains the task handle and the complete core close future: a later disconnect
-can await completion again. A permanently stalled core can retain this owner until process
-exit; a timeout does not mark teardown complete or finish the event cursor. Successful
-late connections are closed without installing their snapshot or emitting connected events.
-An unwinding driver panic reports an internal shutdown error; release builds abort on panic.
-Ordinary commands are
-owned by their UniFFI futures and use core completion/error behavior on disconnect.
-Dropping a caller aborts its runtime hop via tokio-util; ordinary completion joins it.
-Core track-publication receivers own their pending registry entries, so dropping either
-an ordinary or startup publication removes only that registration. The low-level Rust
-`RtcEngine::connect` startup receivers are now awaitable `PendingTrack` guards rather
-than raw Tokio oneshot receivers. This does not retract
-an AddTrack request already sent to the server or guarantee server-side rollback.
-The hop is necessary because synchronous WebRTC work within a poll must not block
-Swift’s cooperative executor.
+Lifecycle is the lifecycle of the core room:
 
-Snapshots are foreign value conversions, not a second mutable room model. Core
-participant/publication handles retain membership in receiver order so the initial
-snapshot cannot include a later join before its event. Values are read from core on
-demand and can be newer than the event. Revisions delimit cursor start/overflow
-recovery snapshots and ordered updates. The bounded queue carries payload events
-that cannot be reconstructed from core state; its limits protect slow consumers.
+- No room exists before the connection. `cancel` ends the wait of `connect_room` at once
+  with `Cancelled`. A connection that completes later has no owner, and the core closes it.
+- `shutdown()` asks the room to close and returns at once. `closed()` waits for the end, and
+  the caller sets the limit of that wait. Both are core methods.
+- A room that the last handle releases closes itself (`Drop` on the core `Room`).
+- The server can end the room. Then the events end and `closed()` returns.
+
+`FfiRoomEvents` is the core event receiver. `next()` returns the next event, or `None` at
+the end. `cancel()` is synchronous and ends the stream. The queue is not bounded, as in the
+core. Events carry no revision: the consumer starts from the state of `connect_room` and
+applies each event. Values are read from the core on demand and can be newer than an event.
+
+The readers (`next()` of events, `closed()`, the state waits) are polled in
+place, on the thread of the caller. No task holds a value that a dropped call could lose.
+The core sends an event only after it released its state lock, so a waker can read the room.
+Each command still runs on the FFI runtime, because WebRTC can block during an ordinary poll
+and Swift's cooperative executor must not block. The command future owns that hop: a
+dropped caller aborts it, and an ordinary completion joins it.
+
+A track publication that the caller drops removes only its own pending registration. This
+does not retract an AddTrack request that the server already has.
+
 Publication commands validate the supplied participant/publication instances against current
 core membership after the runtime hop. Unpublish compares the expected instance at removal;
 a replaced SID cannot redirect a command. Removal may race after validation, and accepted

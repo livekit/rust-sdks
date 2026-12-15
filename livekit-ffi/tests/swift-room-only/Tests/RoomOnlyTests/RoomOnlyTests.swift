@@ -20,53 +20,56 @@ import Testing
 // each retained native handle remains independently observable after the room changes.
 @Suite(.timeLimit(.minutes(1)))
 struct RoomOnlyTests {
-    @Test func defaultsAndTerminalWaits() async throws {
+    static let server = ProcessInfo.processInfo.environment["ROOM_ONLY_SERVER"] == "1"
+    static let url = ProcessInfo.processInfo.environment["LK_TEST_URL"] ?? "ws://127.0.0.1:19480"
+
+    @Test func defaults() throws {
         let options = defaultRoomOptions()
         #expect(options.autoSubscribe)
         #expect(options.encryption == nil)
         #expect(try effectiveStreamPayloadBytes(value: 0) == 0)
-        let room = FfiRoom()
-        let cursor = room.events(options: .init())
+    }
+
+    // No room exists before the connection. The cancel object ends the connect.
+    @Test func cancelBeforeConnect() async throws {
+        let cancel = NativeStateWait()
+        cancel.cancel()
+        await #expect(throws: FfiRoomError.Cancelled) {
+            _ = try await connectRoom(url: Self.url, token: "unused", options: defaultRoomOptions(), cancel: cancel)
+        }
+    }
+
+    @Test(.enabled(if: server)) func terminalWaits() async throws {
+        let room = try await connect(name: "room-only-waits-\(UUID())").room
         let first = NativeStateWait()
         let sibling = NativeStateWait()
         let initial = try #require(await first.roomDidChange(room: room, since: nil))
-        #expect(initial.values.connection == .idle)
+        #expect(initial.values.connection == .connected)
         // Explicit cancellation is portable. Running outside an onCancel handler avoids
         // synchronously waking UniFFI while Swift holds its task cancellation lock.
         await Task.detached { first.cancel() }.value
         #expect(await first.roomDidChange(room: room, since: initial.revision) == nil)
-        try await room.disconnect()
-        let terminal = try #require(await sibling.roomDidChange(room: room, since: initial.revision))
+        room.shutdown()
+        await room.closed()
+        let terminal = room.observation()
         #expect(terminal.terminal)
         #expect(terminal.values.connection == .disconnected)
-        #expect(initial.values.connection == .idle)
+        #expect(initial.values.connection == .connected, "A historical value does not change")
         #expect(await sibling.roomDidChange(room: room, since: terminal.revision) == nil)
-        while try await cursor.next() != nil {}
         await #expect(throws: FfiRoomError.Closed) { try await room.setName(name: "closed") }
     }
 
-    @Test func cancelBeforeConnect() async throws {
-        let room = FfiRoom()
-        room.cancel()
-        await #expect(throws: FfiRoomError.Cancelled) {
-            _ = try await room.connect(url: "ws://127.0.0.1:19480", token: "unused", options: defaultRoomOptions())
-        }
-        try await room.disconnect()
-        #expect(room.observation().terminal)
-    }
-
-    @Test(.enabled(if: ProcessInfo.processInfo.environment["ROOM_ONLY_SERVER"] == "1"), arguments: 0..<3)
-    func realRoomSnapshotsOrderedEventsAndCleanup(round: Int) async throws {
-        let room = FfiRoom()
-        let events = room.events(options: .init())
+    @Test(.enabled(if: server), arguments: 0..<3)
+    func realRoomStateOrderedEventsAndCleanup(round: Int) async throws {
         let name = "room-only-\(round)-\(UUID())"
         weak var released: FfiParticipant?
         do {
-            let initial = try await room.connect(
-                url: ProcessInfo.processInfo.environment["LK_TEST_URL"] ?? "ws://127.0.0.1:19480",
-                token: token(name: name), options: defaultRoomOptions())
-            let participant = try #require(initial.localParticipant)
+            let connection = try await connect(name: name)
+            let room = connection.room
+            let events = connection.events
+            let participant = connection.state.localParticipant
             released = participant
+            #expect(connection.state.room.name == name)
             #expect(participant.identity() == "direct")
             #expect(participant.isLocal())
             let observer = NativeStateWait()
@@ -74,12 +77,9 @@ struct RoomOnlyTests {
             let historical = participant.observation()
             try await room.setMetadata(metadata: "first")
             try await room.setMetadata(metadata: "second")
-            var sequence = initial.revision
             var received: [String] = []
-            while let update = try await events.next() {
-                #expect(update.revision > sequence)
-                sequence = update.revision
-                if case let .participantMetadataChanged(value, _, metadata) = update.event,
+            while let event = await events.next() {
+                if case let .participantMetadataChanged(value, _, metadata) = event,
                    value.identity() == "direct" {
                     received.append(metadata)
                     if metadata == "second" { break }
@@ -92,24 +92,20 @@ struct RoomOnlyTests {
             await Task.detached { observer.cancel() }.value
             #expect(await observer.participantDidChange(participant: participant, since: changed.revision) == nil)
             #expect(await sibling.participantDidChange(participant: participant, since: historical.revision)?.values.metadata == "second")
-            try await room.disconnect()
+            room.shutdown()
+            await room.closed()
             let terminal = participant.observation()
             #expect(terminal.terminal)
             #expect(await sibling.participantDidChange(participant: participant, since: terminal.revision) == nil)
             #expect(room.observation().terminal)
-            while try await events.next() != nil {}
-        } catch {
-            room.cancel()
-            try await room.disconnect()
-            throw error
+            // The events end with the room.
+            while await events.next() != nil {}
         }
         #expect(released == nil)
     }
 
     @Test(.enabled(if: ProcessInfo.processInfo.environment["ROOM_ONLY_PEER"] != nil))
     func remotePublicationFromCorePeer() async throws {
-        let room = FfiRoom()
-        let events = room.events(options: .init())
         let name = "room-only-peer-\(UUID())"
         let process = Process()
         process.executableURL = URL(fileURLWithPath: try #require(ProcessInfo.processInfo.environment["ROOM_ONLY_PEER"]))
@@ -121,12 +117,14 @@ struct RoomOnlyTests {
                 continuation.finish()
             }
         }
-        defer { if process.isRunning { process.terminate() }; events.cancel(); room.cancel() }
-        _ = try await room.connect(url: ProcessInfo.processInfo.environment["LK_TEST_URL"] ?? "ws://127.0.0.1:19480", token: token(name: name), options: defaultRoomOptions())
+        let connection = try await connect(name: name)
+        let room = connection.room
+        let events = connection.events
+        defer { if process.isRunning { process.terminate() }; events.cancel(); room.shutdown() }
         try process.run()
         var association: FfiPublication?
-        while let update = try await events.next() {
-            if case let .trackSubscribed(publication, _) = update.event {
+        while let event = await events.next() {
+            if case let .trackSubscribed(publication, _) = event {
                 association = publication
                 break
             }
@@ -141,8 +139,8 @@ struct RoomOnlyTests {
         #expect(track.observation().values.name == "core source")
         try await room.setPublicationEnabled(publication: publication, enabled: false)
         try await room.setPublicationEnabled(publication: publication, enabled: true)
-        while let update = try await events.next() {
-            if case .participantDisconnected = update.event { break }
+        while let event = await events.next() {
+            if case .participantDisconnected = event { break }
         }
         #expect(publication.participant.observation().terminal)
         #expect(publication.publication.observation().terminal)
@@ -151,8 +149,13 @@ struct RoomOnlyTests {
         await #expect(throws: (any Error).self) {
             try await room.setPublicationEnabled(publication: publication, enabled: false)
         }
-        try await room.disconnect()
+        room.shutdown()
+        await room.closed()
         for await status in exited { #expect(status == 0) }
+    }
+
+    private func connect(name: String) async throws -> FfiRoomConnection {
+        try await connectRoom(url: Self.url, token: token(name: name), options: defaultRoomOptions(), cancel: NativeStateWait())
     }
 
     private func token(name: String) throws -> String {
@@ -198,8 +201,9 @@ private func cancellingNative<T>(_ cancel: @escaping @Sendable () -> Void,
 }
 
 extension RoomOnlyTests {
-    @Test(arguments: [false, true]) func taskCancellationKeepsSiblingWaitAlive(parkFirst: Bool) async throws {
-        let room = FfiRoom()
+    @Test(.enabled(if: server), arguments: [false, true])
+    func taskCancellationKeepsSiblingWaitAlive(parkFirst: Bool) async throws {
+        let room = try await connect(name: "room-only-cancel-\(UUID())").room
         let wait = NativeStateWait()
         let sibling = NativeStateWait()
         let initial = room.observation()
@@ -211,8 +215,10 @@ extension RoomOnlyTests {
         if parkFirst { try await Task.sleep(for: .milliseconds(20)) }
         pending.cancel()
         await #expect(throws: CancellationError.self) { _ = try await pending.value }
-        #expect(room.observation().values.connection == .idle)
-        try await room.disconnect()
-        #expect(await sibling.roomDidChange(room: room, since: initial.revision)?.terminal == true)
+        #expect(room.observation().values.connection == .connected)
+        room.shutdown()
+        #expect(await sibling.roomDidChange(room: room, since: initial.revision) != nil)
+        await room.closed()
+        #expect(room.observation().terminal)
     }
 }

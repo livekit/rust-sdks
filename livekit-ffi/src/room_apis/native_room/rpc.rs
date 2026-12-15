@@ -14,11 +14,11 @@
 
 //! Deadline-bound RPC calls and replies through the room's core RPC transport.
 
-use super::{FfiRoom, FfiRoomError, NativeRoomEvent};
+use super::{live, FfiRoomError, FfiRoomEvents, Room};
 use livekit::participant::{PerformRpcData, RpcError, RpcErrorCode};
 use parking_lot::Mutex;
 use std::{sync::Arc, time::Duration};
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc::error::TrySendError, oneshot};
 
 fn rpc_room_error(error: FfiRoomError) -> RpcError {
     RpcError::built_in(RpcErrorCode::SendFailed, Some(error.to_string()))
@@ -78,7 +78,7 @@ pub struct NativeRpcInvocationInfo {
 
 /// A one-shot reply handle. Dropping it rejects the invocation; late replies return false.
 // Core accepts a Rust closure returning a future, not an external reply object.
-// This adapter owns the oneshot sender needed to answer via the event cursor;
+// This adapter owns the oneshot sender needed to answer via the event stream;
 // it enforces one response and does not copy or replace core RPC routing.
 #[derive(uniffi::Object, Debug)]
 pub struct NativeRpcInvocation {
@@ -106,20 +106,37 @@ impl NativeRpcInvocation {
     }
 }
 impl NativeRpcInvocation {
-    pub(super) fn payload_bytes(&self) -> usize {
-        self.info.payload.len()
-    }
-
     fn complete(&self, value: Result<String, RpcError>) -> bool {
         self.reply.lock().take().is_some_and(|reply| reply.send(value).is_ok())
     }
 }
 
-#[uniffi::export]
-impl FfiRoom {
-    /// Performs an RPC on the core transport, preserving its error code and data.
-    pub async fn perform_rpc(&self, options: NativeRpcOptions) -> Result<String, NativeRpcError> {
-        let room = self.shared.room().map_err(rpc_room_error)?;
+pub(crate) trait RoomRpc {
+    /// Calls an RPC method of another participant and waits for its reply.
+    async fn perform_rpc(
+        self: Arc<Self>,
+        options: NativeRpcOptions,
+    ) -> Result<String, NativeRpcError>;
+    /// Registers `method`. Its requests arrive on `events` as
+    /// [`NativeRoomEvent::RpcRequested`](super::NativeRoomEvent::RpcRequested).
+    ///
+    /// A request fails with `RecipientDisconnected` after `events` ended, so a missing consumer
+    /// does not look like a rejection by the application.
+    async fn register_rpc_method(
+        self: Arc<Self>,
+        method: String,
+        events: Arc<FfiRoomEvents>,
+    ) -> Result<(), FfiRoomError>;
+    /// Removes the handler of `method`.
+    async fn unregister_rpc_method(self: Arc<Self>, method: String) -> Result<(), FfiRoomError>;
+}
+
+impl RoomRpc for Room {
+    async fn perform_rpc(
+        self: Arc<Self>,
+        options: NativeRpcOptions,
+    ) -> Result<String, NativeRpcError> {
+        let room = live(&self).map_err(rpc_room_error)?;
         super::on_runtime(async move {
             let data = PerformRpcData {
                 destination_identity: options.destination_identity,
@@ -136,25 +153,18 @@ impl FfiRoom {
         .map_err(Into::into)
     }
 
-    /// Registers an RPC method. Requests arrive on the ordered room event cursor.
-    /// At most 64 incoming invocations can wait for foreign replies per room.
-    pub async fn register_rpc_method(&self, method: String) -> Result<(), FfiRoomError> {
-        let room = self.shared.room()?;
-        let weak = Arc::downgrade(&self.shared);
+    async fn register_rpc_method(
+        self: Arc<Self>,
+        method: String,
+        events: Arc<FfiRoomEvents>,
+    ) -> Result<(), FfiRoomError> {
+        let room = live(&self)?;
+        let (requests, ended) = events.rpc();
+        let gone = || RpcError::built_in(RpcErrorCode::RecipientDisconnected, None);
         let _runtime = crate::FFI_SERVER.async_runtime.enter();
         room.local_participant().register_rpc_method(method.clone(), move |data| {
-            let weak = weak.clone();
-            let method = method.clone();
+            let (requests, ended, method) = (requests.clone(), ended.clone(), method.clone());
             Box::pin(async move {
-                let shared = weak.upgrade().ok_or_else(|| {
-                    RpcError::built_in(RpcErrorCode::RecipientDisconnected, None)
-                })?;
-                let _permit = shared.rpc_slots.try_acquire().map_err(|_| {
-                    RpcError::built_in(
-                        RpcErrorCode::ApplicationError,
-                        Some("Too many pending RPC requests".into()),
-                    )
-                })?;
                 let (reply, receive) = oneshot::channel();
                 let timeout = data.response_timeout;
                 let invocation = Arc::new(NativeRpcInvocation {
@@ -167,14 +177,18 @@ impl FfiRoom {
                     },
                     reply: Mutex::new(Some(reply)),
                 });
-                shared.update(|inner| {
-                    if inner.terminal.is_none() {
-                        inner.emit(NativeRoomEvent::RpcRequested { invocation });
-                    }
-                });
-                // Core owns this callback future; shutdown must release the foreign reply wait.
+                // ponytail: the bound counts the requests that wait for the consumer, not the
+                // handlers that run. Add a semaphore if foreign handlers pile up.
+                requests.try_send(invocation).map_err(|error| match error {
+                    TrySendError::Full(_) => RpcError::built_in(
+                        RpcErrorCode::ApplicationError,
+                        Some("Too many pending RPC requests".into()),
+                    ),
+                    TrySendError::Closed(_) => gone(),
+                })?;
+                // The core owns this future. The end of the events releases the reply wait.
                 let result = tokio::select! {
-                    _ = shared.terminated() => return Err(RpcError::built_in(RpcErrorCode::RecipientDisconnected, None)),
+                    () = ended.cancelled() => return Err(gone()),
                     result = tokio::time::timeout(timeout, receive) => result,
                 };
                 match result {
@@ -190,9 +204,8 @@ impl FfiRoom {
         Ok(())
     }
 
-    /// Stops accepting new invocations of this method; pending replies keep their deadline.
-    pub async fn unregister_rpc_method(&self, method: String) -> Result<(), FfiRoomError> {
-        let room = self.shared.room()?;
+    async fn unregister_rpc_method(self: Arc<Self>, method: String) -> Result<(), FfiRoomError> {
+        let room = live(&self)?;
         super::on_runtime(async move {
             room.local_participant().unregister_rpc_method(method);
             Ok(())

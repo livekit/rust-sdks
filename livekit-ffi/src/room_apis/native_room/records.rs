@@ -133,17 +133,14 @@ pub enum DataPacketKind {
     Reliable,
 }
 
-/// The lifecycle of a [`FfiRoom`](super::FfiRoom).
+/// The lifecycle of a [`Room`](super::Room).
 ///
 /// `Disconnected` is final. A new connection needs a new room.
 // This is room state, not a lossy replacement for core ConnectionState (also
-// exported directly below): Idle/Connecting precede any core Room, and terminal
-// Disconnected belongs to the room after the Room has gone away.
+// exported directly below): no room exists before the connection, so the core
+// Connecting state never shows, and Disconnected is final.
 #[derive(uniffi::Enum, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NativeConnectionState {
-    /// The room exists and `connect` was not called.
-    Idle,
-    Connecting,
     Connected,
     Reconnecting,
     Disconnected,
@@ -173,17 +170,11 @@ pub enum FfiRoomError {
     Rtc { kind: NativeRtcFailureKind, reason: String },
     #[error("track is already published")]
     TrackAlreadyPublished,
-    /// The consumer did not keep up and the event backlog passed its limit.
-    #[error("event backlog overflow at {items} items and {bytes} bytes")]
-    Overflow { items: u32, bytes: u64 },
     /// The Rust core does not have this capability.
     #[error("unsupported: {reason}")]
     Unsupported { reason: String },
     #[error("internal failure: {reason}")]
     Internal { reason: String },
-    /// The shutdown deadline elapsed; the room still owns the running cleanup.
-    #[error("shutdown is still running")]
-    ShutdownTimeout,
 }
 
 /// Returns `true` when `error` means that the room or cursor ended.
@@ -213,18 +204,7 @@ pub enum ContinualGatheringPolicy {
     GatherContinually,
 }
 
-/// Bounds the one ordered event backlog by item count and payload bytes.
-#[derive(uniffi::Record, Clone, Copy, Debug)]
-pub struct NativeEventCursorOptions {
-    /// Largest number of events that wait for the consumer.
-    #[uniffi(default = 4096)]
-    pub max_items: u32,
-    /// Largest sum of payload bytes that waits for the consumer.
-    #[uniffi(default = 16777216)]
-    pub max_bytes: u64,
-}
-
-/// Options for [`FfiRoom::publish_data`](super::FfiRoom::publish_data).
+/// Options for [`Room::publish_data`](super::Room::publish_data).
 // Core takes DataPacket including payload; this existing command splits payload
 // into its own argument. Reliable maps to the two DataPacketKind variants and
 // destination strings become ParticipantIdentity without changing their values.
@@ -283,25 +263,16 @@ impl FfiPublication {
     }
 }
 
-/// Ordered room membership at a revision, with live core-backed object properties.
-// Core has no cursor-revision record. This aggregates actual RoomInfo and core
-// handles with receiver-ordered membership; it does not copy their properties
-// into mobile snapshots. Live property reads may be newer than this revision.
+/// The membership at the moment of the connection, as core handles.
+///
+/// The consumer folds the events of [`FfiRoomEvents`](super::FfiRoomEvents) into this value
+/// when it needs every transition in order. For the latest values, use the observations.
 #[derive(uniffi::Record, Clone, Debug)]
 pub struct FfiRoomState {
-    /// Remote data track publications known at this revision.
-    pub data_tracks: Vec<Arc<crate::data_track::remote::RemoteDataTrack>>,
-    /// Position in the ordered event stream; core values are read on demand.
-    pub revision: u64,
-    pub connection: NativeConnectionState,
-    /// `None` until the room is `Disconnected`.
-    pub disconnect_reason: Option<DisconnectReason>,
-    /// `None` before the first connection.
-    pub room: Option<RoomInfo>,
-    pub local_participant: Option<Arc<FfiParticipant>>,
-    /// Ordered by participant identity.
+    pub room: RoomInfo,
+    pub local_participant: Arc<FfiParticipant>,
     pub remote_participants: Vec<Arc<FfiParticipant>>,
-    /// Local and remote publications, ordered by track SID.
+    /// Local and remote publications.
     pub publications: Vec<FfiPublication>,
 }
 
@@ -510,14 +481,6 @@ impl std::fmt::Debug for NativeRoomEvent {
         };
         f.debug_struct(name).finish_non_exhaustive()
     }
-}
-
-/// Couples an event to its receiver-order sequence; this is not a deep child-state revision.
-#[derive(uniffi::Record, Clone, Debug)]
-pub struct NativeRoomUpdate {
-    /// The revision of [`FfiRoomState`] after this event.
-    pub revision: u64,
-    pub event: NativeRoomEvent,
 }
 
 /// Core publication audio features, without classification loss.

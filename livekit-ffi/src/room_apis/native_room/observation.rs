@@ -149,12 +149,11 @@ impl From<StateSnapshot<TrackValues>> for NativeTrackState {
     }
 }
 
-/// FfiRoom owns preconnect/terminal lifecycle; RoomInfo is the original core value.
+/// Room owns preconnect/terminal lifecycle; RoomInfo is the original core value.
 #[derive(Clone, uniffi::Record)]
 pub struct NativeRoomValues {
     pub connection: NativeConnectionState,
-    pub disconnect_reason: Option<DisconnectReason>,
-    pub room: Option<RoomInfo>,
+    pub room: RoomInfo,
 }
 
 /// Room values and live membership, not an atomic snapshot of the child graph.
@@ -163,98 +162,30 @@ pub struct NativeRoomObservation {
     pub revision: u64,
     pub terminal: bool,
     pub values: NativeRoomValues,
-    pub local_participant: Option<Arc<FfiParticipant>>,
     pub remote_participants: Vec<Arc<FfiParticipant>>,
     pub active_speakers: Vec<Arc<FfiParticipant>>,
-    pub data_tracks: Vec<Arc<crate::data_track::remote::RemoteDataTrack>>,
 }
 
-impl Inner {
-    fn observation(&self) -> (NativeRoomObservation, Option<(Arc<Room>, u64)>) {
-        let (room_info, remote_participants, active_speakers, core) = if let Some(room) = &self.room
-        {
-            let snapshot = room.observed_state();
-            (
-                Some(snapshot.value.info),
-                snapshot.value.remote_participants,
-                snapshot.value.active_speakers,
-                Some((room.clone(), snapshot.revision)),
-            )
-        } else {
-            (self.final_room_info.clone(), Vec::new(), Vec::new(), None)
-        };
-        let core_revision =
-            core.as_ref().map_or(self.retired_core_revision, |(_, revision)| *revision);
-        let mut data_tracks: Vec<_> = self.data_tracks.iter().collect();
-        data_tracks.sort_by(|a, b| a.0.cmp(b.0));
-        let result = NativeRoomObservation {
-            // Both counters belong to this one FfiRoom, never reset, and cannot
-            // change while their respective snapshot locks are held. Core's final
-            // revision is retained when its owning handle is released on shutdown.
-            revision: self.revision.checked_add(core_revision).expect("room revision exhausted"),
-            terminal: self.finished,
-            values: NativeRoomValues {
-                connection: self.connection,
-                disconnect_reason: self.disconnect_reason,
-                room: room_info,
-            },
-            local_participant: self
-                .room
-                .as_ref()
-                .map(|room| Arc::new(Participant::Local(room.local_participant()))),
-            remote_participants: remote_participants
+impl From<StateSnapshot<livekit::RoomObservation>> for NativeRoomObservation {
+    fn from(s: StateSnapshot<livekit::RoomObservation>) -> Self {
+        Self {
+            revision: s.revision,
+            terminal: s.terminal,
+            remote_participants: s
+                .value
+                .remote_participants
                 .into_iter()
                 .map(|(_, p)| Arc::new(Participant::Remote(p)))
                 .collect(),
-            active_speakers: active_speakers.into_iter().map(Arc::new).collect(),
-            data_tracks: data_tracks.into_iter().map(|(_, track)| track.clone()).collect(),
-        };
-        (result, core)
-    }
-}
-
-#[uniffi::export]
-impl FfiRoom {
-    /// Captures room values plus live membership. Child objects carry their own revisions.
-    pub fn observation(&self) -> NativeRoomObservation {
-        self.shared.inner.read().observation().0
-    }
-}
-
-impl FfiRoom {
-    /// Returns the state when its revision is not `since`. Returns `None`
-    /// after the terminal state, which has the last revision.
-    async fn observation_did_change(&self, since: Option<u64>) -> Option<NativeRoomObservation> {
-        loop {
-            let (state, core, own_revision) = {
-                let inner = self.shared.inner.read();
-                let (state, core) = inner.observation();
-                (state, core, inner.revision)
-            };
-            if since != Some(state.revision) {
-                return Some(state);
-            }
-            if state.terminal {
-                return None;
-            }
-            // Each wait compares with the revision that was read above, so a
-            // change between the read and the wait ends the wait at once.
-            let own_changed = async {
-                self.shared.inner.wait(|inner| ready_if(inner.revision != own_revision)).await;
-            };
-            let core_changed = async {
-                if let Some((room, revision)) = core {
-                    if room.state_did_change(Some(revision)).await.is_some() {
-                        return;
-                    }
-                }
-                // Core EOF is followed by the FFI driver's final lifecycle commit.
-                std::future::pending::<()>().await;
-            };
-            tokio::select! {
-                _ = own_changed => (),
-                _ = core_changed => (),
-            }
+            active_speakers: s.value.active_speakers.into_iter().map(Arc::new).collect(),
+            values: NativeRoomValues {
+                connection: match s.value.info.state {
+                    ConnectionState::Connected => NativeConnectionState::Connected,
+                    ConnectionState::Reconnecting => NativeConnectionState::Reconnecting,
+                    ConnectionState::Disconnected => NativeConnectionState::Disconnected,
+                },
+                room: s.value.info,
+            },
         }
     }
 }
@@ -275,7 +206,10 @@ pub struct NativeStateWait(CancellationToken);
 impl NativeStateWait {
     /// Runs one wait. Each poll tests the cancel first, so a cancel wins over
     /// a state that became ready before that poll.
-    async fn until_cancelled<T>(&self, wait: impl Future<Output = Option<T>>) -> Option<T> {
+    pub(super) async fn until_cancelled<T>(
+        &self,
+        wait: impl Future<Output = Option<T>>,
+    ) -> Option<T> {
         tokio::select! {
             biased;
             () = self.0.cancelled() => None,
@@ -294,10 +228,10 @@ impl NativeStateWait {
     /// Waits for room values or membership that differ from `since`.
     pub async fn room_did_change(
         &self,
-        room: Arc<FfiRoom>,
+        room: Arc<Room>,
         since: Option<u64>,
     ) -> Option<NativeRoomObservation> {
-        self.until_cancelled(room.observation_did_change(since)).await
+        self.until_cancelled(room.state_did_change(since)).await.map(Into::into)
     }
 
     /// Waits for participant values or publications that differ from `since`.

@@ -12,9 +12,7 @@ In another terminal, with the repository Rust toolchain and native build prerequ
 export LK_TEST_URL=ws://127.0.0.1:19480
 export LK_TEST_API_KEY=devkey
 export LK_TEST_API_SECRET=secret
-cargo test --locked -p livekit-ffi --lib --no-default-features --features room-apis-bundled-transport cancel_races_a_real_connect -- --ignored
-cargo test --locked -p livekit-ffi --lib --no-default-features --features room-apis-bundled-transport late_connect_success_is_closed_without_installing_or_emitting_connected -- --ignored
-cargo test --locked -p livekit-ffi --lib --no-default-features --features room-apis-bundled-transport cancel_during_connect_returns_at_once
+cargo test --locked -p livekit-ffi --lib --no-default-features --features room-apis-bundled-transport native_room:: -- --include-ignored --test-threads=1
 ```
 
 The fixture was validated with livekit-server 1.13.11. It advertises loopback
@@ -24,9 +22,8 @@ signaling HTTP listener to 127.0.0.1 does not provide that isolation. Keep this
 fixture local; it is not a production server configuration.
 
 The two-second test connect option bounds signaling, not the separate
-15-second ICE establishment wait. The ten-second FFI shutdown deadline is
-unchanged. A multi-interface server can spend that deadline establishing ICE
-before it reaches the room lifecycle being tested.
+15-second ICE establishment wait. A multi-interface server can spend that time
+establishing ICE before it reaches the room lifecycle being tested.
 
 Keep all three checks: the six-timing real-connect race asserts shutdown,
 owner release and server membership cleanup; the gated late-success test

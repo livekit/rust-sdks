@@ -221,3 +221,8 @@ dart = { no-default-features = true, features = ["core-modules"], crate-type = "
 
 [lib]
 crate-type = ["lib", "staticlib", "cdylib"]
+
+# The example joins a room through the core crate, which `core-modules` builds leave out.
+[[example]]
+name = "room_only_peer"
+required-features = ["room-apis-bundled-transport"]
