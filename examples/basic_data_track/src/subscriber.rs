@@ -11,7 +11,8 @@ async fn main() -> Result<()> {
     let url = env::var("LIVEKIT_URL").expect("LIVEKIT_URL is not set");
     let token = env::var("LIVEKIT_TOKEN").expect("LIVEKIT_TOKEN is not set");
 
-    let (_, rx) = Room::connect(&url, &token, RoomOptions::default()).await?;
+    // Keep the room: a room that nobody holds closes itself.
+    let (_room, rx) = Room::connect(&url, &token, RoomOptions::default()).await?;
 
     tokio::select! {
         _ = handle_publications(rx) => {}

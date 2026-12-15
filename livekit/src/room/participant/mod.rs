@@ -842,8 +842,9 @@ mod observation_tests {
         struct SnapshotRoomOnWake(std::sync::Weak<crate::room::RoomSession>);
         impl std::task::Wake for SnapshotRoomOnWake {
             fn wake(self: Arc<Self>) {
-                let room = crate::Room { inner: self.0.upgrade().unwrap() };
-                assert!(!room.observed_state().terminal);
+                // Not through a `Room` value: its drop closes the room.
+                let room = self.0.upgrade().unwrap();
+                assert!(!room.state.snapshot(crate::room::RoomOwnedState::capture).terminal);
             }
         }
         let waker =
