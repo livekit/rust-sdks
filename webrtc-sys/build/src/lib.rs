@@ -202,19 +202,29 @@ fn open_lock_file(lock_path: &Path) -> io::Result<fs::File> {
 /// Opening a preexisting lock file alone is insufficient on Unix when the directory itself is
 /// read-only (`0555`) while the lock file remains owner-writable.
 fn probe_dir_writable(dir: &Path) -> bool {
+    static PROBE_SEQ: AtomicU64 = AtomicU64::new(0);
+    probe_dir_writable_with(dir, || PROBE_SEQ.fetch_add(1, Ordering::Relaxed))
+}
+
+fn probe_dir_writable_with(dir: &Path, mut next_seq: impl FnMut() -> u64) -> bool {
     if fs::create_dir_all(dir).is_err() {
         return false;
     }
-    static PROBE_SEQ: AtomicU64 = AtomicU64::new(0);
-    let seq = PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let probe = dir.join(format!(".livekit-webrtc-probe-{}-{seq}", std::process::id()));
-    match fs::create_dir(&probe) {
-        Ok(()) => {
-            let _ = fs::remove_dir(&probe);
-            true
+    const MAX_PROBE_ATTEMPTS: usize = 64;
+    let pid = std::process::id();
+    for _ in 0..MAX_PROBE_ATTEMPTS {
+        let seq = next_seq();
+        let probe = dir.join(format!(".livekit-webrtc-probe-{pid}-{seq}"));
+        match fs::create_dir(&probe) {
+            Ok(()) => {
+                let _ = fs::remove_dir(&probe);
+                return true;
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return false,
         }
-        Err(_) => false,
     }
+    false
 }
 
 fn can_populate_cache_dir(tag_dir: &Path, triple: &str) -> bool {
@@ -851,6 +861,27 @@ mod tests {
             resolve_cache_root(map_env(&[("USERPROFILE", profile.to_str().unwrap())])).unwrap();
         assert!(!explicit);
         assert_eq!(root, profile.join("AppData").join("Local").join("livekit-webrtc"));
+    }
+
+    #[test]
+    fn probe_dir_writable_retries_colliding_probe_names() {
+        let tmp = TestDir::new("probe-collision");
+        let dir = tmp.path().join("cache-tag");
+        fs::create_dir_all(&dir).unwrap();
+
+        let pid = std::process::id();
+        // Precreate both a colliding directory and a colliding regular file.
+        fs::create_dir(dir.join(format!(".livekit-webrtc-probe-{pid}-0"))).unwrap();
+        fs::write(dir.join(format!(".livekit-webrtc-probe-{pid}-1")), b"stale").unwrap();
+
+        let mut seq = 0u64;
+        assert!(probe_dir_writable_with(&dir, || {
+            let current = seq;
+            seq += 1;
+            current
+        }));
+        assert_eq!(seq, 3);
+        assert!(!dir.join(format!(".livekit-webrtc-probe-{pid}-2")).exists());
     }
 
     #[test]
