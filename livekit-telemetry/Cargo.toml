@@ -36,6 +36,9 @@ uniffi = { workspace = true, features = ["scaffolding-ffi-buffer-fns"], optional
 # `livekit_net::set_http_client`, or the build enables `livekit-net/native` and a TLS feature.
 net = ["dep:livekit-net"]
 uniffi = ["dep:uniffi"]
+# A task-local session for log lines (`context`). It needs the task API of tokio, which the rest
+# of this crate does not use.
+context = ["tokio/rt"]
 
 [dev-dependencies]
 tokio = { workspace = true, default-features = false, features = ["rt", "rt-multi-thread", "macros", "sync", "time", "test-util", "net", "io-util"] }

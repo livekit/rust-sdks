@@ -22,7 +22,9 @@
 //! on a self-hosted server sends nothing.
 //!
 //! The warnings and errors that this crate and the signal client log are reported too, with
-//! tokens masked. They do not depend on the logger or the log level of the application.
+//! tokens masked. They do not depend on the logger or the log level of the application. A line
+//! from the connect of a room or from a task of the room is reported with that room. Any other
+//! line, such as one from a call that the application makes later, is reported with the process.
 //!
 //! ```
 //! # #[tokio::main]

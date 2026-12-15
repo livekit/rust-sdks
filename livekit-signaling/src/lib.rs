@@ -475,7 +475,7 @@ impl SignalClient {
         let handle_success = |inner: Arc<SignalInner>, join_response, stream_events| {
             let (emitter, events) = mpsc::unbounded_channel();
             let signal_task =
-                tokio::spawn(signal_task(inner.clone(), emitter.clone(), stream_events));
+                logging::spawn(signal_task(inner.clone(), emitter.clone(), stream_events));
             // Cancelled after the transport came up: the signal task owns it now and closes it.
             if cancel.is_cancelled() {
                 return Err(SignalError::Cancelled);
@@ -627,7 +627,7 @@ impl SignalClient {
 
         let (reconnect_response, stream_events) = self.inner.restart(reason).await?;
         let signal_task =
-            tokio::spawn(signal_task(self.inner.clone(), self.emitter.clone(), stream_events));
+            logging::spawn(signal_task(self.inner.clone(), self.emitter.clone(), stream_events));
 
         *self.handle.lock() = Some(signal_task);
         // Cancelled after the transport came up: the signal task owns it now and closes it.

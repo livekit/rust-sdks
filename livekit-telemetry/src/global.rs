@@ -393,6 +393,9 @@ pub fn log_with(record: impl FnOnce() -> Option<LogRecord>) {
 /// A warning or an error that a LiveKit Rust crate logged, as a [`LogRecord::core`] record on the
 /// installed pipeline. While there is none, `body` is not formatted. The crates call this next to
 /// their `log` macro, so the record does not depend on the logger of the application.
+///
+/// With the `context` feature, a line from a task inside `Scope::in_context` is filed under
+/// that session and goes to its pipeline.
 pub fn log_core(
     severity: Severity,
     logger: &str,
@@ -400,7 +403,12 @@ pub fn log_core(
     line: Option<u32>,
     body: std::fmt::Arguments<'_>,
 ) {
-    log_with(|| Some(LogRecord::core(severity, logger, file, line, body)));
+    let record = || LogRecord::core(severity, logger, file, line, body);
+    #[cfg(feature = "context")]
+    if crate::context::with_session(|session| session.log(record())).is_some() {
+        return;
+    }
+    log_with(|| Some(record()));
 }
 
 /// [`Telemetry::device_event`] on the installed pipeline.

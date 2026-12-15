@@ -19,7 +19,7 @@
 
 #[cfg(feature = "telemetry")]
 use std::{collections::HashMap, sync::Arc, time::Duration};
-use std::{fmt::Debug, sync::Weak};
+use std::{fmt::Debug, future::Future, sync::Weak};
 
 use livekit_protocol as proto;
 use livekit_signaling::SignalOptions;
@@ -62,6 +62,17 @@ impl RoomTelemetry {
         let telemetry = Self::default();
         telemetry.token_refreshed(token);
         telemetry
+    }
+
+    /// Runs `future` as work of this room: the warnings and errors that it logs are reported
+    /// under the session of the room. Its tasks keep that context if they start with
+    /// [`spawn`](crate::logging::spawn).
+    pub async fn in_context<F: Future>(self, future: F) -> F::Output {
+        #[cfg(feature = "telemetry")]
+        if let Some(scope) = &self.scope {
+            return scope.in_context(future).await;
+        }
+        future.await
     }
 
     /// The room holds a new token: the pipeline authorizes its uploads with it.
@@ -179,7 +190,7 @@ impl RoomTelemetry {
         #[cfg(feature = "telemetry")]
         if let Some(scope) = self.scope.clone() {
             let stats_due = self.stats_due.clone();
-            return Some(tokio::spawn(async move {
+            return Some(crate::logging::spawn(async move {
                 tokio::select! {
                     _ = close_rx.recv() => {}
                     _ = poll_stats(&scope, &stats_due, &room) => {}

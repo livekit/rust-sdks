@@ -428,7 +428,7 @@ impl RemoteParticipant {
             move |publication, subscribed| {
                 let rtc_engine = rtc_engine.clone();
                 let psid = psid.clone();
-                tokio::spawn(async move {
+                crate::logging::spawn(async move {
                     let tsid: String = publication.sid().into();
                     let update_subscription = proto::UpdateSubscription {
                         track_sids: vec![tsid.clone()],
@@ -472,7 +472,7 @@ impl RemoteParticipant {
             let rtc_engine = self.inner.rtc_engine.clone();
             move |publication, enabled| {
                 let rtc_engine = rtc_engine.clone();
-                tokio::spawn(async move {
+                crate::logging::spawn(async move {
                     let tsid: String = publication.sid().into();
                     let TrackDimension(width, height) = publication.dimension();
                     let update_track_settings = proto::UpdateTrackSettings {
@@ -496,7 +496,7 @@ impl RemoteParticipant {
             let rtc_engine = self.inner.rtc_engine.clone();
             move |publication, dimension| {
                 let rtc_engine = rtc_engine.clone();
-                tokio::spawn(async move {
+                crate::logging::spawn(async move {
                     let tsid: String = publication.sid().into();
                     let TrackDimension(width, height) = dimension;
                     let enabled = publication.is_enabled();
@@ -521,7 +521,7 @@ impl RemoteParticipant {
             let rtc_engine = self.inner.rtc_engine.clone();
             move |publication, quality| {
                 let rtc_engine = rtc_engine.clone();
-                tokio::spawn(async move {
+                crate::logging::spawn(async move {
                     let tsid: String = publication.sid().into();
                     let quality: i32 = proto::VideoQuality::from(quality).into();
                     let update_track_settings = proto::UpdateTrackSettings {
@@ -548,7 +548,7 @@ impl RemoteParticipant {
             let rtc_engine = self.inner.rtc_engine.clone();
             move |publication, protection| {
                 let rtc_engine = rtc_engine.clone();
-                tokio::spawn(async move {
+                crate::logging::spawn(async move {
                     // The SFU replaces every setting but FEC on each update, so
                     // repeat the current state alongside the new protection: the
                     // requested quality if the app set one, else the dimensions.

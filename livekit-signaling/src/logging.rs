@@ -58,6 +58,20 @@ macro_rules! error {
     };
 }
 
+/// [`tokio::spawn`] for a task of this crate. With the `telemetry` feature, the task keeps the
+/// telemetry session of its caller, so its `warn!` and `error!` lines stay with that room.
+#[track_caller]
+pub(crate) fn spawn<F>(future: F) -> tokio::task::JoinHandle<F::Output>
+where
+    F: std::future::Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    #[cfg(feature = "telemetry")]
+    return tokio::spawn(livekit_telemetry::context::inherit(future));
+    #[cfg(not(feature = "telemetry"))]
+    tokio::spawn(future)
+}
+
 #[cfg(all(test, feature = "telemetry"))]
 mod tests {
     use std::{cell::Cell, fmt, sync::Arc};

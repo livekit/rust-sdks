@@ -659,7 +659,18 @@ impl Room {
     pub async fn connect(
         url: &str,
         token: &str,
+        options: RoomOptions,
+    ) -> RoomResult<(Self, mpsc::UnboundedReceiver<RoomEvent>)> {
+        let telemetry = RoomTelemetry::new(url, token);
+        telemetry.clone().in_context(Self::connect_reporting(url, token, options, telemetry)).await
+    }
+
+    /// [`Room::connect`], inside the telemetry context of the room.
+    async fn connect_reporting(
+        url: &str,
+        token: &str,
         mut options: RoomOptions,
+        telemetry: RoomTelemetry,
     ) -> RoomResult<(Self, mpsc::UnboundedReceiver<RoomEvent>)> {
         // TODO(theomonnom): move connection logic to the RoomSession
 
@@ -697,7 +708,6 @@ impl Room {
             EncryptionType::None => &publish_tracks,
             _ => &[],
         };
-        let telemetry = RoomTelemetry::new(url, token);
         let connect_span = telemetry.connect_span();
         let (rtc_engine, join_response, engine_events, pre_publish_receivers) =
             RtcEngine::connect_with_telemetry(
@@ -961,33 +971,33 @@ impl Room {
 
         let (close_tx, close_rx) = broadcast::channel(1);
 
-        let incoming_stream_task = tokio::spawn(incoming_stream_manager.run());
-        let incoming_forward_task = tokio::spawn(incoming_data_stream_task(
+        let incoming_stream_task = crate::logging::spawn(incoming_stream_manager.run());
+        let incoming_forward_task = crate::logging::spawn(incoming_data_stream_task(
             incoming_output,
             dispatcher.clone(),
             close_rx.resubscribe(),
             inner.clone(),
         ));
-        let outgoing_stream_handle = tokio::spawn(outgoing_data_stream_task(
+        let outgoing_stream_handle = crate::logging::spawn(outgoing_data_stream_task(
             packet_rx,
             rtc_engine.clone(),
             close_rx.resubscribe(),
         ));
 
-        let local_dt_task = tokio::spawn(local_dt_manager.run());
-        let local_dt_forward_task = tokio::spawn(
+        let local_dt_task = crate::logging::spawn(local_dt_manager.run());
+        let local_dt_forward_task = crate::logging::spawn(
             inner.clone().local_dt_forward_task(local_dt_output, close_rx.resubscribe()),
         );
 
-        let remote_dt_task = tokio::spawn(remote_dt_manager.run());
-        let remote_dt_forward_task = tokio::spawn(
+        let remote_dt_task = crate::logging::spawn(remote_dt_manager.run());
+        let remote_dt_forward_task = crate::logging::spawn(
             inner.clone().remote_dt_forward_task(remote_dt_output, close_rx.resubscribe()),
         );
 
         let stats_poll_task =
             inner.telemetry.spawn_stats_poll(Arc::downgrade(&inner), close_rx.resubscribe());
 
-        let room_handle = tokio::spawn(inner.clone().room_task(engine_events, close_rx));
+        let room_handle = crate::logging::spawn(inner.clone().room_task(engine_events, close_rx));
 
         let handle = Handle {
             room_handle,
@@ -1010,7 +1020,7 @@ impl Room {
         if let Err(err) = published {
             // Spawned so that cancelling `connect` cannot interrupt the cleanup. Restored after
             // the close, which detaches the tracks it unpublishes.
-            let closed = tokio::spawn(async move {
+            let closed = crate::logging::spawn(async move {
                 let closed = inner.close(DisconnectReason::JoinFailure).await;
                 drop(restore_on_failure);
                 closed
@@ -1255,7 +1265,7 @@ impl RoomSession {
                     let debug = format!("{:?}", event);
                     let inner = self.clone();
                     let (tx, rx) = oneshot::channel();
-                    let task = tokio::spawn(async move {
+                    let task = crate::logging::spawn(async move {
                         if let Err(err) = inner.on_engine_event(event).await {
                             error!("failed to handle engine event: {:?}", err);
                         }
@@ -1343,7 +1353,7 @@ impl RoomSession {
                 }
                 let session = self.clone();
                 let caller = caller_identity.unwrap();
-                tokio::spawn(async move {
+                crate::logging::spawn(async move {
                     let transport = SessionTransport(session.clone());
                     session
                         .rpc_server
@@ -1678,7 +1688,7 @@ impl RoomSession {
             .cloned();
 
         if let Some(remote_participant) = remote_participant {
-            tokio::spawn(async move {
+            crate::logging::spawn(async move {
                 remote_participant.add_subscribed_media_track(track_id, track, transceiver).await;
             });
         } else {
@@ -1990,7 +2000,7 @@ impl RoomSession {
         let _ = tx.send(());
 
         let local_participant = self.local_participant.clone();
-        tokio::spawn(async move {
+        crate::logging::spawn(async move {
             local_participant.update_track_subscription_permissions().await;
         });
     }
@@ -2000,7 +2010,7 @@ impl RoomSession {
         _reconnect_repsonse: proto::ReconnectResponse,
         tx: oneshot::Sender<()>,
     ) {
-        tokio::spawn({
+        crate::logging::spawn({
             let session = self.clone();
             async move {
                 session.send_sync_state().await;
@@ -2046,7 +2056,7 @@ impl RoomSession {
 
         // Spawining a new task because we need to wait for the RtcEngine to close the reconnection
         // lock.
-        tokio::spawn({
+        crate::logging::spawn({
             let session = self.clone();
             async move {
                 let mut set = tokio::task::JoinSet::new();
@@ -2128,7 +2138,7 @@ impl RoomSession {
             reason
         );
         if reason != DisconnectReason::ClientInitiated {
-            tokio::spawn({
+            crate::logging::spawn({
                 let inner = self.clone();
                 async move {
                     let _ = inner.close(reason).await;
@@ -2764,7 +2774,7 @@ async fn incoming_data_stream_task(
                         match topic.as_str() {
                             RPC_REQUEST_TOPIC => {
                                 let session = session.clone();
-                                tokio::spawn(async move {
+                                crate::logging::spawn(async move {
                                     let transport = SessionTransport(session.clone());
                                     session.rpc_server.handle_v2_request_stream(
                                         reader,
@@ -2775,7 +2785,7 @@ async fn incoming_data_stream_task(
                             }
                             RPC_RESPONSE_TOPIC => {
                                 let session = session.clone();
-                                tokio::spawn(async move {
+                                crate::logging::spawn(async move {
                                     session.rpc_client.handle_v2_response_stream(reader).await;
                                 });
                             }

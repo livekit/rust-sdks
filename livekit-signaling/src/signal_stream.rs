@@ -98,8 +98,8 @@ impl SignalStream {
     ) -> (Self, mpsc::UnboundedReceiver<Box<proto::signal_response::Message>>) {
         let (emitter, events) = mpsc::unbounded_channel();
         let (internal_tx, internal_rx) = mpsc::channel::<InternalMessage>(8);
-        let write_handle = tokio::spawn(Self::write_task(internal_rx, conn.clone()));
-        let read_handle = AbortOnDropHandle::new(tokio::spawn(Self::read_task(
+        let write_handle = crate::logging::spawn(Self::write_task(internal_rx, conn.clone()));
+        let read_handle = AbortOnDropHandle::new(crate::logging::spawn(Self::read_task(
             internal_tx.clone(),
             conn,
             emitter,

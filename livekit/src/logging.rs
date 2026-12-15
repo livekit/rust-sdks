@@ -57,3 +57,65 @@ macro_rules! error {
         log_and_report!(Error, $($arg)+)
     };
 }
+
+/// [`tokio::spawn`] for a task of this crate. With the `telemetry` feature, the task keeps the
+/// telemetry session of its caller, so its `warn!` and `error!` lines stay with that room.
+#[track_caller]
+pub(crate) fn spawn<F>(future: F) -> tokio::task::JoinHandle<F::Output>
+where
+    F: std::future::Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    #[cfg(feature = "telemetry")]
+    return tokio::spawn(livekit_telemetry::context::inherit(future));
+    #[cfg(not(feature = "telemetry"))]
+    tokio::spawn(future)
+}
+
+#[cfg(all(test, feature = "telemetry"))]
+mod tests {
+    use std::{
+        fmt,
+        sync::{
+            atomic::{AtomicU32, Ordering},
+            Arc,
+        },
+    };
+
+    use livekit_telemetry::{NetTransport, Telemetry, TelemetryConfig};
+
+    /// Counts how often it is formatted.
+    struct Counted(Arc<AtomicU32>);
+
+    impl fmt::Display for Counted {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            f.write_str("boom")
+        }
+    }
+
+    /// The pipeline of the session is not installed for the process and its exporter never runs.
+    /// No test of this crate installs a logger. Only the session of the task can therefore
+    /// format these lines.
+    #[tokio::test]
+    async fn a_spawned_task_reports_under_the_session_of_its_caller() {
+        let transport = NetTransport::from_registry().expect("the native HTTP client");
+        let (telemetry, _exporter) =
+            Telemetry::new(TelemetryConfig::default(), Arc::new(transport));
+        let session = telemetry.begin_scope();
+        let formatted = Arc::new(AtomicU32::new(0));
+
+        let line = Counted(formatted.clone());
+        session
+            .in_context(async move {
+                let task = super::spawn(async move {
+                    // A task of a task keeps the session too.
+                    super::spawn(async move { warn!("{line}") }).await
+                });
+                task.await.expect("outer task").expect("inner task");
+                error!("in the caller");
+            })
+            .await;
+        assert_eq!(formatted.load(Ordering::Relaxed), 1, "the session took the line");
+    }
+}

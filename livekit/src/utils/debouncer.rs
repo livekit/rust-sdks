@@ -37,7 +37,7 @@ where
 {
     let (tx, rx) = mpsc::unbounded_channel();
     let (cancel_tx, cancel_rx) = oneshot::channel();
-    let task = tokio::spawn(debounce_task(duration, future, rx, cancel_rx));
+    let task = crate::logging::spawn(debounce_task(duration, future, rx, cancel_rx));
     Debouncer { tx, cancel_tx: Some(cancel_tx), task: Some(task) }
 }
 
