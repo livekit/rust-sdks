@@ -36,7 +36,10 @@ use crate::{
     id::ParticipantSid,
     options::TrackPublishOptions,
     prelude::LocalTrack,
-    room::DisconnectReason,
+    room::{
+        telemetry::{OpSpan, RoomTelemetry},
+        DisconnectReason,
+    },
     rtc_engine::{
         lk_runtime::LkRuntime,
         rtc_session::{RtcSession, SessionEvent, SessionEvents},
@@ -307,6 +310,7 @@ struct EngineInner {
     lk_runtime: Arc<LkRuntime>,
     engine_tx: EngineEmitter,
     options: EngineOptions,
+    telemetry: RoomTelemetry,
 
     close_notifier: Arc<Notify>,
     running_handle: RwLock<EngineHandle>,
@@ -370,8 +374,44 @@ impl RtcEngine {
         EngineEvents,
         Vec<(String, oneshot::Receiver<EngineResult<proto::TrackInfo>>)>,
     )> {
-        let (inner, join_response, engine_events, pre_publish_receivers) =
-            EngineInner::connect(url, token, options, e2ee_manager, publish_tracks).await?;
+        Self::connect_with_telemetry(
+            url,
+            token,
+            options,
+            e2ee_manager,
+            publish_tracks,
+            &RoomTelemetry::default(),
+            &OpSpan::default(),
+        )
+        .await
+    }
+
+    /// [`connect`](Self::connect) for a room that reports to telemetry: the engine keeps
+    /// `telemetry` for its reconnects and stamps the checkpoints of `connect_span`.
+    pub(crate) async fn connect_with_telemetry(
+        url: &str,
+        token: &str,
+        options: EngineOptions,
+        e2ee_manager: Option<E2eeManager>,
+        publish_tracks: &[(LocalTrack, TrackPublishOptions)],
+        telemetry: &RoomTelemetry,
+        connect_span: &OpSpan,
+    ) -> EngineResult<(
+        Self,
+        proto::JoinResponse,
+        EngineEvents,
+        Vec<(String, oneshot::Receiver<EngineResult<proto::TrackInfo>>)>,
+    )> {
+        let (inner, join_response, engine_events, pre_publish_receivers) = EngineInner::connect(
+            url,
+            token,
+            options,
+            e2ee_manager,
+            publish_tracks,
+            telemetry,
+            connect_span,
+        )
+        .await?;
         Ok((Self { inner }, join_response, engine_events, pre_publish_receivers))
     }
 
@@ -593,6 +633,8 @@ impl EngineInner {
         options: EngineOptions,
         e2ee_manager: Option<E2eeManager>,
         publish_tracks: &[(LocalTrack, TrackPublishOptions)],
+        telemetry: &RoomTelemetry,
+        connect_span: &OpSpan,
     ) -> EngineResult<(
         Arc<Self>,
         proto::JoinResponse,
@@ -615,6 +657,7 @@ impl EngineInner {
                             options.clone(),
                             e2ee_manager,
                             publish_tracks,
+                            connect_span,
                         )
                         .await?;
                     if let Err(err) = session.wait_pc_connection().await {
@@ -624,6 +667,7 @@ impl EngineInner {
                         }
                         return Err(err);
                     }
+                    connect_span.pc_connected();
 
                     let session = Arc::new(session);
                     let (engine_tx, engine_rx) = mpsc::unbounded_channel();
@@ -645,6 +689,7 @@ impl EngineInner {
                             engine_task: None,
                         }),
                         options,
+                        telemetry: telemetry.clone(),
                         reconnecting_lock: AsyncRwLock::default(),
                         retry_now_notify: Arc::new(Notify::new()),
                         #[cfg(feature = "__lk-e2e-test")]
@@ -673,6 +718,9 @@ impl EngineInner {
 
         let mut last_error = None;
         for i in 0..(max_retries + 1) {
+            if i > 0 {
+                connect_span.join_attempt(i + 1);
+            }
             match try_connect().await {
                 Ok(res) => return Ok(res),
                 Err(e) => {
@@ -1121,6 +1169,8 @@ impl EngineInner {
                 let close_notifier = inner.close_notifier.clone();
                 let close_receiver = close_notifier.notified();
                 tokio::pin!(close_receiver);
+                // Ends `cancelled` if the close below wins.
+                let span = inner.telemetry.reconnect_span(reported_reconnect_reason);
 
                 tokio::select! {
                     _ = &mut close_receiver => {
@@ -1133,7 +1183,11 @@ impl EngineInner {
                         inner.running_handle.write().reconnecting = false;
                         return;
                     }
-                    res = inner.reconnect_task() => {
+                    res = inner.reconnect_task(&span) => {
+                        match &res {
+                            Ok(()) => span.ok(),
+                            Err(err) => span.fail(err),
+                        }
                         if res.is_err() {
                             log::error!("failed to reconnect to the livekit room");
                             // The loop may already have closed the engine with an
@@ -1167,7 +1221,7 @@ impl EngineInner {
     /// Runned every time the PeerConnection or the SignalClient is closed
     /// We first try to resume the connection, if it fails, we start a full reconnect.
     /// NOTE: The reconnect_task must be canncellation safe
-    async fn reconnect_task(self: &Arc<Self>) -> EngineResult<()> {
+    async fn reconnect_task(self: &Arc<Self>, span: &OpSpan) -> EngineResult<()> {
         // Get the latest connection info from the signal_client (including the refreshed token
         // because the initial join token may have expired)
         let (url, project_url, token, e2ee_manager) = {
@@ -1219,6 +1273,7 @@ impl EngineInner {
                 break;
             }
 
+            span.reconnect_attempt(i, full_reconnect);
             if full_reconnect {
                 if !restarting_emitted {
                     restarting_emitted = true;
@@ -1361,7 +1416,7 @@ impl EngineInner {
 
         // Join-time tracks are not replayed: the room republishes its local tracks after a restart.
         let (new_session, join_response, session_events, _) =
-            RtcSession::connect(url, token, options, e2ee_manager, &[]).await?;
+            RtcSession::connect(url, token, options, e2ee_manager, &[], &OpSpan::default()).await?;
 
         // On SignalRestarted, the room will try to unpublish the local tracks
         // NOTE: Doing operations that use rtc_session will not use the new one
