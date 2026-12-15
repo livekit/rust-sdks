@@ -1077,6 +1077,13 @@ impl RtcSession {
         self.inner.publisher_pc.peer_connection().senders()
     }
 
+    /// Test-only: the publisher PeerConnection's transceivers, including stopped ones that it has
+    /// not dropped yet.
+    #[cfg(feature = "__lk-e2e-test")]
+    pub fn publisher_transceivers(&self) -> Vec<libwebrtc::rtp_transceiver::RtpTransceiver> {
+        self.inner.publisher_pc.peer_connection().transceivers()
+    }
+
     pub async fn wait_pc_connection(&self) -> EngineResult<()> {
         self.inner.wait_pc_connection().await
     }
