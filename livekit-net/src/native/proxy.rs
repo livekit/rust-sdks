@@ -22,7 +22,7 @@ use std::env;
 /// on the /rtc endpoint), tungstenite surfaces it as `Error::Http(response)`.
 /// We extract the status code and return `TransportError::Http { status }` so
 /// callers can distinguish HTTP error codes (403, 404) from network errors.
-fn map_ws_err(e: tokio_tungstenite::tungstenite::Error) -> TransportError {
+pub(super) fn map_ws_err(e: tokio_tungstenite::tungstenite::Error) -> TransportError {
     use tokio_tungstenite::tungstenite::Error;
     match e {
         Error::Http(resp) => TransportError::Http { status: resp.status().as_u16() },
@@ -30,12 +30,11 @@ fn map_ws_err(e: tokio_tungstenite::tungstenite::Error) -> TransportError {
     }
 }
 
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpStream as TokioTcpStream,
-};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
+use super::direct::{connect_direct, connect_tcp};
+
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 use tokio::net::TcpStream;
 
@@ -72,11 +71,8 @@ pub(super) async fn connect_ws(
                 .ok_or_else(|| TransportError::Connection("Proxy URL has no host".into()))?;
 
             let proxy_port = proxy_url.port_or_known_default().unwrap_or(80);
-            let proxy_addr = format!("{}:{}", proxy_host, proxy_port);
 
-            let mut proxy_stream = TokioTcpStream::connect(proxy_addr)
-                .await
-                .map_err(|e| TransportError::Connection(e.to_string()))?;
+            let mut proxy_stream = connect_tcp(proxy_host, proxy_port).await?;
 
             let mut proxy_auth_header = None;
             if let Some(password) = proxy_url.password() {
@@ -215,13 +211,11 @@ pub(super) async fn connect_ws(
             ws_stream
         } else {
             // Proxy var is empty, connect directly
-            let (ws_stream, _) = connect_async(request).await.map_err(map_ws_err)?;
-            ws_stream
+            connect_direct(request, url).await?
         }
     } else {
         // No proxy env var set, connect directly
-        let (ws_stream, _) = connect_async(request).await.map_err(map_ws_err)?;
-        ws_stream
+        connect_direct(request, url).await?
     };
 
     Ok(ws_stream)

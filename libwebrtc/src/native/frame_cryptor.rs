@@ -75,7 +75,8 @@ pub struct EncryptedPacket {
 }
 
 pub const DEFAULT_KEY_RING_SIZE: i32 = 16;
-pub const MAX_KEY_RING_SIZE: i32 = 255;
+/// The frame trailer stores the key index in one byte, so a ring of 256 keys covers every index.
+pub const MAX_KEY_RING_SIZE: i32 = 256;
 
 #[derive(Clone)]
 pub struct KeyProvider {
@@ -351,6 +352,6 @@ mod tests {
     #[test]
     fn test_key_ring_constants() {
         assert_eq!(DEFAULT_KEY_RING_SIZE, 16);
-        assert_eq!(MAX_KEY_RING_SIZE, 255);
+        assert_eq!(MAX_KEY_RING_SIZE, 256);
     }
 }

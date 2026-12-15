@@ -45,12 +45,14 @@ command = "cargo publish --no-verify"
 # script has the details.
 [check]
 api = "\"$VERWALTER_ROOT/.github/scripts/api_check.sh\""
+# On the release PR, `verwalter check` dry-runs the publish of each released crate.
+publish_dry_run = true
 
 [packages.livekit-ffi]
 path = "livekit-ffi"
 # No API check: the contract of this package is the FFI protocol and the
 # UniFFI bindings, not its Rust API.
-check.api = "true"
+check.api = false
 versioning.files = [
   "Cargo.toml",
   "../livekit-ffi-node-bindings/package.json",

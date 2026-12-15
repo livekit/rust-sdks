@@ -3,6 +3,10 @@ name: UniFFI Dart tests
 # Builds the Dart package (dev mode: host cdylib + generated bindings) and runs
 # its test suite, exercising the FFI boundary end-to-end. Scoped to changes that
 # can affect the livekit-ffi Dart bindings.
+#
+# dart-test-armv7 runs the same suite on a 32-bit ARM Dart VM under QEMU. Every
+# host is 64-bit, where a pointer and a UniFFI handle have the same size, so
+# only a 32-bit run catches bindings that mix them up.
 
 on:
   workflow_call:
@@ -65,3 +69,84 @@ jobs:
         run: |
           dart pub get
           dart test
+
+  dart-test-armv7:
+    name: Dart package tests (armv7, emulated)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          submodules: true
+
+      - name: Setup Rust toolchain
+        uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
+        with:
+          cache: false
+          rustflags: ""
+
+      - name: Install Common Deps for UniFFI Tasks
+        uses: ./.github/actions/uniffi-deps
+
+      - name: Install the 32-bit ARM cross linker
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-arm-linux-gnueabihf
+
+      - name: Setup Dart
+        uses: dart-lang/setup-dart@7654d458321ee25acccccfdb86cd48bd95768ff1 # v1.8.0
+        with:
+          # Same SDK as the dart-test job and the arm image below.
+          sdk: 3.13.1
+
+      - name: Cache cargo registry
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+          key: ${{ runner.os }}-cargo-registry-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-registry-
+
+      - name: Cache cargo target
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: target/
+          key: ${{ runner.os }}-cargo-target-dart-armv7-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-target-dart-armv7-
+
+      # The bindings do not depend on the target, so they come from the host
+      # build. The package's build hook picks a local library by OS only, so
+      # swapping in the armv7 build makes the tests load it.
+      - name: Build Dart package
+        working-directory: livekit-ffi
+        run: cargo make dart-package
+
+      - name: Build the armv7 library
+        working-directory: livekit-ffi
+        env:
+          CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER: arm-linux-gnueabihf-gcc
+          CC_armv7_unknown_linux_gnueabihf: arm-linux-gnueabihf-gcc
+          AR_armv7_unknown_linux_gnueabihf: arm-linux-gnueabihf-ar
+        run: |
+          cargo make build-linux-armv7
+          cp ../target/armv7-unknown-linux-gnueabihf/release/liblivekit_ffi.so packages/dart/liblivekit_ffi.so
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        with:
+          platforms: arm
+
+      # A 32-bit Dart VM, so pointers are 4 bytes. That is where bindings that
+      # disagree with the native signatures crash, as they did for
+      # armeabi-v7a apps. Same Dart SDK as the host jobs.
+      - name: Run Dart tests on linux/arm/v7
+        working-directory: livekit-ffi/packages/dart
+        run: |
+          docker run --rm --platform linux/arm/v7 \
+            -v "$PWD":/pkg -w /pkg \
+            dart:3.13.1@sha256:d3f19cf5c18a7939d6af3f0896b2e9fec3f31f7ba3a2f88bfe6181e903084a51 \
+            sh -c 'dart pub get && dart test'

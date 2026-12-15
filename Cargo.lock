@@ -8172,7 +8172,7 @@ dependencies = [
 [[package]]
 name = "uniffi-dart"
 version = "0.2.1+v0.31.2"
-source = "git+https://github.com/Uniffi-Dart/uniffi-dart?rev=304bae0604c4735d130b989a3708b5f01a343430#304bae0604c4735d130b989a3708b5f01a343430"
+source = "git+https://github.com/Uniffi-Dart/uniffi-dart?rev=dde1fa08016286c3060fa8315a75b50934c3267c#dde1fa08016286c3060fa8315a75b50934c3267c"
 dependencies = [
  "anyhow",
  "camino",
@@ -8243,7 +8243,7 @@ dependencies = [
 [[package]]
 name = "uniffi_dart_macro"
 version = "0.2.1+v0.31.2"
-source = "git+https://github.com/Uniffi-Dart/uniffi-dart?rev=304bae0604c4735d130b989a3708b5f01a343430#304bae0604c4735d130b989a3708b5f01a343430"
+source = "git+https://github.com/Uniffi-Dart/uniffi-dart?rev=dde1fa08016286c3060fa8315a75b50934c3267c#dde1fa08016286c3060fa8315a75b50934c3267c"
 dependencies = [
  "futures",
  "proc-macro2",
