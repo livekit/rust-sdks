@@ -29,7 +29,7 @@ use std::{
 
 use crate::{
     telemetry::Shared, AttributeValue, BatchCache, DeviceEvent, DeviceState, FileCache, LogRecord,
-    Scope, Telemetry, TelemetryEvent, TelemetryStats,
+    Scope, Severity, Telemetry, TelemetryEvent, TelemetryStats,
 };
 
 /// A platform instrument — device signals, log capture — that feeds the pipeline while it runs.
@@ -388,6 +388,19 @@ pub fn log_with(record: impl FnOnce() -> Option<LogRecord>) {
             t.log(record);
         }
     }
+}
+
+/// A warning or an error that a LiveKit Rust crate logged, as a [`LogRecord::core`] record on the
+/// installed pipeline. While there is none, `body` is not formatted. The crates call this next to
+/// their `log` macro, so the record does not depend on the logger of the application.
+pub fn log_core(
+    severity: Severity,
+    logger: &str,
+    file: Option<&str>,
+    line: Option<u32>,
+    body: std::fmt::Arguments<'_>,
+) {
+    log_with(|| Some(LogRecord::core(severity, logger, file, line, body)));
 }
 
 /// [`Telemetry::device_event`] on the installed pipeline.

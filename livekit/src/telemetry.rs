@@ -21,6 +21,9 @@
 //! Records go to the LiveKit Cloud project of each room, authorized by the room's token. A room
 //! on a self-hosted server sends nothing.
 //!
+//! The warnings and errors that this crate and the signal client log are reported too, with
+//! tokens masked. They do not depend on the logger or the log level of the application.
+//!
 //! ```
 //! # #[tokio::main]
 //! # async fn main() -> Result<(), livekit::telemetry::StartError> {

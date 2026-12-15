@@ -744,7 +744,7 @@ pub fn telemetry_log(record: LogRecord) {
 /// `record` with its credentials masked: a token quoted in a platform error never leaves the
 /// device.
 fn masked(mut record: LogRecord) -> LogRecord {
-    record.body = crate::log_forward::mask_credentials(&record.body);
+    record.body = livekit_telemetry::mask_credentials(&record.body);
     record
 }
 

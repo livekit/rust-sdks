@@ -42,6 +42,8 @@ use tokio_util::sync::CancellationToken;
 use crate::signal_stream::SignalStream;
 use livekit_net::HttpClientExt;
 
+#[macro_use]
+mod logging;
 mod region_url_provider;
 mod signal_stream;
 
@@ -521,7 +523,7 @@ impl SignalClient {
             Err(err) => {
                 // fallback to region urls
                 if matches!(&err, SignalError::Handshake { status } if status.as_u16() != 403) {
-                    log::error!("unexpected signal error: {}", err.to_string());
+                    error!("unexpected signal error: {}", err.to_string());
                 }
 
                 // Fetching region URLs is best-effort. `fetch_region_urls`
@@ -563,7 +565,7 @@ impl SignalClient {
                         return Err(region_err)
                     }
                     Err(region_err) => {
-                        log::warn!(
+                        warn!(
                             "failed to fetch region urls: {region_err}; surfacing original connection error"
                         );
                         return Err(err);
@@ -806,7 +808,7 @@ impl SignalInner {
                 Ok((new_stream, stream_events, use_v1_path))
             }
             Err(err) => {
-                log::warn!(
+                warn!(
                     "signal connection failed on {} path: {:?}",
                     if use_v1_path { "v1" } else { "v0" },
                     err
@@ -824,11 +826,11 @@ impl SignalInner {
 
                 if use_v1_path && is_not_found {
                     let lk_url_v0 = get_livekit_url(url, options, false, None, None)?;
-                    log::warn!("v1 path not found (404), falling back to v0 path");
+                    warn!("v1 path not found (404), falling back to v0 path");
                     match SignalStream::connect(lk_url_v0.clone(), token, options).await {
                         Ok((new_stream, stream_events)) => Ok((new_stream, stream_events, false)),
                         Err(err) => {
-                            log::error!("v0 fallback also failed: {:?}", err);
+                            error!("v0 fallback also failed: {:?}", err);
                             if let SignalError::TokenFormat = err {
                                 return Err(err);
                             }
@@ -1044,7 +1046,7 @@ impl SignalInner {
 
     async fn hold_or_drop(&self, signal: proto::signal_request::Message, why: &str) {
         if is_pass_through(&signal) {
-            log::warn!("dropping pass-through signal: {why}");
+            warn!("dropping pass-through signal: {why}");
         } else {
             self.queue.lock().await.push(signal);
         }
@@ -1056,7 +1058,7 @@ impl SignalInner {
         let mut queue = self.queue.lock().await;
         for signal in queue.drain(..) {
             if let Err(err) = stream.send(signal).await {
-                log::error!("failed to send queued signal: {}", err); // Lost message
+                error!("failed to send queued signal: {}", err); // Lost message
             }
         }
     }
@@ -1213,7 +1215,7 @@ fn client_info_sdk_for_name(sdk: &str) -> proto::client_info::Sdk {
         "esp32" => proto::client_info::Sdk::Esp32,
         "dotnet" => proto::client_info::Sdk::Dotnet,
         _ => {
-            log::warn!("unknown SDK name in signal options: {}", sdk);
+            warn!("unknown SDK name in signal options: {}", sdk);
             proto::client_info::Sdk::Unknown
         }
     }
@@ -1555,7 +1557,7 @@ async fn get_reconnect_response(
                     // ReconnectResponse. Client-side reordering would risk applying
                     // stale state; log and drop, and rely on a server-side ordering
                     // fix for correctness.
-                    log::warn!(
+                    warn!(
                         "signal message arrived before ReconnectResponse, dropping: {}",
                         signal_message_variant_name(&other)
                     );

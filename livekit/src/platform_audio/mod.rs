@@ -463,7 +463,7 @@ impl PlatformAudio {
         // on first call and increments the reference count on subsequent calls.
         // When this fails, it means no audio hardware is available.
         if !runtime.acquire_platform_adm() {
-            log::error!("PlatformAudio: failed to acquire Platform ADM");
+            error!("PlatformAudio: failed to acquire Platform ADM");
             return Err(AudioError::PlatformInitFailed);
         }
         log::info!(
@@ -499,7 +499,7 @@ impl PlatformAudio {
         // - Android: prefer_hardware_processing=false (hardware AEC unreliable across devices)
         // - Desktop: prefer_hardware_processing=false (hardware not available anyway)
         if let Err(e) = audio.configure_audio_processing(AudioProcessingOptions::default()) {
-            log::warn!("PlatformAudio: failed to configure audio processing: {}", e);
+            warn!("PlatformAudio: failed to configure audio processing: {}", e);
         }
 
         Ok(audio)
@@ -1304,7 +1304,7 @@ impl PlatformAudio {
         if runtime.builtin_aec_is_available() {
             let enable_hw = use_hardware && options.echo_cancellation;
             if !runtime.enable_builtin_aec(enable_hw) {
-                log::warn!("enable_builtin_aec({}) failed", enable_hw);
+                warn!("enable_builtin_aec({}) failed", enable_hw);
             }
         }
 
@@ -1312,7 +1312,7 @@ impl PlatformAudio {
         if runtime.builtin_agc_is_available() {
             let enable_hw = use_hardware && options.auto_gain_control;
             if !runtime.enable_builtin_agc(enable_hw) {
-                log::warn!("enable_builtin_agc({}) failed", enable_hw);
+                warn!("enable_builtin_agc({}) failed", enable_hw);
             }
         }
 
@@ -1320,7 +1320,7 @@ impl PlatformAudio {
         if runtime.builtin_ns_is_available() {
             let enable_hw = use_hardware && options.noise_suppression;
             if !runtime.enable_builtin_ns(enable_hw) {
-                log::warn!("enable_builtin_ns({}) failed", enable_hw);
+                warn!("enable_builtin_ns({}) failed", enable_hw);
             }
         }
 

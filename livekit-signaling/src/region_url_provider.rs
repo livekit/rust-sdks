@@ -167,9 +167,7 @@ impl RegionUrlProvider {
             // one rather than failing outright.
             Err(err) => match stale {
                 Some(urls) => {
-                    log::warn!(
-                        "region fetch failed ({err}); using stale cached regions for {host}"
-                    );
+                    warn!("region fetch failed ({err}); using stale cached regions for {host}");
                     Ok(urls)
                 }
                 None => Err(err),

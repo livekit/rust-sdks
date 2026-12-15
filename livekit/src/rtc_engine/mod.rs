@@ -729,16 +729,14 @@ impl EngineInner {
                     // of burning the remaining join attempts. Same classification
                     // as the reconnect loop (see `auth_failure_reason`).
                     if auth_failure_reason(&e).is_some() {
-                        log::warn!("authentication rejected during connect ({e}); not retrying");
+                        warn!("authentication rejected during connect ({e}); not retrying");
                         return Err(e);
                     }
                     let attempt_i = i + 1;
                     if i < max_retries {
-                        log::warn!(
+                        warn!(
                             "failed to connect: {:?}, retrying... ({}/{})",
-                            e,
-                            attempt_i,
-                            max_retries
+                            e, attempt_i, max_retries
                         );
                     }
                     last_error = Some(e)
@@ -772,7 +770,7 @@ impl EngineInner {
                     let (tx, rx) = oneshot::channel();
                     let task = tokio::spawn(async move {
                         if let Err(err) = inner.on_session_event(event).await {
-                            log::error!("failed to handle session event: {:?}", err);
+                            error!("failed to handle session event: {:?}", err);
                         }
                         let _ = tx.send(());
                     });
@@ -781,7 +779,7 @@ impl EngineInner {
                     tokio::select! {
                         _ = rx => {},
                         _ = tokio::time::sleep(Duration::from_secs(10)) => {
-                            log::error!("session_event is taking too much time: {}", debug);
+                            error!("session_event is taking too much time: {}", debug);
                         }
                     }
 
@@ -870,7 +868,7 @@ impl EngineInner {
             // ensure we release the lock from this scope, it'll be used again in reconnection_needed
         }
 
-        log::warn!("received session close: {:?} {:?} {:?}", source, reason, action);
+        warn!("received session close: {:?} {:?} {:?}", source, reason, action);
         self.reconnection_needed(
             retry_now,
             action == proto::leave_request::Action::Reconnect,
@@ -1189,7 +1187,7 @@ impl EngineInner {
                             Err(err) => span.fail(err),
                         }
                         if res.is_err() {
-                            log::error!("failed to reconnect to the livekit room");
+                            error!("failed to reconnect to the livekit room");
                             // The loop may already have closed the engine with an
                             // accurate reason (e.g. a server Disconnect hit
                             // mid-attempt). Only close here for the paths that
@@ -1265,7 +1263,7 @@ impl EngineInner {
             }
 
             if tokio::time::Instant::now() >= deadline {
-                log::error!(
+                error!(
                     "reconnect deadline of {:?} reached after {} attempts",
                     RECONNECT_MAX_DURATION,
                     i - 1
@@ -1282,7 +1280,7 @@ impl EngineInner {
                     let _ = rx.await;
                 }
 
-                log::error!("restarting connection... attempt: {}", i);
+                error!("restarting connection... attempt: {}", i);
                 match self
                     .try_restart_connection(
                         &project_url,
@@ -1300,7 +1298,7 @@ impl EngineInner {
                     }
                     Err(err) => {
                         if let Some(reason) = leave_disconnect_reason(&err) {
-                            log::warn!("server requested disconnect during restart: {:?}", reason);
+                            warn!("server requested disconnect during restart: {:?}", reason);
                             self.running_handle.write().can_reconnect = false;
                             self.close(reason).await;
                             return Err(EngineError::Connection(
@@ -1308,16 +1306,14 @@ impl EngineInner {
                             ));
                         }
                         if let Some(reason) = auth_failure_reason(&err) {
-                            log::warn!(
-                                "authentication rejected during restart ({err}); not retrying"
-                            );
+                            warn!("authentication rejected during restart ({err}); not retrying");
                             self.running_handle.write().can_reconnect = false;
                             self.close(reason).await;
                             return Err(EngineError::Connection(
                                 "authentication failed during reconnect".into(),
                             ));
                         }
-                        log::error!("restarting connection failed: {}", err);
+                        error!("restarting connection failed: {}", err);
                     }
                 }
             } else {
@@ -1328,7 +1324,7 @@ impl EngineInner {
                     let _ = rx.await;
                 }
 
-                log::error!("resuming connection... attempt: {}", i);
+                error!("resuming connection... attempt: {}", i);
                 self.running_handle.write().signal_reopened = false;
                 match self.try_resume_connection().await {
                     Ok(()) => {
@@ -1339,7 +1335,7 @@ impl EngineInner {
                     }
                     Err(err) => {
                         if let Some(reason) = leave_disconnect_reason(&err) {
-                            log::warn!("server requested disconnect during resume: {:?}", reason);
+                            warn!("server requested disconnect during resume: {:?}", reason);
                             self.running_handle.write().can_reconnect = false;
                             self.close(reason).await;
                             return Err(EngineError::Connection(
@@ -1347,16 +1343,14 @@ impl EngineInner {
                             ));
                         }
                         if let Some(reason) = auth_failure_reason(&err) {
-                            log::warn!(
-                                "authentication rejected during resume ({err}); not retrying"
-                            );
+                            warn!("authentication rejected during resume ({err}); not retrying");
                             self.running_handle.write().can_reconnect = false;
                             self.close(reason).await;
                             return Err(EngineError::Connection(
                                 "authentication failed during reconnect".into(),
                             ));
                         }
-                        log::error!("resuming connection failed: {}", err);
+                        error!("resuming connection failed: {}", err);
                         let mut running_handle = self.running_handle.write();
                         running_handle.full_reconnect = true;
                     }
@@ -1463,7 +1457,7 @@ impl EngineInner {
             let remaining = self.fail_resume_attempts.load(Ordering::Acquire);
             if remaining > 0 {
                 self.fail_resume_attempts.store(remaining - 1, Ordering::Release);
-                log::warn!("test fault injection: forcing resume attempt to fail");
+                warn!("test fault injection: forcing resume attempt to fail");
                 return Err(EngineError::Connection("forced resume failure (test)".into()));
             }
 
@@ -1474,7 +1468,7 @@ impl EngineInner {
             // failure was pending. Post-fix this sticks a full-reconnect escalation onto
             // the next cycle; pre-fix it was dropped and the engine resumed again.
             if self.fail_transport_during_next_resume.swap(false, Ordering::AcqRel) {
-                log::warn!("test fault injection: simulating concurrent failure during resume");
+                warn!("test fault injection: simulating concurrent failure during resume");
                 self.reconnection_needed(
                     false,
                     false,

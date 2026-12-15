@@ -232,7 +232,7 @@ impl RemoteParticipant {
             if *closed {
                 return;
             }
-            log::error!("could not find published track with sid: {:?}", sid);
+            error!("could not find published track with sid: {:?}", sid);
 
             if let Some(track_subscription_failed) =
                 self.remote.events.track_subscription_failed.lock().as_ref()

@@ -57,6 +57,8 @@ mod destination;
 
 /// The process pipeline: [`global::install`] once, then reach it anywhere.
 pub mod global;
+/// Credential masking for log lines.
+mod mask;
 /// Entry point and configuration.
 mod telemetry;
 mod trace;
@@ -66,6 +68,7 @@ pub use destination::ENDPOINT_OVERRIDE_ENV;
 pub use device::*;
 pub use event::*;
 pub use exporter::Exporter;
+pub use mask::mask_credentials;
 pub use rtc::{RtcStat, RtcStatsSample, StreamDirection, TrackKind};
 pub use scope::{DisconnectReason, RoomIdentity, Scope};
 pub use span::SpanOutcome;
