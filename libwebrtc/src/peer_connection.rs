@@ -219,6 +219,15 @@ impl PeerConnection {
         self.handle.get_stats().await
     }
 
+    /// The `getStats()` report as the JSON array that WebRTC serialized: one object per stat,
+    /// with its `type`, its `id` and its members under their W3C names.
+    ///
+    /// [`get_stats`](Self::get_stats) reads a member that WebRTC left out as zero or empty.
+    /// Here such a member is absent. An empty report is an empty string.
+    pub async fn get_stats_json(&self) -> Result<String, RtcError> {
+        self.handle.get_stats_json().await
+    }
+
     pub fn add_transceiver(
         &self,
         track: MediaStreamTrack,
@@ -396,5 +405,19 @@ mod tests {
 
         alice.close();
         bob.close();
+    }
+
+    #[tokio::test]
+    async fn get_stats_json_is_the_report_that_get_stats_parses() {
+        let factory = PeerConnectionFactory::default();
+        let pc = factory.create_peer_connection(RtcConfiguration::default()).unwrap();
+
+        let json = pc.get_stats_json().await.unwrap();
+        let report: Vec<serde_json::Value> = serde_json::from_str(&json).unwrap();
+        assert!(!report.is_empty(), "a new peer connection reports itself");
+        assert!(report.iter().all(|stat| stat["type"].is_string() && stat["id"].is_string()));
+        assert_eq!(report.len(), pc.get_stats().await.unwrap().len());
+
+        pc.close();
     }
 }

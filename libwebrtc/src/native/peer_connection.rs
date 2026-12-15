@@ -438,26 +438,28 @@ impl PeerConnection {
     }
 
     pub async fn get_stats(&self) -> Result<Vec<RtcStats>, RtcError> {
-        let (tx, rx) = oneshot::channel::<Result<Vec<RtcStats>, RtcError>>();
+        let stats = self.get_stats_json().await?;
+        if stats.is_empty() {
+            return Ok(vec![]);
+        }
+
+        // Unwrap because it should not happens
+        Ok(serde_json::from_str(&stats).unwrap())
+    }
+
+    pub async fn get_stats_json(&self) -> Result<String, RtcError> {
+        let (tx, rx) = oneshot::channel::<String>();
         let ctx = Box::new(sys_pc::PeerContext(Box::new(tx)));
 
         self.sys_handle.get_stats(ctx, |ctx, stats| {
-            let tx = ctx.0.downcast::<oneshot::Sender<Result<Vec<RtcStats>, RtcError>>>().unwrap();
-
-            if stats.is_empty() {
-                let _ = tx.send(Ok(vec![]));
-                return;
-            }
-
-            // Unwrap because it should not happens
-            let vec = serde_json::from_str(&stats).unwrap();
-            let _ = tx.send(Ok(vec));
+            let tx = ctx.0.downcast::<oneshot::Sender<String>>().unwrap();
+            let _ = tx.send(stats);
         });
 
         rx.await.map_err(|_| RtcError {
             error_type: RtcErrorType::Internal,
             message: "get_stats cancelled".to_owned(),
-        })?
+        })
     }
 
     pub fn senders(&self) -> Vec<RtpSender> {
