@@ -17,7 +17,14 @@ use crate::{
     schema::{DataTrackFrameEncoding, DataTrackSchemaId},
     track::DataTrackInner,
 };
-use std::{fmt, marker::PhantomData, sync::Arc};
+use std::{
+    fmt,
+    marker::PhantomData,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+};
 use thiserror::Error;
 use tokio::sync::{mpsc, watch};
 
@@ -98,9 +105,18 @@ impl DataTrack<Local> {
             manager::PublishState::Published { has_subscribers: Some(false) } => {
                 // Dynacast: the SFU reported that no one subscribes, so there is no one to
                 // send the frame to.
+                self.log_dropped_frame();
                 return Ok(());
             }
             manager::PublishState::Published { .. } => {}
+        }
+        if self.inner().dropped_frames.load(Ordering::Relaxed) != 0 {
+            let dropped = self.inner().dropped_frames.swap(0, Ordering::Relaxed);
+            log::debug!(
+                "Track {} has subscribers again, sending frames ({} dropped)",
+                self.info.name(),
+                dropped
+            );
         }
         self.inner()
             .frame_tx
@@ -125,12 +141,32 @@ impl DataTrack<Local> {
     pub fn unpublish(&self) {
         self.inner().local_unpublish();
     }
+
+    /// Logs a frame dropped because the track has no subscribers: at debug level for the
+    /// first one and every [`DROPPED_FRAMES_LOG_INTERVAL`] after it, at trace level otherwise.
+    fn log_dropped_frame(&self) {
+        let dropped = self.inner().dropped_frames.fetch_add(1, Ordering::Relaxed) + 1;
+        if dropped == 1 || dropped.is_multiple_of(DROPPED_FRAMES_LOG_INTERVAL) {
+            log::debug!(
+                "Track {} has no subscribers, dropping frames ({} dropped)",
+                self.info.name(),
+                dropped
+            );
+        } else {
+            log::trace!("Track {} has no subscribers, dropping frame", self.info.name());
+        }
+    }
 }
+
+/// How many frames dropped for lack of subscribers between two debug logs.
+const DROPPED_FRAMES_LOG_INTERVAL: u64 = 1000;
 
 #[derive(Debug, Clone)]
 pub(crate) struct LocalTrackInner {
     pub frame_tx: mpsc::Sender<DataTrackFrame>,
     pub state_tx: watch::Sender<manager::PublishState>,
+    /// Frames dropped since the track last had subscribers.
+    pub dropped_frames: Arc<AtomicU64>,
 }
 
 impl LocalTrackInner {

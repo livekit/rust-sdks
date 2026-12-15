@@ -269,7 +269,7 @@ impl Manager {
             Descriptor::Active { info: info.clone(), state_tx: state_tx.clone(), task_handle },
         );
 
-        let inner = LocalTrackInner { frame_tx, state_tx };
+        let inner = LocalTrackInner { frame_tx, state_tx, dropped_frames: Default::default() };
         LocalDataTrack::new(info, inner)
     }
 
