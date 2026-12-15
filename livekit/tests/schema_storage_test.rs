@@ -73,6 +73,7 @@ async fn test_define_schema_over_limit() -> Result<()> {
 
 #[cfg(feature = "__lk-e2e-test")]
 #[test_log::test(tokio::test)]
+#[ignore = "a redefine replaces the schema since livekit-server v1.14.0, see https://github.com/livekit/rust-sdks/issues/1832"]
 async fn test_define_schema_duplicate() -> Result<()> {
     let (room, _) = test_rooms_with_options([schema_writer()]).await?.pop().unwrap();
 
