@@ -143,7 +143,7 @@ const GstreamerAudioSourceConfig = /*@__PURE__*/ proto2.makeMessageType(
   "livekit.proto.GstreamerAudioSourceConfig",
   () => [
     { no: 1, name: "pipeline", kind: "scalar", T: 9 /* ScalarType.STRING */, req: true },
-    { no: 4, name: "audio_format", kind: "message", T: AudioFormat, req: true },
+    { no: 2, name: "audio_format", kind: "message", T: AudioFormat, req: true },
   ],
 );
 
@@ -157,7 +157,7 @@ const ToneAudioSourceConfig = /*@__PURE__*/ proto2.makeMessageType(
   () => [
     { no: 1, name: "frequency_hz", kind: "scalar", T: 1 /* ScalarType.DOUBLE */, opt: true },
     { no: 2, name: "amplitude", kind: "scalar", T: 1 /* ScalarType.DOUBLE */, opt: true },
-    { no: 5, name: "audio_format", kind: "message", T: AudioFormat, req: true },
+    { no: 3, name: "audio_format", kind: "message", T: AudioFormat, req: true },
   ],
 );
 
@@ -167,8 +167,8 @@ const ToneAudioSourceConfig = /*@__PURE__*/ proto2.makeMessageType(
 const AudioCaptureSourceInfo = /*@__PURE__*/ proto2.makeMessageType(
   "livekit.proto.AudioCaptureSourceInfo",
   () => [
-    { no: 4, name: "audio_source", kind: "message", T: OwnedAudioSource, req: true },
-    { no: 5, name: "audio_format", kind: "message", T: AudioFormat, req: true },
+    { no: 1, name: "audio_source", kind: "message", T: OwnedAudioSource, req: true },
+    { no: 2, name: "audio_format", kind: "message", T: AudioFormat, req: true },
   ],
 );
 

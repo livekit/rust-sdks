@@ -277,7 +277,7 @@ export declare class GstreamerAudioSourceConfig extends Message<GstreamerAudioSo
   pipeline?: string;
 
   /**
-   * @generated from field: required livekit.proto.AudioFormat audio_format = 4;
+   * @generated from field: required livekit.proto.AudioFormat audio_format = 2;
    */
   audioFormat?: AudioFormat;
 
@@ -317,7 +317,7 @@ export declare class ToneAudioSourceConfig extends Message<ToneAudioSourceConfig
   amplitude?: number;
 
   /**
-   * @generated from field: required livekit.proto.AudioFormat audio_format = 5;
+   * @generated from field: required livekit.proto.AudioFormat audio_format = 3;
    */
   audioFormat?: AudioFormat;
 
@@ -343,12 +343,12 @@ export declare class AudioCaptureSourceInfo extends Message<AudioCaptureSourceIn
   /**
    * Pass this handle to CreateAudioTrackRequest.
    *
-   * @generated from field: required livekit.proto.OwnedAudioSource audio_source = 4;
+   * @generated from field: required livekit.proto.OwnedAudioSource audio_source = 1;
    */
   audioSource?: OwnedAudioSource;
 
   /**
-   * @generated from field: required livekit.proto.AudioFormat audio_format = 5;
+   * @generated from field: required livekit.proto.AudioFormat audio_format = 2;
    */
   audioFormat?: AudioFormat;
 

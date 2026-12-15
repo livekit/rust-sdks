@@ -87,7 +87,7 @@ message AudioFormat {
 // PCM S16LE interleaved ingest in 10 ms frames from `appsink name=lk_audio_appsink`.
 message GstreamerAudioSourceConfig {
   required string pipeline = 1;
-  required AudioFormat audio_format = 4;
+  required AudioFormat audio_format = 2;
 }
 
 // Real-time sine tone with a fixed PCM output format.
@@ -96,13 +96,13 @@ message ToneAudioSourceConfig {
   optional double frequency_hz = 1;
   // Must be supplied by the caller. An explicit zero produces silence.
   optional double amplitude = 2;
-  required AudioFormat audio_format = 5;
+  required AudioFormat audio_format = 3;
 }
 
 message AudioCaptureSourceInfo {
   // Pass this handle to CreateAudioTrackRequest.
-  required OwnedAudioSource audio_source = 4;
-  required AudioFormat audio_format = 5;
+  required OwnedAudioSource audio_source = 1;
+  required AudioFormat audio_format = 2;
 }
 
 message OwnedAudioCaptureSource {
