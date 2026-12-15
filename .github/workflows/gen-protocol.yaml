@@ -31,6 +31,9 @@ jobs:
   generate_protobuf:
     runs-on: ubuntu-latest
     name: Generating protobuf
+    # The "Add changes" step pushes the regenerated bindings to the PR branch.
+    permissions:
+      contents: write
 
     defaults:
       run:
