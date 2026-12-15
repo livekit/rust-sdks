@@ -22,8 +22,9 @@ Object.defineProperty(exports, "__esModule", { value: true });
 
 const { proto2 } = require("@bufbuild/protobuf");
 const { OwnedVideoSource, VideoCodec, VideoSourceResolution } = require("./video_frame_pb.js");
-const { TrackPublishOptions } = require("./room_pb.js");
+const { OwnedAudioSource } = require("./audio_frame_pb.js");
 const { FfiOwnedHandle } = require("./handle_pb.js");
+const { TrackPublishOptions } = require("./room_pb.js");
 
 /**
  * Bitrate unit expected by a GStreamer encoder property.
@@ -117,6 +118,102 @@ const GstreamerVideoSourceConfig = /*@__PURE__*/ proto2.makeMessageType(
     { no: 2, name: "codec", kind: "enum", T: proto2.getEnumType(VideoCodec), opt: true },
     { no: 3, name: "resolution", kind: "message", T: VideoSourceResolution, opt: true },
     { no: 4, name: "rate_control", kind: "message", T: GstreamerRateControl, opt: true },
+  ],
+);
+
+/**
+ * Fixed PCM format for 10 ms audio capture frames.
+ *
+ * @generated from message livekit.proto.AudioFormat
+ */
+const AudioFormat = /*@__PURE__*/ proto2.makeMessageType(
+  "livekit.proto.AudioFormat",
+  () => [
+    { no: 1, name: "sample_rate", kind: "scalar", T: 13 /* ScalarType.UINT32 */, req: true },
+    { no: 2, name: "num_channels", kind: "scalar", T: 13 /* ScalarType.UINT32 */, req: true },
+  ],
+);
+
+/**
+ * PCM S16LE interleaved ingest in 10 ms frames from `appsink name=lk_audio_appsink`.
+ *
+ * @generated from message livekit.proto.GstreamerAudioSourceConfig
+ */
+const GstreamerAudioSourceConfig = /*@__PURE__*/ proto2.makeMessageType(
+  "livekit.proto.GstreamerAudioSourceConfig",
+  () => [
+    { no: 1, name: "pipeline", kind: "scalar", T: 9 /* ScalarType.STRING */, req: true },
+    { no: 2, name: "audio_format", kind: "message", T: AudioFormat, req: true },
+  ],
+);
+
+/**
+ * Real-time sine tone with a fixed PCM output format.
+ *
+ * @generated from message livekit.proto.ToneAudioSourceConfig
+ */
+const ToneAudioSourceConfig = /*@__PURE__*/ proto2.makeMessageType(
+  "livekit.proto.ToneAudioSourceConfig",
+  () => [
+    { no: 1, name: "frequency_hz", kind: "scalar", T: 1 /* ScalarType.DOUBLE */, opt: true },
+    { no: 2, name: "amplitude", kind: "scalar", T: 1 /* ScalarType.DOUBLE */, opt: true },
+    { no: 3, name: "audio_format", kind: "message", T: AudioFormat, req: true },
+  ],
+);
+
+/**
+ * @generated from message livekit.proto.AudioCaptureSourceInfo
+ */
+const AudioCaptureSourceInfo = /*@__PURE__*/ proto2.makeMessageType(
+  "livekit.proto.AudioCaptureSourceInfo",
+  () => [
+    { no: 1, name: "audio_source", kind: "message", T: OwnedAudioSource, req: true },
+    { no: 2, name: "audio_format", kind: "message", T: AudioFormat, req: true },
+  ],
+);
+
+/**
+ * @generated from message livekit.proto.OwnedAudioCaptureSource
+ */
+const OwnedAudioCaptureSource = /*@__PURE__*/ proto2.makeMessageType(
+  "livekit.proto.OwnedAudioCaptureSource",
+  () => [
+    { no: 1, name: "handle", kind: "message", T: FfiOwnedHandle, req: true },
+    { no: 2, name: "info", kind: "message", T: AudioCaptureSourceInfo, req: true },
+  ],
+);
+
+/**
+ * @generated from message livekit.proto.NewAudioCaptureSourceRequest
+ */
+const NewAudioCaptureSourceRequest = /*@__PURE__*/ proto2.makeMessageType(
+  "livekit.proto.NewAudioCaptureSourceRequest",
+  () => [
+    { no: 1, name: "gstreamer", kind: "message", T: GstreamerAudioSourceConfig, oneof: "config" },
+    { no: 2, name: "tone", kind: "message", T: ToneAudioSourceConfig, oneof: "config" },
+    { no: 3, name: "request_async_id", kind: "scalar", T: 4 /* ScalarType.UINT64 */, opt: true },
+  ],
+);
+
+/**
+ * @generated from message livekit.proto.NewAudioCaptureSourceResponse
+ */
+const NewAudioCaptureSourceResponse = /*@__PURE__*/ proto2.makeMessageType(
+  "livekit.proto.NewAudioCaptureSourceResponse",
+  () => [
+    { no: 1, name: "async_id", kind: "scalar", T: 4 /* ScalarType.UINT64 */, req: true },
+  ],
+);
+
+/**
+ * @generated from message livekit.proto.NewAudioCaptureSourceCallback
+ */
+const NewAudioCaptureSourceCallback = /*@__PURE__*/ proto2.makeMessageType(
+  "livekit.proto.NewAudioCaptureSourceCallback",
+  () => [
+    { no: 1, name: "async_id", kind: "scalar", T: 4 /* ScalarType.UINT64 */, req: true },
+    { no: 2, name: "error", kind: "scalar", T: 9 /* ScalarType.STRING */, oneof: "message" },
+    { no: 3, name: "source", kind: "message", T: OwnedAudioCaptureSource, oneof: "message" },
   ],
 );
 
@@ -327,6 +424,14 @@ exports.CaptureExit = CaptureExit;
 exports.CaptureErrorKind = CaptureErrorKind;
 exports.GstreamerRateControl = GstreamerRateControl;
 exports.GstreamerVideoSourceConfig = GstreamerVideoSourceConfig;
+exports.AudioFormat = AudioFormat;
+exports.GstreamerAudioSourceConfig = GstreamerAudioSourceConfig;
+exports.ToneAudioSourceConfig = ToneAudioSourceConfig;
+exports.AudioCaptureSourceInfo = AudioCaptureSourceInfo;
+exports.OwnedAudioCaptureSource = OwnedAudioCaptureSource;
+exports.NewAudioCaptureSourceRequest = NewAudioCaptureSourceRequest;
+exports.NewAudioCaptureSourceResponse = NewAudioCaptureSourceResponse;
+exports.NewAudioCaptureSourceCallback = NewAudioCaptureSourceCallback;
 exports.PatternVideoSourceConfig = PatternVideoSourceConfig;
 exports.ClockVideoSourceConfig = ClockVideoSourceConfig;
 exports.CaptureSourceInfo = CaptureSourceInfo;
