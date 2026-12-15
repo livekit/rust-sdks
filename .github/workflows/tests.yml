@@ -20,6 +20,11 @@ on:
 env:
   CARGO_TERM_COLOR: always
   RUST_LOG: debug
+  # sccache does not cache a crate that rustc compiles incrementally, and the
+  # test profile compiles the workspace crates that way. The toolchain action
+  # also sets this value. It is here so that the cache does not depend on
+  # that default.
+  CARGO_INCREMENTAL: "0"
   # sccache wraps rustc and, off Windows, the C/C++ compilers.
   # sccache writes to a local folder, and actions/cache moves that folder as
   # one file for each job. Only main saves it, once for each Cargo.lock. The
