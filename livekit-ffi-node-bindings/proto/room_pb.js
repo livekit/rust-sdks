@@ -873,6 +873,24 @@ const RoomDataStreamOptions = /*@__PURE__*/ proto2.makeMessageType(
 );
 
 /**
+ * Publisher connection bandwidth estimates and constraints, in bits per second.
+ * At least one field is required; values must be 1,000..=2,147,483,647 with
+ * min <= start <= max. Explicit start and max must be at least 5,000, WebRTC's
+ * native congestion-controller floor; a lower min does not reduce that floor.
+ * Start must be a multiple of 1,000.
+ *
+ * @generated from message livekit.proto.PublisherBitrate
+ */
+const PublisherBitrate = /*@__PURE__*/ proto2.makeMessageType(
+  "livekit.proto.PublisherBitrate",
+  () => [
+    { no: 1, name: "start_bitrate_bps", kind: "scalar", T: 4 /* ScalarType.UINT64 */, opt: true },
+    { no: 2, name: "min_bitrate_bps", kind: "scalar", T: 4 /* ScalarType.UINT64 */, opt: true },
+    { no: 3, name: "max_bitrate_bps", kind: "scalar", T: 4 /* ScalarType.UINT64 */, opt: true },
+  ],
+);
+
+/**
  * @generated from message livekit.proto.RoomOptions
  */
 const RoomOptions = /*@__PURE__*/ proto2.makeMessageType(
@@ -889,6 +907,7 @@ const RoomOptions = /*@__PURE__*/ proto2.makeMessageType(
     { no: 9, name: "connect_timeout_ms", kind: "scalar", T: 4 /* ScalarType.UINT64 */, opt: true },
     { no: 10, name: "data_stream", kind: "message", T: RoomDataStreamOptions, opt: true },
     { no: 11, name: "other_sdks", kind: "scalar", T: 9 /* ScalarType.STRING */, opt: true },
+    { no: 12, name: "publisher_bitrate", kind: "message", T: PublisherBitrate, opt: true },
   ],
 );
 
@@ -1815,6 +1834,7 @@ exports.FecProtection = FecProtection;
 exports.IceServer = IceServer;
 exports.RtcConfig = RtcConfig;
 exports.RoomDataStreamOptions = RoomDataStreamOptions;
+exports.PublisherBitrate = PublisherBitrate;
 exports.RoomOptions = RoomOptions;
 exports.TranscriptionSegment = TranscriptionSegment;
 exports.BufferInfo = BufferInfo;

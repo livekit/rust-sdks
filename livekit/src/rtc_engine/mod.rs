@@ -130,6 +130,8 @@ pub enum EngineError {
 
 #[derive(Default, Debug, Clone)]
 pub struct EngineOptions {
+    /// Optional constraints applied before a new publisher connection creates its first offer.
+    pub publisher_bitrate: Option<crate::PublisherBitrate>,
     pub rtc_config: RtcConfiguration,
     pub signal_options: SignalOptions,
     pub join_retries: u32,
