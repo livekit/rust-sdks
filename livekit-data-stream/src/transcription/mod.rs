@@ -165,11 +165,16 @@ impl<H: TranscriptionHost> TranscriptionStreamConverter<H> {
                     return;
                 };
                 partial.text.push_str(&decoder.push(&chunk));
-                let is_final = declared_final(&reader).unwrap_or(false);
-                partial.take_update(is_final).map(|text| (text, is_final))
+                // A declared-final update waits for the end of the stream: more chunks of it may
+                // still be queued, and the manager can merge the trailer's finality before this
+                // reader drains them, so emitting here could mark an incomplete prefix final.
+                match declared_final(&reader) {
+                    Some(true) => None,
+                    _ => partial.take_update(false),
+                }
             };
-            if let Some((text, is_final)) = update {
-                self.emit(&segment, &reader, text, is_final);
+            if let Some(text) = update {
+                self.emit(&segment, &reader, text, false);
             }
         };
 

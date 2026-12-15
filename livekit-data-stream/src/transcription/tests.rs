@@ -172,6 +172,24 @@ async fn appends_deltas_within_one_stream_and_marks_final_on_the_closing_attribu
 }
 
 #[tokio::test]
+async fn never_marks_a_prefix_final_when_the_trailer_lands_before_its_chunks_are_read() {
+    let (converter, recorder) = setup();
+    let (reader, stream) = transcription_stream(
+        "ST_1",
+        &[("lk.segment_id", "SG_1"), ("lk.transcription_final", "false")],
+    );
+
+    // The manager runs on its own task, so it can merge the trailer's attributes while chunks
+    // are still queued for the reader.
+    stream.write("Hello");
+    stream.write(" world");
+    stream.close_with(&[("lk.transcription_final", "true")]);
+    converter.handle_text_stream(reader, "agent-1".into()).await;
+
+    assert_eq!(recorder.emissions(), pairs(&[("Hello world", true)]));
+}
+
+#[tokio::test]
 async fn replaces_the_text_when_a_new_stream_reuses_a_segment_id() {
     let (converter, recorder) = setup();
 
