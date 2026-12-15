@@ -17,18 +17,26 @@
 //! Every hook does nothing when the `telemetry` feature is off, or when the host did not start
 //! the pipeline before the room connected. Call sites therefore need no `cfg`.
 
-use std::fmt::Debug;
 #[cfg(feature = "telemetry")]
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{fmt::Debug, sync::Weak};
 
 use livekit_protocol as proto;
 use livekit_signaling::SignalOptions;
 #[cfg(feature = "telemetry")]
 use livekit_telemetry::{self as lkt, SpanName, SpanStep};
+use tokio::{sync::broadcast, task::JoinHandle};
+#[cfg(feature = "telemetry")]
+use tokio::{sync::Notify, time::Instant};
 
 #[cfg(feature = "telemetry")]
 use super::track::{TrackKind, TrackSource};
-use super::{participant::LocalParticipant, publication::LocalTrackPublication, RoomInfo};
+use super::{
+    id::TrackSid,
+    participant::{LocalParticipant, RemoteParticipant},
+    publication::{LocalTrackPublication, RemoteTrackPublication},
+    RoomInfo, RoomSession,
+};
 
 /// One room's session on the telemetry pipeline. Cheap to clone, and holds nothing of the room.
 #[derive(Clone, Default)]
@@ -38,14 +46,18 @@ pub(crate) struct RoomTelemetry {
     /// The URL the room connected to, which decides where its records go.
     #[cfg(feature = "telemetry")]
     url: Arc<str>,
+    /// Wakes the stats poll when its interval can be shorter than the one it sleeps on.
+    #[cfg(feature = "telemetry")]
+    stats_due: Arc<Notify>,
 }
 
-#[cfg_attr(not(feature = "telemetry"), allow(unused_variables))]
+#[cfg_attr(not(feature = "telemetry"), allow(unused_variables, unused_mut))]
 impl RoomTelemetry {
     /// A session for a room that connects to `url` with `token`.
     pub fn new(url: &str, token: &str) -> Self {
         #[cfg(feature = "telemetry")]
-        let telemetry = Self { scope: lkt::global::scope(), url: url.into() };
+        let telemetry =
+            Self { scope: lkt::global::scope(), url: url.into(), stats_due: Arc::default() };
         #[cfg(not(feature = "telemetry"))]
         let telemetry = Self::default();
         telemetry.token_refreshed(token);
@@ -109,6 +121,207 @@ impl RoomTelemetry {
     fn span(&self, name: SpanName) -> OpSpan {
         OpSpan { span: self.scope.as_ref().map(|scope| scope.start(name, None)) }
     }
+
+    /// The room intends to subscribe to a remote track: `lk.subscribe` opens. The pipeline
+    /// ends it at the first media that a stats reading shows.
+    pub fn subscribe_started(
+        &self,
+        publication: &RemoteTrackPublication,
+        publisher: &RemoteParticipant,
+    ) {
+        #[cfg(feature = "telemetry")]
+        if let Some(scope) = &self.scope {
+            scope.subscribe_started(remote_track(publication, publisher));
+            self.poll_stats_soon();
+        }
+    }
+
+    /// The media track of a subscription arrived. This also opens the span of a subscription
+    /// that the application asked for itself.
+    pub fn subscribed(&self, publication: &RemoteTrackPublication, publisher: &RemoteParticipant) {
+        #[cfg(feature = "telemetry")]
+        if let Some(scope) = &self.scope {
+            scope.subscribed(remote_track(publication, publisher));
+            self.poll_stats_soon();
+        }
+    }
+
+    /// A subscription failed. Only the variant names of `error` leave the device.
+    pub fn subscribe_failed(&self, sid: &TrackSid, error: &impl Debug) {
+        #[cfg(feature = "telemetry")]
+        if let Some(scope) = &self.scope {
+            scope.subscribe_failed(sid.as_str(), &error_type(error));
+        }
+    }
+
+    /// A local or remote track left the room: its last stats window is sent now.
+    pub fn track_ended(&self, sid: &TrackSid) {
+        #[cfg(feature = "telemetry")]
+        if let Some(scope) = &self.scope {
+            scope.track_ended(sid.as_str());
+        }
+    }
+
+    /// A subscribe or a publish started, so the pipeline wants the next stats reading sooner.
+    pub fn poll_stats_soon(&self) {
+        #[cfg(feature = "telemetry")]
+        self.stats_due.notify_one();
+    }
+
+    /// Spawns the task that reads the stats of `room` into the pipeline, at the interval the
+    /// pipeline asks for. The task ends at `close_rx`, when the room disconnects, or when the
+    /// room is dropped: it holds the room weakly. `None` if the room does not report.
+    pub fn spawn_stats_poll(
+        &self,
+        room: Weak<RoomSession>,
+        mut close_rx: broadcast::Receiver<()>,
+    ) -> Option<JoinHandle<()>> {
+        #[cfg(feature = "telemetry")]
+        if let Some(scope) = self.scope.clone() {
+            let stats_due = self.stats_due.clone();
+            return Some(tokio::spawn(async move {
+                tokio::select! {
+                    _ = close_rx.recv() => {}
+                    _ = poll_stats(&scope, &stats_due, &room) => {}
+                }
+            }));
+        }
+        None
+    }
+}
+
+#[cfg(feature = "telemetry")]
+fn remote_track(
+    publication: &RemoteTrackPublication,
+    publisher: &RemoteParticipant,
+) -> lkt::SpanTrack {
+    lkt::SpanTrack {
+        remote_identity: Some(publisher.identity().to_string()),
+        ..span_track(&publication.sid(), publication.kind(), publication.source())
+    }
+}
+
+#[cfg(feature = "telemetry")]
+fn span_track(sid: &TrackSid, kind: TrackKind, source: TrackSource) -> lkt::SpanTrack {
+    lkt::SpanTrack {
+        sid: Some(sid.to_string()),
+        kind: match kind {
+            TrackKind::Audio => lkt::TrackKind::Audio,
+            TrackKind::Video => lkt::TrackKind::Video,
+        },
+        source: match source {
+            TrackSource::Camera => lkt::TrackSource::Camera,
+            TrackSource::Microphone => lkt::TrackSource::Microphone,
+            TrackSource::Screenshare => lkt::TrackSource::ScreenShare,
+            TrackSource::ScreenshareAudio => lkt::TrackSource::ScreenShareAudio,
+            TrackSource::Unknown => lkt::TrackSource::Unknown,
+        },
+        remote_identity: None,
+    }
+}
+
+/// Reads the stats of both peer connections of `room` into `scope` until the room is gone.
+#[cfg(feature = "telemetry")]
+async fn poll_stats(scope: &lkt::Scope, stats_due: &Notify, room: &Weak<RoomSession>) {
+    let interval = || Duration::from_millis(scope.stats_poll_interval_ms());
+    let mut next = Instant::now() + interval();
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep_until(next) => {}
+            _ = stats_due.notified() => {
+                next = next.min(Instant::now() + interval());
+                continue;
+            }
+        }
+        // The room is not held across the reads below.
+        let Some((peers, tracks)) = room.upgrade().and_then(|room| stats_sources(&room)) else {
+            return;
+        };
+        for peer in peers {
+            match peer.get_stats_json().await {
+                Ok(report) => scope.record_peer_stats(parse_report(&report), tracks.clone(), None),
+                Err(err) => log::debug!("telemetry: no stats this poll: {err:?}"),
+            }
+        }
+        next = Instant::now() + interval();
+    }
+}
+
+/// The peer connections to read stats from, and the track sid of each WebRTC track id in the
+/// room. `None` once the room is disconnected.
+#[cfg(feature = "telemetry")]
+fn stats_sources(
+    room: &RoomSession,
+) -> Option<(Vec<libwebrtc::peer_connection::PeerConnection>, HashMap<String, String>)> {
+    if room.disconnected.load(std::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
+    let mut tracks: HashMap<String, String> = room
+        .local_participant
+        .track_publications()
+        .into_values()
+        .filter_map(|publication| {
+            Some((publication.track()?.rtc_track().id(), publication.sid().to_string()))
+        })
+        .collect();
+    for participant in room.remote_participants.read().values() {
+        tracks.extend(participant.track_publications().into_values().filter_map(|publication| {
+            Some((publication.track()?.rtc_track().id(), publication.sid().to_string()))
+        }));
+    }
+    let session = room.rtc_engine.session();
+    let peers = [Some(session.publisher()), session.subscriber()]
+        .into_iter()
+        .flatten()
+        .map(|transport| transport.peer_connection())
+        .collect();
+    Some((peers, tracks))
+}
+
+/// One `getStats()` report, from the JSON that WebRTC wrote, as the pipeline reads it. A member
+/// that WebRTC left out stays absent, and a nested object becomes `outer.inner` members.
+#[cfg(feature = "telemetry")]
+fn parse_report(json: &str) -> Vec<lkt::RtcStat> {
+    use serde_json::Value;
+
+    fn flatten(name: String, value: Value, members: &mut HashMap<String, lkt::AttributeValue>) {
+        let value = match value {
+            Value::String(text) => lkt::AttributeValue::Str(text),
+            Value::Bool(flag) => lkt::AttributeValue::Bool(flag),
+            Value::Number(number) => match (number.as_i64(), number.as_f64()) {
+                (Some(int), _) => lkt::AttributeValue::Int(int),
+                (None, Some(double)) => lkt::AttributeValue::Double(double),
+                (None, None) => return,
+            },
+            Value::Object(inner) => {
+                for (key, value) in inner {
+                    flatten(format!("{name}.{key}"), value, members);
+                }
+                return;
+            }
+            Value::Null | Value::Array(_) => return,
+        };
+        members.insert(name, value);
+    }
+
+    // An empty report is an empty string, which is not JSON.
+    let entries: Vec<serde_json::Map<String, Value>> =
+        serde_json::from_str(json).unwrap_or_default();
+    entries
+        .into_iter()
+        .filter_map(|mut entry| {
+            let (Some(Value::String(kind)), Some(Value::String(id))) =
+                (entry.remove("type"), entry.remove("id"))
+            else {
+                return None;
+            };
+            let mut members = HashMap::with_capacity(entry.len());
+            for (name, value) in entry {
+                flatten(name, value, &mut members);
+            }
+            Some(lkt::RtcStat { kind, id, members })
+        })
+        .collect()
 }
 
 /// One operation of a room as a span. Dropped unfinished, it ends `cancelled`: that is what a
@@ -178,21 +391,11 @@ impl OpSpan {
         #[cfg(feature = "telemetry")]
         match (result, &self.span) {
             (Ok(publication), Some(span)) => {
-                span.set_track(lkt::SpanTrack {
-                    sid: Some(publication.sid().to_string()),
-                    kind: match publication.kind() {
-                        TrackKind::Audio => lkt::TrackKind::Audio,
-                        TrackKind::Video => lkt::TrackKind::Video,
-                    },
-                    source: match publication.source() {
-                        TrackSource::Camera => lkt::TrackSource::Camera,
-                        TrackSource::Microphone => lkt::TrackSource::Microphone,
-                        TrackSource::Screenshare => lkt::TrackSource::ScreenShare,
-                        TrackSource::ScreenshareAudio => lkt::TrackSource::ScreenShareAudio,
-                        TrackSource::Unknown => lkt::TrackSource::Unknown,
-                    },
-                    remote_identity: None,
-                });
+                span.set_track(span_track(
+                    &publication.sid(),
+                    publication.kind(),
+                    publication.source(),
+                ));
                 self.ok();
             }
             (Err(error), _) => self.fail(error),
@@ -312,6 +515,40 @@ mod tests {
         drop(reconnect);
         assert_eq!(span.outcome(), Some(lkt::SpanOutcome::Error));
         assert!(span.describe().contains("attempt 1 quick"), "{}", span.describe());
+    }
+
+    #[test]
+    fn a_report_keeps_absent_members_absent_and_flattens_nested_ones() {
+        let report = parse_report(
+            r#"[
+                {"type":"inbound-rtp","id":"IT01A1","timestamp":1.5,"kind":"audio",
+                 "trackIdentifier":"TR_a","bytesReceived":18446744073709551615,
+                 "packetsLost":-2,"fecPacketsReceived":0,
+                 "qualityLimitationDurations":{"cpu":0.25,"none":3},"ids":["x"]},
+                {"id":"no type"},
+                {"type":"transport","id":"T01","dtlsState":"connected","iceRestart":false}
+            ]"#,
+        );
+        assert_eq!(report.len(), 2, "an entry with no type is not a stat");
+        let inbound = &report[0];
+        assert_eq!((inbound.kind.as_str(), inbound.id.as_str()), ("inbound-rtp", "IT01A1"));
+        let member = |name: &str| inbound.members.get(name);
+        assert_eq!(member("trackIdentifier"), Some(&lkt::AttributeValue::Str("TR_a".into())));
+        assert_eq!(member("packetsLost"), Some(&lkt::AttributeValue::Int(-2)));
+        assert_eq!(member("fecPacketsReceived"), Some(&lkt::AttributeValue::Int(0)));
+        assert_eq!(member("bytesReceived"), Some(&lkt::AttributeValue::Double(u64::MAX as f64)));
+        assert_eq!(
+            member("qualityLimitationDurations.cpu"),
+            Some(&lkt::AttributeValue::Double(0.25))
+        );
+        assert_eq!(member("qualityLimitationDurations.none"), Some(&lkt::AttributeValue::Int(3)));
+        // Absent stays absent: a missing round trip time is not a measured 0.
+        assert_eq!(member("roundTripTime"), None);
+        assert_eq!(member("ids"), None);
+        assert_eq!(member("type").or(member("id")), None);
+        assert_eq!(report[1].members.get("iceRestart"), Some(&lkt::AttributeValue::Bool(false)));
+
+        assert!(parse_report("").is_empty(), "an empty report is an empty string");
     }
 
     #[test]

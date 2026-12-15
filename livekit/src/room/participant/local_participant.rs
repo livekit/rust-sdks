@@ -514,11 +514,11 @@ impl LocalParticipant {
         track: LocalTrack,
         options: TrackPublishOptions,
     ) -> RoomResult<LocalTrackPublication> {
-        let span = self.session().map(|session| session.telemetry.publish_span());
+        let telemetry = self.session().map(|session| session.telemetry.clone()).unwrap_or_default();
+        let span = telemetry.publish_span();
         let published = self.publish_track_with_video_send_encodings(track, options, None).await;
-        if let Some(span) = span {
-            span.published(&published);
-        }
+        span.published(&published);
+        telemetry.poll_stats_soon();
         published
     }
 
@@ -770,6 +770,9 @@ impl LocalParticipant {
         &self,
         sid: &TrackSid,
     ) -> Option<(LocalTrackPublication, LocalTrack)> {
+        if let Some(session) = self.session() {
+            session.telemetry.track_ended(sid);
+        }
         let TrackPublication::Local(publication) = self.remove_publication(sid)? else {
             return None;
         };
