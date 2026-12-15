@@ -6,4 +6,3 @@ soxr-sys/test-output.wav
 .env
 .cursor
 __pycache__
-livekit-net/tests/native-tls-sibling/Cargo.lock

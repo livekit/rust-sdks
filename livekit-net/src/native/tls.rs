@@ -24,6 +24,27 @@ use tokio_tungstenite::MaybeTlsStream;
 
 pub(super) type Stream = MaybeTlsStream<TcpStream>;
 
+/// Whether `tokio-tungstenite` resolved native-tls. `cfg` cannot see the features of a
+/// dependency, so this probes for the variant: present, `NativeTls` is a zero-sized constructor,
+/// otherwise it is the `u8` below.
+#[cfg(any(
+    feature = "native-tls",
+    feature = "native-tls-vendored",
+    all(feature = "rustls-tls-native-roots", not(feature = "rustls-tls-webpki-roots"))
+))]
+const NATIVE_TLS: bool = {
+    #[allow(non_upper_case_globals, dead_code)]
+    const NativeTls: u8 = 0;
+    {
+        #[allow(unused_imports)]
+        use tokio_tungstenite::Connector::*;
+        core::mem::size_of_val(&NativeTls) == 0
+    }
+};
+
+#[cfg(any(feature = "native-tls", feature = "native-tls-vendored"))]
+const _: () = assert!(NATIVE_TLS, "the probe missed native-tls in tokio-tungstenite");
+
 #[cfg(all(
     feature = "rustls-tls-native-roots",
     not(any(
@@ -51,17 +72,7 @@ mod imp {
     use crate::TransportError;
 
     /// `false` when `tokio-tungstenite` resolved native-tls, which its connect picks over rustls.
-    /// `cfg` cannot see the features of a dependency, so this probes for the variant: present,
-    /// `NativeTls` is a zero-sized constructor, otherwise it is the `u8` below.
-    pub(in super::super) const ENABLED: bool = {
-        #[allow(non_upper_case_globals, dead_code)]
-        const NativeTls: u8 = 0;
-        {
-            #[allow(unused_imports)]
-            use tokio_tungstenite::Connector::*;
-            core::mem::size_of_val(&NativeTls) != 0
-        }
-    };
+    pub(in super::super) const ENABLED: bool = !super::NATIVE_TLS;
 
     /// The crypto provider that a prepared connection was built with.
     #[derive(Debug)]
