@@ -30,11 +30,9 @@ env:
   # sccache objects that the runs on main save.
   CARGO_PROFILE_RELEASE_LTO: "false"
   CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
-  # sccache writes to a local folder, and actions/cache moves that folder as
-  # one file for each macOS job. Only main saves it, once for each Cargo.lock. The
-  # GitHub backend of sccache uploads one cache entry for each compiled crate,
-  # and GitHub allows 200 uploads per minute for a repository. Above that
-  # limit sccache stored nothing.
+  # sccache keeps its objects in a local folder (`SCCACHE_DIR`). Its GitHub
+  # backend is not in use: it uploads one cache entry for each compiled crate,
+  # and GitHub allows 200 uploads per minute for a repository.
   # CC/CXX are not wrapped here: the matrix has cross-compile targets (iOS,
   # Android, Windows-arm64), where the wrapper is fragile.
 
@@ -134,13 +132,26 @@ jobs:
           echo "SCCACHE_DIR=$RUNNER_TEMP/sccache" >> "$GITHUB_ENV"
           echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
 
+      # actions/cache keeps the sccache folder of a job as one file. A
+      # repository can keep 10 GB of caches, and the folders of all jobs are
+      # 9.0 GiB. Only the slowest jobs keep their folder, so that the folders
+      # can grow:
+      #
+      #   | kept | jobs                    | size    |
+      #   |------|-------------------------|---------|
+      #   | yes  | tests (tests.yml), 3    | 2.5 GiB |
+      #   | yes  | macOS and iOS builds, 4 | 2.7 GiB |
+      #   | no   | Android builds, 3       | 1.7 GiB |
+      #   | no   | Linux builds, 2         | 1.1 GiB |
+      #   | no   | Windows builds, 2       | 1.1 GiB |
+      #
+      # `runner.os == 'macOS'` selects the macOS and the iOS builds: both run
+      # on a macOS runner. A job that does not keep its folder uses sccache
+      # only inside one run.
+      #
+      # Only main saves a folder, and a PR restores the newest one from main.
       # Main restores only the exact key. A new Cargo.lock then builds from
       # zero there and saves a folder without the objects of older locks.
-      #
-      # Only the macOS jobs keep a folder. The folders of all 11 build jobs and
-      # the 3 test jobs are 9.0 GiB, and a repository can keep 10 GB. The macOS
-      # jobs are the slowest build jobs. The other jobs use sccache only inside
-      # one run.
       - name: Restore sccache folder
         if: ${{ runner.os == 'macOS' }}
         id: sccache-restore

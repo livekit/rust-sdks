@@ -25,12 +25,10 @@ env:
   # also sets this value. It is here so that the cache does not depend on
   # that default.
   CARGO_INCREMENTAL: "0"
-  # sccache wraps rustc and, off Windows, the C/C++ compilers.
-  # sccache writes to a local folder, and actions/cache moves that folder as
-  # one file for each job. Only main saves it, once for each Cargo.lock. The
-  # GitHub backend of sccache uploads one cache entry for each compiled crate,
-  # and GitHub allows 200 uploads per minute for a repository. Above that
-  # limit sccache stored nothing.
+  # sccache wraps rustc and, off Windows, the C/C++ compilers. It keeps its
+  # objects in a local folder (`SCCACHE_DIR`). Its GitHub backend is not in
+  # use: it uploads one cache entry for each compiled crate, and GitHub
+  # allows 200 uploads per minute for a repository.
 
 jobs:
   build:
@@ -92,6 +90,10 @@ jobs:
             echo "CXX=sccache ${CXX:-c++}" >> "$GITHUB_ENV"
           fi
 
+      # actions/cache keeps the sccache folder of each test job as one file.
+      # `builds.yml` has the table of the jobs that keep a folder, with sizes.
+      #
+      # Only main saves a folder, and a PR restores the newest one from main.
       # Main restores only the exact key. A new Cargo.lock then builds from
       # zero there and saves a folder without the objects of older locks.
       - name: Restore sccache folder
