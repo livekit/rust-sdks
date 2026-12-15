@@ -81,7 +81,10 @@ pub use livekit_common::{
 
 /// The client protocol which is sent to other clients and indicates the set of apis that other
 /// clients should assume this client supports.
-const CLIENT_PROTOCOL_VERSION: i32 = CLIENT_PROTOCOL_TRANSCRIPTION_STREAMS;
+///
+/// Not [`CLIENT_PROTOCOL_TRANSCRIPTION_STREAMS`]: that promises the caller rebuilds transcription
+/// events from `lk.transcription` streams, which only the full Rust room does. It opts in itself.
+const CLIENT_PROTOCOL_VERSION: i32 = CLIENT_PROTOCOL_DATA_STREAM_V2;
 
 #[derive(Error, Debug)]
 #[non_exhaustive]
@@ -220,7 +223,7 @@ pub struct SignalOptions {
     /// caller's media stack cannot strip them.
     pub client_capabilities: Vec<proto::client_info::Capability>,
     /// Client protocol advertised to other participants in `ClientInfo.client_protocol`.
-    /// Defaults to [`CLIENT_PROTOCOL_TRANSCRIPTION_STREAMS`].
+    /// Defaults to [`CLIENT_PROTOCOL_DATA_STREAM_V2`].
     ///
     /// Advertise-only: other participants read it to decide what to send this client, but
     /// nothing in this crate changes behavior on it.

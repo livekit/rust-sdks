@@ -114,6 +114,21 @@ async fn next_transcription(
 }
 
 #[tokio::test]
+async fn a_room_advertises_that_it_rebuilds_transcriptions_from_streams() -> Result<()> {
+    let mut rooms = test_rooms(2).await?;
+    let (other, _) = rooms.pop().unwrap();
+    let (room, _) = rooms.pop().unwrap();
+
+    let seen = other
+        .remote_participants()
+        .get(&room.local_participant().identity())
+        .ok_or_else(|| anyhow!("the room is not visible to the other participant"))?
+        .client_protocol();
+    assert_eq!(seen, 3, "CLIENT_PROTOCOL_TRANSCRIPTION_STREAMS");
+    Ok(())
+}
+
+#[tokio::test]
 async fn legacy_transcription_packets_emit_nothing() -> Result<()> {
     let Session { agent, mut listener_events, track_sid, .. } = agent_with_microphone().await?;
 

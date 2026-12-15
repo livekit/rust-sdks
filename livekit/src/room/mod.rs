@@ -33,7 +33,7 @@ use livekit_rpc::backend::{
 };
 use livekit_signaling::{
     RegionUrlProvider, SignalOptions, SignalSdkOptions, CLIENT_PROTOCOL_DEFAULT,
-    SIGNAL_CONNECT_TIMEOUT,
+    CLIENT_PROTOCOL_TRANSCRIPTION_STREAMS, SIGNAL_CONNECT_TIMEOUT,
 };
 use parking_lot::{Mutex, RwLock};
 pub use proto::DisconnectReason;
@@ -677,6 +677,9 @@ impl Room {
         signal_options.adaptive_stream = options.adaptive_stream;
         signal_options.single_peer_connection = options.single_peer_connection;
         signal_options.connect_timeout = options.connect_timeout;
+        // The room rebuilds transcription events from `lk.transcription` streams (see
+        // `with_transcription_events` below), so agents may stop sending it legacy packets.
+        signal_options.client_protocol = CLIENT_PROTOCOL_TRANSCRIPTION_STREAMS;
 
         let encryption_type = e2ee_manager.encryption_type();
         let mut publish_tracks = std::mem::take(&mut options.publish_tracks);
