@@ -158,7 +158,7 @@ jobs:
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ${{ runner.temp }}/sccache
-          key: sccache-builds-${{ matrix.target }}-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
+          key: sccache-builds-${{ matrix.target }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
           restore-keys: ${{ github.ref != 'refs/heads/main' && format('sccache-builds-{0}-', matrix.target) || '' }}
 
       - name: Restore cargo registry
