@@ -1161,8 +1161,8 @@ impl LocalParticipant {
     /// schema before publishing any data track that references it, so that
     /// subscribers can resolve the schema by its ID.
     ///
-    /// A schema can only be defined once. Attempting to redefine an existing
-    /// schema returns an error.
+    /// Defining a schema again with the same ID replaces its definition. Later
+    /// calls to [`get_schema`](Self::get_schema) return the new definition.
     ///
     /// # Arguments
     ///
