@@ -15,7 +15,7 @@
 use std::{fmt::Debug, sync::Arc};
 
 use livekit_protocol::{self as proto, AudioTrackFeature, PacketTrailerFeature};
-use parking_lot::{Mutex, RwLock};
+use parking_lot::{Mutex, ReentrantMutex, RwLock};
 
 use super::{PermissionStatus, SubscriptionStatus, TrackPublication, TrackPublicationInner};
 use crate::{e2ee::EncryptionType, options::FecProtection, prelude::*, track::VideoQuality};
@@ -58,6 +58,11 @@ struct RemoteInfo {
 
 struct RemoteInner {
     info: RwLock<RemoteInfo>,
+    /// Serializes attaching/detaching the track with the operations that read it and then
+    /// notify the SFU (`set_enabled`, ...), so the track they act on and the settings they
+    /// report cannot be invalidated by a concurrent unsubscribe or resubscription half-way.
+    /// Reentrant because the callbacks run under it and may call back into the publication.
+    track_lock: ReentrantMutex<()>,
     events: RemoteEvents,
 }
 
@@ -99,6 +104,7 @@ impl RemoteTrackPublication {
                     fec_protection: None,
                     video_quality: None,
                 }),
+                track_lock: ReentrantMutex::new(()),
                 events: Default::default(),
             }),
         }
@@ -108,6 +114,7 @@ impl RemoteTrackPublication {
     /// the track is being unsubscribed.
     /// We register the mute events from the track here so we can forward them.
     pub(crate) fn set_track(&self, track: Option<RemoteTrack>) {
+        let _track_guard = self.remote.track_lock.lock();
         let old_subscription_state = self.subscription_status();
         let old_permission_state = self.permission_status();
 
@@ -325,6 +332,7 @@ impl RemoteTrackPublication {
             log::warn!("Cannot set FEC protection for a track that is not video");
             return;
         }
+        let _track_guard = self.remote.track_lock.lock();
         self.remote.info.write().fec_protection = Some(protection);
         // Without a track the subscription is not active yet; `set_track` sends it once it is.
         if self.is_subscribed() {
@@ -346,24 +354,30 @@ impl RemoteTrackPublication {
     }
 
     pub fn set_enabled(&self, enabled: bool) {
-        if self.is_subscribed() && enabled != self.is_enabled() {
-            let track = self.track().unwrap();
-            if self.is_enabled() {
-                track.disable();
-            } else {
-                track.enable();
-            }
+        // Hold the track lock so the track cannot be detached or replaced between the toggle and
+        // the notification, and act on a single snapshot of it: re-reading the publication in
+        // between (`is_subscribed()` then `track().unwrap()`) could observe `None`.
+        let _track_guard = self.remote.track_lock.lock();
+        let Some(track) = self.track() else { return };
+        if track.is_enabled() == enabled {
+            return;
+        }
+        if enabled {
+            track.enable();
+        } else {
+            track.disable();
+        }
 
-            // Request to send an update to the SFU
-            if let Some(enabled_status_changed) =
-                self.remote.events.enabled_status_changed.lock().as_ref()
-            {
-                enabled_status_changed(self.clone(), enabled)
-            }
+        // Request to send an update to the SFU
+        if let Some(enabled_status_changed) =
+            self.remote.events.enabled_status_changed.lock().as_ref()
+        {
+            enabled_status_changed(self.clone(), enabled)
         }
     }
 
     pub fn update_video_dimensions(&self, dimension: TrackDimension) {
+        let _track_guard = self.remote.track_lock.lock();
         if self.is_subscribed() {
             self.remote.info.write().video_quality = None;
             if dimension != self.dimension() {
@@ -473,15 +487,159 @@ impl RemoteTrackPublication {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, Mutex};
+    use std::{
+        sync::{
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+            mpsc, Arc, Mutex,
+        },
+        thread,
+        time::Duration,
+    };
 
+    use libwebrtc::audio_source::{native::NativeAudioSource, AudioSourceOptions};
     use livekit_protocol as proto;
 
     use super::RemoteTrackPublication;
     use crate::{
         options::{FecProtection, FecProtectionLevel},
+        prelude::*,
         track::VideoQuality,
     };
+
+    /// A real (native) remote audio track; no server is needed to create one.
+    fn audio_track() -> RemoteTrack {
+        use libwebrtc::peer_connection_factory::native::PeerConnectionFactoryExt;
+
+        let source = NativeAudioSource::new(AudioSourceOptions::default(), 48_000, 1, 100);
+        let rtc_track = crate::rtc_engine::lk_runtime::LkRuntime::instance()
+            .pc_factory()
+            .create_audio_track(&libwebrtc::native::create_random_uuid(), source);
+        RemoteTrack::Audio(RemoteAudioTrack::new(
+            "TR_audio".to_string().try_into().unwrap(),
+            "mic".into(),
+            rtc_track,
+        ))
+    }
+
+    fn audio_publication() -> RemoteTrackPublication {
+        let info = proto::TrackInfo {
+            sid: "TR_audio".into(),
+            r#type: proto::TrackType::Audio as i32,
+            ..Default::default()
+        };
+        RemoteTrackPublication::new(info, Some(audio_track()), true)
+    }
+
+    /// Records every `enabled` value reported through `enabled_status_changed`.
+    fn record_enabled(publication: &RemoteTrackPublication) -> Arc<Mutex<Vec<bool>>> {
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        publication.on_enabled_status_changed({
+            let sent = sent.clone();
+            move |_, enabled| sent.lock().unwrap().push(enabled)
+        });
+        sent
+    }
+
+    #[test]
+    fn set_enabled_applies_the_requested_value_once() {
+        let publication = audio_publication();
+        let sent = record_enabled(&publication);
+        assert!(publication.is_enabled());
+
+        publication.set_enabled(true); // already enabled: nothing to do
+        publication.set_enabled(false);
+        publication.set_enabled(false); // repeated request must not toggle back
+        assert!(!publication.is_enabled());
+        publication.set_enabled(true);
+        assert!(publication.is_enabled());
+
+        assert_eq!(*sent.lock().unwrap(), vec![false, true]);
+    }
+
+    #[test]
+    fn set_enabled_without_a_track_is_a_noop() {
+        let publication = audio_publication();
+        let sent = record_enabled(&publication);
+        publication.set_track(None);
+
+        publication.set_enabled(true);
+        publication.set_enabled(false);
+
+        assert!(!publication.is_enabled());
+        assert!(sent.lock().unwrap().is_empty());
+    }
+
+    /// Hammer `set_enabled` while the track is detached and re-attached. Before the fix this
+    /// panicked with `called Option::unwrap() on a None value` (`track()` read after the
+    /// `is_subscribed()` check).
+    #[test]
+    fn set_enabled_survives_concurrent_unsubscribe() {
+        let publication = audio_publication();
+        let stop = Arc::new(AtomicBool::new(false));
+        let toggles: Vec<_> = (0..4)
+            .map(|i| {
+                let publication = publication.clone();
+                let stop = stop.clone();
+                thread::spawn(move || {
+                    let mut enabled = i % 2 == 0;
+                    while !stop.load(Ordering::Relaxed) {
+                        publication.set_enabled(enabled);
+                        enabled = !enabled;
+                    }
+                })
+            })
+            .collect();
+
+        for _ in 0..2000 {
+            publication.set_track(None);
+            publication.set_track(Some(audio_track()));
+        }
+        stop.store(true, Ordering::Relaxed);
+        for t in toggles {
+            t.join().expect("set_enabled panicked");
+        }
+    }
+
+    /// The settings callback of `set_enabled` must not run concurrently with a track
+    /// detach: its listener reads the publication to build the `UpdateTrackSettings`, so a
+    /// detach in the middle would send settings of the old track for the (re)subscription.
+    #[test]
+    fn enabled_callback_is_not_interleaved_with_unsubscribe() {
+        let publication = audio_publication();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let detaching = Arc::new(AtomicUsize::new(0));
+        let (in_callback, wait_in_callback) = mpsc::channel();
+
+        publication.on_enabled_status_changed({
+            let log = log.clone();
+            let detaching = detaching.clone();
+            move |_, _| {
+                log.lock().unwrap().push("callback:start");
+                in_callback.send(()).unwrap();
+                // Give a concurrent detach every chance to run before the callback returns.
+                while detaching.load(Ordering::SeqCst) == 0 {
+                    thread::yield_now();
+                }
+                thread::sleep(Duration::from_millis(100));
+                log.lock().unwrap().push("callback:end");
+            }
+        });
+        publication.on_unsubscribed({
+            let log = log.clone();
+            move |_, _| log.lock().unwrap().push("unsubscribed")
+        });
+
+        let toggler = {
+            let publication = publication.clone();
+            thread::spawn(move || publication.set_enabled(false))
+        };
+        wait_in_callback.recv().unwrap();
+        detaching.store(1, Ordering::SeqCst);
+        publication.set_track(None);
+        toggler.join().unwrap();
+
+        assert_eq!(*log.lock().unwrap(), ["callback:start", "callback:end", "unsubscribed"]);
+    }
 
     fn video_publication() -> RemoteTrackPublication {
         let info = proto::TrackInfo {
