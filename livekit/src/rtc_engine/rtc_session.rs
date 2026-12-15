@@ -3287,6 +3287,7 @@ mod tests {
                 Default::default(),
                 None,
                 &[],
+                &Default::default(),
             )
             .await
             .unwrap();
