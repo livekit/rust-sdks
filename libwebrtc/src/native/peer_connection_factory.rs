@@ -104,6 +104,23 @@ impl PeerConnectionFactory {
         Self { sys_handle }
     }
 
+    /// Creates a factory with the caller's Android decoder EGL share group.
+    #[cfg(target_os = "android")]
+    pub fn with_android_egl_context(
+        context: &crate::android::AndroidEglContext,
+        zero_playout_delay: bool,
+        enable_warp: bool,
+    ) -> Result<Self, crate::android::AndroidVideoError> {
+        ensure_log_sink();
+        let sys_handle =
+            webrtc_sys::android::ffi::create_peer_connection_factory_with_android_context(
+                &context.handle,
+                zero_playout_delay,
+                enable_warp,
+            )?;
+        Ok(Self { sys_handle })
+    }
+
     #[cfg(test)]
     pub(crate) fn zero_playout_delay_enabled(&self) -> bool {
         self.sys_handle.zero_playout_delay_enabled()

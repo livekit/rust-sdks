@@ -590,7 +590,64 @@ pub mod native {
         YUV420M = 1,
     }
 
+    /// A borrowed Android texture; its source buffer retains the decoder frame.
+    ///
+    /// The texture is read-only and valid only in the decoder's EGL share group.
+    /// Keep the source frame alive until the GPU has finished sampling it, not
+    /// just until draw commands have been submitted. Never delete the texture.
+    #[cfg(target_os = "android")]
+    pub struct AndroidTexture<'a> {
+        buffer: &'a NativeBuffer,
+        info: webrtc_sys::android::ffi::AndroidTextureInfo,
+    }
+
+    #[cfg(target_os = "android")]
+    impl AndroidTexture<'_> {
+        /// The borrowed OpenGL texture name. The application must not delete it.
+        pub fn texture_id(&self) -> u32 {
+            self.info.texture_id
+        }
+        /// `GL_TEXTURE_EXTERNAL_OES` (0x8D65) or `GL_TEXTURE_2D` (0x0DE1).
+        pub fn gl_target(&self) -> u32 {
+            self.info.gl_target
+        }
+        /// Column-major 4x4 texture-coordinate transform, before frame rotation.
+        pub fn transform(&self) -> &[f32; 16] {
+            &self.info.transform
+        }
+        /// Width of the retained source buffer, before frame rotation.
+        pub fn width(&self) -> u32 {
+            self.buffer.width()
+        }
+        /// Height of the retained source buffer, before frame rotation.
+        pub fn height(&self) -> u32 {
+            self.buffer.height()
+        }
+    }
+
     impl NativeBuffer {
+        /// Borrows an Android texture without converting or copying pixel data.
+        ///
+        /// Returns `None` if the Java buffer is not a texture buffer. JNI failures
+        /// are errors. No GPU fence is waited here: keep this buffer alive until
+        /// your renderer's fence has signalled.
+        ///
+        /// # Safety
+        /// The buffer must come from WebRTC's Android Java decoder, not an
+        /// arbitrary custom `kNative` buffer. WebRTC's Java conversion uses an
+        /// unchecked cast to its private Android buffer type; `kNative` alone
+        /// does not establish this provenance.
+        #[cfg(target_os = "android")]
+        pub unsafe fn android_texture(
+            &self,
+        ) -> Result<Option<AndroidTexture<'_>>, crate::android::AndroidVideoError> {
+            // SAFETY: the caller guarantees Android Java decoder provenance.
+            let info = unsafe {
+                webrtc_sys::android::ffi::android_texture_info(self.handle.sys_handle())
+            }?;
+            Ok((info.texture_id != 0).then_some(AndroidTexture { buffer: self, info }))
+        }
+
         /// Creates a `NativeBuffer` from a `CVPixelBufferRef` pointer.
         ///
         /// This function does not bump the reference count of the pixel buffer.
