@@ -514,7 +514,12 @@ impl LocalParticipant {
         track: LocalTrack,
         options: TrackPublishOptions,
     ) -> RoomResult<LocalTrackPublication> {
-        self.publish_track_with_video_send_encodings(track, options, None).await
+        let span = self.session().map(|session| session.telemetry.publish_span());
+        let published = self.publish_track_with_video_send_encodings(track, options, None).await;
+        if let Some(span) = span {
+            span.published(&published);
+        }
+        published
     }
 
     /// Publishes a track without providing video send encodings to WebRTC.

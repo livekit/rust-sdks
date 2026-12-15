@@ -170,6 +170,14 @@ jobs:
           cargo test --verbose --target ${{ matrix.target }} -p livekit-net --features native,rustls-tls-webpki-roots
           cargo test --verbose --target ${{ matrix.target }} -p livekit-signaling --features native
 
+      # `telemetry` is not a default feature of livekit, so the workspace-wide
+      # `cargo test` does not reach these.
+      - name: Test livekit telemetry feature
+        shell: bash
+        run: |
+          cargo test --verbose --target ${{ matrix.target }} -p livekit --features telemetry --lib telemetry
+          cargo test --verbose --target ${{ matrix.target }} -p livekit --features telemetry --doc telemetry
+
       # These live behind livekit-ffi's non-default `core-modules` feature, so a
       # workspace-wide `cargo test` does not reach them. Before the
       # livekit-uniffi merge they ran as part of that crate.

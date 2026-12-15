@@ -38,6 +38,9 @@ pub mod webrtc {
 
 pub use room::*;
 
+#[cfg(feature = "telemetry")]
+pub mod telemetry;
+
 /// `use livekit::prelude::*;` to import livekit types
 pub mod prelude;
 
