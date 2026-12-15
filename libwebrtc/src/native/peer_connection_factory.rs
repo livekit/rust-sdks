@@ -69,6 +69,11 @@ fn ensure_log_sink() {
     }
 }
 
+/// Whether `field_trials` is a well-formed libwebrtc field trial string.
+pub fn field_trials_are_valid(field_trials: &str) -> bool {
+    sys_pcf::ffi::field_trials_are_valid(field_trials)
+}
+
 #[derive(Clone)]
 pub struct PeerConnectionFactory {
     pub(crate) sys_handle: SharedPtr<sys_pcf::ffi::PeerConnectionFactory>,
@@ -104,9 +109,31 @@ impl PeerConnectionFactory {
         Self { sys_handle }
     }
 
+    /// Like [`Self::with_options`], with application field trials layered over
+    /// the SDK's own. `field_trials` must be well formed (see
+    /// [`field_trials_are_valid`]).
+    pub fn with_field_trials(
+        zero_playout_delay: bool,
+        enable_warp: bool,
+        field_trials: &str,
+    ) -> Self {
+        ensure_log_sink();
+        let sys_handle = sys_pcf::ffi::create_peer_connection_factory_with_field_trials(
+            zero_playout_delay,
+            enable_warp,
+            field_trials,
+        );
+        Self { sys_handle }
+    }
+
     #[cfg(test)]
     pub(crate) fn zero_playout_delay_enabled(&self) -> bool {
         self.sys_handle.zero_playout_delay_enabled()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn field_trial(&self, key: &str) -> String {
+        self.sys_handle.field_trial(key)
     }
 
     pub fn create_peer_connection(

@@ -24,6 +24,8 @@ use thiserror::Error;
 
 #[cfg(not(target_arch = "wasm32"))]
 use libwebrtc::peer_connection_factory::native::PeerConnectionFactoryExt;
+#[cfg(not(target_arch = "wasm32"))]
+use libwebrtc::peer_connection_factory::FieldTrials;
 
 lazy_static! {
     static ref LK_RUNTIME: Mutex<LkRuntimeState> = Mutex::new(LkRuntimeState::default());
@@ -33,6 +35,8 @@ lazy_static! {
 struct LkRuntimeState {
     runtime: Weak<LkRuntime>,
     zero_playout_delay: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    field_trials: FieldTrials,
 }
 
 impl LkRuntimeState {
@@ -47,7 +51,28 @@ impl LkRuntimeState {
         self.zero_playout_delay = true;
         Ok(())
     }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn set_field_trials(
+        &mut self,
+        field_trials: &FieldTrials,
+        active_runtime_field_trials: Option<&FieldTrials>,
+    ) -> Result<(), FieldTrialsRuntimeInitializedError> {
+        if active_runtime_field_trials.is_some_and(|active| active != field_trials) {
+            return Err(FieldTrialsRuntimeInitializedError);
+        }
+
+        self.field_trials = field_trials.clone();
+        Ok(())
+    }
 }
+
+/// Returned when field trials are set while the shared WebRTC runtime is active with different
+/// field trials.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
+#[error("the WebRTC runtime is already initialized with different field trials")]
+pub struct FieldTrialsRuntimeInitializedError;
 
 /// Returned when zero playout delay is requested after the default WebRTC runtime is active.
 #[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
@@ -57,6 +82,8 @@ pub struct WebRtcRuntimeInitializedError;
 pub struct LkRuntime {
     pc_factory: PeerConnectionFactory,
     zero_playout_delay: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    field_trials: FieldTrials,
 }
 
 impl Debug for LkRuntime {
@@ -73,6 +100,15 @@ impl LkRuntime {
         state.enable_zero_playout_delay(active_runtime_zero_playout_delay)
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn set_field_trials(
+        field_trials: &FieldTrials,
+    ) -> Result<(), FieldTrialsRuntimeInitializedError> {
+        let mut state = LK_RUNTIME.lock();
+        let active_runtime = state.runtime.upgrade();
+        state.set_field_trials(field_trials, active_runtime.as_ref().map(|r| &r.field_trials))
+    }
+
     pub fn instance() -> Arc<LkRuntime> {
         let mut state = LK_RUNTIME.lock();
         if let Some(lk_runtime) = state.runtime.upgrade() {
@@ -85,11 +121,22 @@ impl LkRuntime {
             // in RtcSession). zero_playout_delay is independent and composed
             // alongside WARP. Whether WARP actually engages is negotiated with
             // the server — it degrades to plain DTLS/SCTP if the peer opts out.
+            //
+            // Application field trials (empty unless set) are layered over the
+            // SDK's own; with none set this is the same factory as before.
             #[cfg(not(target_arch = "wasm32"))]
-            let pc_factory = PeerConnectionFactory::with_options(zero_playout_delay, true);
+            let field_trials = state.field_trials.clone();
+            #[cfg(not(target_arch = "wasm32"))]
+            let pc_factory =
+                PeerConnectionFactory::with_field_trials(zero_playout_delay, true, &field_trials);
             #[cfg(target_arch = "wasm32")]
             let pc_factory = PeerConnectionFactory::default();
-            let new_runtime = Arc::new(Self { pc_factory, zero_playout_delay });
+            let new_runtime = Arc::new(Self {
+                pc_factory,
+                zero_playout_delay,
+                #[cfg(not(target_arch = "wasm32"))]
+                field_trials,
+            });
             state.runtime = Arc::downgrade(&new_runtime);
             new_runtime
         }
@@ -323,7 +370,43 @@ impl LkRuntime {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(not(target_arch = "wasm32"))]
+    use super::{FieldTrials, FieldTrialsRuntimeInitializedError};
     use super::{LkRuntimeState, WebRtcRuntimeInitializedError};
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn trials(field_trials: &str) -> FieldTrials {
+        field_trials.parse().expect("valid field trials")
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn field_trials_can_be_set_before_runtime_and_changed() {
+        let mut state = LkRuntimeState::default();
+
+        assert_eq!(state.set_field_trials(&trials("A/1/"), None), Ok(()));
+        assert_eq!(state.field_trials, trials("A/1/"));
+        assert_eq!(state.set_field_trials(&trials("B/2/"), None), Ok(()));
+        assert_eq!(state.field_trials, trials("B/2/"));
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn field_trials_must_match_active_runtime() {
+        let mut state = LkRuntimeState::default();
+        let active = trials("A/1/");
+
+        assert_eq!(state.set_field_trials(&trials("A/1/"), Some(&active)), Ok(()));
+        assert_eq!(
+            state.set_field_trials(&trials("B/2/"), Some(&active)),
+            Err(FieldTrialsRuntimeInitializedError)
+        );
+        assert_eq!(state.field_trials, trials("A/1/"));
+        assert_eq!(
+            state.set_field_trials(&FieldTrials::default(), Some(&active)),
+            Err(FieldTrialsRuntimeInitializedError)
+        );
+    }
 
     #[test]
     fn zero_playout_delay_can_be_enabled_early_and_repeated() {

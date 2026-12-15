@@ -96,7 +96,16 @@ pub mod ffi {
             enable_warp: bool,
         ) -> SharedPtr<PeerConnectionFactory>;
 
+        fn create_peer_connection_factory_with_field_trials(
+            zero_playout_delay: bool,
+            enable_warp: bool,
+            field_trials: &str,
+        ) -> SharedPtr<PeerConnectionFactory>;
+
+        fn field_trials_are_valid(field_trials: &str) -> bool;
+
         fn zero_playout_delay_enabled(self: &PeerConnectionFactory) -> bool;
+        fn field_trial(self: &PeerConnectionFactory, key: &str) -> String;
 
         fn create_peer_connection(
             self: &PeerConnectionFactory,
@@ -326,5 +335,85 @@ impl PeerConnectionObserverWrapper {
 
     fn on_interesting_usage(&self, usage_pattern: i32) {
         self.observer.on_interesting_usage(usage_pattern);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[cxx::bridge(namespace = "livekit_ffi")]
+    pub mod ffi_tests {
+        unsafe extern "C++" {
+            include!("livekit/peer_connection_factory.h");
+
+            fn field_trial_lookup_for_test(
+                zero_playout_delay: bool,
+                enable_warp: bool,
+                field_trials: &str,
+                key: &str,
+            ) -> String;
+        }
+    }
+
+    use super::ffi::field_trials_are_valid;
+    use ffi_tests::field_trial_lookup_for_test as lookup;
+
+    #[test]
+    fn field_trials_validation_follows_libwebrtc_rules() {
+        for valid in
+            ["", "WebRTC-CongestionWindow/QueueSize:350,MinBitrate:30000/", "A/1/B/2/", "A/1/A/1/"]
+        {
+            assert!(field_trials_are_valid(valid), "{valid:?} should be valid");
+        }
+        for invalid in ["A", "A/", "A/1", "/1/", "A//", "A/1/B", "A/1/A/2/", "//"] {
+            assert!(!field_trials_are_valid(invalid), "{invalid:?} should be invalid");
+        }
+    }
+
+    /// Without application field trials the environment keeps the SDK defaults.
+    #[test]
+    fn empty_field_trials_keep_defaults() {
+        assert_eq!(lookup(false, false, "", "WebRTC-FlexFEC-03"), "Enabled");
+        assert_eq!(lookup(false, false, "", "WebRTC-ForcePlayoutDelay"), "");
+        assert_eq!(lookup(true, true, "", "WebRTC-ForcePlayoutDelay"), "min_ms:0,max_ms:0");
+        assert_eq!(lookup(true, true, "", "WebRTC-IceHandshakeDtls"), "Enabled");
+        assert_eq!(lookup(true, true, "", "WebRTC-CongestionWindow"), "");
+    }
+
+    /// Application trials are visible and compose with the built-in ones.
+    #[test]
+    fn application_field_trials_are_added() {
+        let trials = "WebRTC-CongestionWindow/QueueSize:350,MinBitrate:30000/";
+        assert_eq!(
+            lookup(true, true, trials, "WebRTC-CongestionWindow"),
+            "QueueSize:350,MinBitrate:30000"
+        );
+        assert_eq!(lookup(true, true, trials, "WebRTC-FlexFEC-03"), "Enabled");
+        assert_eq!(lookup(true, true, trials, "WebRTC-ForcePlayoutDelay"), "min_ms:0,max_ms:0");
+        assert_eq!(lookup(true, true, trials, "WebRTC-IceHandshakeDtls"), "Enabled");
+    }
+
+    /// A key set by the application wins over the SDK's value for it.
+    #[test]
+    fn application_field_trials_take_precedence() {
+        assert_eq!(
+            lookup(false, false, "WebRTC-FlexFEC-03/Disabled/", "WebRTC-FlexFEC-03"),
+            "Disabled"
+        );
+        assert_eq!(
+            lookup(
+                true,
+                false,
+                "WebRTC-ForcePlayoutDelay/min_ms:0,max_ms:100/",
+                "WebRTC-ForcePlayoutDelay"
+            ),
+            "min_ms:0,max_ms:100"
+        );
+    }
+
+    /// A malformed string is ignored rather than partially applied.
+    #[test]
+    fn malformed_field_trials_are_ignored() {
+        assert_eq!(lookup(false, false, "A/1/B", "A"), "");
+        assert_eq!(lookup(false, false, "A/1/B", "WebRTC-FlexFEC-03"), "Enabled");
     }
 }

@@ -34,6 +34,36 @@ pub mod webrtc {
     pub fn enable_zero_playout_delay() -> Result<(), WebRtcRuntimeInitializedError> {
         crate::rtc_engine::lk_runtime::LkRuntime::enable_zero_playout_delay()
     }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub use crate::rtc_engine::lk_runtime::FieldTrialsRuntimeInitializedError;
+
+    /// Sets libwebrtc field trials for the shared WebRTC runtime.
+    ///
+    /// Field trials tune libwebrtc internals and are not a stable API (see
+    /// [`FieldTrials`](libwebrtc::peer_connection_factory::FieldTrials)). A key set here takes
+    /// precedence over the value the SDK sets for it. By default no application field trials are
+    /// set.
+    ///
+    /// Call this before creating local tracks or connecting a room. The setting applies when the
+    /// shared runtime is created, which happens on first use and again after every room and track
+    /// using it has been dropped. While a runtime is active, setting the field trials it already
+    /// uses succeeds and setting different ones returns [`FieldTrialsRuntimeInitializedError`].
+    ///
+    /// ```
+    /// use livekit::webrtc::{peer_connection_factory::FieldTrials, set_field_trials};
+    ///
+    /// let trials: FieldTrials = "WebRTC-CongestionWindow/QueueSize:350,MinBitrate:30000/"
+    ///     .parse()
+    ///     .expect("well-formed field trials");
+    /// set_field_trials(&trials).expect("no WebRTC runtime is active yet");
+    /// ```
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn set_field_trials(
+        field_trials: &libwebrtc::peer_connection_factory::FieldTrials,
+    ) -> Result<(), FieldTrialsRuntimeInitializedError> {
+        crate::rtc_engine::lk_runtime::LkRuntime::set_field_trials(field_trials)
+    }
 }
 
 pub use room::*;
