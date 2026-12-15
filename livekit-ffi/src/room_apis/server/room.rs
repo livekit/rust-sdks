@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::HashMap;
+use std::collections::{hash_map::Entry, HashMap};
 use std::time::Duration;
 use std::{collections::HashSet, slice, sync::Arc};
 
@@ -72,8 +72,9 @@ pub struct RoomInner {
     // local tracks just published, it is used to synchronize the publish events:
     // - make sure LocalTrackPublised is sent *after* the PublishTrack callback)
     pending_published_tracks: Mutex<HashSet<TrackSid>>,
-    // Used to wait for the LocalTrackUnpublished event
-    pending_unpublished_tracks: Mutex<HashSet<TrackSid>>,
+    // Acknowledges forwarding LocalTrackUnpublished for an explicit request.
+    // Keep the entry until the request finishes, even after taking the sender.
+    pending_unpublish_requests: Mutex<HashMap<TrackSid, Option<oneshot::Sender<()>>>>,
 
     track_handle_lookup: Arc<Mutex<HashMap<TrackSid, FfiHandleId>>>,
 
@@ -92,6 +93,7 @@ pub struct RoomInner {
 }
 
 const ROOM_EVENT_READY_TIMEOUT: Duration = Duration::from_secs(15);
+const UNPUBLISH_EVENT_TIMEOUT: Duration = Duration::from_secs(5);
 
 struct Handle {
     sid_handle: JoinHandle<()>,
@@ -213,7 +215,7 @@ impl FfiRoom {
                         transcription_tx,
                         dtmf_tx,
                         pending_published_tracks: Default::default(),
-                        pending_unpublished_tracks: Default::default(),
+                        pending_unpublish_requests: Default::default(),
                         track_handle_lookup: Default::default(),
                         local_publication_lookup: Default::default(),
                         rpc_method_invocation_waiters: Default::default(),
@@ -593,28 +595,54 @@ impl RoomInner {
         let async_id = server.resolve_async_id(unpublish.request_async_id);
         let inner = self.clone();
         let handle = server.async_runtime.spawn(async move {
-            let sid = unpublish.track_sid.try_into().unwrap();
-            let unpublish_res = inner.room.local_participant().unpublish_track(&sid).await;
-
-            if unpublish_res.is_ok() {
-                // Wait for the LocalTrackUnpublished event to be sent before sending our callback
-                loop {
-                    if inner.pending_unpublished_tracks.lock().remove(&sid) {
-                        break; // Event was sent
-                    }
-
-                    log::debug!("waiting for the LocalTrackUnpublished event to be sent");
-                    tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
+            let sid: TrackSid = unpublish.track_sid.try_into().unwrap();
+            let (event_forwarded, forwarded) = oneshot::channel();
+            // Store a waiter for this SID before calling unpublish_track. The room can
+            // forward LocalTrackUnpublished before that call returns, and this waiter
+            // lets the request observe that forwarding before sending its callback.
+            let registered = {
+                let mut pending = inner.pending_unpublish_requests.lock();
+                if let Entry::Vacant(entry) = pending.entry(sid.clone()) {
+                    entry.insert(Some(event_forwarded));
+                    true
+                } else {
+                    false
                 }
+            };
+            // Do not replace the callback for an unpublish already in progress.
+            if !registered {
+                let _ = server.send_event(
+                    proto::UnpublishTrackCallback {
+                        async_id,
+                        error: Some(format!(
+                            "an unpublish request is already pending for track {sid}"
+                        )),
+                    }
+                    .into(),
+                );
+                return;
             }
 
-            let _ = server.send_event(
-                proto::UnpublishTrackCallback {
-                    async_id,
-                    error: unpublish_res.err().map(|e| e.to_string()),
+            let unpublish_res = inner.room.local_participant().unpublish_track(&sid).await;
+
+            // Sender-removal errors still dispatch the event after local cleanup.
+            // A missing publication returns an error without dispatching an event.
+            let expects_event = matches!(&unpublish_res, Ok(_) | Err(RoomError::Engine(_)));
+            let event_missing = expects_event
+                && !matches!(
+                    tokio::time::timeout(UNPUBLISH_EVENT_TIMEOUT, forwarded).await,
+                    Ok(Ok(()))
+                );
+            let error = match unpublish_res {
+                Err(error) => Some(error.to_string()),
+                Ok(_) if event_missing => {
+                    Some(format!("timed out waiting for LocalTrackUnpublished for track {sid}"))
                 }
-                .into(),
-            );
+                Ok(_) => None,
+            };
+
+            inner.pending_unpublish_requests.lock().remove(&sid);
+            let _ = server.send_event(proto::UnpublishTrackCallback { async_id, error }.into());
         });
         server.watch_panic(handle);
         proto::UnpublishTrackResponse { async_id }
@@ -1150,17 +1178,23 @@ async fn forward_event(
             let _ = send_event(proto::LocalTrackPublished { track_sid: sid.to_string() }.into());
         }
         RoomEvent::LocalTrackUnpublished { publication, participant: _ } => {
+            if publication.was_unpublished_for_republish() {
+                // Keep the publication handle for LocalTrackRepublished.
+                return;
+            }
             let sid = publication.sid();
-            // During a reconnect, the unpublish is the SDK's internal
-            // bookkeeping for the auto-republish flow. we will ignore it here and handle it in
-            // the LocalTrackRepublished handler
-            if present_state.lock().reconnecting {
+            let event_forwarded =
+                inner.pending_unpublish_requests.lock().get_mut(&sid).and_then(Option::take);
+            if present_state.lock().reconnecting && event_forwarded.is_none() {
                 return;
             }
 
             inner.local_publication_lookup.lock().remove(&sid);
-            inner.pending_unpublished_tracks.lock().insert(sid.clone());
-            let _ = send_event(proto::LocalTrackUnpublished { publication_sid: sid.into() }.into());
+            let sent =
+                send_event(proto::LocalTrackUnpublished { publication_sid: sid.into() }.into());
+            if let (Ok(()), Some(event_forwarded)) = (sent, event_forwarded) {
+                let _ = event_forwarded.send(());
+            }
         }
         RoomEvent::LocalTrackRepublished {
             previous_sid,

@@ -60,6 +60,8 @@ pub use self::{
     e2ee::{manager::E2eeManager, E2eeOptions},
     participant::{ClientCapability, ParticipantKind, ParticipantKindDetail, ParticipantState},
 };
+#[cfg(feature = "__lk-e2e-test")]
+pub use crate::rtc_engine::HoldSignalCloses;
 pub use crate::rtc_engine::SimulateScenario;
 use crate::{
     e2ee::data_track::{DataTrackDecryptionProvider, DataTrackEncryptionProvider},
@@ -1076,6 +1078,32 @@ impl Room {
         self.inner.rtc_engine.drop_disconnected_updates(enabled);
     }
 
+    /// Test-only: hold back every signal close from now on, so it reaches the engine late.
+    /// See [`HoldSignalCloses`].
+    #[cfg(feature = "__lk-e2e-test")]
+    pub fn hold_signal_closes(&self, until: HoldSignalCloses) {
+        self.inner.rtc_engine.hold_signal_closes(until);
+    }
+
+    /// Test-only: how many signal closes are held.
+    #[cfg(feature = "__lk-e2e-test")]
+    pub fn held_signal_close_count(&self) -> usize {
+        self.inner.rtc_engine.held_signal_close_count()
+    }
+
+    /// Test-only: deliver the held signal closes now and stop holding.
+    #[cfg(feature = "__lk-e2e-test")]
+    pub fn release_held_signal_closes(&self) {
+        self.inner.rtc_engine.release_held_signal_closes();
+    }
+
+    /// Test-only: act as if the server sent `Leave{action: Resume}`, as it does when it
+    /// moves the participant to another server.
+    #[cfg(feature = "__lk-e2e-test")]
+    pub fn simulate_server_move(&self) {
+        self.inner.rtc_engine.simulate_server_move();
+    }
+
     /// Test-only: the publisher transport's current connection state. Lets a test assert
     /// that teardown really closed the transport, rather than inferring it from room-level
     /// state that can reach `Disconnected` while the transport is still open.
@@ -1999,9 +2027,7 @@ impl RoomSession {
             async move {
                 let mut set = tokio::task::JoinSet::new();
 
-                for (_, publication) in published_tracks {
-                    let track = publication.track().unwrap();
-
+                for previous_sid in published_tracks.into_keys() {
                     let lp = session.local_participant.clone();
                     let republish_session = session.clone();
                     let republish = async move {
@@ -2012,9 +2038,11 @@ impl RoomSession {
                         // it through to the FFI layer / language bindings,
                         // which use it to find the existing publication
                         // object and update it in place.
-                        let previous_sid = publication.sid();
-                        let _ = lp.unpublish_track(&previous_sid).await;
-                        match lp.publish_track(track.clone(), publication.publish_options()).await {
+                        let Some((track, options)) = lp.take_track_for_republish(&previous_sid)
+                        else {
+                            return;
+                        };
+                        match lp.publish_track(track.clone(), options).await {
                             Ok(new_publication) => {
                                 republish_session.dispatcher.dispatch(
                                     &RoomEvent::LocalTrackRepublished {

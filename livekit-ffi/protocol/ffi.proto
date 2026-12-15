@@ -197,7 +197,9 @@ message FfiRequest {
 
     PrepareConnectionRequest prepare_connection = 93;
 
-    // NEXT_ID: 94
+    SetRemoteTrackPublicationFecProtectionRequest set_remote_track_publication_fec_protection = 94;
+
+    // NEXT_ID: 95
   }
 }
 
@@ -338,7 +340,9 @@ message FfiResponse {
 
     PrepareConnectionResponse prepare_connection = 93;
 
-    // NEXT_ID: 94
+    SetRemoteTrackPublicationFecProtectionResponse set_remote_track_publication_fec_protection = 94;
+
+    // NEXT_ID: 95
   }
 }
 

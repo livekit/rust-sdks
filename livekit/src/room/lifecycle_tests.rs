@@ -141,3 +141,44 @@ async fn update_after_remote_map_drain_releases_participant() {
     while events.try_recv().is_ok() {}
     assert_released(&[&session_dropped, &participant_dropped, &original_dropped]).await;
 }
+
+/// Explicit unpublish and reconnect compete for the same publication. Verify that only
+/// one can claim it in either order and that the unpublish event identifies the winner.
+#[tokio::test]
+async fn reconnect_claim_respects_explicit_unpublish() {
+    let (room, mut events) = test_room().await;
+    let participant = room.local_participant();
+    for for_republish in [false, true] {
+        let source = NativeVideoSource::new(VideoResolution { width: 64, height: 64 }, false);
+        let track = LocalVideoTrack::create_video_track(
+            &format!("republish-{for_republish}"),
+            RtcVideoSource::Native(source),
+        );
+
+        let publication = participant
+            .publish_track(LocalTrack::Video(track), TrackPublishOptions::default())
+            .await
+            .unwrap();
+        let sid = publication.sid();
+
+        if for_republish {
+            assert!(participant.take_track_for_republish(&sid).is_some());
+            assert!(participant.unpublish_track(&sid).await.is_err());
+        } else {
+            participant.unpublish_track(&sid).await.unwrap();
+            // Reconnect already saved the SID, but the explicit unpublish claimed it first.
+            assert!(participant.take_track_for_republish(&sid).is_none());
+        }
+
+        // Skip unrelated events and take the publication from the first LocalTrackUnpublished.
+        let unpublished = loop {
+            if let RoomEvent::LocalTrackUnpublished { publication, .. } = events.try_recv().unwrap()
+            {
+                break publication;
+            }
+        };
+        assert_eq!(unpublished.sid(), sid);
+        assert_eq!(unpublished.was_unpublished_for_republish(), for_republish);
+    }
+    room.close().await.unwrap();
+}

@@ -222,9 +222,15 @@ pub enum SessionEvent {
         /// Cause reported to the server on the next resume, so it can attribute
         /// client reconnects. Distinct from `reason`, which is the disconnect
         /// reason used if recovery ultimately fails.
+        ///
+        /// The engine also uses it to decide whether a failure during a running reconnect
+        /// escalates to a full reconnect (see `concurrent_failure_escalates`).
         reconnect_reason: proto::ReconnectReason,
         action: proto::leave_request::Action,
         retry_now: bool,
+        /// For a closed signal link, which close this is, numbered as
+        /// [`SignalClient::closes_reported`] counts them. `None` for other failures.
+        signal_close: Option<u64>,
     },
     DataStreamHeader {
         header: proto::data_stream::Header,
@@ -1034,6 +1040,11 @@ impl RtcSession {
         self.inner.restart_publisher().await
     }
 
+    /// See [`SignalClient::closes_reported`].
+    pub fn signal_closes_reported(&self) -> u64 {
+        self.inner.signal_client.closes_reported()
+    }
+
     /// Ends the resume-time accumulation started by [`Self::restart`],
     /// returning the participant identities seen since. The post-resume
     /// snapshot arrived several round trips before the PeerConnections
@@ -1317,6 +1328,8 @@ impl SessionInner {
         mut signal_events: SignalEvents,
         mut close_rx: watch::Receiver<bool>,
     ) {
+        // Counts every `Close`, including ignored ones, so it matches `closes_reported`.
+        let mut closes_received = 0u64;
         loop {
             tokio::select! {
                 Some(signal) = signal_events.recv() => {
@@ -1343,6 +1356,7 @@ impl SessionInner {
                             task.await.expect("signal event handler panicked");
                         }
                         SignalEvent::Close(reason) => {
+                            closes_received += 1;
                             if !self.closed.load(Ordering::Acquire) {
                                 // SignalClient has been closed unexpectedly
                                 self.on_session_disconnected(
@@ -1351,6 +1365,7 @@ impl SessionInner {
                                     proto::ReconnectReason::RrSignalDisconnected,
                                     proto::leave_request::Action::Resume,
                                     false,
+                                    Some(closes_received),
                                 );
                             }
                         }
@@ -1655,6 +1670,7 @@ impl SessionInner {
                     proto::ReconnectReason::RrUnknown,
                     leave.action(),
                     true,
+                    None,
                 );
             }
             proto::signal_response::Message::Update(mut update) => {
@@ -1848,6 +1864,7 @@ impl SessionInner {
                         },
                         proto::leave_request::Action::Resume,
                         false,
+                        None,
                     );
                 }
             }
@@ -2243,6 +2260,7 @@ impl SessionInner {
             publisher_pc.set_max_send_bitrate_bps(ultimate_bps, is_screen_share).await;
         }
 
+        let is_simulcast = encodings.len() > 1;
         let init = RtpTransceiverInit {
             direction: RtpTransceiverDirection::SendOnly,
             stream_ids: Default::default(),
@@ -2272,6 +2290,7 @@ impl SessionInner {
             let mut matched = Vec::new();
             let mut partial_matched = Vec::new();
             let mut producible_codecs = Vec::new();
+            let mut retained_codecs = Vec::new();
 
             for codec in pc_factory.get_rtp_sender_capabilities(MediaType::Video).codecs {
                 let mime_type = codec.mime_type.to_lowercase();
@@ -2285,6 +2304,8 @@ impl SessionInner {
                         }
                     }
                     partial_matched.push(codec);
+                } else if is_retained_auxiliary_codec(&mime_type, is_simulcast) {
+                    retained_codecs.push(codec);
                 } else if is_producible(&mime_type) {
                     producible_codecs.push(codec);
                 }
@@ -2297,6 +2318,13 @@ impl SessionInner {
                 );
                 matched = producible_codecs;
             }
+
+            // libwebrtc's codec preference matching drops any codec missing
+            // from the list and never re-adds flexfec. Retain rtx and, for
+            // single-layer senders, flexfec-03 so retransmissions and FEC
+            // negotiate. How much FEC is sent is set per track through
+            // RtpParameters::fec_protection.
+            matched.append(&mut retained_codecs);
 
             transceiver.set_codec_preferences(matched)?;
         }
@@ -2316,6 +2344,7 @@ impl SessionInner {
         reconnect_reason: proto::ReconnectReason,
         action: proto::leave_request::Action,
         retry_now: bool,
+        signal_close: Option<u64>,
     ) {
         // A terminal disconnect (e.g. room deleted) closes the publisher data channels
         // from the remote side; flag it so that close isn't logged as unexpected
@@ -2328,6 +2357,7 @@ impl SessionInner {
             reconnect_reason,
             action,
             retry_now,
+            signal_close,
         });
     }
 
@@ -2382,6 +2412,7 @@ impl SessionInner {
             proto::ReconnectReason::RrSignalDisconnected,
             proto::leave_request::Action::Resume,
             false,
+            None,
         );
     }
 
@@ -3152,6 +3183,19 @@ fn uses_negotiated_data_channels(
         && server_protocol.min(client_protocol as i32) >= NEGOTIATED_DATA_CHANNELS_PROTOCOL as i32
 }
 
+/// Whether a non-media video codec (lowercase MIME type) stays in a sender's codec preferences.
+///
+/// `rtx` is always kept. `flexfec-03` is kept only for single-layer senders: libwebrtc allocates
+/// no FlexFEC SSRC for simulcast, and builds without the fix for livekit/libwebrtc#351 abort on
+/// an RTCP stats lookup when such a sender negotiates FlexFEC.
+fn is_retained_auxiliary_codec(mime_type: &str, is_simulcast: bool) -> bool {
+    match mime_type {
+        "video/rtx" => true,
+        "video/flexfec-03" => !is_simulcast,
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::{future, sync::Arc, time::Duration};
@@ -3162,9 +3206,18 @@ mod tests {
     };
 
     use super::{
-        cancel_on_close, parse_sdp_max_message_size, recovery_decision,
-        uses_negotiated_data_channels, DEFAULT_MAX_MESSAGE_SIZE,
+        cancel_on_close, is_retained_auxiliary_codec, parse_sdp_max_message_size,
+        recovery_decision, uses_negotiated_data_channels, DEFAULT_MAX_MESSAGE_SIZE,
     };
+
+    #[test]
+    fn simulcast_senders_do_not_offer_flexfec() {
+        assert!(is_retained_auxiliary_codec("video/flexfec-03", false));
+        assert!(!is_retained_auxiliary_codec("video/flexfec-03", true));
+        assert!(is_retained_auxiliary_codec("video/rtx", false));
+        assert!(is_retained_auxiliary_codec("video/rtx", true));
+        assert!(!is_retained_auxiliary_codec("video/red", false));
+    }
 
     /// The server picks negotiated data channels from the protocol the client advertised, so a
     /// client advertising 16 to a protocol 18 server must open them in-band, as the server does.

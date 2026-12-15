@@ -110,6 +110,7 @@ pub fn publish_result_from_request_response(
         Reason::NotAllowed => PublishError::NotAllowed,
         Reason::DuplicateName => PublishError::DuplicateName,
         Reason::InvalidName => PublishError::InvalidName,
+        Reason::LimitExceeded => PublishError::LimitReached,
         _ => PublishError::Internal(anyhow!("SFU rejected: {}", msg.message).into()),
     };
     let event = SfuPublishResponse { handle, result: Err(error) };
