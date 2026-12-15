@@ -32,7 +32,12 @@ __rustls-tls = ["livekit-signaling/__rustls-tls"]
 
 # Client telemetry for LiveKit Cloud. The feature compiles the reporting into `Room`; nothing
 # is collected until the application calls `livekit::telemetry::start`.
-telemetry = ["dep:livekit-telemetry", "dep:os_info", "dep:device-info"]
+telemetry = [
+    "dep:livekit-telemetry",
+    "dep:os_info",
+    "dep:device-info",
+    "livekit-signaling/telemetry",
+]
 __lk-internal = [] # internal features (used by livekit-ffi)
 __lk-e2e-test = ["livekit-data-stream/test-utils"] # end-to-end testing with a LiveKit server
 

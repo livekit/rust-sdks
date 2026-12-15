@@ -4042,6 +4042,7 @@ dependencies = [
  "livekit-net",
  "livekit-protocol",
  "livekit-region",
+ "livekit-telemetry",
  "livekit-token",
  "log",
  "os_info",

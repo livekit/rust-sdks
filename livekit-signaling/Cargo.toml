@@ -16,6 +16,10 @@ default = []
 native = ["livekit-net/native"]
 
 
+# The signal client stamps its connect checkpoints on a telemetry span that the caller sets
+# in `SignalOptions::connect_span`.
+telemetry = ["dep:livekit-telemetry"]
+
 # TLS, forwarded to livekit-net (only meaningful with a native backend).
 native-tls              = ["livekit-net/native-tls"]
 native-tls-vendored     = ["livekit-net/native-tls-vendored"]
@@ -33,6 +37,7 @@ livekit-net = { workspace = true }
 livekit-protocol = { workspace = true }
 livekit-common = { workspace = true }
 livekit-region = { workspace = true }
+livekit-telemetry = { workspace = true, optional = true }
 device-info = { workspace = true }
 thiserror = { workspace = true }
 log = { workspace = true }
