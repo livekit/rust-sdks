@@ -200,7 +200,10 @@ message FfiRequest {
 
     SetRemoteTrackPublicationFecProtectionRequest set_remote_track_publication_fec_protection = 94;
 
-    // NEXT_ID: 95
+    // Shared native WebRTC runtime configuration
+    EnableZeroPlayoutDelayRequest enable_zero_playout_delay = 96;
+
+    // NEXT_ID: 97
   }
 }
 
@@ -344,7 +347,10 @@ message FfiResponse {
 
     SetRemoteTrackPublicationFecProtectionResponse set_remote_track_publication_fec_protection = 94;
 
-    // NEXT_ID: 95
+    // Shared native WebRTC runtime configuration
+    EnableZeroPlayoutDelayResponse enable_zero_playout_delay = 96;
+
+    // NEXT_ID: 97
   }
 }
 
@@ -422,6 +428,19 @@ message FfiEvent {
 
     // NEXT_ID: 51
   }
+}
+
+// Enable zero playout delay for video receivers using the shared native runtime.
+// Send after FFI initialization, before creating local tracks or connecting rooms.
+// Repeated calls succeed if the active runtime already uses this mode. Enabling
+// while a default runtime is active returns an error without changing its policy.
+// The setting applies across rooms and persists through FFI disposal/reinitialization.
+// There is no disable request; omitting this request preserves the default policy.
+// Lower receiver buffering may reduce frame continuity, not end-to-end delay to zero.
+message EnableZeroPlayoutDelayRequest {}
+message EnableZeroPlayoutDelayResponse {
+  // Absent on success; present when the default WebRTC runtime is already active.
+  optional string error = 1;
 }
 
 // Stop all rooms synchronously (Do we need async here?).

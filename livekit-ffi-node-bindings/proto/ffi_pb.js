@@ -149,6 +149,7 @@ const FfiRequest = /*@__PURE__*/ proto2.makeMessageType(
     { no: 92, name: "join_capture", kind: "message", T: JoinCaptureRequest, oneof: "message" },
     { no: 93, name: "prepare_connection", kind: "message", T: PrepareConnectionRequest, oneof: "message" },
     { no: 94, name: "set_remote_track_publication_fec_protection", kind: "message", T: SetRemoteTrackPublicationFecProtectionRequest, oneof: "message" },
+    { no: 96, name: "enable_zero_playout_delay", kind: "message", T: EnableZeroPlayoutDelayRequest, oneof: "message" },
   ],
 );
 
@@ -253,6 +254,7 @@ const FfiResponse = /*@__PURE__*/ proto2.makeMessageType(
     { no: 92, name: "join_capture", kind: "message", T: JoinCaptureResponse, oneof: "message" },
     { no: 93, name: "prepare_connection", kind: "message", T: PrepareConnectionResponse, oneof: "message" },
     { no: 94, name: "set_remote_track_publication_fec_protection", kind: "message", T: SetRemoteTrackPublicationFecProtectionResponse, oneof: "message" },
+    { no: 96, name: "enable_zero_playout_delay", kind: "message", T: EnableZeroPlayoutDelayResponse, oneof: "message" },
   ],
 );
 
@@ -314,6 +316,32 @@ const FfiEvent = /*@__PURE__*/ proto2.makeMessageType(
     { no: 47, name: "new_capture_source", kind: "message", T: NewCaptureSourceCallback, oneof: "message" },
     { no: 49, name: "join_capture", kind: "message", T: JoinCaptureCallback, oneof: "message" },
     { no: 50, name: "prepare_connection", kind: "message", T: PrepareConnectionCallback, oneof: "message" },
+  ],
+);
+
+/**
+ * Enable zero playout delay for video receivers using the shared native runtime.
+ * Send after FFI initialization, before creating local tracks or connecting rooms.
+ * Repeated calls succeed if the active runtime already uses this mode. Enabling
+ * while a default runtime is active returns an error without changing its policy.
+ * The setting applies across rooms and persists through FFI disposal/reinitialization.
+ * There is no disable request; omitting this request preserves the default policy.
+ * Lower receiver buffering may reduce frame continuity, not end-to-end delay to zero.
+ *
+ * @generated from message livekit.proto.EnableZeroPlayoutDelayRequest
+ */
+const EnableZeroPlayoutDelayRequest = /*@__PURE__*/ proto2.makeMessageType(
+  "livekit.proto.EnableZeroPlayoutDelayRequest",
+  [],
+);
+
+/**
+ * @generated from message livekit.proto.EnableZeroPlayoutDelayResponse
+ */
+const EnableZeroPlayoutDelayResponse = /*@__PURE__*/ proto2.makeMessageType(
+  "livekit.proto.EnableZeroPlayoutDelayResponse",
+  () => [
+    { no: 1, name: "error", kind: "scalar", T: 9 /* ScalarType.STRING */, opt: true },
   ],
 );
 
@@ -391,6 +419,8 @@ exports.LogLevel = LogLevel;
 exports.FfiRequest = FfiRequest;
 exports.FfiResponse = FfiResponse;
 exports.FfiEvent = FfiEvent;
+exports.EnableZeroPlayoutDelayRequest = EnableZeroPlayoutDelayRequest;
+exports.EnableZeroPlayoutDelayResponse = EnableZeroPlayoutDelayResponse;
 exports.DisposeRequest = DisposeRequest;
 exports.DisposeResponse = DisposeResponse;
 exports.DisposeCallback = DisposeCallback;
