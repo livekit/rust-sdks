@@ -82,8 +82,10 @@ pub use livekit_common::{
 /// The client protocol which is sent to other clients and indicates the set of apis that other
 /// clients should assume this client supports.
 ///
-/// Not [`CLIENT_PROTOCOL_TRANSCRIPTION_STREAMS`]: that promises the caller rebuilds transcription
-/// events from `lk.transcription` streams, which only the full Rust room does. It opts in itself.
+/// Not yet [`CLIENT_PROTOCOL_TRANSCRIPTION_STREAMS`]: that promises the caller rebuilds
+/// transcription events from `lk.transcription` streams. Callers that do opt in through
+/// [`SignalOptions::client_protocol`] (the Rust room does); once every caller has, it becomes the
+/// default.
 const CLIENT_PROTOCOL_VERSION: i32 = CLIENT_PROTOCOL_DATA_STREAM_V2;
 
 #[derive(Error, Debug)]
