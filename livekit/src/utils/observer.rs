@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::{pin::Pin, sync::Arc};
+use std::{collections::VecDeque, pin::Pin, sync::Arc};
 
 use futures_util::{
     sink::Sink,
@@ -27,6 +27,10 @@ where
     T: Clone,
 {
     senders: Arc<Mutex<Vec<mpsc::UnboundedSender<T>>>>,
+    /// Events in commit order, until `flush` sends them.
+    pending: Arc<Mutex<VecDeque<T>>>,
+    /// Held by the one thread that sends the pending events.
+    draining: Arc<Mutex<()>>,
 }
 
 impl<T> Default for Dispatcher<T>
@@ -34,7 +38,11 @@ where
     T: Clone,
 {
     fn default() -> Self {
-        Self { senders: Default::default() }
+        Self {
+            senders: Default::default(),
+            pending: Default::default(),
+            draining: Default::default(),
+        }
     }
 }
 
@@ -49,11 +57,41 @@ where
     }
 
     pub fn dispatch(&self, msg: &T) {
-        self.senders.lock().retain(|sender| sender.send(msg.clone()).is_ok());
+        self.enqueue(msg.clone());
+        self.flush();
+    }
+
+    /// Gives `msg` its place in the event order and wakes no reader. A caller that holds a
+    /// state lock calls this under the lock, and [`Self::flush`] after it released the lock.
+    pub fn enqueue(&self, msg: T) {
+        self.pending.lock().push_back(msg);
+    }
+
+    /// Sends the pending events. A channel send runs the waker of the reader inline, so the
+    /// caller must hold no lock that a reader can take.
+    pub fn flush(&self) {
+        // One thread drains at a time: the channel order is the commit order. A thread that
+        // finds the drain taken leaves its event to that thread. This includes a waker that
+        // calls back into the core on the draining thread.
+        while !self.pending.lock().is_empty() {
+            let Some(_draining) = self.draining.try_lock() else { return };
+            loop {
+                let next = self.pending.lock().pop_front();
+                let Some(msg) = next else { break };
+                // The waker runs outside `senders` too, so it can subscribe.
+                let senders = self.senders.lock().clone();
+                let closed = senders.iter().any(|sender| sender.send(msg.clone()).is_err());
+                if closed {
+                    self.senders.lock().retain(|sender| !sender.is_closed());
+                }
+            }
+        }
     }
 
     pub fn clear(&self) {
-        self.senders.lock().clear();
+        // The drop of the last sender wakes the reader: do it outside the lock.
+        let senders = std::mem::take(&mut *self.senders.lock());
+        drop(senders);
     }
 }
 
@@ -78,5 +116,39 @@ where
 
     fn poll_close(self: Pin<&mut Self>, _: &mut Context) -> Poll<Result<(), Self::Error>> {
         Poll::Ready(Ok(()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        future::Future,
+        sync::atomic::{AtomicBool, Ordering},
+        task::{Wake, Waker},
+    };
+
+    /// Dispatches once more from inside the wake, on the thread that drains.
+    struct DispatchOnWake(Dispatcher<u8>, AtomicBool);
+    impl Wake for DispatchOnWake {
+        fn wake(self: Arc<Self>) {
+            if !self.1.swap(true, Ordering::SeqCst) {
+                self.0.dispatch(&2);
+                let _ = self.0.register();
+            }
+        }
+    }
+
+    #[test]
+    fn a_wake_that_dispatches_keeps_the_order_and_does_not_block() {
+        let dispatcher = Dispatcher::default();
+        let mut events = dispatcher.register();
+        let waker = Waker::from(Arc::new(DispatchOnWake(dispatcher.clone(), false.into())));
+        let mut context = Context::from_waker(&waker);
+        assert!(std::pin::pin!(events.recv()).poll(&mut context).is_pending());
+
+        dispatcher.enqueue(1);
+        dispatcher.flush();
+        assert_eq!((events.try_recv(), events.try_recv()), (Ok(1), Ok(2)));
     }
 }

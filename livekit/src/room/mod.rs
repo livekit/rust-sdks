@@ -499,6 +499,14 @@ pub struct Room {
     inner: Arc<RoomSession>,
 }
 
+/// Closes a room that was dropped without [`Room::close`], so its tasks and its connection do
+/// not outlive the last handle. Does nothing after a close.
+impl Drop for Room {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
 impl Debug for Room {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         f.debug_struct("Room")
@@ -556,6 +564,9 @@ pub(crate) struct RoomSession {
     pub(crate) rpc_client: RpcClientManager,
     pub(crate) rpc_server: RpcServerManager,
     handle: AsyncMutex<Option<Handle>>,
+    /// The runtime of `connect`. [`Room`] closes on it when dropped, because the drop can run on
+    /// a thread with no runtime, such as a foreign one.
+    runtime: tokio::runtime::Handle,
     /// Publication events received while `connect` registers the join-time publications they
     /// may refer to; `None` once they are handled directly.
     deferred_publication_events: Mutex<Option<Vec<PublicationEvent>>>,
@@ -904,6 +915,7 @@ impl Room {
             rpc_client: RpcClientManager::new(),
             rpc_server: RpcServerManager::new(),
             handle: Default::default(),
+            runtime: tokio::runtime::Handle::current(),
             deferred_publication_events: Mutex::new((!publish_tracks.is_empty()).then(Vec::new)),
         });
         inner.local_participant.set_session(Arc::downgrade(&inner));
@@ -1082,6 +1094,27 @@ impl Room {
 
     pub async fn close_with_reason(&self, reason: DisconnectReason) -> RoomResult<()> {
         self.inner.close(reason).await
+    }
+
+    /// Asks the room to close, and returns at once. The close runs on the runtime of the
+    /// connection. Does nothing after a close. [`Room::closed`] waits for the end.
+    pub fn shutdown(&self) {
+        let inner = self.inner.clone();
+        self.inner.runtime.spawn(async move {
+            let _ = inner.close(DisconnectReason::ClientInitiated).await;
+        });
+    }
+
+    /// Returns when the room ended: after a close, or after the server disconnected it.
+    /// This wait starts no close. A caller can drop it and wait again.
+    pub async fn closed(&self) {
+        let mut since = None;
+        while let Some(state) = self.inner.state.wait(since, |_| ()).await {
+            if state.terminal {
+                break;
+            }
+            since = Some(state.revision);
+        }
     }
 
     pub async fn simulate_scenario(&self, scenario: SimulateScenario) -> EngineResult<()> {
@@ -1519,9 +1552,11 @@ impl RoomSession {
         }
 
         state.info.state = connection_state;
-        // Channel enqueue cannot reenter state. Keep event order equal to commit order.
-        self.dispatcher.dispatch(&RoomEvent::ConnectionStateChanged(connection_state));
+        // The event takes its place under the lock: event order equals commit order. The
+        // send wakes the reader, which can read this state, so it comes after the unlock.
+        self.dispatcher.enqueue(RoomEvent::ConnectionStateChanged(connection_state));
         drop(state);
+        self.dispatcher.flush();
         true
     }
 
@@ -1993,17 +2028,18 @@ impl RoomSession {
         }
         state.info.creation_time = room.creation_time_ms;
         let current = state.info.clone();
-        // These are plain channel sends, serialized with the state mutation.
+        // The events take their place under the lock, and the sends come after the unlock.
         if metadata_changed {
-            self.dispatcher.dispatch(&RoomEvent::RoomMetadataChanged {
+            self.dispatcher.enqueue(RoomEvent::RoomMetadataChanged {
                 old_metadata,
                 metadata: current.metadata.clone(),
             });
         }
         if updated {
-            self.dispatcher.dispatch(&RoomEvent::RoomUpdated { room: current });
+            self.dispatcher.enqueue(RoomEvent::RoomUpdated { room: current });
         }
         drop(state);
+        self.dispatcher.flush();
         if let Some(sid) = sid_to_resolve {
             let _ = self.sid_promise.resolve(sid);
         }
@@ -2962,6 +2998,41 @@ mod ordered_state_tests {
             self.entered.send(()).unwrap();
             self.resume.lock().unwrap().recv_timeout(Duration::from_secs(5)).unwrap();
         }
+    }
+
+    /// Reads the room from inside the wake, as a foreign continuation that resumes inline does.
+    struct ReadOnWake(Arc<RoomSession>, sync_mpsc::SyncSender<ConnectionState>);
+    impl Wake for ReadOnWake {
+        fn wake(self: Arc<Self>) {
+            let _ = self.1.try_send(self.0.state.read().value.info.state);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "requires a local LiveKit server"]
+    async fn event_wake_can_read_the_room_state() {
+        let token = AccessToken::with_api_key("devkey", "secret")
+            .with_identity("wake-reads")
+            .with_grants(VideoGrants {
+                room_join: true,
+                room: format!("wake-{}", libwebrtc::native::create_random_uuid()),
+                ..Default::default()
+            })
+            .to_jwt()
+            .unwrap();
+        let url = std::env::var("LK_TEST_URL").unwrap_or_else(|_| "ws://127.0.0.1:7880".into());
+        let (room, mut events) = Room::connect(&url, &token, Default::default()).await.unwrap();
+        while events.try_recv().is_ok() {}
+        let (seen_tx, seen_rx) = sync_mpsc::sync_channel(1);
+        let waker = Waker::from(Arc::new(ReadOnWake(room.inner.clone(), seen_tx)));
+        assert!(std::pin::pin!(events.recv()).poll(&mut Context::from_waker(&waker)).is_pending());
+
+        // The writer is on its own thread: a wake under the state lock blocks that thread only.
+        let inner = room.inner.clone();
+        std::thread::spawn(move || inner.update_connection_state(ConnectionState::Reconnecting));
+        let seen = seen_rx.recv_timeout(Duration::from_secs(5));
+        assert_eq!(seen, Ok(ConnectionState::Reconnecting), "the wake ran under the state lock");
+        room.close().await.unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
