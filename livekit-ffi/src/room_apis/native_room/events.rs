@@ -12,272 +12,281 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The bounded event backlog between the room driver and the foreign consumer.
-//!
-//! The backlog is plain state in a [`kio::Shared`]. kio owns the lock and wakes a
-//! pending [`NativeRoomEventCursor::next`] after each change. `kio::Queue` does not
-//! fit: it bounds only the number of items, and it cannot coalesce, count bytes or
-//! release its items on a failure.
+//! The ordered event stream of one connection.
 
-use std::{collections::VecDeque, sync::Arc};
-
-use super::ready_if;
-use super::records::{
-    DataPacketKind, FfiRoomError, FfiRoomState, NativeEventCursorOptions, NativeRoomEvent,
-    NativeRoomUpdate,
+use std::{
+    collections::HashMap,
+    sync::{Arc, Weak},
 };
 
-/// Identifies events where only the newest value matters.
-#[derive(PartialEq)]
-enum CoalesceKey {
-    Room,
-    Speakers,
-    Quality(String),
-}
+use livekit::prelude::*;
+use parking_lot::Mutex;
+use tokio::sync::mpsc::{self, UnboundedReceiver};
+use tokio_util::sync::CancellationToken;
 
-impl NativeRoomEvent {
-    fn coalesce_key(&self) -> Option<CoalesceKey> {
-        match self {
-            Self::RoomUpdated { .. } => Some(CoalesceKey::Room),
-            Self::ActiveSpeakersChanged { .. } => Some(CoalesceKey::Speakers),
-            Self::ConnectionQualityChanged { participant, .. } => {
-                Some(CoalesceKey::Quality(participant.identity().into()))
-            }
-            _ => None,
-        }
-    }
+use super::{
+    FfiPublication, NativeConnectionState, NativeDataPacket, NativeRoomEvent, NativeRpcInvocation,
+};
+use crate::data_track::remote::RemoteDataTrack;
 
-    /// Payload bytes that count toward the byte limit.
-    fn cost(&self) -> usize {
-        match self {
-            Self::DataReceived { packet } => packet.payload.len(),
-            Self::RpcRequested { invocation } => invocation.payload_bytes(),
-            Self::DtmfReceived { digit, .. } => digit.as_ref().map_or(0, String::len),
-            _ => 0,
-        }
-    }
+/// Most incoming RPC requests that wait for the consumer.
+const PENDING_RPC_REQUESTS: usize = 64;
 
-    fn is_lossy(&self) -> bool {
-        matches!(self, Self::DataReceived { packet } if packet.kind == DataPacketKind::Lossy)
-    }
-}
-
-pub(super) enum End {
-    /// The room ended. Items that remain are still delivered.
-    Finished,
-    Failed(FfiRoomError),
-}
-
-/// Retained events and their bounds, accounting and terminal policy under one kio lock.
-pub(super) struct Backlog {
-    limits: NativeEventCursorOptions,
-    items: VecDeque<NativeRoomUpdate>,
-    bytes: usize,
-    end: Option<End>,
-    dropped_lossy: u64,
-}
-
-impl Backlog {
-    /// Creates an empty backlog, failed immediately when either bound is zero.
-    pub(super) fn new(limits: NativeEventCursorOptions) -> Self {
-        let mut backlog =
-            Self { limits, items: VecDeque::new(), bytes: 0, end: None, dropped_lossy: 0 };
-        if limits.max_items == 0 || limits.max_bytes == 0 {
-            backlog.end(End::Failed(FfiRoomError::InvalidState {
-                reason: "event cursor limits must both be greater than zero".into(),
-            }));
-        }
-        backlog
-    }
-
-    /// Adds an event. Never waits for the consumer.
-    ///
-    /// When the backlog is full, a lossy data packet is dropped and counted.
-    /// Any other event fails the queue with
-    /// [`FfiRoomError::Overflow`], because a silent drop would corrupt
-    /// the consumer's view of the room.
-    pub(super) fn push(&mut self, update: NativeRoomUpdate) {
-        if self.end.is_some() {
-            return;
-        }
-        // Search only the trailing run of coalescable events, so the newer
-        // value never moves across an ordered event.
-        // ponytail: linear scan, bounded by max_items; index by key if it shows in a profile.
-        let from_back = update.event.coalesce_key().and_then(|key| {
-            self.items
-                .iter()
-                .rev()
-                .map(|item| item.event.coalesce_key())
-                .take_while(Option::is_some)
-                .position(|queued| queued.as_ref() == Some(&key))
-        });
-        if let Some(from_back) = from_back {
-            // The newer value goes to the back, not into the old position, so
-            // the revisions of the backlog never go back.
-            let index = self.items.len() - 1 - from_back;
-            self.items.remove(index);
-            self.items.push_back(update);
-            return;
-        }
-        let cost = update.event.cost();
-        let full = self.items.len() >= self.limits.max_items as usize
-            || (self.bytes + cost) as u64 > self.limits.max_bytes;
-        if full && update.event.is_lossy() {
-            self.dropped_lossy += 1;
-            return;
-        }
-        if full {
-            let error =
-                FfiRoomError::Overflow { items: self.items.len() as u32, bytes: self.bytes as u64 };
-            log::error!("room event cursor failed: {error}");
-            self.end(End::Failed(error));
-        } else {
-            self.bytes += cost;
-            self.items.push_back(update);
-        }
-    }
-
-    /// Records the first terminal outcome; failure clears retained events and bytes.
-    pub(super) fn end(&mut self, end: End) {
-        if self.end.is_some() {
-            return;
-        }
-        if matches!(end, End::Failed(_)) {
-            self.items = VecDeque::new();
-            self.bytes = 0;
-        }
-        self.end = Some(end);
-    }
-
-    /// Number of events and payload bytes that wait for the consumer.
-    #[cfg(test)]
-    pub(super) fn retained(&self) -> (usize, usize) {
-        (self.items.len(), self.bytes)
-    }
-}
-
-/// An ordered cursor over the events of one room.
+/// Pulls the events of one room in core order. [`connect_room`](super::connect_room) returns
+/// it beside the room.
 ///
-/// Get it from [`FfiRoom::events`](super::FfiRoom::events).
-/// To release the cursor without a call to [`cancel`](Self::cancel) has the
-/// same effect as the call.
+/// It owns the receiver that [`Room::connect`] returns, and the two things that the core does
+/// not keep: the foreign wrappers of the remote data tracks, and the incoming RPC requests.
 #[derive(uniffi::Object)]
-pub struct NativeRoomEventCursor {
-    backlog: kio::Shared<Backlog>,
-    start: FfiRoomState,
+pub struct FfiRoomEvents {
+    room: Weak<Room>,
+    // ponytail: the core receiver is unbounded, as in the protobuf surface. Bound the core
+    // dispatcher if a slow consumer shows in memory profiles.
+    streams: tokio::sync::Mutex<(UnboundedReceiver<RoomEvent>, mpsc::Receiver<RpcRequest>)>,
+    rpc_requests: mpsc::Sender<RpcRequest>,
+    data_tracks: Mutex<HashMap<String, Arc<RemoteDataTrack>>>,
+    cancelled: CancellationToken,
 }
 
-impl NativeRoomEventCursor {
-    pub(super) fn new(backlog: kio::Shared<Backlog>, start: FfiRoomState) -> Arc<Self> {
-        Arc::new(Self { backlog, start })
-    }
-
-    /// Returns `false` after the backlog finished or failed. Does not read.
-    #[cfg(test)]
-    pub(super) fn is_open(&self) -> bool {
-        self.backlog.read().end.is_none()
-    }
-}
+type RpcRequest = Arc<NativeRpcInvocation>;
 
 #[uniffi::export]
-impl NativeRoomEventCursor {
-    /// Returns the next event, or `None` after the last event of the room.
-    ///
-    /// Fails with [`FfiRoomError::Cancelled`] after a cancel, and with
-    /// [`FfiRoomError::Overflow`] when the consumer was too slow. Both
-    /// are final for this cursor. The room stays usable after an overflow:
-    /// get a new cursor and start again from its
-    /// [`start_state`](Self::start_state).
-    ///
-    /// Concurrent calls compete: each event goes to one of them.
-    pub async fn next(&self) -> Result<Option<NativeRoomUpdate>, FfiRoomError> {
-        // kio checks and registers against the same version, then returns the
-        // lock for an atomic dequeue. No guard survives this call or an await.
-        let mut backlog = self
-            .backlog
-            .wait(|backlog| ready_if(backlog.end.is_some() || !backlog.items.is_empty()))
-            .await;
-        if let Some(End::Failed(error)) = &backlog.end {
-            return Err(error.clone());
+impl FfiRoomEvents {
+    /// Waits for the next event. Returns `None` after the room closed or after `cancel`.
+    pub async fn next(self: Arc<Self>) -> Option<NativeRoomEvent> {
+        // Polled in place, on the thread of the caller: no task holds an event that a dropped
+        // call could lose. The core wakes this reader outside its state locks.
+        let mut streams = self.streams.lock().await;
+        let (core, rpc) = &mut *streams;
+        loop {
+            tokio::select! {
+                biased;
+                () = self.cancelled.cancelled() => return None,
+                Some(invocation) = rpc.recv() => {
+                    return Some(NativeRoomEvent::RpcRequested { invocation });
+                }
+                event = core.recv() => {
+                    if let Some(event) = self.convert(event?) {
+                        return Some(event);
+                    }
+                }
+            }
         }
-        let update = backlog.items.pop_front();
-        if let Some(update) = &update {
-            backlog.bytes -= update.event.cost();
-        }
-        Ok(update)
     }
 
-    /// Returns the snapshot from the moment the cursor was created.
+    /// Ends the stream at once, and rejects the RPC requests that wait for a reply.
     ///
-    /// For a connected room, subsequent events follow this snapshot. A cursor
-    /// created before connect starts at Idle: consume the snapshot returned by
-    /// `connect` before reading events; initial entities are not replayed here.
-    pub fn start_state(&self) -> FfiRoomState {
-        self.start.clone()
-    }
-
-    /// Ends the cursor, releases its backlog and wakes a pending
-    /// [`next`](Self::next). Safe to call more than once.
-    ///
-    /// With UniFFI 0.31, do not call this from a Swift `onCancel` handler.
-    /// The call wakes a pending future, and that can deadlock in the handler.
+    /// With UniFFI 0.31, do not call this from a Swift `onCancel` handler. The call wakes a
+    /// pending future, and that can deadlock in the handler.
     pub fn cancel(&self) {
-        self.backlog.lock().end(End::Failed(FfiRoomError::Cancelled));
+        self.cancelled.cancel();
     }
 
-    /// Number of lossy data packets that were dropped because the backlog was full.
-    pub fn dropped_lossy_packets(&self) -> u64 {
-        self.backlog.read().dropped_lossy
+    /// A remote data track that is published now, by its SID.
+    pub fn remote_data_track(&self, sid: String) -> Option<Arc<RemoteDataTrack>> {
+        self.data_tracks.lock().get(&sid).cloned()
     }
 }
 
-impl Drop for NativeRoomEventCursor {
+impl Drop for FfiRoomEvents {
     fn drop(&mut self) {
-        self.cancel();
+        self.cancelled.cancel();
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::super::{FfiRoom, NativeDataPacket};
-    use super::*;
+impl FfiRoomEvents {
+    pub(super) fn new(room: &Arc<Room>, events: UnboundedReceiver<RoomEvent>) -> Arc<Self> {
+        let (rpc_requests, rpc) = mpsc::channel(PENDING_RPC_REQUESTS);
+        Arc::new(Self {
+            room: Arc::downgrade(room),
+            streams: tokio::sync::Mutex::new((events, rpc)),
+            rpc_requests,
+            data_tracks: Mutex::default(),
+            cancelled: CancellationToken::new(),
+        })
+    }
 
-    #[test]
-    fn terminal_backlog_accounting_and_lossy_item_limit() {
-        for finish in [true, false] {
-            let queue = kio::Shared::new(Backlog::new(NativeEventCursorOptions {
-                max_items: 1,
-                max_bytes: 8,
-            }));
-            let cursor = NativeRoomEventCursor::new(queue.clone(), FfiRoom::new().state());
-            for revision in 0..2 {
-                queue.lock().push(NativeRoomUpdate {
-                    revision,
-                    event: NativeRoomEvent::DataReceived {
-                        packet: NativeDataPacket {
-                            payload: vec![0; 1],
-                            topic: None,
-                            kind: DataPacketKind::Lossy,
-                            participant: None,
-                        },
-                    },
-                });
+    /// Where an RPC handler sends its requests, and the signal that no reply can come.
+    pub(super) fn rpc(&self) -> (mpsc::Sender<RpcRequest>, CancellationToken) {
+        (self.rpc_requests.clone(), self.cancelled.clone())
+    }
+
+    /// Converts one core event. Reads no membership: the consumer folds the events.
+    fn convert(&self, event: RoomEvent) -> Option<NativeRoomEvent> {
+        use NativeRoomEvent as Out;
+        let remote = |p: RemoteParticipant| Arc::new(Participant::Remote(p));
+        Some(match event {
+            RoomEvent::ConnectionStateChanged(state) => Out::ConnectionStateChanged {
+                state: match state {
+                    ConnectionState::Connected => NativeConnectionState::Connected,
+                    ConnectionState::Reconnecting => NativeConnectionState::Reconnecting,
+                    // `Disconnected` carries the reason and arrives next.
+                    ConnectionState::Disconnected => return None,
+                },
+            },
+            RoomEvent::Disconnected { reason } => Out::Disconnected { reason: reason.into() },
+            RoomEvent::RoomMetadataChanged { old_metadata, metadata } => {
+                let mut room = self.room.upgrade()?.info();
+                room.metadata = metadata;
+                Out::RoomMetadataChanged { room, old_metadata }
             }
-            // Full by items, not bytes; the second packet is dropped and counted.
-            assert_eq!(cursor.dropped_lossy_packets(), 1);
-            if finish {
-                queue.lock().end(End::Finished);
+            RoomEvent::RoomUpdated { room } => Out::RoomUpdated { room },
+            RoomEvent::Moved { room } => Out::RoomMoved { room },
+            RoomEvent::ByteStreamOpened { reader, participant_identity, .. } => {
+                Out::ByteStreamOpened {
+                    reader: Arc::new(crate::data_stream::incoming::ByteStreamReader::new(
+                        reader.take()?,
+                    )),
+                    identity: participant_identity.into(),
+                }
             }
-            drop(cursor);
-            let backlog = queue.read();
-            // First terminal wins: finish retains, cursor drop clears a live backlog.
-            assert_eq!(backlog.items.len(), usize::from(finish));
-            assert_eq!(backlog.bytes, usize::from(finish));
-            assert_eq!(backlog.dropped_lossy, 1);
-            assert!(matches!(
-                (&backlog.end, finish),
-                (Some(End::Finished), true) | (Some(End::Failed(FfiRoomError::Cancelled)), false)
-            ));
-        }
+            RoomEvent::TextStreamOpened { reader, participant_identity, .. } => {
+                Out::TextStreamOpened {
+                    reader: Arc::new(crate::data_stream::incoming::TextStreamReader::new(
+                        reader.take()?,
+                    )),
+                    identity: participant_identity.into(),
+                }
+            }
+            RoomEvent::DataTrackPublished(track) => {
+                let track = Arc::new(RemoteDataTrack::new(track));
+                self.data_tracks.lock().insert(track.info().sid.to_string(), track.clone());
+                Out::DataTrackPublished { identity: track.publisher_identity(), track }
+            }
+            RoomEvent::DataTrackUnpublished(sid) => {
+                let track = self.data_tracks.lock().remove(&sid.to_string())?;
+                Out::DataTrackUnpublished {
+                    sid: sid.to_string(),
+                    identity: track.publisher_identity(),
+                    track,
+                }
+            }
+            RoomEvent::TokenRefreshed { token } => Out::TokenRefreshed { token },
+            RoomEvent::SipDTMFReceived { code, digit, participant } => {
+                Out::DtmfReceived { code, digit, participant: participant.map(remote) }
+            }
+            RoomEvent::ParticipantConnected(participant) => {
+                Out::ParticipantConnected { participant: remote(participant) }
+            }
+            RoomEvent::ParticipantDisconnected(participant) => {
+                Out::ParticipantDisconnected { participant: remote(participant) }
+            }
+            RoomEvent::ParticipantActive(participant) => {
+                Out::ParticipantActive { participant: remote(participant) }
+            }
+            RoomEvent::ParticipantsUpdated { participants } => Out::ParticipantsUpdated {
+                participants: participants.into_iter().map(Arc::new).collect(),
+            },
+            RoomEvent::ParticipantMetadataChanged { participant, old_metadata, metadata } => {
+                Out::ParticipantMetadataChanged {
+                    participant: Arc::new(participant),
+                    old_metadata,
+                    metadata,
+                }
+            }
+            RoomEvent::ParticipantNameChanged { participant, old_name, name } => {
+                Out::ParticipantNameChanged { participant: Arc::new(participant), old_name, name }
+            }
+            RoomEvent::ParticipantAttributesChanged { participant, changed_attributes } => {
+                Out::ParticipantAttributesChanged {
+                    participant: Arc::new(participant),
+                    changed_attributes,
+                }
+            }
+            RoomEvent::ParticipantPermissionChanged { participant, permission } => {
+                Out::ParticipantPermissionChanged { participant: Arc::new(participant), permission }
+            }
+            RoomEvent::E2eeStateChanged { participant, state } => {
+                Out::EncryptionStateChanged { participant: Arc::new(participant), state }
+            }
+            RoomEvent::ParticipantEncryptionStatusChanged { participant, is_encrypted } => {
+                Out::ParticipantEncryptionStatusChanged {
+                    participant: Arc::new(participant),
+                    is_encrypted,
+                }
+            }
+            RoomEvent::ConnectionQualityChanged { participant, quality } => {
+                Out::ConnectionQualityChanged { participant: Arc::new(participant), quality }
+            }
+            RoomEvent::ActiveSpeakersChanged { speakers } => Out::ActiveSpeakersChanged {
+                speakers: speakers.into_iter().map(Arc::new).collect(),
+            },
+            RoomEvent::TrackPublished { publication, participant } => Out::TrackPublished {
+                publication: FfiPublication::new(
+                    &Participant::Remote(participant),
+                    &TrackPublication::Remote(publication),
+                ),
+            },
+            RoomEvent::LocalTrackPublished { publication, participant, track } => {
+                Out::LocalTrackPublished {
+                    publication: FfiPublication::new(
+                        &Participant::Local(participant),
+                        &TrackPublication::Local(publication),
+                    ),
+                    track: Arc::new(track.into()),
+                }
+            }
+            RoomEvent::TrackUnpublished { publication, participant } => Out::TrackUnpublished {
+                publication: FfiPublication::new(
+                    &Participant::Remote(participant),
+                    &TrackPublication::Remote(publication),
+                ),
+            },
+            RoomEvent::LocalTrackUnpublished { publication, participant } => {
+                Out::TrackUnpublished {
+                    publication: FfiPublication::new(
+                        &Participant::Local(participant),
+                        &TrackPublication::Local(publication),
+                    ),
+                }
+            }
+            RoomEvent::LocalTrackRepublished { previous_sid, publication, participant, track } => {
+                Out::LocalTrackRepublished {
+                    previous_sid: previous_sid.into(),
+                    publication: FfiPublication::new(
+                        &Participant::Local(participant),
+                        &TrackPublication::Local(publication),
+                    ),
+                    track: Arc::new(track.into()),
+                }
+            }
+            RoomEvent::TrackMuted { participant, publication } => {
+                Out::TrackMuted { publication: FfiPublication::new(&participant, &publication) }
+            }
+            RoomEvent::TrackUnmuted { participant, publication } => {
+                Out::TrackUnmuted { publication: FfiPublication::new(&participant, &publication) }
+            }
+            RoomEvent::TrackSubscribed { publication, participant, track } => {
+                Out::TrackSubscribed {
+                    publication: FfiPublication::new(
+                        &Participant::Remote(participant),
+                        &TrackPublication::Remote(publication),
+                    ),
+                    track: Arc::new(track.into()),
+                }
+            }
+            RoomEvent::TrackUnsubscribed { publication, participant, track } => {
+                Out::TrackUnsubscribed {
+                    publication: FfiPublication::new(
+                        &Participant::Remote(participant),
+                        &TrackPublication::Remote(publication),
+                    ),
+                    track: Arc::new(track.into()),
+                }
+            }
+            RoomEvent::TrackSubscriptionFailed { participant, error, track_sid } => {
+                Out::TrackSubscriptionFailed { participant: remote(participant), track_sid, error }
+            }
+            RoomEvent::DataReceived { payload, topic, kind, participant } => Out::DataReceived {
+                packet: NativeDataPacket {
+                    payload: Arc::unwrap_or_clone(payload),
+                    topic,
+                    kind,
+                    participant: participant.map(remote),
+                },
+            },
+            // `Reconnecting` and `Reconnected` repeat `ConnectionStateChanged`.
+            _ => return None,
+        })
     }
 }

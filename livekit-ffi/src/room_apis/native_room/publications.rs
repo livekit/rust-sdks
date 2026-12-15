@@ -13,8 +13,9 @@
 // limitations under the License.
 
 //! Commands use the supplied core association: IDs alone cannot prove publication provenance.
-use super::{FfiPublication, FfiRoom, FfiRoomError};
+use super::{live, FfiPublication, FfiRoomError, Room};
 use livekit::prelude::*;
+use std::sync::Arc;
 
 pub(super) fn current(
     room: &Room,
@@ -35,17 +36,51 @@ pub(super) fn remote(
     }
 }
 
-#[uniffi::export]
-impl FfiRoom {
+pub(crate) trait RoomPublications {
     /// Mutes the supplied local instance; validation runs after the runtime hop and cannot retarget a replacement.
-    pub async fn set_publication_muted(
-        &self,
+    async fn set_publication_muted(
+        self: Arc<Self>,
+        publication: FfiPublication,
+        muted: bool,
+    ) -> Result<(), FfiRoomError>;
+    /// Atomically removes only the expected local instance; a reused SID never selects its replacement.
+    async fn unpublish(self: Arc<Self>, publication: FfiPublication) -> Result<(), FfiRoomError>;
+    /// Sets subscription desire on the validated remote instance, not an SFU acknowledgement.
+    async fn set_publication_subscribed(
+        self: Arc<Self>,
+        publication: FfiPublication,
+        subscribed: bool,
+    ) -> Result<(), FfiRoomError>;
+    /// Toggles the captured remote track; concurrent removal cannot select a new publication.
+    async fn set_publication_enabled(
+        self: Arc<Self>,
+        publication: FfiPublication,
+        enabled: bool,
+    ) -> Result<(), FfiRoomError>;
+    /// Requests the maximum acceptable simulcast quality; core may choose a lower layer.
+    async fn set_publication_video_quality(
+        self: Arc<Self>,
+        publication: FfiPublication,
+        quality: super::VideoQuality,
+    ) -> Result<(), FfiRoomError>;
+    /// Requests dimensions on the validated remote video instance; no FPS control is implied.
+    async fn set_publication_video_dimensions(
+        self: Arc<Self>,
+        publication: FfiPublication,
+        width: u32,
+        height: u32,
+    ) -> Result<(), FfiRoomError>;
+}
+
+impl RoomPublications for Room {
+    async fn set_publication_muted(
+        self: Arc<Self>,
         publication: FfiPublication,
         muted: bool,
     ) -> Result<(), FfiRoomError> {
-        let shared = self.shared.clone();
+        let shared = self;
         super::on_runtime(async move {
-            let room = shared.room()?;
+            let room = live(&shared)?;
             let TrackPublication::Local(value) = current(&room, &publication)? else {
                 return Err(invalid("only local publications can be muted"));
             };
@@ -59,11 +94,10 @@ impl FfiRoom {
         .await
     }
 
-    /// Atomically removes only the expected local instance; a reused SID never selects its replacement.
-    pub async fn unpublish(&self, publication: FfiPublication) -> Result<(), FfiRoomError> {
-        let shared = self.shared.clone();
+    async fn unpublish(self: Arc<Self>, publication: FfiPublication) -> Result<(), FfiRoomError> {
+        let shared = self;
         super::on_runtime(async move {
-            let room = shared.room()?;
+            let room = live(&shared)?;
             let TrackPublication::Local(value) = current(&room, &publication)? else {
                 return Err(invalid("only local publications can be unpublished"));
             };
@@ -76,43 +110,40 @@ impl FfiRoom {
         .await
     }
 
-    /// Sets subscription desire on the validated remote instance, not an SFU acknowledgement.
-    pub async fn set_publication_subscribed(
-        &self,
+    async fn set_publication_subscribed(
+        self: Arc<Self>,
         publication: FfiPublication,
         subscribed: bool,
     ) -> Result<(), FfiRoomError> {
-        let shared = self.shared.clone();
+        let shared = self;
         super::on_runtime(async move {
-            remote(shared.room()?.as_ref(), &publication)?.set_subscribed(subscribed);
+            remote(live(&shared)?.as_ref(), &publication)?.set_subscribed(subscribed);
             Ok(())
         })
         .await
     }
 
-    /// Toggles the captured remote track; concurrent removal cannot select a new publication.
-    pub async fn set_publication_enabled(
-        &self,
+    async fn set_publication_enabled(
+        self: Arc<Self>,
         publication: FfiPublication,
         enabled: bool,
     ) -> Result<(), FfiRoomError> {
-        let shared = self.shared.clone();
+        let shared = self;
         super::on_runtime(async move {
-            remote(shared.room()?.as_ref(), &publication)?.set_enabled(enabled);
+            remote(live(&shared)?.as_ref(), &publication)?.set_enabled(enabled);
             Ok(())
         })
         .await
     }
 
-    /// Requests the maximum acceptable simulcast quality; core may choose a lower layer.
-    pub async fn set_publication_video_quality(
-        &self,
+    async fn set_publication_video_quality(
+        self: Arc<Self>,
         publication: FfiPublication,
         quality: super::VideoQuality,
     ) -> Result<(), FfiRoomError> {
-        let shared = self.shared.clone();
+        let shared = self;
         super::on_runtime(async move {
-            let value = remote(shared.room()?.as_ref(), &publication)?;
+            let value = remote(live(&shared)?.as_ref(), &publication)?;
             if value.kind() != TrackKind::Video {
                 return Err(invalid("not a video publication"));
             }
@@ -122,16 +153,15 @@ impl FfiRoom {
         .await
     }
 
-    /// Requests dimensions on the validated remote video instance; no FPS control is implied.
-    pub async fn set_publication_video_dimensions(
-        &self,
+    async fn set_publication_video_dimensions(
+        self: Arc<Self>,
         publication: FfiPublication,
         width: u32,
         height: u32,
     ) -> Result<(), FfiRoomError> {
-        let shared = self.shared.clone();
+        let shared = self;
         super::on_runtime(async move {
-            let value = remote(shared.room()?.as_ref(), &publication)?;
+            let value = remote(live(&shared)?.as_ref(), &publication)?;
             if value.kind() != TrackKind::Video {
                 return Err(invalid("not a video publication"));
             }

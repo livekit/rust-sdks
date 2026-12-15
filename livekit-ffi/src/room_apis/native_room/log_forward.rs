@@ -29,7 +29,14 @@ use std::{
 
 use log::{Level, LevelFilter};
 
-use super::ready_if;
+/// Converts a condition into the answer of a kio wait predicate.
+fn ready_if(condition: bool) -> std::task::Poll<()> {
+    if condition {
+        std::task::Poll::Ready(())
+    } else {
+        std::task::Poll::Pending
+    }
+}
 
 /// Largest number of entries that wait for the consumer.
 // ponytail: fixed bound, the oldest entry goes first. Make it an argument if a host needs more.

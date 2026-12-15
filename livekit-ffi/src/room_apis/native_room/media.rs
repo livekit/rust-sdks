@@ -12,13 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Thin room-owned media resources. Foreign handles hold only weak room references.
+//! Media handles. Each handle owns its resource: nothing is registered with a room.
+//!
+//! A local track lives until `release` or until its handle is dropped. A frame reader ends when
+//! its publication loses the track, when the room closes, and after `cancel`.
 
 use super::media_frames::{dimensions, NativeAudioFrame, NativeVideoFrame};
 use super::publications::{current, invalid, remote};
-use super::{
-    FfiPublication, FfiRoom, FfiRoomError, FfiRoomOptions, FfiRoomState, FfiTrack, Shared,
-};
+use super::{live, on_runtime, FfiPublication, FfiRoomError, FfiTrack, Room};
 use futures_util::StreamExt;
 use livekit::{
     options::TrackPublishOptions,
@@ -31,314 +32,78 @@ use livekit::{
     },
     PlatformAudio, RecordingDeviceId,
 };
-use std::{
-    collections::HashMap,
-    sync::{Arc, Weak},
-};
+use std::sync::Arc;
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
-const MAX_LOCAL_SOURCES: usize = 64;
-
 struct OwnedTrack {
     track: LocalTrack,
-    publication_gate: Arc<Mutex<()>>,
-    // The platform ADM lives as long as this room-owned device track.
+    /// Serializes publish and release.
+    publication_gate: Mutex<()>,
+    // The platform ADM lives as long as this device track.
     _device: Option<PlatformAudio>,
 }
-struct AudioSink {
-    track: Track,
-    stream: Mutex<NativeAudioStream>,
-    cancelled: CancellationToken,
-}
-struct VideoSink {
-    track: Track,
-    stream: Mutex<NativeVideoStream>,
-    cancelled: CancellationToken,
-}
 
-#[derive(Default)]
-pub(super) struct Media {
-    next_id: u64,
-    startup: Vec<u64>,
-    local: HashMap<u64, Arc<OwnedTrack>>,
-    audio: HashMap<u64, Arc<AudioSink>>,
-    video: HashMap<u64, Arc<VideoSink>>,
-}
-impl Media {
-    pub(super) fn is_empty(&self) -> bool {
-        self.local.is_empty() && self.audio.is_empty() && self.video.is_empty()
-    }
-    fn id(&mut self) -> u64 {
-        self.next_id += 1;
-        self.next_id
+/// The track of a local handle. `release` empties it.
+struct Local(parking_lot::Mutex<Option<Arc<OwnedTrack>>>);
+
+impl Local {
+    fn new(track: LocalTrack, device: Option<PlatformAudio>) -> Self {
+        let owned = OwnedTrack { track, publication_gate: Mutex::default(), _device: device };
+        Self(parking_lot::Mutex::new(Some(Arc::new(owned))))
     }
 
-    // Called while admitting a join under the session lock, before the core task starts.
-    pub(super) fn reserve_startup(&mut self, options: &RoomOptions) -> Result<(), FfiRoomError> {
-        self.startup = options
-            .publish_tracks
-            .iter()
-            .map(|(track, _)| {
-                let expected = Track::from(track.clone());
-                self.local
-                    .iter()
-                    .find(|(_, owned)| expected.same_instance(&owned.track.clone().into()))
-                    .map(|(&id, _)| id)
-                    .ok_or_else(|| invalid("startup track is not owned by this session"))
-            })
-            .collect::<Result<_, _>>()?;
+    fn get(&self) -> Result<Arc<OwnedTrack>, FfiRoomError> {
+        self.0.lock().clone().ok_or_else(|| invalid("local track was released"))
+    }
+
+    async fn statistics(&self) -> Result<Vec<crate::proto::RtcStats>, FfiRoomError> {
+        statistics(self.get()?.track.clone().into()).await
+    }
+
+    async fn set_muted(&self, muted: bool) -> Result<(), FfiRoomError> {
+        let owned = self.get()?;
+        on_runtime(async move {
+            if muted {
+                owned.track.mute();
+            } else {
+                owned.track.unmute();
+            }
+        })
+        .await;
         Ok(())
     }
-    pub(super) fn remove_sinks(&mut self, track: &Track) {
-        self.audio.retain(|_, sink| {
-            if sink.track.same_instance(track) {
-                sink.cancelled.cancel();
-                false
-            } else {
-                true
-            }
-        });
-        self.video.retain(|_, sink| {
-            if sink.track.same_instance(track) {
-                sink.cancelled.cancel();
-                false
-            } else {
-                true
-            }
-        });
-    }
-    pub(super) fn clear(&mut self) {
-        for sink in self.audio.values() {
-            sink.cancelled.cancel();
-        }
-        for sink in self.video.values() {
-            sink.cancelled.cancel();
-        }
-        self.audio.clear();
-        self.video.clear();
-        self.local.clear();
-    }
-}
 
-fn session(weak: &Weak<Shared>) -> Result<Arc<Shared>, FfiRoomError> {
-    let shared = weak.upgrade().ok_or(FfiRoomError::Closed)?;
-    if let Some(error) = &shared.inner.lock().terminal {
-        return Err(error.clone());
-    }
-    Ok(shared)
-}
-fn local(shared: &Shared, id: u64) -> Result<LocalTrack, FfiRoomError> {
-    shared
-        .media
-        .lock()
-        .local
-        .get(&id)
-        .map(|owned| owned.track.clone())
-        .ok_or_else(|| invalid("local track was released"))
-}
-
-// A cancelled foreign future can discard the runtime result after the device has started.
-struct PendingMicrophone {
-    session: Arc<Shared>,
-    id: Option<u64>,
-}
-
-impl Drop for PendingMicrophone {
-    fn drop(&mut self) {
-        if let Some(id) = self.id {
-            let shared = self.session.clone();
-            crate::FFI_SERVER.async_runtime.spawn(async move {
-                let _acquisition = shared.device_acquisition.lock().await;
-                let removed = shared.media.lock().local.remove(&id);
-                drop(removed);
-            });
-        }
-    }
-}
-
-/// A local audio track owned by the room, including its source. Release explicitly or disconnect.
-#[derive(uniffi::Object)]
-pub struct NativeLocalAudioTrack {
-    session: Weak<Shared>,
-    id: u64,
-}
-/// A local video track owned by the room, including its BGRA/NV12 source.
-#[derive(uniffi::Object)]
-pub struct NativeLocalVideoTrack {
-    session: Weak<Shared>,
-    id: u64,
-}
-/// Bounded decoded PCM. The room owns the sink until cancel/drop or disconnect.
-#[derive(uniffi::Object)]
-pub struct NativeAudioFrames {
-    session: Weak<Shared>,
-    id: u64,
-}
-/// Bounded decoded BGRA. The room owns the sink until cancel/drop or disconnect.
-#[derive(uniffi::Object)]
-pub struct NativeVideoFrames {
-    session: Weak<Shared>,
-    id: u64,
-}
-
-impl FfiRoom {
-    fn store_local(shared: &Shared, track: OwnedTrack) -> Result<u64, FfiRoomError> {
-        let inner = shared.inner.lock();
-        if let Some(error) = &inner.terminal {
-            return Err(error.clone());
-        }
-        let mut media = shared.media.lock();
-        if media.local.len() >= MAX_LOCAL_SOURCES {
-            return Err(invalid("local source limit reached (64)"));
-        }
-        let id = media.id();
-        media.local.insert(id, Arc::new(track));
-        Ok(id)
-    }
-
-    // Commit the source (including its quota slot) after acquisition, before starting recording.
-    // The device acquisition guard spans activation and rollback; disconnect joins that guard.
-    fn activate_microphone(
-        shared: &Shared,
-        track: OwnedTrack,
-        start: impl FnOnce() -> Result<(), FfiRoomError>,
-    ) -> Result<u64, FfiRoomError> {
-        let id = Self::store_local(shared, track)?;
-        let terminal = shared.inner.lock().terminal.clone();
-        let result = terminal
-            .map_or_else(start, Err)
-            .and_then(|()| shared.inner.lock().terminal.clone().map_or(Ok(()), Err));
-        if let Err(error) = result {
-            let removed = shared.media.lock().local.remove(&id);
-            drop(removed);
-            return Err(error);
-        }
-        Ok(id)
-    }
-}
-#[uniffi::export]
-impl FfiRoom {
-    /// Creates a manual 48 kHz PCM16 source with a bounded 100 ms input queue, mono or stereo.
-    /// This injects PCM without requesting microphone capture itself.
-    /// Core recording is process-global: an explicitly created microphone track anywhere
-    /// in the process can cause physical microphone input to mix into later PCM tracks.
-    pub async fn create_audio_track(
+    async fn publish(
         &self,
-        name: String,
-        channels: u32,
-    ) -> Result<Arc<NativeLocalAudioTrack>, FfiRoomError> {
-        if !(1..=2).contains(&channels) {
-            return Err(invalid("audio channels must be 1 or 2"));
-        }
-        if let Some(error) = &self.shared.inner.lock().terminal {
-            return Err(error.clone());
-        }
-        let shared = self.shared.clone();
-        let id = super::on_runtime(async move {
-            let source =
-                NativeAudioSource::new(AudioSourceOptions::default(), 48_000, channels, 100);
-            Self::store_local(
-                &shared,
-                OwnedTrack {
-                    publication_gate: Default::default(),
-                    track: LocalTrack::Audio(LocalAudioTrack::create_audio_track(
-                        &name,
-                        RtcAudioSource::Native(source),
-                    )),
-                    _device: None,
-                },
-            )
+        room: &Arc<Room>,
+        options: TrackPublishOptions,
+    ) -> Result<FfiPublication, FfiRoomError> {
+        let (owned, room) = (self.get()?, live(room)?);
+        on_runtime(async move {
+            let _publishing = owned.publication_gate.lock().await;
+            let local = room.local_participant();
+            let publication = local.publish_track(owned.track.clone(), options).await?;
+            Ok(FfiPublication::new(
+                &Participant::Local(local),
+                &TrackPublication::Local(publication),
+            ))
         })
-        .await?;
-        Ok(Arc::new(NativeLocalAudioTrack { session: Arc::downgrade(&self.shared), id }))
+        .await
     }
-    /// Creates a device microphone track using core PlatformAudio. Requires OS microphone permission.
-    /// None selects the platform default; a device GUID selects a recording device before capture.
-    pub async fn create_microphone_track(
-        &self,
-        name: String,
-        device_id: Option<String>,
-    ) -> Result<Arc<NativeLocalAudioTrack>, FfiRoomError> {
-        if let Some(error) = &self.shared.inner.lock().terminal {
-            return Err(error.clone());
-        }
-        let shared = self.shared.clone();
-        let cancelled = CancellationToken::new();
-        let _foreign_call = cancelled.clone().drop_guard();
-        let mut pending = super::on_runtime(async move {
-            // disconnect joins acquisition even when termination wins during a platform call.
-            let _acquisition = shared.device_acquisition.lock().await;
-            let check_active = || {
-                if cancelled.is_cancelled() {
-                    return Err(FfiRoomError::Cancelled);
-                }
-                shared.inner.lock().terminal.clone().map_or(Ok(()), Err)
-            };
-            check_active()?;
-            if shared.media.lock().local.len() >= MAX_LOCAL_SOURCES {
-                return Err(invalid("local source limit reached (64)"));
-            }
-            let device = PlatformAudio::new().map_err(|e| invalid(&e.to_string()))?;
-            check_active()?;
-            if let Some(id) = device_id {
-                device
-                    .set_recording_device(&RecordingDeviceId::from_unchecked_guid(&id))
-                    .map_err(|e| invalid(&e.to_string()))?;
-            }
-            let track = LocalAudioTrack::create_audio_track(&name, device.rtc_source());
-            let id = Self::activate_microphone(
-                &shared,
-                OwnedTrack {
-                    publication_gate: Default::default(),
-                    track: LocalTrack::Audio(track),
-                    _device: Some(device.clone()),
-                },
-                || {
-                    check_active()?;
-                    device.start_recording().map_err(|e| invalid(&e.to_string()))
-                },
-            )?;
-            Ok::<_, FfiRoomError>(PendingMicrophone { session: shared.clone(), id: Some(id) })
+
+    /// Waits for a publish in progress, then drops the track and its device.
+    async fn release(&self) {
+        let Some(owned) = self.0.lock().take() else { return };
+        on_runtime(async move {
+            let _publishing = owned.publication_gate.lock().await;
         })
-        .await?;
-        let id = pending.id.take().expect("unclaimed microphone");
-        Ok(Arc::new(NativeLocalAudioTrack { session: Arc::downgrade(&self.shared), id }))
-    }
-    /// Creates a raw video source. Swift capture owns the camera and submits copied BGRA or NV12 frames.
-    pub async fn create_video_track(
-        &self,
-        name: String,
-        width: u32,
-        height: u32,
-        screencast: bool,
-    ) -> Result<Arc<NativeLocalVideoTrack>, FfiRoomError> {
-        dimensions(width, height)?;
-        if let Some(error) = &self.shared.inner.lock().terminal {
-            return Err(error.clone());
-        }
-        let shared = self.shared.clone();
-        let id = super::on_runtime(async move {
-            let source = NativeVideoSource::new(VideoResolution { width, height }, screencast);
-            Self::store_local(
-                &shared,
-                OwnedTrack {
-                    publication_gate: Default::default(),
-                    track: LocalTrack::Video(LocalVideoTrack::create_video_track(
-                        &name,
-                        RtcVideoSource::Native(source),
-                    )),
-                    _device: None,
-                },
-            )
-        })
-        .await?;
-        Ok(Arc::new(NativeLocalVideoTrack { session: Arc::downgrade(&self.shared), id }))
+        .await;
     }
 }
 
 async fn statistics(track: Track) -> Result<Vec<crate::proto::RtcStats>, FfiRoomError> {
-    super::on_runtime(async move {
+    on_runtime(async move {
         track
             .get_stats()
             .await
@@ -348,101 +113,79 @@ async fn statistics(track: Track) -> Result<Vec<crate::proto::RtcStats>, FfiRoom
     .await
 }
 
-async fn publish(
-    weak: &Weak<Shared>,
-    id: u64,
-    options: TrackPublishOptions,
-) -> Result<FfiPublication, FfiRoomError> {
-    let shared = session(weak)?;
-    let room = shared.room()?;
-    super::on_runtime(async move {
-        let gate = shared
-            .media
-            .lock()
-            .local
-            .get(&id)
-            .map(|owned| owned.publication_gate.clone())
-            .ok_or_else(|| invalid("local track was released"))?;
-        let _publishing = gate.lock().await;
-        let track = local(&shared, id)?;
-        let local = room.local_participant();
-        let publication = local.publish_track(track, options).await?;
-        Ok(FfiPublication::new(&Participant::Local(local), &TrackPublication::Local(publication)))
-    })
-    .await
-}
-async fn release(weak: &Weak<Shared>, id: u64) -> Result<(), FfiRoomError> {
-    let shared = session(weak)?;
-    let owner = shared.clone();
-    super::on_runtime(async move {
-        let gate = owner.media.lock().local.get(&id).map(|owned| owned.publication_gate.clone());
-        let Some(gate) = gate else { return Ok(()) };
-        let _publishing = gate.lock().await;
-        let inner = owner.inner.lock();
-        let mut media = owner.media.lock();
-        if let Some(owned) = media.local.get(&id) {
-            if inner.room.is_none() && media.startup.contains(&id) {
-                return Err(invalid("track is reserved for the pending join"));
-            }
-            if let Some(room) = &inner.room {
-                if room
-                    .local_participant()
-                    .track_publications()
-                    .get(&owned.track.sid())
-                    .and_then(|p| p.track())
-                    .is_some_and(|t| Track::from(t).same_instance(&owned.track.clone().into()))
-                {
-                    return Err(invalid("unpublish the track before releasing its source"));
-                }
-            }
-        }
-        let owned = media.local.remove(&id);
-        drop(media);
-        drop(inner);
-        drop(owned);
-        Ok(())
-    })
-    .await
-}
+/// A local audio track with its source. Release it, or drop the handle, to stop the source.
+/// It does not depend on a room: create it before the connection to publish it with the join.
+#[derive(uniffi::Object)]
+pub struct NativeLocalAudioTrack(Local);
+/// A local video track with its BGRA/NV12 source.
+#[derive(uniffi::Object)]
+pub struct NativeLocalVideoTrack(Local);
+
 #[uniffi::export]
 impl NativeLocalAudioTrack {
-    /// Samples core track statistics. Numeric values, microsecond timestamps and RTP groups are preserved.
-    /// The host owns periodic sampling and previous-sample calculations.
-    pub async fn get_statistics(&self) -> Result<Vec<crate::proto::RtcStats>, FfiRoomError> {
-        let shared = session(&self.session)?;
-        let owned = local(&shared, self.id)?;
-        statistics(owned.into()).await
-    }
-    /// Returns the current core track values.
-    pub fn info(&self) -> Result<FfiTrack, FfiRoomError> {
-        Ok(Track::from(local(session(&self.session)?.as_ref(), self.id)?))
-    }
-    /// Mutes/unmutes the core local track, including before publication.
-    pub async fn set_muted(&self, muted: bool) -> Result<(), FfiRoomError> {
-        let shared = session(&self.session)?;
-        let owned = local(&shared, self.id)?;
-        super::on_runtime(async move {
-            if muted {
-                owned.mute();
-            } else {
-                owned.unmute();
-            }
+    /// Creates a manual 48 kHz PCM16 source with a bounded 100 ms input queue, mono or stereo.
+    /// This injects PCM without requesting microphone capture itself.
+    /// Core recording is process-global: an explicitly created microphone track anywhere
+    /// in the process can cause physical microphone input to mix into later PCM tracks.
+    #[uniffi::constructor]
+    pub async fn new(name: String, channels: u32) -> Result<Arc<Self>, FfiRoomError> {
+        if !(1..=2).contains(&channels) {
+            return Err(invalid("audio channels must be 1 or 2"));
+        }
+        on_runtime(async move {
+            let source =
+                NativeAudioSource::new(AudioSourceOptions::default(), 48_000, channels, 100);
+            let track = LocalAudioTrack::create_audio_track(&name, RtcAudioSource::Native(source));
+            Ok(Arc::new(Self(Local::new(LocalTrack::Audio(track), None))))
         })
-        .await;
-        Ok(())
+        .await
     }
-    /// Publishes this track using the connected room.
+
+    /// Creates a device microphone track using core PlatformAudio. Requires OS microphone permission.
+    /// None selects the platform default; a device GUID selects a recording device before capture.
+    #[uniffi::constructor]
+    pub async fn microphone(
+        name: String,
+        device_id: Option<String>,
+    ) -> Result<Arc<Self>, FfiRoomError> {
+        // The platform calls do not suspend. If the foreign caller drops this call, the task
+        // still ends, and the track stops the device when it drops.
+        on_runtime(async move {
+            let device = PlatformAudio::new().map_err(|e| invalid(&e.to_string()))?;
+            if let Some(id) = device_id {
+                device
+                    .set_recording_device(&RecordingDeviceId::from_unchecked_guid(&id))
+                    .map_err(|e| invalid(&e.to_string()))?;
+            }
+            let track = LocalAudioTrack::create_audio_track(&name, device.rtc_source());
+            let local = Local::new(LocalTrack::Audio(track), Some(device.clone()));
+            device.start_recording().map_err(|e| invalid(&e.to_string()))?;
+            Ok(Arc::new(Self(local)))
+        })
+        .await
+    }
+
+    pub async fn get_statistics(&self) -> Result<Vec<crate::proto::RtcStats>, FfiRoomError> {
+        self.0.statistics().await
+    }
+    pub fn info(&self) -> Result<FfiTrack, FfiRoomError> {
+        Ok(self.0.get()?.track.clone().into())
+    }
+    pub async fn set_muted(&self, muted: bool) -> Result<(), FfiRoomError> {
+        self.0.set_muted(muted).await
+    }
+    /// Publishes the track to `room`.
     pub async fn publish(
         &self,
+        room: Arc<Room>,
         options: TrackPublishOptions,
     ) -> Result<FfiPublication, FfiRoomError> {
-        publish(&self.session, self.id, options).await
+        self.0.publish(&room, options).await
     }
     /// Queues PCM on a manual source. Device microphone sources reject manual injection.
     pub async fn capture_frame(&self, frame: NativeAudioFrame) -> Result<(), FfiRoomError> {
         frame.validate()?;
-        let shared = session(&self.session)?;
-        let LocalTrack::Audio(track) = local(&shared, self.id)? else {
+        let LocalTrack::Audio(track) = self.0.get()?.track.clone() else {
             return Err(invalid("not an audio track"));
         };
         let RtcAudioSource::Native(source) = track.rtc_source() else {
@@ -451,121 +194,184 @@ impl NativeLocalAudioTrack {
         if frame.num_channels != source.num_channels() {
             return Err(invalid("PCM channel count differs from source"));
         }
-        super::on_runtime(async move {
+        on_runtime(async move {
             source.capture_frame(&frame.into_core()).await.map_err(|e| invalid(&e.to_string()))
         })
         .await
     }
-    /// Discards the queued PCM on a manual source.
     pub fn clear_buffer(&self) -> Result<(), FfiRoomError> {
-        let shared = session(&self.session)?;
-        if let LocalTrack::Audio(track) = local(&shared, self.id)? {
+        if let LocalTrack::Audio(track) = self.0.get()?.track.clone() {
             if let RtcAudioSource::Native(source) = track.rtc_source() {
                 source.clear_buffer();
             }
         }
         Ok(())
     }
-    /// Releases an unpublished source. Published tracks must be unpublished first.
-    pub async fn release(&self) -> Result<(), FfiRoomError> {
-        release(&self.session, self.id).await
+    /// Stops the source and the device. Unpublish first: a published track goes silent.
+    pub async fn release(&self) {
+        self.0.release().await
     }
 }
+
 #[uniffi::export]
 impl NativeLocalVideoTrack {
-    /// Samples core track statistics. Numeric values, microsecond timestamps and RTP groups are preserved.
-    /// The host owns periodic sampling and previous-sample calculations.
-    pub async fn get_statistics(&self) -> Result<Vec<crate::proto::RtcStats>, FfiRoomError> {
-        let shared = session(&self.session)?;
-        let owned = local(&shared, self.id)?;
-        statistics(owned.into()).await
-    }
-    /// Returns the current core track values.
-    pub fn info(&self) -> Result<FfiTrack, FfiRoomError> {
-        Ok(Track::from(local(session(&self.session)?.as_ref(), self.id)?))
-    }
-    /// Mutes/unmutes the core local track, including before publication.
-    pub async fn set_muted(&self, muted: bool) -> Result<(), FfiRoomError> {
-        let shared = session(&self.session)?;
-        let owned = local(&shared, self.id)?;
-        super::on_runtime(async move {
-            if muted {
-                owned.mute();
-            } else {
-                owned.unmute();
-            }
+    /// Creates a raw video source. Swift capture owns the camera and submits copied BGRA or NV12 frames.
+    #[uniffi::constructor]
+    pub async fn new(
+        name: String,
+        width: u32,
+        height: u32,
+        screencast: bool,
+    ) -> Result<Arc<Self>, FfiRoomError> {
+        dimensions(width, height)?;
+        on_runtime(async move {
+            let source = NativeVideoSource::new(VideoResolution { width, height }, screencast);
+            let track = LocalVideoTrack::create_video_track(&name, RtcVideoSource::Native(source));
+            Ok(Arc::new(Self(Local::new(LocalTrack::Video(track), None))))
         })
-        .await;
-        Ok(())
+        .await
     }
-    /// Publishes this track using the connected room.
+
+    pub async fn get_statistics(&self) -> Result<Vec<crate::proto::RtcStats>, FfiRoomError> {
+        self.0.statistics().await
+    }
+    pub fn info(&self) -> Result<FfiTrack, FfiRoomError> {
+        Ok(self.0.get()?.track.clone().into())
+    }
+    pub async fn set_muted(&self, muted: bool) -> Result<(), FfiRoomError> {
+        self.0.set_muted(muted).await
+    }
+    /// Publishes the track to `room`.
     pub async fn publish(
         &self,
+        room: Arc<Room>,
         options: TrackPublishOptions,
     ) -> Result<FfiPublication, FfiRoomError> {
-        publish(&self.session, self.id, options).await
+        self.0.publish(&room, options).await
     }
     /// Converts copied BGRA/NV12 and offers it to the core; false means frame adaptation dropped it.
     pub async fn capture_frame(&self, frame: NativeVideoFrame) -> Result<bool, FfiRoomError> {
-        let shared = session(&self.session)?;
-        let LocalTrack::Video(track) = local(&shared, self.id)? else {
+        let LocalTrack::Video(track) = self.0.get()?.track.clone() else {
             return Err(invalid("not a video track"));
         };
         let RtcVideoSource::Native(source) = track.rtc_source() else {
             return Err(invalid("unsupported video source"));
         };
-        super::on_runtime(async move {
-            Ok::<_, FfiRoomError>(source.capture_frame(&frame.into_core()?))
-        })
-        .await
+        on_runtime(async move { Ok::<_, FfiRoomError>(source.capture_frame(&frame.into_core()?)) })
+            .await
     }
-    /// Releases an unpublished source. Published tracks must be unpublished first.
-    pub async fn release(&self) -> Result<(), FfiRoomError> {
-        release(&self.session, self.id).await
+    /// Stops the source. Unpublish first.
+    pub async fn release(&self) {
+        self.0.release().await
     }
 }
 
-/// A local track to publish during the core join.
+/// A local track to publish with the join. See [`connect_room`](super::connect_room).
 #[derive(uniffi::Record)]
 pub struct NativeStartupTrack {
     pub track: Arc<FfiTrack>,
     pub options: TrackPublishOptions,
 }
 
-#[uniffi::export]
-impl FfiRoom {
-    /// Connects with initial publications using the same ordered join and cleanup as connect.
-    pub async fn connect_with_tracks(
-        &self,
-        url: String,
-        token: String,
-        options: FfiRoomOptions,
-        tracks: Vec<NativeStartupTrack>,
-    ) -> Result<FfiRoomState, FfiRoomError> {
-        let mut options: RoomOptions = options.try_into()?;
-        for entry in tracks {
-            let track = match entry.track.as_ref() {
-                Track::LocalAudio(t) => LocalTrack::Audio(t.clone()),
-                Track::LocalVideo(t) => LocalTrack::Video(t.clone()),
-                _ => return Err(invalid("only local tracks may be published during join")),
-            };
-            options.publish_tracks.push((track, entry.options));
+impl NativeStartupTrack {
+    pub(super) fn local(&self) -> Result<LocalTrack, FfiRoomError> {
+        match self.track.as_ref() {
+            Track::LocalAudio(t) => Ok(LocalTrack::Audio(t.clone())),
+            Track::LocalVideo(t) => Ok(LocalTrack::Video(t.clone())),
+            _ => Err(invalid("only local tracks may be published during join")),
         }
-        self.connect_core(url, token, options).await
+    }
+}
+
+/// The decoded frames of one subscribed remote track, behind a bounded queue.
+struct Sink<S> {
+    track: Track,
+    publication: TrackPublication,
+    stream: Arc<Mutex<S>>,
+    cancelled: CancellationToken,
+}
+
+// Not derived: the derive asks for `S: Clone`, and the streams are not.
+impl<S> Clone for Sink<S> {
+    fn clone(&self) -> Self {
+        Self {
+            track: self.track.clone(),
+            publication: self.publication.clone(),
+            stream: self.stream.clone(),
+            cancelled: self.cancelled.clone(),
+        }
+    }
+}
+
+impl<S> Sink<S> {
+    fn new(publication: RemoteTrackPublication, track: Track, stream: S) -> Self {
+        Self {
+            track,
+            publication: TrackPublication::Remote(publication),
+            stream: Arc::new(Mutex::new(stream)),
+            cancelled: CancellationToken::new(),
+        }
     }
 
+    /// Resolves at the end of the reader, and the end stays: after `cancel`, and when the
+    /// publication no longer holds this track (an unsubscribe or an unpublish, or the
+    /// participant or the room is gone).
+    // ponytail: each wait starts with one publication snapshot. Keep the last revision in
+    // the sink if this shows in profiles.
+    async fn ended(&self) {
+        let mut since = None;
+        loop {
+            let state = tokio::select! { biased;
+                () = self.cancelled.cancelled() => return,
+                state = self.publication.state_did_change(since) => state,
+            };
+            let attached = state.as_ref().is_some_and(|state| {
+                !state.terminal
+                    && state.value.track.as_ref().is_some_and(|t| t.same_instance(&self.track))
+            });
+            if !attached {
+                // WebRTC can deliver frames for a moment after the end. Do not return them.
+                self.cancelled.cancel();
+                return;
+            }
+            since = state.map(|state| state.revision);
+        }
+    }
+}
+
+/// The media commands of the room. `core_objects.udl` exports them on [`Room`].
+pub(crate) trait RoomMedia {
     /// Samples WebRTC statistics on the track of a current publication.
-    pub async fn publication_statistics(
-        &self,
+    async fn publication_statistics(
+        self: Arc<Self>,
+        publication: FfiPublication,
+    ) -> Result<Vec<crate::proto::RtcStats>, FfiRoomError>;
+    /// Attaches a bounded decoded 48 kHz PCM16 sink (1..64 frames, mono/stereo).
+    async fn audio_frames(
+        self: Arc<Self>,
+        publication: FfiPublication,
+        channels: u32,
+        capacity: u32,
+    ) -> Result<Arc<NativeAudioFrames>, FfiRoomError>;
+    /// Attaches a bounded decoded video sink (1..8 frames). Slow consumers lose frames.
+    async fn video_frames(
+        self: Arc<Self>,
+        publication: FfiPublication,
+        capacity: u32,
+    ) -> Result<Arc<NativeVideoFrames>, FfiRoomError>;
+}
+
+impl RoomMedia for Room {
+    async fn publication_statistics(
+        self: Arc<Self>,
         publication: FfiPublication,
     ) -> Result<Vec<crate::proto::RtcStats>, FfiRoomError> {
-        let p = current(self.shared.room()?.as_ref(), &publication)?;
+        let p = current(live(&self)?.as_ref(), &publication)?;
         statistics(p.track().ok_or_else(|| invalid("publication has no track"))?).await
     }
-    /// At most one reader may be attached to a subscribed track.
-    /// Attaches a bounded decoded 48 kHz PCM16 sink (1..64 frames, mono/stereo).
-    pub async fn audio_frames(
-        &self,
+
+    async fn audio_frames(
+        self: Arc<Self>,
         publication: FfiPublication,
         channels: u32,
         capacity: u32,
@@ -573,131 +379,71 @@ impl FfiRoom {
         if !(1..=2).contains(&channels) || !(1..=64).contains(&capacity) {
             return Err(invalid("channels must be 1..2 and capacity 1..64"));
         }
-        let shared = self.shared.clone();
-        let weak = Arc::downgrade(&shared);
-        super::on_runtime(async move {
-            let _attachment = shared.sink_attachment.lock().await;
-            let p = remote(shared.room()?.as_ref(), &publication)?;
+        let room = live(&self)?;
+        on_runtime(async move {
+            let p = remote(&room, &publication)?;
             let Some(RemoteTrack::Audio(track)) = p.track() else {
                 return Err(invalid("audio track is not subscribed"));
             };
-            let expected = Track::RemoteAudio(track.clone());
-            if shared.media.lock().audio.values().any(|sink| sink.track.same_instance(&expected)) {
-                return Err(invalid("a decoded audio sink is already attached to this track"));
-            }
-            let sink = NativeAudioStream::with_options(
+            let stream = NativeAudioStream::with_options(
                 track.rtc_track(),
                 48_000,
                 channels as i32,
                 NativeAudioStreamOptions { queue_size_frames: Some(capacity as usize) },
             );
-            let inner = shared.inner.lock();
-            if let Some(error) = &inner.terminal {
-                return Err(error.clone());
-            }
-            if !p.track().is_some_and(|t| expected.same_instance(&t.into())) {
-                return Err(invalid("track was unsubscribed"));
-            }
-            let mut media = shared.media.lock();
-            let id = media.id();
-            media.audio.insert(
-                id,
-                Arc::new(AudioSink {
-                    track: expected,
-                    stream: Mutex::new(sink),
-                    cancelled: CancellationToken::new(),
-                }),
-            );
-            Ok(Arc::new(NativeAudioFrames { session: weak, id }))
+            Ok(Arc::new(NativeAudioFrames(Sink::new(p, Track::RemoteAudio(track), stream))))
         })
         .await
     }
-    /// At most one reader may be attached to a subscribed track.
-    /// Attaches a bounded decoded video sink (1..8 frames). Slow consumers lose frames.
-    pub async fn video_frames(
-        &self,
+
+    async fn video_frames(
+        self: Arc<Self>,
         publication: FfiPublication,
         capacity: u32,
     ) -> Result<Arc<NativeVideoFrames>, FfiRoomError> {
         if !(1..=8).contains(&capacity) {
             return Err(invalid("video capacity must be 1..8"));
         }
-        let shared = self.shared.clone();
-        let weak = Arc::downgrade(&shared);
-        super::on_runtime(async move {
-            let _attachment = shared.sink_attachment.lock().await;
-            let p = remote(shared.room()?.as_ref(), &publication)?;
+        let room = live(&self)?;
+        on_runtime(async move {
+            let p = remote(&room, &publication)?;
             let Some(RemoteTrack::Video(track)) = p.track() else {
                 return Err(invalid("video track is not subscribed"));
             };
-            let expected = Track::RemoteVideo(track.clone());
-            if shared.media.lock().video.values().any(|sink| sink.track.same_instance(&expected)) {
-                return Err(invalid("a decoded video sink is already attached to this track"));
-            }
-            let sink = NativeVideoStream::with_options(
+            let stream = NativeVideoStream::with_options(
                 track.rtc_track(),
                 NativeVideoStreamOptions { queue_size_frames: Some(capacity as usize) },
             );
-            let inner = shared.inner.lock();
-            if let Some(error) = &inner.terminal {
-                return Err(error.clone());
-            }
-            if !p.track().is_some_and(|t| expected.same_instance(&t.into())) {
-                return Err(invalid("track was unsubscribed"));
-            }
-            let mut media = shared.media.lock();
-            let id = media.id();
-            media.video.insert(
-                id,
-                Arc::new(VideoSink {
-                    track: expected,
-                    stream: Mutex::new(sink),
-                    cancelled: CancellationToken::new(),
-                }),
-            );
-            Ok(Arc::new(NativeVideoFrames { session: weak, id }))
+            Ok(Arc::new(NativeVideoFrames(Sink::new(p, Track::RemoteVideo(track), stream))))
         })
         .await
     }
 }
+
+/// Bounded decoded PCM of one remote track. Ends with the subscription, and after `cancel`.
+#[derive(uniffi::Object)]
+pub struct NativeAudioFrames(Sink<NativeAudioStream>);
+/// Bounded decoded BGRA of one remote track. Ends with the subscription, and after `cancel`.
+#[derive(uniffi::Object)]
+pub struct NativeVideoFrames(Sink<NativeVideoStream>);
+
 #[uniffi::export]
 impl NativeAudioFrames {
-    /// True only while this reader is attached to this exact core subscription.
     pub fn matches_track(&self, track: Arc<FfiTrack>) -> bool {
-        self.session.upgrade().is_some_and(|shared| {
-            shared
-                .media
-                .lock()
-                .audio
-                .get(&self.id)
-                .is_some_and(|sink| sink.track.same_instance(&track))
-        })
+        self.0.track.same_instance(&track)
     }
 
-    /// Waits for decoded PCM. A parked read wakes with None on detach or teardown. A new read after room termination returns the room error.
-    pub async fn next(&self) -> Result<Option<NativeAudioFrame>, FfiRoomError> {
-        let shared = session(&self.session)?;
-        let Some(sink) = shared.media.lock().audio.get(&self.id).cloned() else {
-            return Ok(None);
-        };
-        super::on_runtime(async move {
-            let mut reader =
-                sink.stream.try_lock().map_err(|_| invalid("audio read already pending"))?;
-            tokio::select! { biased;
-                _ = sink.cancelled.cancelled() => Ok(None),
-                frame = reader.next() => Ok(frame.map(Into::into)),
-            }
-        })
-        .await
-    }
-    /// Detaches the sink and wakes pending reads. Defer this call from a Swift onCancel handler.
-    pub fn cancel(&self) {
-        if let Some(shared) = self.session.upgrade() {
-            let sink = shared.media.lock().audio.remove(&self.id);
-            if let Some(sink) = sink {
-                sink.cancelled.cancel();
-            }
+    /// The next frame, or `None` at the end. Concurrent reads take turns. Polled in place: a
+    /// caller that drops this future loses no frame.
+    pub async fn next(&self) -> Option<NativeAudioFrame> {
+        let mut reader = self.0.stream.lock().await;
+        tokio::select! { biased;
+            () = self.0.ended() => None,
+            frame = reader.next() => frame.map(Into::into),
         }
+    }
+    pub fn cancel(&self) {
+        self.0.cancelled.cancel();
     }
 }
 impl Drop for NativeAudioFrames {
@@ -705,42 +451,24 @@ impl Drop for NativeAudioFrames {
         self.cancel();
     }
 }
+
 #[uniffi::export]
 impl NativeVideoFrames {
-    /// True only while this reader is attached to this exact core subscription.
     pub fn matches_track(&self, track: Arc<FfiTrack>) -> bool {
-        self.session.upgrade().is_some_and(|shared| {
-            shared
-                .media
-                .lock()
-                .video
-                .get(&self.id)
-                .is_some_and(|sink| sink.track.same_instance(&track))
-        })
+        self.0.track.same_instance(&track)
     }
 
-    /// Waits for the next convertible BGRA frame. A parked read wakes with None on detach or teardown.
-    /// A new read after room termination returns the room error.
-    pub async fn next(&self) -> Result<Option<NativeVideoFrame>, FfiRoomError> {
-        let shared = session(&self.session)?;
-        let Some(sink) = shared.media.lock().video.get(&self.id).cloned() else {
-            return Ok(None);
-        };
-        super::on_runtime(async move {
-            let mut reader =
-                sink.stream.try_lock().map_err(|_| invalid("video read already pending"))?;
-            Ok(next_video_frame(&mut *reader, &sink.cancelled).await)
-        })
-        .await
-    }
-    /// Detaches the sink and wakes pending reads. Defer this call from a Swift onCancel handler.
-    pub fn cancel(&self) {
-        if let Some(shared) = self.session.upgrade() {
-            let sink = shared.media.lock().video.remove(&self.id);
-            if let Some(sink) = sink {
-                sink.cancelled.cancel();
-            }
+    /// The next frame, or `None` at the end. Concurrent reads take turns. Polled in place: the
+    /// BGRA conversion runs on the thread of the caller.
+    pub async fn next(&self) -> Option<NativeVideoFrame> {
+        let mut reader = self.0.stream.lock().await;
+        tokio::select! { biased;
+            () = self.0.ended() => None,
+            frame = next_video_frame(&mut *reader, &self.0.cancelled) => frame,
         }
+    }
+    pub fn cancel(&self) {
+        self.0.cancelled.cancel();
     }
 }
 async fn next_video_frame(
@@ -796,85 +524,12 @@ mod lifecycle_tests {
     }
 
     #[tokio::test]
-    async fn cancellation_during_acquisition_skips_start_and_joins_the_device_operation() {
-        let room = FfiRoom::new();
-        let source = room.create_audio_track("fixture".into(), 1).await.unwrap();
-        let track = local(&room.shared, source.id).unwrap();
-        let acquisition = room.shared.device_acquisition.lock().await;
-        room.cancel();
-        let disconnect = room.disconnect();
-        tokio::pin!(disconnect);
-        assert!(futures_util::poll!(&mut disconnect).is_pending());
-        let result = FfiRoom::activate_microphone(
-            &room.shared,
-            OwnedTrack { track, publication_gate: Default::default(), _device: None },
-            || panic!("cancelled acquisition started recording"),
-        );
-        assert!(matches!(result, Err(FfiRoomError::Cancelled)));
-        drop(acquisition);
-        disconnect.await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn release_retires_registration_while_track_work_finishes() {
-        let room = FfiRoom::new();
-        let source = room.create_audio_track("busy".into(), 1).await.unwrap();
-        let in_flight = room.shared.media.lock().local.get(&source.id).unwrap().clone();
-        source.release().await.unwrap();
+    async fn release_drops_the_track_while_in_flight_work_keeps_its_clone() {
+        let source = NativeLocalAudioTrack::new("busy".into(), 1).await.unwrap();
+        let in_flight = source.0.get().unwrap();
+        source.release().await;
         assert!(source.info().is_err());
-        source.release().await.unwrap();
+        source.release().await;
         assert_eq!(in_flight.track.name(), "busy");
-    }
-
-    #[tokio::test]
-    async fn pending_startup_source_cannot_be_released() {
-        let room = FfiRoom::new();
-        let source = room.create_audio_track("startup".into(), 1).await.unwrap();
-        let track = local(&room.shared, source.id).unwrap();
-        let mut options = RoomOptions::default();
-        options.publish_tracks.push((track, Default::default()));
-        room.shared.media.lock().reserve_startup(&options).unwrap();
-        assert!(source.release().await.is_err());
-        assert!(source.info().is_ok());
-        room.disconnect().await.unwrap();
-        assert!(room.shared.media.lock().is_empty());
-    }
-    #[tokio::test]
-    async fn pending_connect_releases_owned_media_before_late_result() {
-        for cancelled in [false, true] {
-            let session = FfiRoom::new();
-            let track = session.create_audio_track("preconnect".into(), 1).await.unwrap();
-            let owner = Arc::downgrade(session.shared.media.lock().local.get(&track.id).unwrap());
-            // Simulate an allocation that finishes after the terminal transition.
-            let racing = OwnedTrack {
-                publication_gate: Default::default(),
-                track: owner.upgrade().unwrap().track.clone(),
-                _device: None,
-            };
-            session
-                .shared
-                .update(|inner| inner.connection = super::super::NativeConnectionState::Connecting);
-            let (release, late_result) = tokio::sync::oneshot::channel();
-            let connect = session.shared.connect_until_terminal(late_result);
-            tokio::pin!(connect);
-            assert!(futures_util::poll!(&mut connect).is_pending());
-            session.shared.terminate(if cancelled {
-                FfiRoomError::Cancelled
-            } else {
-                FfiRoomError::Closed
-            });
-            assert!(futures_util::poll!(&mut connect).is_pending());
-            assert!(owner.upgrade().is_none(), "capture survived the cancel request");
-            assert!(session.shared.media.lock().is_empty());
-            assert!(
-                FfiRoom::store_local(&session.shared, racing).is_err(),
-                "racing allocation was installed after termination"
-            );
-            assert!(!session.shared.inner.lock().finished, "late connect still needs cleanup");
-            assert!(session.create_audio_track("racing".into(), 1).await.is_err());
-            release.send(7).unwrap();
-            assert_eq!(connect.await.unwrap(), 7, "late completion was abandoned");
-            drop(super::super::Finish(session.shared.clone()));
-        }
     }
 }

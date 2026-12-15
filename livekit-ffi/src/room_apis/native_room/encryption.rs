@@ -15,7 +15,7 @@
 //! Thin core encryption configuration and host-owned key material; no room references.
 
 use super::publications::invalid;
-use super::{FfiRoom, FfiRoomError};
+use super::{live, FfiRoomError, Room};
 use bytes::Bytes;
 use livekit::e2ee::{
     key_provider::{KeyProvider, KeyProviderOptions},
@@ -268,20 +268,32 @@ pub struct NativeEncryptionStatus {
     pub media_enabled: bool,
     pub data_enabled: bool,
 }
-#[uniffi::export]
-impl FfiRoom {
+pub(crate) trait RoomEncryption {
     /// Reads actual room encryption status.
-    pub fn encryption_status(&self) -> Result<NativeEncryptionStatus, FfiRoomError> {
-        let room = self.shared.room()?;
-        let manager = room.e2ee_manager();
+    fn encryption_status(&self) -> Result<NativeEncryptionStatus, FfiRoomError>;
+    /// Changes media cryptors only. Core does not expose a matching dynamic data-encryption switch.
+    async fn set_media_encryption_enabled(
+        self: Arc<Self>,
+        enabled: bool,
+    ) -> Result<(), FfiRoomError>;
+}
+
+impl RoomEncryption for Room {
+    fn encryption_status(&self) -> Result<NativeEncryptionStatus, FfiRoomError> {
+        if self.connection_state() == livekit::ConnectionState::Disconnected {
+            return Err(FfiRoomError::Closed);
+        }
+        let manager = self.e2ee_manager();
         Ok(NativeEncryptionStatus {
             media_enabled: manager.enabled(),
             data_enabled: manager.is_dc_encryption_enabled(),
         })
     }
-    /// Changes media cryptors only. Core does not expose a matching dynamic data-encryption switch.
-    pub async fn set_media_encryption_enabled(&self, enabled: bool) -> Result<(), FfiRoomError> {
-        let room = self.shared.room()?;
+    async fn set_media_encryption_enabled(
+        self: Arc<Self>,
+        enabled: bool,
+    ) -> Result<(), FfiRoomError> {
+        let room = live(&self)?;
         if room.e2ee_manager().key_provider().is_none() {
             return Err(invalid("encryption was not configured at connect"));
         }

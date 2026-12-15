@@ -12,9 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Room-owned stream, data track and schema commands.
+//! Stream, data track and schema commands of the room.
 
-use super::{FfiRoom, FfiRoomError};
+use super::{live, FfiRoomError, Room};
 use crate::data_stream::{
     common::{
         ByteStreamInfo, DataStreamError, StreamByteOptions, StreamTextOptions, TextStreamInfo,
@@ -26,6 +26,7 @@ use crate::data_track::{
     local::{DataTrackOptions, LocalDataTrack},
 };
 use bytes::Bytes;
+use std::sync::Arc;
 
 fn stream_room_error(error: FfiRoomError) -> DataStreamError {
     match error {
@@ -36,84 +37,121 @@ fn stream_room_error(error: FfiRoomError) -> DataStreamError {
     }
 }
 
-#[uniffi::export]
-impl FfiRoom {
-    /// Looks up a currently published remote data track from a snapshot SID.
-    pub fn remote_data_track(
-        &self,
-        sid: String,
-    ) -> Option<std::sync::Arc<crate::data_track::remote::RemoteDataTrack>> {
-        self.shared.inner.lock().data_tracks.get(&sid).cloned()
-    }
-
+pub(crate) trait RoomStreams {
     /// Sends a complete text stream using the room's transport and recipient capabilities.
-    pub async fn send_text(
-        &self,
+    async fn send_text(
+        self: Arc<Self>,
+        text: String,
+        options: StreamTextOptions,
+    ) -> Result<TextStreamInfo, DataStreamError>;
+    /// Sends a complete byte stream over the room's transport.
+    async fn send_bytes(
+        self: Arc<Self>,
+        data: Vec<u8>,
+        options: StreamByteOptions,
+    ) -> Result<ByteStreamInfo, DataStreamError>;
+    /// Sends a file, with the core's progress and compression behavior.
+    async fn send_file(
+        self: Arc<Self>,
+        path: String,
+        options: StreamByteOptions,
+    ) -> Result<ByteStreamInfo, DataStreamError>;
+    /// Opens an incremental text writer belonging to the room.
+    async fn stream_text(
+        self: Arc<Self>,
+        options: StreamTextOptions,
+    ) -> Result<Arc<TextStreamWriter>, DataStreamError>;
+    /// Opens an incremental byte writer belonging to the room.
+    async fn stream_bytes(
+        self: Arc<Self>,
+        options: StreamByteOptions,
+    ) -> Result<Arc<ByteStreamWriter>, DataStreamError>;
+    /// Publishes a data track through the authoritative room.
+    async fn publish_data_track(
+        self: Arc<Self>,
+        options: DataTrackOptions,
+    ) -> Result<Arc<LocalDataTrack>, livekit_datatrack::api::PublishError>;
+    /// Defines a schema on the server before publishing a track that references it.
+    async fn define_schema(
+        self: Arc<Self>,
+        id: DataTrackSchemaId,
+        definition: String,
+    ) -> Result<(), FfiRoomError>;
+    /// Fetches a schema defined by a participant in this room.
+    async fn get_schema(
+        self: Arc<Self>,
+        id: DataTrackSchemaId,
+        participant: String,
+    ) -> Result<String, FfiRoomError>;
+}
+
+impl RoomStreams for Room {
+    async fn send_text(
+        self: Arc<Self>,
         text: String,
         options: StreamTextOptions,
     ) -> Result<TextStreamInfo, DataStreamError> {
-        let room = self.shared.room().map_err(stream_room_error)?;
+        let room = live(&self).map_err(stream_room_error)?;
         super::on_runtime(async move {
             Ok(room.local_participant().send_text(&text, options.into()).await?.into())
         })
         .await
     }
 
-    /// Sends a complete byte stream over the room's transport.
-    pub async fn send_bytes(
-        &self,
-        data: Bytes,
+    async fn send_bytes(
+        self: Arc<Self>,
+        data: Vec<u8>,
         options: StreamByteOptions,
     ) -> Result<ByteStreamInfo, DataStreamError> {
-        let room = self.shared.room().map_err(stream_room_error)?;
+        let room = live(&self).map_err(stream_room_error)?;
         super::on_runtime(async move {
-            Ok(room.local_participant().send_bytes(data, options.into()).await?.into())
+            Ok(room.local_participant().send_bytes(Bytes::from(data), options.into()).await?.into())
         })
         .await
     }
 
-    /// Sends a file, with the core's progress and compression behavior.
-    pub async fn send_file(
-        &self,
+    async fn send_file(
+        self: Arc<Self>,
         path: String,
         options: StreamByteOptions,
     ) -> Result<ByteStreamInfo, DataStreamError> {
-        let room = self.shared.room().map_err(stream_room_error)?;
+        let room = live(&self).map_err(stream_room_error)?;
         super::on_runtime(async move {
             Ok(room.local_participant().send_file(path, options.into()).await?.into())
         })
         .await
     }
 
-    /// Opens an incremental text writer belonging to the room.
-    pub async fn stream_text(
-        &self,
+    async fn stream_text(
+        self: Arc<Self>,
         options: StreamTextOptions,
-    ) -> Result<TextStreamWriter, DataStreamError> {
-        let room = self.shared.room().map_err(stream_room_error)?;
+    ) -> Result<Arc<TextStreamWriter>, DataStreamError> {
+        let room = live(&self).map_err(stream_room_error)?;
         super::on_runtime(async move {
-            Ok(TextStreamWriter(room.local_participant().stream_text(options.into()).await?))
+            Ok(Arc::new(TextStreamWriter(
+                room.local_participant().stream_text(options.into()).await?,
+            )))
         })
         .await
     }
 
-    /// Opens an incremental byte writer belonging to the room.
-    pub async fn stream_bytes(
-        &self,
+    async fn stream_bytes(
+        self: Arc<Self>,
         options: StreamByteOptions,
-    ) -> Result<ByteStreamWriter, DataStreamError> {
-        let room = self.shared.room().map_err(stream_room_error)?;
+    ) -> Result<Arc<ByteStreamWriter>, DataStreamError> {
+        let room = live(&self).map_err(stream_room_error)?;
         super::on_runtime(async move {
-            Ok(ByteStreamWriter(room.local_participant().stream_bytes(options.into()).await?))
+            Ok(Arc::new(ByteStreamWriter(
+                room.local_participant().stream_bytes(options.into()).await?,
+            )))
         })
         .await
     }
 
-    /// Publishes a data track through the authoritative room.
-    pub async fn publish_data_track(
-        &self,
+    async fn publish_data_track(
+        self: Arc<Self>,
         options: DataTrackOptions,
-    ) -> Result<LocalDataTrack, livekit_datatrack::api::PublishError> {
+    ) -> Result<Arc<LocalDataTrack>, livekit_datatrack::api::PublishError> {
         use livekit_datatrack::api::PublishError;
         let room_error = |error: FfiRoomError| match error {
             FfiRoomError::Closed | FfiRoomError::Cancelled => PublishError::Disconnected,
@@ -121,33 +159,34 @@ impl FfiRoom {
                 PublishError::Internal(uniffi::deps::anyhow::Error::msg(other.to_string()).into())
             }
         };
-        let room = self.shared.room().map_err(room_error)?;
+        let room = live(&self).map_err(room_error)?;
         super::on_runtime(async move {
-            room.local_participant().publish_data_track(options).await.map(LocalDataTrack::new)
+            room.local_participant()
+                .publish_data_track(options)
+                .await
+                .map(|track| Arc::new(LocalDataTrack::new(track)))
         })
         .await
     }
 
-    /// Defines a schema on the server before publishing a track that references it.
-    pub async fn define_schema(
-        &self,
+    async fn define_schema(
+        self: Arc<Self>,
         id: DataTrackSchemaId,
         definition: String,
     ) -> Result<(), FfiRoomError> {
-        let room = self.shared.room()?;
+        let room = live(&self)?;
         super::on_runtime(async move {
             Ok(room.local_participant().define_schema(id.into(), definition).await?)
         })
         .await
     }
 
-    /// Fetches a schema defined by a participant in this room.
-    pub async fn get_schema(
-        &self,
+    async fn get_schema(
+        self: Arc<Self>,
         id: DataTrackSchemaId,
         participant: String,
     ) -> Result<String, FfiRoomError> {
-        let room = self.shared.room()?;
+        let room = live(&self)?;
         super::on_runtime(async move {
             Ok(room.local_participant().get_schema(id.into(), participant.into()).await?)
         })
