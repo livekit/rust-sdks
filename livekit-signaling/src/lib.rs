@@ -19,7 +19,7 @@ use std::{
     fmt::Debug,
     io::Write,
     sync::{
-        atomic::{AtomicI64, AtomicU32, Ordering},
+        atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering},
         Arc,
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -377,6 +377,8 @@ struct SignalInner {
     request_id: AtomicU32,
     /// Server time of the last pong from a live transport, or zero before the first.
     last_pong_timestamp: AtomicI64,
+    /// Number of [`SignalEvent::Close`] events emitted so far.
+    closes_reported: AtomicU64,
     /// Tracks whether single PC mode is active (v1 path succeeded)
     single_pc_mode_active: bool,
 }
@@ -583,6 +585,14 @@ impl SignalClient {
         Ok(reconnect_response)
     }
 
+    /// Number of [`SignalEvent::Close`] events emitted so far. Events arrive in order, so the
+    /// n-th `Close` a reader receives is close number n. Once [`Self::restart`] has returned,
+    /// every close counted here came from a link that has been replaced: the restart waits
+    /// for the old link's task, which emits its `Close` before it ends.
+    pub fn closes_reported(&self) -> u64 {
+        self.inner.closes_reported.load(Ordering::Acquire)
+    }
+
     /// Mark the signal as fully reconnected: moves `Reconnecting` to `Connected` and drains
     /// the queue, so subsequent sends go straight through.
     ///
@@ -712,6 +722,7 @@ impl SignalInner {
             join_response: join_response.clone(),
             request_id: AtomicU32::new(1),
             last_pong_timestamp: AtomicI64::new(0),
+            closes_reported: AtomicU64::new(0),
             single_pc_mode_active,
         });
 
@@ -939,6 +950,7 @@ impl SignalInner {
         let Ok(released) = self.state.write().await.transition(SignalInput::TransportFailed) else {
             return;
         };
+        self.closes_reported.fetch_add(1, Ordering::AcqRel);
         let _ = emitter.send(SignalEvent::Close(reason.into()));
         if let Some(stream) = released {
             stream.close(true).await;
@@ -1640,6 +1652,7 @@ mod tests {
             join_response,
             request_id: AtomicU32::new(1),
             last_pong_timestamp: AtomicI64::new(0),
+            closes_reported: AtomicU64::new(0),
             single_pc_mode_active: false,
         })
     }
@@ -2046,6 +2059,22 @@ mod tests {
             .await
             .expect("a lost transport must report Close");
         assert!(matches!(event, Some(SignalEvent::Close(_))), "expected a Close event");
+    }
+
+    /// Only closes that were emitted are counted, so the n-th `Close` received is number n.
+    #[tokio::test]
+    async fn closes_reported_counts_emitted_closes() {
+        crate::test_transport::install_mock_transport();
+        let (client, _events) =
+            client_over(Arc::new(RecordingConn { sent: Mutex::new(Vec::new()) }));
+        client.close().await;
+        assert_eq!(client.closes_reported(), 0, "a requested close was counted");
+
+        let (client, mut events) = client_over(Arc::new(EndedConn));
+        tokio::time::timeout(Duration::from_secs(5), events.recv())
+            .await
+            .expect("a lost transport must report Close");
+        assert_eq!(client.closes_reported(), 1);
     }
 
     /// The signal task records the server time of a pong, and a resume sends it.
