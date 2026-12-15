@@ -75,8 +75,8 @@ impl DataTrack<Local> {
     ///
     /// # Dynacast
     ///
-    /// When the SFU reports that the track has no subscribers, the frame is accepted and
-    /// dropped instead of being sent. Use [`Self::has_subscribers`] to skip producing frames
+    /// With dynacast enabled in the room options, when the SFU reports that the track has no
+    /// subscribers, the frame is accepted and dropped instead of being sent. Use [`Self::has_subscribers`] to skip producing frames
     /// nobody will receive.
     ///
     /// # Errors
@@ -112,8 +112,8 @@ impl DataTrack<Local> {
     ///
     /// Returns `false` only once the SFU has reported that no participant subscribes to the
     /// track, in which case [`Self::try_push`] drops frames instead of sending them. Until the
-    /// SFU reports, and with a server that does not support data track dynacast, this returns
-    /// `true`.
+    /// SFU reports, without dynacast enabled in the room options, and with a server that does
+    /// not support data track dynacast, this returns `true`.
     pub fn has_subscribers(&self) -> bool {
         !matches!(
             self.inner().publish_state(),

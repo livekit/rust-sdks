@@ -480,7 +480,9 @@ async fn test_publisher_side_fault(scenario: SimulateScenario) -> Result<()> {
 #[cfg(feature = "__lk-e2e-test")]
 #[test_log::test(tokio::test)]
 async fn test_dynacast() -> Result<()> {
-    let mut rooms = test_rooms(2).await?;
+    let mut pub_options = TestRoomOptions::default();
+    pub_options.room.dynacast = true;
+    let mut rooms = test_rooms_with_options([TestRoomOptions::default(), pub_options]).await?;
 
     let (pub_room, _) = rooms.pop().unwrap();
     let (_, mut sub_room_event_rx) = rooms.pop().unwrap();
@@ -507,10 +509,39 @@ async fn test_dynacast() -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "__lk-e2e-test")]
+#[test_log::test(tokio::test)]
+async fn test_dynacast_disabled() -> Result<()> {
+    // dynacast is off in the default room options
+    let mut rooms = test_rooms(2).await?;
+
+    let (pub_room, _) = rooms.pop().unwrap();
+    let (_, mut sub_room_event_rx) = rooms.pop().unwrap();
+
+    let local_track = pub_room.local_participant().publish_data_track("my_track").await?;
+    let remote_track = wait_for_remote_track(&mut sub_room_event_rx).await?;
+
+    // the SFU reports no subscribers right after publishing; the track ignores it
+    time::sleep(Duration::from_secs(1)).await;
+    assert!(local_track.has_subscribers());
+
+    let mut stream = remote_track.subscribe().await?;
+    expect_frame(&local_track, &mut stream).await;
+    drop(stream);
+
+    time::sleep(Duration::from_secs(1)).await;
+    assert!(local_track.has_subscribers());
+
+    Ok(())
+}
+
 /// Waits until the SFU's demand for a local data track is `expected`.
+///
+/// Longer than the SFU's default `dynacast_pause_delay` (5 s), which it waits before reporting
+/// that the last subscriber left.
 #[cfg(feature = "__lk-e2e-test")]
 async fn wait_for_demand(track: &LocalDataTrack, expected: bool) {
-    timeout(Duration::from_secs(5), async {
+    timeout(Duration::from_secs(10), async {
         while track.has_subscribers() != expected {
             time::sleep(Duration::from_millis(20)).await;
         }

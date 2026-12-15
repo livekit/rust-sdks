@@ -440,6 +440,8 @@ impl RoomDataStreamOptions {
 pub struct RoomOptions {
     pub auto_subscribe: bool,
     pub adaptive_stream: bool,
+    /// Stops sending what no one subscribes to: simulcast video layers, and the frames of a
+    /// local data track that has no subscribers.
     pub dynacast: bool,
     // TODO: link to encryption docs in deprecation notice once available
     #[deprecated(note = "Use `encryption` field instead")]
@@ -1385,6 +1387,12 @@ impl RoomSession {
                 }
             }
             EngineEvent::LocalDataTrackInput(event) => {
+                if !self.options.dynacast
+                    && matches!(event, dt::local::InputEvent::SfuDemandUpdate(_))
+                {
+                    // without dynacast, local data tracks keep sending whatever the demand
+                    return Ok(());
+                }
                 _ = self.local_dt_input.send(event);
             }
             EngineEvent::RemoteDataTrackInput(event) => {
