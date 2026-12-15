@@ -94,8 +94,7 @@ pub struct FfiServer {
     pub audio_runtime: tokio::runtime::Runtime,
 
     next_id: AtomicU64,
-    // Each setup creates a distinct identity that async operations can observe weakly.
-    config: Mutex<Option<Arc<FfiConfig>>>,
+    config: Mutex<Option<FfiConfig>>,
     logger: &'static logger::FfiLogger,
     handle_dropped_txs: DashMap<FfiHandleId, Vec<oneshot::Sender<()>>>,
     /// The URL and task of each prepare request, so that [`Self::dispose`] can undo them: a
@@ -158,9 +157,8 @@ impl Default for FfiServer {
 // It simplifies the code a lot tho. In most cases the server is used until the end of the process
 impl FfiServer {
     pub fn setup(&self, config: FfiConfig) {
-        let capture_logs = config.capture_logs;
-        *self.config.lock() = Some(Arc::new(config));
-        self.logger.set_capture_logs(capture_logs);
+        *self.config.lock() = Some(config.clone());
+        self.logger.set_capture_logs(config.capture_logs);
 
         log::debug!("initializing ffi server v{}", env!("CARGO_PKG_VERSION")); // TODO: Move this log
     }
