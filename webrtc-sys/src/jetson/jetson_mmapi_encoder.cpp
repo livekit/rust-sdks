@@ -30,7 +30,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <filesystem>
 #include <fstream>
 #include <memory>
 #include <thread>
@@ -1022,8 +1021,11 @@ bool JetsonMmapiEncoder::DequeueCaptureBuffer(std::vector<uint8_t>* encoded,
   }
 
   if (!dumped.load(std::memory_order_relaxed)) {
-    const char* dump_path = std::getenv("LK_DUMP_H264");
-    if (!dump_path || dump_path[0] == '\0') {
+    // LK_DUMP_H264 only switches the dump on. The file name is fixed so the
+    // environment cannot choose where the process writes.
+    const char* dump_enabled = std::getenv("LK_DUMP_H264");
+    const char* dump_path = "lk_dump.h264";
+    if (!dump_enabled || dump_enabled[0] == '\0') {
       if (!logged_env.exchange(true)) {
         std::fprintf(stderr,
                      "LK_DUMP_H264 not set; skipping H264 dump (MMAPI).\n");
@@ -1031,12 +1033,6 @@ bool JetsonMmapiEncoder::DequeueCaptureBuffer(std::vector<uint8_t>* encoded,
       }
     } else if (bytesused == 0) {
       if (!logged_env.exchange(true)) {
-        std::error_code ec;
-        std::filesystem::path path(dump_path);
-        if (path.has_parent_path()) {
-          std::filesystem::create_directories(path.parent_path(), ec);
-        }
-
         // Create/truncate the file so it's obvious the env var was applied,
         // even if the first dequeued buffers are empty.
         std::ofstream out(dump_path, std::ios::binary);
@@ -1055,11 +1051,6 @@ bool JetsonMmapiEncoder::DequeueCaptureBuffer(std::vector<uint8_t>* encoded,
         }
       }
     } else {
-      std::error_code ec;
-      std::filesystem::path path(dump_path);
-      if (path.has_parent_path()) {
-        std::filesystem::create_directories(path.parent_path(), ec);
-      }
       std::ofstream out(dump_path, std::ios::binary);
       if (out.good()) {
         out.write(reinterpret_cast<const char*>(encoded->data()),

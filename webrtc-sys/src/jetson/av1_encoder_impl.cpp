@@ -20,7 +20,6 @@
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
-#include <filesystem>
 #include <fstream>
 
 #include "api/video/video_codec_constants.h"
@@ -53,16 +52,14 @@ void DumpAv1PacketIfRequested(const std::vector<uint8_t>& packet,
     return;
   }
 
-  const char* dump_path = std::getenv("LK_DUMP_AV1");
-  if (!dump_path || dump_path[0] == '\0') {
+  // LK_DUMP_AV1 only switches the dump on. The file name is fixed so the
+  // environment cannot choose where the process writes.
+  const char* dump_enabled = std::getenv("LK_DUMP_AV1");
+  if (!dump_enabled || dump_enabled[0] == '\0') {
     return;
   }
 
-  std::error_code ec;
-  std::filesystem::path path(dump_path);
-  if (path.has_parent_path()) {
-    std::filesystem::create_directories(path.parent_path(), ec);
-  }
+  const char* dump_path = "lk_dump.av1";
   std::ofstream out(dump_path, std::ios::binary);
   if (!out.good()) {
     std::fprintf(stderr, "[AV1] Failed to open LK_DUMP_AV1 path: %s\n",

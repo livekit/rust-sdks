@@ -20,7 +20,6 @@
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
-#include <filesystem>
 #include <fstream>
 #include <limits>
 #include <string>
@@ -276,8 +275,11 @@ int32_t JetsonH264EncoderImpl::ProcessEncodedFrame(
   static std::atomic<bool> dumped(false);
   static std::atomic<bool> logged_env(false);
   if (!dumped.load(std::memory_order_relaxed)) {
-    const char* dump_path = std::getenv("LK_DUMP_H264");
-    if (!dump_path || dump_path[0] == '\0') {
+    // LK_DUMP_H264 only switches the dump on. The file name is fixed so the
+    // environment cannot choose where the process writes.
+    const char* dump_enabled = std::getenv("LK_DUMP_H264");
+    const char* dump_path = "lk_dump.h264";
+    if (!dump_enabled || dump_enabled[0] == '\0') {
       if (!logged_env.exchange(true)) {
         RTC_LOG(LS_INFO)
             << "LK_DUMP_H264 not set; skipping H264 dump.";
@@ -293,11 +295,6 @@ int32_t JetsonH264EncoderImpl::ProcessEncodedFrame(
         std::fflush(stderr);
       }
     } else {
-      std::error_code ec;
-      std::filesystem::path path(dump_path);
-      if (path.has_parent_path()) {
-        std::filesystem::create_directories(path.parent_path(), ec);
-      }
       std::ofstream out(dump_path, std::ios::binary);
       if (out.good()) {
         out.write(reinterpret_cast<const char*>(packet.data()),
