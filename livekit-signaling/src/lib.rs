@@ -440,6 +440,16 @@ impl Debug for SignalClient {
 }
 
 impl SignalOptions {
+    /// Lets go of the `connect_span`, for options that serve later connects: only the connect
+    /// that the span was set for reports on it. Without the `telemetry` feature there is no
+    /// span, and this does nothing.
+    pub fn release_connect_span(&mut self) {
+        #[cfg(feature = "telemetry")]
+        {
+            self.connect_span = None;
+        }
+    }
+
     /// A WebSocket of the connect opened.
     fn ws_opened(&self) {
         #[cfg(feature = "telemetry")]

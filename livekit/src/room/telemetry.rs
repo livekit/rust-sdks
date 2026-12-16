@@ -194,12 +194,13 @@ impl OpSpan {
     }
 
     /// Gives the span to the signal client of `options`, which stamps `ws_open`, `signal` and
-    /// `join_recv` on it during the connect.
+    /// `join_recv` on it during the connect. Without a span of its own, a span that the caller
+    /// of the engine set in `options` stays.
     #[cfg_attr(not(feature = "telemetry"), expect(unused_variables, reason = "no span"))]
     pub fn report_signaling(&self, options: &mut SignalOptions) {
         #[cfg(feature = "telemetry")]
-        {
-            options.connect_span = self.span.clone().map(Into::into);
+        if let Some(span) = &self.span {
+            options.connect_span = Some(span.clone().into());
         }
     }
 
