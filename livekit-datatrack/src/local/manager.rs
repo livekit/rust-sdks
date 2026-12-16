@@ -99,6 +99,7 @@ impl Manager {
                 InputEvent::SfuUnpublishResponse(event) => {
                     self.on_sfu_unpublish_response(event).await
                 }
+                InputEvent::SfuDemandUpdate(event) => self.on_sfu_demand_update(event).await,
                 InputEvent::RepublishTracks => self.on_republish_tracks().await,
                 InputEvent::Shutdown => break,
             }
@@ -235,7 +236,7 @@ impl Manager {
                     let mut sid = info.sid.write().unwrap();
                     *sid = updated_info.sid();
                 }
-                _ = state_tx.send(PublishState::Published);
+                _ = state_tx.send(PublishState::Published { has_subscribers: None });
                 self.descriptors.insert(event.handle, descriptor);
             }
         }
@@ -250,7 +251,8 @@ impl Manager {
         let pipeline = Pipeline::new(pipeline_opts);
 
         let (frame_tx, frame_rx) = mpsc::channel(Self::FRAME_BUFFER_COUNT);
-        let (state_tx, state_rx) = watch::channel(PublishState::Published);
+        let (state_tx, state_rx) =
+            watch::channel(PublishState::Published { has_subscribers: None });
 
         let track_task = TrackTask {
             info: info.clone(),
@@ -267,12 +269,42 @@ impl Manager {
             Descriptor::Active { info: info.clone(), state_tx: state_tx.clone(), task_handle },
         );
 
-        let inner = LocalTrackInner { frame_tx, state_tx };
+        let inner = LocalTrackInner { frame_tx, state_tx, dropped_frames: Default::default() };
         LocalDataTrack::new(info, inner)
     }
 
     async fn on_sfu_unpublish_response(&mut self, event: SfuUnpublishResponse) {
         self.remove_descriptor(event.handle);
+    }
+
+    async fn on_sfu_demand_update(&mut self, event: SfuDemandUpdate) {
+        let Some(descriptor) = self.descriptors.get(&event.handle) else {
+            log::warn!("Received demand update for unknown track {}", event.handle);
+            return;
+        };
+        let Descriptor::Active { state_tx, .. } = descriptor else {
+            log::warn!("Received demand update for non-active track {}", event.handle);
+            return;
+        };
+        let modified = state_tx.send_if_modified(|state| match state {
+            PublishState::Published { has_subscribers } => {
+                has_subscribers.replace(event.has_subscribers) != Some(event.has_subscribers)
+            }
+            _ => {
+                log::warn!(
+                    "Received demand update in non-published state for track {}",
+                    event.handle
+                );
+                false
+            }
+        });
+        if modified {
+            log::debug!(
+                "Received demand update for track {}, has_subscribers={}",
+                event.handle,
+                event.has_subscribers
+            );
+        }
     }
 
     fn remove_descriptor(&mut self, handle: Handle) {
@@ -411,7 +443,11 @@ enum Descriptor {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PublishState {
     /// Track is published.
-    Published,
+    Published {
+        /// Whether the track currently has any remote subscribers or `None`
+        /// if the SFU has not reported demand yet.
+        has_subscribers: Option<bool>,
+    },
     /// Track is being republished.
     Republishing,
     /// Track is no longer published.
@@ -794,6 +830,51 @@ mod tests {
         assert!(!track.is_published());
         let err = track.try_push(vec![0xFF].into()).unwrap_err();
         assert!(matches!(err.reason(), PushFrameErrorReason::TrackUnpublished));
+    }
+
+    #[tokio::test]
+    async fn test_demand_update() {
+        let options = ManagerOptions { encryption_provider: None };
+        let (manager, input, mut output) = Manager::new(options);
+        tokio::spawn(manager.run());
+
+        let (result_tx, result_rx) = oneshot::channel();
+        let event = PublishRequest { options: DataTrackOptions::new("test"), result_tx };
+        input.send(event.into()).unwrap();
+
+        let event = expect_event!(output, OutputEvent::SfuPublishRequest);
+        let handle = event.handle;
+        let info = DataTrackInfo {
+            sid: RwLock::new(Faker.fake()).into(),
+            pub_handle: handle,
+            name: "test".into(),
+            uses_e2ee: false,
+            schema: None,
+            frame_encoding: None,
+        };
+        let event = SfuPublishResponse { handle, result: Ok(info) };
+        input.send(event.into()).unwrap();
+
+        let track = result_rx.await.unwrap().unwrap();
+
+        // Demand not yet reported: the frame is sent
+        assert!(track.has_subscribers());
+        assert!(track.try_push(vec![0xFF].into()).is_ok());
+        expect_event!(output, OutputEvent::PacketsAvailable);
+
+        // SFU reports no subscribers: the push succeeds, but nothing is sent
+        input.send(SfuDemandUpdate { handle, has_subscribers: false }.into()).unwrap();
+        sleep(Duration::from_millis(50)).await;
+        assert!(!track.has_subscribers());
+        assert!(track.try_push(vec![0xFF].into()).is_ok());
+        assert!(timeout(Duration::from_millis(100), output.next()).await.is_err());
+
+        // SFU reports subscribers: frames are sent again
+        input.send(SfuDemandUpdate { handle, has_subscribers: true }.into()).unwrap();
+        sleep(Duration::from_millis(50)).await;
+        assert!(track.has_subscribers());
+        assert!(track.try_push(vec![0xFF].into()).is_ok());
+        expect_event!(output, OutputEvent::PacketsAvailable);
     }
 
     #[tokio::test]
