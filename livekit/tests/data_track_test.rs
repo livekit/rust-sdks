@@ -518,6 +518,97 @@ async fn test_publisher_side_fault(scenario: SimulateScenario) -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "__lk-e2e-test")]
+#[test_log::test(tokio::test)]
+async fn test_dynacast() -> Result<()> {
+    let mut pub_options = TestRoomOptions::default();
+    pub_options.room.dynacast = true;
+    let mut rooms = test_rooms_with_options([TestRoomOptions::default(), pub_options]).await?;
+
+    let (pub_room, _) = rooms.pop().unwrap();
+    let (_, mut sub_room_event_rx) = rooms.pop().unwrap();
+
+    let local_track = pub_room.local_participant().publish_data_track("my_track").await?;
+    let remote_track = wait_for_remote_track(&mut sub_room_event_rx).await?;
+
+    // published, nobody subscribed
+    wait_for_demand(&local_track, false).await;
+    local_track.try_push(vec![0xFA; 64].into()).expect("push without subscribers failed");
+
+    let mut stream = remote_track.subscribe().await?;
+    wait_for_demand(&local_track, true).await;
+    expect_frame(&local_track, &mut stream).await;
+
+    // the SFU waits before reporting that the last subscriber left
+    drop(stream);
+    wait_for_demand(&local_track, false).await;
+
+    let mut stream = remote_track.subscribe().await?;
+    wait_for_demand(&local_track, true).await;
+    expect_frame(&local_track, &mut stream).await;
+
+    Ok(())
+}
+
+#[cfg(feature = "__lk-e2e-test")]
+#[test_log::test(tokio::test)]
+async fn test_dynacast_disabled() -> Result<()> {
+    // dynacast is off in the default room options
+    let mut rooms = test_rooms(2).await?;
+
+    let (pub_room, _) = rooms.pop().unwrap();
+    let (_, mut sub_room_event_rx) = rooms.pop().unwrap();
+
+    let local_track = pub_room.local_participant().publish_data_track("my_track").await?;
+    let remote_track = wait_for_remote_track(&mut sub_room_event_rx).await?;
+
+    // the SFU reports no subscribers right after publishing; the track ignores it
+    time::sleep(Duration::from_secs(1)).await;
+    assert!(local_track.has_subscribers());
+
+    let mut stream = remote_track.subscribe().await?;
+    expect_frame(&local_track, &mut stream).await;
+    drop(stream);
+
+    time::sleep(Duration::from_secs(1)).await;
+    assert!(local_track.has_subscribers());
+
+    Ok(())
+}
+
+/// Waits until the SFU's demand for a local data track is `expected`.
+///
+/// Longer than the SFU's default `dynacast_pause_delay` (5 s), which it waits before reporting
+/// that the last subscriber left.
+#[cfg(feature = "__lk-e2e-test")]
+async fn wait_for_demand(track: &LocalDataTrack, expected: bool) {
+    timeout(Duration::from_secs(10), async {
+        while track.has_subscribers() != expected {
+            time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("has_subscribers did not become {expected}"));
+}
+
+/// Pushes frames until the subscriber receives one.
+#[cfg(feature = "__lk-e2e-test")]
+async fn expect_frame(track: &LocalDataTrack, stream: &mut DataTrackStream) {
+    timeout(Duration::from_secs(5), async {
+        loop {
+            // pushing with no subscribers succeeds, the frame is dropped
+            track.try_push(vec![0xFA; 64].into()).expect("push failed");
+            if let std::result::Result::Ok(Some(_)) =
+                timeout(Duration::from_millis(50), stream.next()).await
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("No frame received");
+}
+
 /// Waits for the first remote data track to be published.
 #[cfg(feature = "__lk-e2e-test")]
 async fn wait_for_remote_track(
