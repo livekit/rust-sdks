@@ -226,6 +226,7 @@ mod tests {
         prelude::*,
     };
 
+    /// Must run inside a Tokio runtime: the native video source spawns a keepalive task.
     fn video_publication() -> LocalTrackPublication {
         let source = NativeVideoSource::new(VideoResolution { width: 64, height: 64 }, false);
         let track = LocalVideoTrack::create_video_track("video", RtcVideoSource::Native(source));
@@ -237,8 +238,8 @@ mod tests {
         LocalTrackPublication::new(info, LocalTrack::Video(track))
     }
 
-    #[test]
-    fn fec_protection_is_kept_in_the_publish_options() {
+    #[tokio::test]
+    async fn fec_protection_is_kept_in_the_publish_options() {
         let publication = video_publication();
         let protection = FecProtection::fixed(FecProtectionLevel::High);
         publication.set_fec_protection(protection).unwrap();
@@ -246,8 +247,8 @@ mod tests {
     }
 
     /// Once unpublished or replaced by a full reconnect, no sender reads these options anymore.
-    #[test]
-    fn fec_protection_fails_without_a_track() {
+    #[tokio::test]
+    async fn fec_protection_fails_without_a_track() {
         let publication = video_publication();
         publication.set_track(None);
         let before = publication.publish_options().fec;
