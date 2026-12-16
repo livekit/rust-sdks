@@ -646,6 +646,15 @@ impl Scope {
         self.telemetry.stats_window_ms() / 2
     }
 
+    /// Whether a record of this session can still leave the device: `false` once the app opted
+    /// out, or once the exporter of the pipeline of this session stopped (a shutdown, or its
+    /// handle dropped). It never turns `true` again, also when a new pipeline starts, so a
+    /// platform that holds a session can let it go here.
+    pub fn is_live(&self) -> bool {
+        let shared = &self.telemetry.shared;
+        !shared.revoked() && shared.exporter_alive.has_changed().is_ok()
+    }
+
     /// No media within this long ends `lk.subscribe` with `error.type = timed_out`.
     pub const SUBSCRIBE_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -1449,5 +1458,38 @@ mod tests {
         let parents: Vec<_> =
             ended.iter().map(|s| (s.session.trace_id, s.parent_span_id)).collect();
         assert_eq!(parents, [(b.state.trace_id, None), (b.state.trace_id, Some(own))]);
+    }
+
+    #[test]
+    fn a_session_is_live_until_its_pipeline_stops() {
+        let (telemetry, exporter) = pipeline();
+        let room = telemetry.begin_scope();
+        assert!(room.is_live());
+        drop(exporter);
+        assert!(!room.is_live(), "a stopped exporter retires the session");
+        let (_next, _next_exporter) = pipeline();
+        assert!(!room.is_live(), "a new pipeline does not revive it");
+
+        let (telemetry, _exporter) = pipeline();
+        let room = telemetry.begin_scope();
+        telemetry.shared.revoke();
+        assert!(!room.is_live(), "an opt-out retires the session");
+    }
+
+    #[test]
+    fn a_revoked_session_keeps_no_new_server() {
+        let (telemetry, _exporter) = pipeline();
+        let room = telemetry.begin_scope();
+        let token = crate::destination::tests::granted(3600);
+        room.set_server("wss://a.livekit.cloud", &token);
+        assert!(room.state.same_server("wss://a.livekit.cloud", &token));
+
+        telemetry.shared.revoke();
+        let refreshed = crate::destination::tests::granted(7200);
+        room.set_server("wss://a.livekit.cloud", &refreshed);
+        assert!(
+            !room.state.same_server("wss://a.livekit.cloud", &refreshed),
+            "a refresh after the opt-out is not kept"
+        );
     }
 }

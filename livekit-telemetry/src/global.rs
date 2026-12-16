@@ -170,7 +170,15 @@ pub fn install(
     telemetry: Telemetry,
     instruments: Vec<Arc<dyn TelemetryInstrument>>,
 ) -> Option<Telemetry> {
-    let lifecycle = lifecycle();
+    install_locked(lifecycle(), telemetry, instruments)
+}
+
+/// [`install`] while the caller holds the lifecycle lock, which this releases.
+fn install_locked(
+    lifecycle: MutexGuard<'static, ()>,
+    telemetry: Telemetry,
+    instruments: Vec<Arc<dyn TelemetryInstrument>>,
+) -> Option<Telemetry> {
     if is_disabled() {
         telemetry.shared.revoke();
         GENERATIONS.lock().unwrap_or_else(|e| e.into_inner()).register(&telemetry.shared);
@@ -204,6 +212,48 @@ pub fn install(
     }
     // The installed pipeline installed again is not an outgoing one.
     previous.map(|p| p.telemetry).filter(|p| !Arc::ptr_eq(&p.shared, &shared))
+}
+
+/// Why [`install_if_vacant`] did not install a pipeline. Each case hands the pipeline back.
+pub enum Refused {
+    /// [`disable`] opted the process out: the pipeline is revoked, purged and cancelled, as
+    /// [`install`] refuses it.
+    Disabled(Telemetry),
+    /// Another pipeline is installed. Nothing changed: the pipeline is not registered, and its
+    /// exporter has not been told to stop.
+    Occupied(Telemetry),
+}
+
+impl std::fmt::Debug for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Disabled(_) => "Disabled",
+            Self::Occupied(_) => "Occupied",
+        })
+    }
+}
+
+/// [`install`] only while no pipeline is installed, checked and installed as one step: a
+/// concurrent install or opt-out cannot slip between. Never replaces a pipeline, so it never
+/// returns one to shut down.
+pub fn install_if_vacant(
+    telemetry: Telemetry,
+    instruments: Vec<Arc<dyn TelemetryInstrument>>,
+) -> Result<(), Refused> {
+    let lifecycle = lifecycle();
+    if !is_disabled() && current().is_some() {
+        return Err(Refused::Occupied(telemetry));
+    }
+    // Vacant, so a pipeline that comes back is this one, refused by the opt-out.
+    match install_locked(lifecycle, telemetry, instruments) {
+        None => Ok(()),
+        Some(refused) => Err(Refused::Disabled(refused)),
+    }
+}
+
+/// Whether a pipeline is installed: one read, and no scope is created.
+pub fn is_installed() -> bool {
+    current().is_some()
 }
 
 /// Erase refused storage and retain a failed path for the next opt-out.
@@ -813,5 +863,34 @@ mod tests {
         assert!(!replaced_first, "the first install replaced something");
         assert_eq!((handed_back, registered, installed), (0, 1, true));
         assert!(purged && released, "purged {purged}, released {released}");
+    }
+
+    #[tokio::test]
+    async fn install_if_vacant_never_replaces_and_hands_back_a_refusal() {
+        let _global = TEST_LOCK.lock().await;
+        reset_for_test();
+        assert!(!is_installed());
+        let (first, _first_exporter) = Telemetry::new(test_config(), FakeTransport::scripted([]));
+        install_if_vacant(first.clone(), Vec::new()).expect("vacant");
+        assert!(is_installed());
+
+        let (second, _second_exporter) = Telemetry::new(test_config(), FakeTransport::scripted([]));
+        let Err(Refused::Occupied(back)) = install_if_vacant(second.clone(), Vec::new()) else {
+            panic!("an installed pipeline is not replaced");
+        };
+        assert!(Arc::ptr_eq(&back.shared, &second.shared));
+        assert!(!second.shared.revoked(), "an occupied refusal leaves the pipeline alone");
+        let installed = current().expect("still installed");
+        assert!(Arc::ptr_eq(&installed.shared, &first.shared));
+
+        drop(disable());
+        let (third, _third_exporter) = Telemetry::new(test_config(), FakeTransport::scripted([]));
+        let Err(Refused::Disabled(back)) = install_if_vacant(third.clone(), Vec::new()) else {
+            panic!("the opt-out refuses");
+        };
+        assert!(Arc::ptr_eq(&back.shared, &third.shared));
+        assert!(third.shared.revoked(), "a disabled refusal revokes the pipeline");
+        assert!(!is_installed());
+        reset_for_test();
     }
 }
