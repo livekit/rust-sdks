@@ -20,7 +20,6 @@ use parking_lot::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::{
     ops::{Deref, DerefMut},
     sync::Arc,
-    task::Poll,
 };
 
 /// An owned observation of one object's core-owned state.
@@ -41,63 +40,95 @@ pub(crate) struct Stamp {
 }
 
 /// Shared only by the authoritative locks of a single object.
-#[derive(Default)]
 pub(crate) struct StateRevision {
-    stamp: kio::Shared<Stamp>,
+    stamp: tokio::sync::watch::Sender<Stamp>,
+}
+
+impl Default for StateRevision {
+    fn default() -> Self {
+        Self { stamp: tokio::sync::watch::Sender::new(Stamp::default()) }
+    }
+}
+
+/// A stamp that is written and not announced yet. The drop wakes the waits, so the caller
+/// drops it after it released the authoritative locks.
+pub(crate) struct Wake<'a> {
+    stamp: &'a tokio::sync::watch::Sender<Stamp>,
+    changed: bool,
+}
+
+impl Drop for Wake<'_> {
+    fn drop(&mut self) {
+        // The watch releases its own lock before it wakes, so a waker can read the source.
+        self.stamp.send_if_modified(|_| self.changed);
+    }
 }
 
 impl StateRevision {
     /// Caller holds every authoritative read lock represented by `value`, until
     /// this returns. Writers advance the revision before releasing their lock.
     pub(crate) fn snapshot<T>(&self, value: T) -> StateSnapshot<T> {
-        let stamp = *self.stamp.read();
+        let stamp = *self.stamp.borrow();
         StateSnapshot { revision: stamp.revision, terminal: stamp.terminal, value }
     }
 
-    fn advance(&self) -> kio::Mut<'_, Stamp> {
-        let mut stamp = self.stamp.lock();
-        stamp.revision = stamp.revision.checked_add(1).expect("state revision exhausted");
-        stamp
+    /// Writes the stamp and wakes nobody. A `false` from the closure keeps the watch silent.
+    fn write(&self, write: impl FnOnce(&mut Stamp) -> bool) -> Wake<'_> {
+        let mut changed = false;
+        self.stamp.send_if_modified(|stamp| {
+            changed = write(stamp);
+            false
+        });
+        Wake { stamp: &self.stamp, changed }
     }
 
-    /// Hold the returned publication guard until authoritative locks are released.
-    /// kio publishes and wakes on drop, so callbacks can read the source safely.
-    pub(crate) fn mark_finished(&self) -> kio::Mut<'_, Stamp> {
-        let mut stamp = self.stamp.lock();
-        if !stamp.terminal {
+    fn advance(&self) -> Wake<'_> {
+        self.write(|stamp| {
             stamp.revision = stamp.revision.checked_add(1).expect("state revision exhausted");
-            stamp.terminal = true;
-        }
-        stamp
+            true
+        })
+    }
+
+    /// Hold the returned wake until authoritative locks are released.
+    pub(crate) fn mark_finished(&self) -> Wake<'_> {
+        self.write(|stamp| {
+            let first = !stamp.terminal;
+            if first {
+                stamp.revision = stamp.revision.checked_add(1).expect("state revision exhausted");
+                stamp.terminal = true;
+            }
+            first
+        })
     }
 
     pub(crate) fn is_terminal(&self) -> bool {
-        self.stamp.read().terminal
+        self.stamp.borrow().terminal
     }
+
     #[cfg(test)]
     fn finish(&self) {
         drop(self.mark_finished());
     }
 
+    /// Returns after the terminal revision. A caller can drop it and wait again.
+    pub(crate) async fn finished(&self) {
+        let _ = self.stamp.subscribe().wait_for(|stamp| stamp.terminal).await;
+    }
+
     pub(crate) async fn wait(&self, since: Option<u64>) -> bool {
-        let stamp = self
-            .stamp
-            .wait(|stamp| {
-                if since != Some(stamp.revision) || stamp.terminal {
-                    Poll::Ready(())
-                } else {
-                    Poll::Pending
-                }
-            })
-            .await;
+        // A receiver for each wait: observers are independent and keep no cursor here.
+        let mut stamps = self.stamp.subscribe();
+        let stamp = *stamps
+            .wait_for(|stamp| since != Some(stamp.revision) || stamp.terminal)
+            .await
+            .expect("the sender lives in self");
         since != Some(stamp.revision)
     }
 }
 
 /// A core lock whose writes cannot omit revision publication. There is no
 /// mirrored domain state, observer registry, background task or subscriber queue.
-// Tracks/publications keep shared parking_lot reads for hot getters; only writes
-// acquire the kio revision stamp. Room/participant snapshots instead need one owned graph lock.
+// Getters keep shared parking_lot reads. Only a write takes the revision stamp.
 pub(crate) struct Observed<T> {
     value: RwLock<T>,
     revision: Arc<StateRevision>,
@@ -133,108 +164,10 @@ impl<T> DerefMut for Write<'_, T> {
 impl<T> Drop for Write<'_, T> {
     fn drop(&mut self) {
         // Acquire the commit guard while the domain lock still protects the values.
-        // Release the domain lock first, then let kio publish and wake outside both.
+        // Release the domain lock first, then announce the stamp and wake outside both.
         let publication = self.dirty.then(|| self.revision.advance());
         drop(self.guard.take());
         drop(publication);
-    }
-}
-
-/// One authoritative value and its public cursor, protected by kio's mutex.
-/// Child objects and operation/callback locks remain outside this state.
-/// Lock order is Room state -> Participant state -> publication state. Release
-/// state guards before callbacks, awaits, or child teardown. Callback unlinking after
-/// membership removal runs outside participant state.
-pub(crate) struct Owned<T>(kio::Shared<StateSnapshot<T>>);
-
-impl<T> Owned<T> {
-    pub(crate) fn new(value: T) -> Self {
-        Self(kio::Shared::new(StateSnapshot { revision: 0, terminal: false, value }))
-    }
-
-    pub(crate) fn read(&self) -> kio::Ref<'_, StateSnapshot<T>> {
-        self.0.read()
-    }
-
-    pub(crate) fn write(&self) -> Commit<'_, T> {
-        Commit { guard: self.0.lock(), dirty: false }
-    }
-
-    pub(crate) fn snapshot<U>(&self, capture: impl FnOnce(&T) -> U) -> StateSnapshot<U> {
-        self.read().capture(capture)
-    }
-
-    pub(crate) async fn wait<U>(
-        &self,
-        since: Option<u64>,
-        capture: impl FnOnce(&T) -> U,
-    ) -> Option<StateSnapshot<U>> {
-        let state = self
-            .0
-            .wait(|state| {
-                if since != Some(state.revision) || state.terminal {
-                    Poll::Ready(())
-                } else {
-                    Poll::Pending
-                }
-            })
-            .await;
-        (since != Some(state.revision)).then(|| state.capture(capture))
-    }
-
-    pub(crate) fn finish(&self) {
-        let mut state = self.0.lock();
-        if !state.terminal {
-            state.revision = state.revision.checked_add(1).expect("state revision exhausted");
-            state.terminal = true;
-        }
-    }
-}
-
-impl<T> StateSnapshot<T> {
-    fn capture<U>(&self, capture: impl FnOnce(&T) -> U) -> StateSnapshot<U> {
-        StateSnapshot {
-            revision: self.revision,
-            terminal: self.terminal,
-            value: capture(&self.value),
-        }
-    }
-}
-
-/// Advances the public cursor once per mutable guard, including equal writes.
-/// kio releases the state mutex before notifying observers on guard drop.
-pub(crate) struct Commit<'a, T> {
-    guard: kio::Mut<'a, StateSnapshot<T>>,
-    dirty: bool,
-}
-
-impl<T> Commit<'_, T> {
-    pub(crate) fn is_terminal(&self) -> bool {
-        self.guard.terminal
-    }
-
-    /// Internal bookkeeping may wake kio waiters to recheck their predicates,
-    /// but does not advance the public revision or commit observable values.
-    pub(crate) fn internal_mut(&mut self) -> &mut T {
-        &mut self.guard.value
-    }
-}
-
-impl<T> Deref for Commit<'_, T> {
-    type Target = T;
-    fn deref(&self) -> &T {
-        &self.guard.value
-    }
-}
-
-impl<T> DerefMut for Commit<'_, T> {
-    fn deref_mut(&mut self) -> &mut T {
-        if !self.dirty {
-            self.guard.revision =
-                self.guard.revision.checked_add(1).expect("state revision exhausted");
-            self.dirty = true;
-        }
-        &mut self.guard.value
     }
 }
 
@@ -245,7 +178,7 @@ mod tests {
         future::Future,
         pin::pin,
         sync::atomic::{AtomicUsize, Ordering},
-        task::{Context, Wake, Waker},
+        task::{Context, Poll, Wake, Waker},
     };
 
     #[derive(Default)]
@@ -378,111 +311,40 @@ mod tests {
         let value = value.read();
         assert_eq!(revision.snapshot(*value).revision, 2);
     }
-    #[test]
-    fn owned_waiters_snapshot_on_wake_and_cancel_independently() {
-        struct SnapshotOnWake(Arc<Owned<u64>>, AtomicUsize);
-        impl Wake for SnapshotOnWake {
-            fn wake(self: Arc<Self>) {
-                let snapshot = self.0.snapshot(|v| *v);
-                assert_eq!(snapshot.revision, snapshot.value + u64::from(snapshot.terminal));
-                self.1.fetch_add(1, Ordering::SeqCst);
-            }
-        }
-        let state = Arc::new(Owned::new(0));
-        let wake = Arc::new(SnapshotOnWake(state.clone(), AtomicUsize::new(0)));
-        let waker = Waker::from(wake.clone());
-        let mut cx = Context::from_waker(&waker);
-        let mut cancelled = Box::pin(state.wait(Some(0), |v| *v));
-        let mut sibling = Box::pin(state.wait(Some(0), |v| *v));
-        assert!(cancelled.as_mut().poll(&mut cx).is_pending());
-        assert!(sibling.as_mut().poll(&mut cx).is_pending());
-        drop(cancelled);
-        drop(state.read());
-        drop(state.write());
-        assert_eq!(wake.1.load(Ordering::SeqCst), 0);
-        *state.write() = 1;
-        assert!(wake.1.load(Ordering::SeqCst) > 0);
-        let Poll::Ready(Some(snapshot)) = sibling.as_mut().poll(&mut cx) else {
-            panic!("lost wake")
-        };
-        assert_eq!((snapshot.revision, snapshot.value), (1, 1));
-        state.finish();
-        let mut terminal = Box::pin(state.wait(Some(1), |v| *v));
-        let Poll::Ready(Some(snapshot)) = terminal.as_mut().poll(&mut cx) else {
-            panic!("terminal lost")
-        };
-        assert!(snapshot.terminal);
-        let mut eof = Box::pin(state.wait(Some(snapshot.revision), |v| *v));
-        assert!(matches!(eof.as_mut().poll(&mut cx), Poll::Ready(None)));
-        state.finish();
-        assert_eq!(state.read().revision, snapshot.revision);
-    }
-
-    #[test]
-    fn owned_commits_equal_aba_and_unwinding_writes() {
-        let state = Owned::new(0);
-        *state.write() = 0;
-        *state.write() = 1;
-        *state.write() = 0;
-        assert_eq!(state.snapshot(|v| *v).revision, 3);
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let mut guard = state.write();
-            *guard = 2;
-            panic!("interrupted write");
-        }));
-        assert!(result.is_err());
-        let snapshot = state.snapshot(|v| *v);
-        assert_eq!((snapshot.revision, snapshot.value), (4, 2));
-
-        let fields = Owned::new((0, 0));
-        fields.write().internal_mut().1 = 10;
-        assert_eq!(fields.read().revision, 0);
-        {
-            let mut guard = fields.write();
-            guard.0 = 1;
-            guard.0 = 2;
-            guard.internal_mut().1 = 20;
-        }
-        let snapshot = fields.snapshot(|v| *v);
-        assert_eq!((snapshot.revision, snapshot.value), (1, (2, 20)));
-
-        // Overflow must fail before returning mutable access to domain state.
-        fields.0.lock().revision = u64::MAX;
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            fields.write().0 = 3;
-        }));
-        assert!(result.is_err());
-        let snapshot = fields.snapshot(|v| *v);
-        assert_eq!((snapshot.revision, snapshot.value), (u64::MAX, (2, 20)));
-    }
-
-    #[tokio::test]
-    async fn owned_registration_and_concurrent_fields_are_coherent() {
-        let state = Owned::new((0u64, 0u64));
-        // This covers mutation before the first poll, not the registration race.
-        // kio's version-aware park_value handles that race; the parked-waiter test
-        // above covers mutation after registration.
-        let initial = state.wait(Some(0), |v| *v);
-        state.write().0 += 1;
-        assert_eq!(initial.await.unwrap().revision, 1);
-        std::thread::scope(|scope| {
-            for field in 0..2 {
-                let state = &state;
-                scope.spawn(move || {
-                    for _ in 0..2000 {
-                        if field == 0 {
-                            state.write().0 += 1;
-                        } else {
-                            state.write().1 += 1;
+    /// A lost wake leaves a follower pending for ever, so the time limit fails the test.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn followers_reach_the_end_while_a_writer_races_their_registration() {
+        let revision = Arc::new(StateRevision::default());
+        let value = Arc::new(Observed::new(0u64, &revision));
+        let followers: Vec<_> = (0..8)
+            .map(|_| {
+                let (revision, value) = (revision.clone(), value.clone());
+                tokio::spawn(async move {
+                    let mut since = None;
+                    while revision.wait(since).await {
+                        let snapshot = revision.snapshot(*value.read());
+                        if snapshot.terminal {
+                            return snapshot.revision;
                         }
+                        since = Some(snapshot.revision);
                     }
-                });
-            }
-            for _ in 0..2000 {
-                let snapshot = state.snapshot(|v| *v);
-                assert_eq!(snapshot.revision, snapshot.value.0 + snapshot.value.1);
+                    unreachable!("a follower stops at the terminal state");
+                })
+            })
+            .collect();
+        let writer = std::thread::spawn({
+            let (revision, value) = (revision.clone(), value.clone());
+            move || {
+                for _ in 0..50_000 {
+                    *value.write() += 1;
+                }
+                revision.finish();
             }
         });
-        assert_eq!(state.read().revision, 4001);
+        for follower in followers {
+            let end = tokio::time::timeout(std::time::Duration::from_secs(20), follower).await;
+            assert_eq!(end.expect("a follower lost a wake").unwrap(), 50_001);
+        }
+        writer.join().unwrap();
     }
 }

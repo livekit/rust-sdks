@@ -3550,30 +3550,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e2db585e1d738fc771bf08a151420d3ed193d9d895a36df7f6f8a9456b911ddc"
 
 [[package]]
-name = "kio"
-version = "0.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "160f8bb992df2bb176b539d8984d98775cc74305912970f4c5408c81c006c567"
-dependencies = [
- "crossbeam-epoch",
- "kio-macros",
- "libc",
- "rand 0.10.2",
- "smallvec",
-]
-
-[[package]]
-name = "kio-macros"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "43eca7a46723330d3acd8ce9b0715e0125cadbc55e334645f1296d78dbf5a0c4"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 3.0.3",
-]
-
-[[package]]
 name = "kstring"
 version = "2.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3795,7 +3771,6 @@ dependencies = [
  "chrono",
  "futures-util",
  "http 1.4.2",
- "kio",
  "lazy_static",
  "libloading 0.8.9",
  "libwebrtc",
@@ -3940,7 +3915,6 @@ dependencies = [
  "futures-util",
  "imgproc",
  "jni 0.21.1",
- "kio",
  "lazy_static",
  "link-cplusplus",
  "livekit",

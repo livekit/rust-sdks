@@ -12,22 +12,22 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Concrete UniFFI observations over core-owned values. Native WebRTC queries
-//! remain on the Rust objects, outside revision/equality; Swift does not own them.
+//! The state of one core object, as UniFFI records.
 //!
-//! State is pulled, not queued: `observation` copies the current values, and a
-//! [`NativeStateWait`] waits in kio for a revision that the caller did not see.
+//! State is pulled, not queued: `observation` copies the current values of one object, and a
+//! [`NativeStateWait`] waits for a revision that the caller did not see. A record holds values
+//! only. Membership comes in order through [`FfiRoomEvents`](super::FfiRoomEvents).
 use super::*;
 use livekit::{
     observation::StateSnapshot,
-    participant::{ParticipantInfo, ParticipantObservation},
-    publication::PublicationObservation,
+    participant::ParticipantInfo,
+    publication::{PublicationObservation, PublicationValues},
     track::TrackValues,
 };
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
-/// Core participant information is already an owned value: no mobile projection in Rust.
+/// The core participant values.
 #[uniffi::remote(Record)]
 pub struct ParticipantInfo {
     pub is_encrypted: bool,
@@ -49,10 +49,9 @@ pub struct ParticipantInfo {
     pub capabilities: Vec<livekit_common::ClientCapability>,
 }
 
-/// UniFFI needs named scalar dimensions rather than the core tuple/object wrapper.
-/// Every other owned value is retained without mobile/v2 conversion.
-#[derive(Clone, uniffi::Record)]
-pub struct NativePublicationValues {
+/// The core publication values. `desired` and `allowed` are set on a remote publication only.
+#[uniffi::remote(Record)]
+pub struct PublicationValues {
     pub sid: TrackSid,
     pub name: String,
     pub kind: TrackKind,
@@ -70,73 +69,64 @@ pub struct NativePublicationValues {
     pub publish_options: Option<livekit::options::TrackPublishOptions>,
 }
 
-/// Owned content and live children are deliberately separate; compare `values`, not revisions.
+// UniFFI has no generic records, so each object kind has its own `StateSnapshot`.
+
+/// The values of the room at one revision. `terminal` is true after the room closed.
+#[derive(Clone, uniffi::Record)]
+pub struct NativeRoomObservation {
+    pub revision: u64,
+    pub terminal: bool,
+    pub values: RoomInfo,
+}
+impl From<StateSnapshot<RoomInfo>> for NativeRoomObservation {
+    fn from(s: StateSnapshot<RoomInfo>) -> Self {
+        Self { revision: s.revision, terminal: s.terminal, values: s.value }
+    }
+}
+
+/// The values of one participant at one revision. `terminal` is true after it left.
 #[derive(Clone, uniffi::Record)]
 pub struct NativeParticipantState {
     pub revision: u64,
     pub terminal: bool,
     pub values: ParticipantInfo,
-    /// Deterministically ordered live children; no deep equality is promised.
-    pub publications: Vec<Arc<FfiTrackPublication>>,
 }
-impl From<StateSnapshot<ParticipantObservation>> for NativeParticipantState {
-    fn from(s: StateSnapshot<ParticipantObservation>) -> Self {
-        Self {
-            revision: s.revision,
-            terminal: s.terminal,
-            values: s.value.info,
-            publications: s.value.publications.into_iter().map(|(_, p)| Arc::new(p)).collect(),
-        }
+impl From<StateSnapshot<ParticipantInfo>> for NativeParticipantState {
+    fn from(s: StateSnapshot<ParticipantInfo>) -> Self {
+        Self { revision: s.revision, terminal: s.terminal, values: s.value }
     }
 }
 
-/// Owned publication values and its independently observed live media child.
+/// The values of one publication and its track at one revision.
 #[derive(Clone, uniffi::Record)]
 pub struct NativePublicationState {
     pub revision: u64,
     pub terminal: bool,
-    pub values: NativePublicationValues,
-    pub track: Option<Arc<FfiTrack>>,
-    /// Remote-only status from the same captured desire and child membership; absent for local publications.
+    pub values: PublicationValues,
+    /// The subscribed track of a remote publication, or the track of a local one.
+    pub track: Option<Arc<Track>>,
+    /// Remote publications only. It comes from `desired` and the presence of `track`.
     pub subscription_status: Option<SubscriptionStatus>,
-    /// Remote-only permission from the captured allowed value.
+    /// Remote publications only.
     pub permission_status: Option<PermissionStatus>,
 }
 impl From<StateSnapshot<PublicationObservation>> for NativePublicationState {
     fn from(s: StateSnapshot<PublicationObservation>) -> Self {
-        let v = s.value.values;
-        let subscription_status = v
-            .desired
-            .map(|desired| SubscriptionStatus::from_subscription(desired, s.value.track.is_some()));
-        let permission_status = v.allowed.map(PermissionStatus::from_allowed);
+        let PublicationObservation { values, track } = s.value;
         Self {
-            subscription_status,
-            permission_status,
+            subscription_status: values
+                .desired
+                .map(|desired| SubscriptionStatus::from_subscription(desired, track.is_some())),
+            permission_status: values.allowed.map(PermissionStatus::from_allowed),
             revision: s.revision,
             terminal: s.terminal,
-            values: NativePublicationValues {
-                sid: v.sid,
-                name: v.name,
-                kind: v.kind,
-                source: v.source,
-                simulcasted: v.simulcasted,
-                width: v.dimension.0,
-                height: v.dimension.1,
-                mime_type: v.mime_type,
-                muted: v.muted,
-                encryption_type: v.encryption_type,
-                audio_features: v.audio_features,
-                frame_metadata_features: v.frame_metadata_features,
-                desired: v.desired,
-                allowed: v.allowed,
-                publish_options: v.publish_options,
-            },
-            track: s.value.track.map(Arc::new),
+            values,
+            track: track.map(Arc::new),
         }
     }
 }
 
-/// Immutable core track values, compared independently from the revision.
+/// The values of one track at one revision.
 #[derive(Clone, uniffi::Record)]
 pub struct NativeTrackState {
     pub revision: u64,
@@ -146,47 +136,6 @@ pub struct NativeTrackState {
 impl From<StateSnapshot<TrackValues>> for NativeTrackState {
     fn from(s: StateSnapshot<TrackValues>) -> Self {
         Self { revision: s.revision, terminal: s.terminal, values: s.value }
-    }
-}
-
-/// Room owns preconnect/terminal lifecycle; RoomInfo is the original core value.
-#[derive(Clone, uniffi::Record)]
-pub struct NativeRoomValues {
-    pub connection: NativeConnectionState,
-    pub room: RoomInfo,
-}
-
-/// Room values and live membership, not an atomic snapshot of the child graph.
-#[derive(Clone, uniffi::Record)]
-pub struct NativeRoomObservation {
-    pub revision: u64,
-    pub terminal: bool,
-    pub values: NativeRoomValues,
-    pub remote_participants: Vec<Arc<FfiParticipant>>,
-    pub active_speakers: Vec<Arc<FfiParticipant>>,
-}
-
-impl From<StateSnapshot<livekit::RoomObservation>> for NativeRoomObservation {
-    fn from(s: StateSnapshot<livekit::RoomObservation>) -> Self {
-        Self {
-            revision: s.revision,
-            terminal: s.terminal,
-            remote_participants: s
-                .value
-                .remote_participants
-                .into_iter()
-                .map(|(_, p)| Arc::new(Participant::Remote(p)))
-                .collect(),
-            active_speakers: s.value.active_speakers.into_iter().map(Arc::new).collect(),
-            values: NativeRoomValues {
-                connection: match s.value.info.state {
-                    ConnectionState::Connected => NativeConnectionState::Connected,
-                    ConnectionState::Reconnecting => NativeConnectionState::Reconnecting,
-                    ConnectionState::Disconnected => NativeConnectionState::Disconnected,
-                },
-                room: s.value.info,
-            },
-        }
     }
 }
 
@@ -225,7 +174,7 @@ impl NativeStateWait {
         Arc::default()
     }
 
-    /// Waits for room values or membership that differ from `since`.
+    /// Waits for room values that differ from `since`.
     pub async fn room_did_change(
         &self,
         room: Arc<Room>,
@@ -234,10 +183,10 @@ impl NativeStateWait {
         self.until_cancelled(room.state_did_change(since)).await.map(Into::into)
     }
 
-    /// Waits for participant values or publications that differ from `since`.
+    /// Waits for participant values that differ from `since`.
     pub async fn participant_did_change(
         &self,
-        participant: Arc<FfiParticipant>,
+        participant: Arc<Participant>,
         since: Option<u64>,
     ) -> Option<NativeParticipantState> {
         self.until_cancelled(participant.state_did_change(since)).await.map(Into::into)
@@ -246,7 +195,7 @@ impl NativeStateWait {
     /// Waits for publication values or a track that differ from `since`.
     pub async fn publication_did_change(
         &self,
-        publication: Arc<FfiTrackPublication>,
+        publication: Arc<TrackPublication>,
         since: Option<u64>,
     ) -> Option<NativePublicationState> {
         self.until_cancelled(publication.state_did_change(since)).await.map(Into::into)
@@ -255,7 +204,7 @@ impl NativeStateWait {
     /// Waits for track values that differ from `since`.
     pub async fn track_did_change(
         &self,
-        track: Arc<FfiTrack>,
+        track: Arc<Track>,
         since: Option<u64>,
     ) -> Option<NativeTrackState> {
         self.until_cancelled(track.state_did_change(since)).await.map(Into::into)

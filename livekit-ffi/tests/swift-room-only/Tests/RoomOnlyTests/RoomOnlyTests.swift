@@ -44,7 +44,7 @@ struct RoomOnlyTests {
         let first = NativeStateWait()
         let sibling = NativeStateWait()
         let initial = try #require(await first.roomDidChange(room: room, since: nil))
-        #expect(initial.values.connection == .connected)
+        #expect(initial.values.state == .connected)
         // Explicit cancellation is portable. Running outside an onCancel handler avoids
         // synchronously waking UniFFI while Swift holds its task cancellation lock.
         await Task.detached { first.cancel() }.value
@@ -53,8 +53,8 @@ struct RoomOnlyTests {
         await room.closed()
         let terminal = room.observation()
         #expect(terminal.terminal)
-        #expect(terminal.values.connection == .disconnected)
-        #expect(initial.values.connection == .connected, "A historical value does not change")
+        #expect(terminal.values.state == .disconnected)
+        #expect(initial.values.state == .connected, "A historical value does not change")
         #expect(await sibling.roomDidChange(room: room, since: terminal.revision) == nil)
         await #expect(throws: FfiRoomError.Closed) { try await room.setName(name: "closed") }
     }
@@ -137,8 +137,8 @@ struct RoomOnlyTests {
         #expect(historical.subscriptionStatus == .subscribed)
         #expect(track.isRemote())
         #expect(track.observation().values.name == "core source")
-        try await room.setPublicationEnabled(publication: publication, enabled: false)
-        try await room.setPublicationEnabled(publication: publication, enabled: true)
+        try await publication.publication.setEnabled(enabled: false)
+        try await publication.publication.setEnabled(enabled: true)
         while let event = await events.next() {
             if case .participantDisconnected = event { break }
         }
@@ -147,7 +147,7 @@ struct RoomOnlyTests {
         #expect(track.observation().terminal)
         #expect(!historical.terminal)
         await #expect(throws: (any Error).self) {
-            try await room.setPublicationEnabled(publication: publication, enabled: false)
+            try await publication.publication.setEnabled(enabled: false)
         }
         room.shutdown()
         await room.closed()
@@ -215,7 +215,7 @@ extension RoomOnlyTests {
         if parkFirst { try await Task.sleep(for: .milliseconds(20)) }
         pending.cancel()
         await #expect(throws: CancellationError.self) { _ = try await pending.value }
-        #expect(room.observation().values.connection == .connected)
+        #expect(room.observation().values.state == .connected)
         room.shutdown()
         #expect(await sibling.roomDidChange(room: room, since: initial.revision) != nil)
         await room.closed()

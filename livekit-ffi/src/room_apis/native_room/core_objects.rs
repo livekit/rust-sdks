@@ -13,23 +13,20 @@
 // limitations under the License.
 
 //! Core handles preserve independent object identity and terminal state; traits adapt owned observations only.
-pub use livekit::{
-    participant::Participant as FfiParticipant,
-    publication::TrackPublication as FfiTrackPublication, track::Track as FfiTrack, Room,
-};
+pub use livekit::{participant::Participant, publication::TrackPublication, track::Track, Room};
 
 pub(crate) trait RoomView {
     /// Room values and live membership at one room revision.
     fn observation(&self) -> super::NativeRoomObservation;
     /// The local participant. It stays valid after the room closed.
-    fn local(&self) -> std::sync::Arc<FfiParticipant>;
+    fn local(&self) -> std::sync::Arc<Participant>;
 }
 impl RoomView for Room {
     fn observation(&self) -> super::NativeRoomObservation {
         self.observed_state().into()
     }
-    fn local(&self) -> std::sync::Arc<FfiParticipant> {
-        std::sync::Arc::new(FfiParticipant::Local(self.local_participant()))
+    fn local(&self) -> std::sync::Arc<Participant> {
+        std::sync::Arc::new(Participant::Local(self.local_participant()))
     }
 }
 
@@ -39,7 +36,7 @@ pub(crate) trait ParticipantView {
     /// Cheap variant discrimination without allocating a snapshot.
     fn is_local(&self) -> bool;
 }
-impl ParticipantView for FfiParticipant {
+impl ParticipantView for Participant {
     fn observation(&self) -> super::NativeParticipantState {
         self.observed_state().into()
     }
@@ -52,7 +49,7 @@ pub(crate) trait PublicationView {
     /// Captures publication values and child membership at one publication revision.
     fn observation(&self) -> super::NativePublicationState;
 }
-impl PublicationView for FfiTrackPublication {
+impl PublicationView for TrackPublication {
     fn observation(&self) -> super::NativePublicationState {
         self.observed_state().into()
     }
@@ -62,7 +59,7 @@ pub(crate) trait TrackView {
     /// Captures track-owned values without implying coherence of native WebRTC queries.
     fn observation(&self) -> super::NativeTrackState;
 }
-impl TrackView for FfiTrack {
+impl TrackView for Track {
     fn observation(&self) -> super::NativeTrackState {
         self.observed_state().into()
     }

@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use crate::e2ee::EncryptionType;
-use crate::observation::{Owned, StateSnapshot};
+use crate::observation::{Observed, StateRevision, StateSnapshot};
 
 pub use crate::utils::take_cell::TakeCell;
 use bmrng::unbounded::UnboundedRequestReceiver;
@@ -37,13 +37,16 @@ use livekit_signaling::{
     RegionUrlProvider, SignalOptions, SignalSdkOptions, CLIENT_PROTOCOL_DEFAULT,
     SIGNAL_CONNECT_TIMEOUT,
 };
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 pub use proto::DisconnectReason;
 use proto::SignalTarget;
 use std::{
     collections::{HashMap, HashSet},
     fmt::Debug,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     time::Duration,
 };
 use thiserror::Error;
@@ -517,7 +520,7 @@ impl Debug for Room {
     }
 }
 
-/// Owned room values captured under the authoritative Room lock; child objects keep separate revisions.
+/// The values of the room. Participants are observed separately.
 #[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct RoomInfo {
@@ -552,10 +555,14 @@ impl Default for DataChannelOptions {
 pub(crate) struct RoomSession {
     rtc_engine: Arc<RtcEngine>,
     sid_promise: Promise<RoomSid>,
-    state: Owned<RoomOwnedState>,
+    /// Counts the writes of `info`.
+    revision: Arc<StateRevision>,
+    info: Observed<RoomInfo>,
     dispatcher: Dispatcher<RoomEvent>,
     options: RoomOptions,
+    active_speakers: RwLock<Vec<Participant>>,
     local_participant: LocalParticipant,
+    remote_participants: RwLock<HashMap<ParticipantIdentity, RemoteParticipant>>,
     e2ee_manager: E2eeManager,
     incoming_data_stream_input: ds::incoming::ManagerInput,
     pub(crate) outgoing_stream_manager: ds::outgoing::Manager,
@@ -564,36 +571,16 @@ pub(crate) struct RoomSession {
     pub(crate) rpc_client: RpcClientManager,
     pub(crate) rpc_server: RpcServerManager,
     handle: AsyncMutex<Option<Handle>>,
+    /// Set once the room reaches `Disconnected`, which is final from then on.
+    disconnected: AtomicBool,
+    /// Set under the remote participant map's write lock before teardown drains it.
+    closing: AtomicBool,
     /// The runtime of `connect`. [`Room`] closes on it when dropped, because the drop can run on
     /// a thread with no runtime, such as a foreign one.
     runtime: tokio::runtime::Handle,
     /// Publication events received while `connect` registers the join-time publications they
     /// may refer to; `None` once they are handled directly.
     deferred_publication_events: Mutex<Option<Vec<PublicationEvent>>>,
-}
-
-struct RoomOwnedState {
-    info: RoomInfo,
-    remote_participants: HashMap<ParticipantIdentity, RemoteParticipant>,
-    active_speakers: Vec<Participant>,
-    disconnected: bool,
-    closing: bool,
-}
-
-impl RoomOwnedState {
-    fn capture(&self) -> RoomObservation {
-        let mut remote_participants: Vec<_> = self
-            .remote_participants
-            .iter()
-            .map(|(identity, p)| (identity.clone(), p.clone()))
-            .collect();
-        remote_participants.sort_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
-        RoomObservation {
-            info: self.info.clone(),
-            remote_participants,
-            active_speakers: self.active_speakers.clone(),
-        }
-    }
 }
 
 /// A server event about a local track publication.
@@ -617,8 +604,7 @@ struct Handle {
 
 impl Debug for RoomSession {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let state = self.state.read();
-        let info = &state.value.info;
+        let info = self.info.read();
         f.debug_struct("SessionInner")
             .field("sid", &info.sid)
             .field("name", &info.name)
@@ -880,10 +866,11 @@ impl Room {
         let (outgoing_stream_manager, packet_rx) = ds::outgoing::Manager::new();
 
         let room_info = join_response.room.unwrap();
+        let revision = Arc::new(StateRevision::default());
         let inner = Arc::new(RoomSession {
             sid_promise: Promise::new(),
-            state: Owned::new(RoomOwnedState {
-                info: RoomInfo {
+            info: Observed::new(
+                RoomInfo {
                     sid: room_info.sid.try_into().ok(),
                     name: room_info.name,
                     metadata: room_info.metadata,
@@ -898,11 +885,11 @@ impl Room {
                     lossy_dc_options: Default::default(),
                     reliable_dc_options: Default::default(),
                 },
-                remote_participants: HashMap::new(),
-                active_speakers: Vec::new(),
-                disconnected: false,
-                closing: false,
-            }),
+                &revision,
+            ),
+            revision,
+            remote_participants: Default::default(),
+            active_speakers: Default::default(),
             options: options.clone(),
             rtc_engine: rtc_engine.clone(),
             local_participant,
@@ -915,6 +902,8 @@ impl Room {
             rpc_client: RpcClientManager::new(),
             rpc_server: RpcServerManager::new(),
             handle: Default::default(),
+            disconnected: AtomicBool::new(false),
+            closing: AtomicBool::new(false),
             runtime: tokio::runtime::Handle::current(),
             deferred_publication_events: Mutex::new((!publish_tracks.is_empty()).then(Vec::new)),
         });
@@ -936,7 +925,7 @@ impl Room {
                 {
                     Participant::Local(inner.local_participant.clone())
                 } else if let Some(participant) =
-                    inner.state.read().value.remote_participants.get(&participant_identity)
+                    inner.remote_participants.read().get(&participant_identity)
                 {
                     Participant::Remote(participant.clone())
                 } else {
@@ -980,7 +969,7 @@ impl Room {
         // Get the initial states (Can be useful on some usecases, like the FfiServer)
         // Getting them here ensure nothing happening before (Like a new participant joining)
         // because the room task is not started yet
-        let participants = inner.state.read().value.remote_participants.clone();
+        let participants = inner.remote_participants.read().clone();
         let participants_with_tracks = participants
             .into_values()
             .map(|p| (p.clone(), p.track_publications().into_values().collect()))
@@ -1108,13 +1097,7 @@ impl Room {
     /// Returns when the room ended: after a close, or after the server disconnected it.
     /// This wait starts no close. A caller can drop it and wait again.
     pub async fn closed(&self) {
-        let mut since = None;
-        while let Some(state) = self.inner.state.wait(since, |_| ()).await {
-            if state.terminal {
-                break;
-            }
-            since = Some(state.revision);
-        }
+        self.inner.revision.finished().await
     }
 
     pub async fn simulate_scenario(&self, scenario: SimulateScenario) -> EngineResult<()> {
@@ -1177,37 +1160,41 @@ impl Room {
 
     pub async fn sid(&self) -> RoomSid {
         // sid could have been updated due to room move
-        let sid = self.inner.state.read().value.info.sid.clone();
+        let sid = self.inner.info.read().sid.clone();
         if sid.is_none() {
             return self.inner.sid_promise.result().await;
         }
         sid.unwrap()
     }
 
-    /// Coherent core-owned room values and membership. Child values are independent.
-    pub fn observed_state(&self) -> StateSnapshot<RoomObservation> {
-        self.inner.state.snapshot(RoomOwnedState::capture)
+    /// The values of the room at one revision. Participants are not part of it: read them with
+    /// [`Self::remote_participants`] and follow them through the room events.
+    pub fn observed_state(&self) -> StateSnapshot<RoomInfo> {
+        let info = self.inner.info.read();
+        self.inner.revision.snapshot(info.clone())
     }
 
-    /// Independent revision wait without a background task or subscriber queue.
-    pub async fn state_did_change(
-        &self,
-        since: Option<u64>,
-    ) -> Option<StateSnapshot<RoomObservation>> {
-        self.inner.state.wait(since, RoomOwnedState::capture).await
+    /// Returns the state when its revision is not `since`, and `None` after the room ended.
+    /// A wait can skip intermediate states. It starts no task and keeps no queue.
+    pub async fn state_did_change(&self, since: Option<u64>) -> Option<StateSnapshot<RoomInfo>> {
+        if self.inner.revision.wait(since).await {
+            Some(self.observed_state())
+        } else {
+            None
+        }
     }
 
     /// Returns a coherent snapshot of the current room information.
     pub fn info(&self) -> RoomInfo {
-        self.inner.state.read().value.info.clone()
+        self.inner.info.read().clone()
     }
 
     pub fn maybe_sid(&self) -> Option<RoomSid> {
-        self.inner.state.read().value.info.sid.clone()
+        self.inner.info.read().sid.clone()
     }
 
     pub fn name(&self) -> String {
-        self.inner.state.read().value.info.name.clone()
+        self.inner.info.read().name.clone()
     }
 
     /// The current signalling token (the initial token, or the latest
@@ -1217,7 +1204,7 @@ impl Room {
     }
 
     pub fn metadata(&self) -> String {
-        self.inner.state.read().value.info.metadata.clone()
+        self.inner.info.read().metadata.clone()
     }
 
     pub fn local_participant(&self) -> LocalParticipant {
@@ -1225,7 +1212,7 @@ impl Room {
     }
 
     pub fn connection_state(&self) -> ConnectionState {
-        self.inner.state.read().value.info.state
+        self.inner.info.read().state
     }
 
     /// Returns whether the room is currently using single peer connection signaling.
@@ -1234,32 +1221,8 @@ impl Room {
         self.inner.rtc_engine.session().is_single_pc_mode()
     }
 
-    /// Checks the current participant/publication association by instance, not merely by reused IDs.
-    /// A later removal may race; commands must act on this instance and never resolve a replacement.
-    pub fn contains_publication(
-        &self,
-        participant: &Participant,
-        publication: &TrackPublication,
-    ) -> bool {
-        let identity = participant.identity();
-        let state = self.inner.state.read();
-        if state.terminal || state.value.closing || state.value.disconnected {
-            return false;
-        }
-        let current = match participant {
-            Participant::Local(_) => Participant::Local(self.inner.local_participant.clone()),
-            Participant::Remote(_) => {
-                let Some(current) = state.value.remote_participants.get(&identity) else {
-                    return false;
-                };
-                Participant::Remote(current.clone())
-            }
-        };
-        current.same_instance(participant) && current.contains_publication(publication)
-    }
-
     pub fn remote_participants(&self) -> HashMap<ParticipantIdentity, RemoteParticipant> {
-        self.inner.state.read().value.remote_participants.clone()
+        self.inner.remote_participants.read().clone()
     }
 
     pub fn e2ee_manager(&self) -> &E2eeManager {
@@ -1268,39 +1231,37 @@ impl Room {
 
     pub fn data_channel_options(&self, kind: DataPacketKind) -> DataChannelOptions {
         match kind {
-            DataPacketKind::Lossy => self.inner.state.read().value.info.lossy_dc_options.clone(),
-            DataPacketKind::Reliable => {
-                self.inner.state.read().value.info.reliable_dc_options.clone()
-            }
+            DataPacketKind::Lossy => self.inner.info.read().lossy_dc_options.clone(),
+            DataPacketKind::Reliable => self.inner.info.read().reliable_dc_options.clone(),
         }
     }
 
     pub fn empty_timeout(&self) -> u32 {
-        self.inner.state.read().value.info.empty_timeout
+        self.inner.info.read().empty_timeout
     }
 
     pub fn departure_timeout(&self) -> u32 {
-        self.inner.state.read().value.info.departure_timeout
+        self.inner.info.read().departure_timeout
     }
 
     pub fn max_participants(&self) -> u32 {
-        self.inner.state.read().value.info.max_participants
+        self.inner.info.read().max_participants
     }
     /// Returns the room creation time in milliseconds since Unix epoch.
     pub fn creation_time(&self) -> i64 {
-        self.inner.state.read().value.info.creation_time
+        self.inner.info.read().creation_time
     }
 
     pub fn num_participants(&self) -> u32 {
-        self.inner.state.read().value.info.num_participants
+        self.inner.info.read().num_participants
     }
 
     pub fn num_publishers(&self) -> u32 {
-        self.inner.state.read().value.info.num_publishers
+        self.inner.info.read().num_publishers
     }
 
     pub fn active_recording(&self) -> bool {
-        self.inner.state.read().value.info.active_recording
+        self.inner.info.read().active_recording
     }
 }
 
@@ -1488,13 +1449,13 @@ impl RoomSession {
     /// is deliberately not reused: it dispatches events carrying the participant, and these peers
     /// have not left, the room is closing.
     ///
-    /// Sets `closing` under the state lock, so no participant can be inserted once the
+    /// Sets `closing` under the map's write lock, so no participant can be inserted once the
     /// snapshot is taken.
     fn release_remote_participants(&self) {
         let participants = {
-            let mut state = self.state.write();
-            state.closing = true;
-            std::mem::take(&mut state.remote_participants)
+            let mut participants = self.remote_participants.write();
+            self.closing.store(true, Ordering::Relaxed);
+            std::mem::take(&mut *participants)
         };
         for participant in participants.into_values() {
             participant.teardown();
@@ -1532,9 +1493,12 @@ impl RoomSession {
         let _ = handle.remote_dt_task.await;
         let _ = handle.room_handle.await;
 
-        self.state.write().active_speakers.clear();
         Participant::Local(self.local_participant.clone()).finish_observation();
-        self.state.finish();
+        // The `info` lock is held, so no write crosses the end. The wake comes after the unlock.
+        let info = self.info.read();
+        let ended = self.revision.mark_finished();
+        drop(info);
+        drop(ended);
         self.dispatcher.clear();
         Ok(())
     }
@@ -1542,20 +1506,20 @@ impl RoomSession {
     /// Change the connection state and emit an event
     /// Does nothing if the state is already the same
     /// Returns true if the state changed
-    fn update_connection_state(&self, connection_state: ConnectionState) -> bool {
-        let mut state = self.state.write();
-        if state.is_terminal() || state.info.state == connection_state || state.disconnected {
+    fn update_connection_state(&self, state: ConnectionState) -> bool {
+        let mut info = self.info.write();
+        if info.state == state || self.disconnected.load(Ordering::Relaxed) {
             return false;
         }
-        if connection_state == ConnectionState::Disconnected {
-            state.disconnected = true;
+        if state == ConnectionState::Disconnected {
+            self.disconnected.store(true, Ordering::Relaxed);
         }
 
-        state.info.state = connection_state;
+        info.state = state;
         // The event takes its place under the lock: event order equals commit order. The
         // send wakes the reader, which can read this state, so it comes after the unlock.
-        self.dispatcher.enqueue(RoomEvent::ConnectionStateChanged(connection_state));
-        drop(state);
+        self.dispatcher.enqueue(RoomEvent::ConnectionStateChanged(state));
+        drop(info);
         self.dispatcher.flush();
         true
     }
@@ -1571,10 +1535,8 @@ impl RoomSession {
     ) {
         let present: HashSet<ParticipantIdentity> = present.collect();
         let missing: Vec<RemoteParticipant> = self
-            .state
-            .read()
-            .value
             .remote_participants
+            .read()
             .values()
             .filter(|p| !present.contains(&p.identity()))
             .cloned()
@@ -1743,10 +1705,8 @@ impl RoomSession {
         };
 
         let remote_participant = self
-            .state
-            .read()
-            .value
             .remote_participants
+            .read()
             .values()
             .find(|x| &x.sid() == &participant_sid)
             .cloned();
@@ -1788,13 +1748,7 @@ impl RoomSession {
         }
 
         speakers.sort_by(|a, b| a.audio_level().partial_cmp(&b.audio_level()).unwrap());
-        {
-            let mut state = self.state.write();
-            if state.is_terminal() || state.closing {
-                return;
-            }
-            state.active_speakers = speakers.clone();
-        }
+        *self.active_speakers.write() = speakers.clone();
 
         self.dispatcher.dispatch(&RoomEvent::ActiveSpeakersChanged { speakers });
     }
@@ -1898,8 +1852,7 @@ impl RoomSession {
         };
 
         let mut track_sids = Vec::new();
-        let participants = self.state.read().value.remote_participants.clone();
-        for (_, participant) in participants {
+        for (_, participant) in self.remote_participants.read().clone() {
             for (track_sid, track) in participant.track_publications() {
                 if track.is_desired() != auto_subscribe {
                     track_sids.push(track_sid.to_string());
@@ -1981,11 +1934,11 @@ impl RoomSession {
     }
 
     fn handle_room_update(self: &Arc<Self>, room: proto::Room) {
-        let mut state = self.state.write();
-        if state.is_terminal() {
+        let mut info = self.info.write();
+        if self.revision.is_terminal() {
             return;
         }
-        let old_metadata = std::mem::replace(&mut state.info.metadata, room.metadata.clone());
+        let old_metadata = std::mem::replace(&mut info.metadata, room.metadata.clone());
         let mut updated = false;
         let metadata_changed = old_metadata != room.metadata;
         if metadata_changed {
@@ -1993,41 +1946,41 @@ impl RoomSession {
         }
         let sid_to_resolve = if !room.sid.is_empty() {
             let sid = room.sid.try_into().ok();
-            state.info.sid = sid.clone();
+            info.sid = sid.clone();
             sid
         } else {
             None
         };
-        if state.info.name != room.name {
+        if info.name != room.name {
             updated = true;
-            state.info.name = room.name;
+            info.name = room.name;
         }
-        if state.info.empty_timeout != room.empty_timeout {
+        if info.empty_timeout != room.empty_timeout {
             updated = true;
-            state.info.empty_timeout = room.empty_timeout;
+            info.empty_timeout = room.empty_timeout;
         }
-        if state.info.departure_timeout != room.departure_timeout {
+        if info.departure_timeout != room.departure_timeout {
             updated = true;
-            state.info.departure_timeout = room.departure_timeout;
+            info.departure_timeout = room.departure_timeout;
         }
-        if state.info.max_participants != room.max_participants {
+        if info.max_participants != room.max_participants {
             updated = true;
-            state.info.max_participants = room.max_participants;
+            info.max_participants = room.max_participants;
         }
-        if state.info.num_participants != room.num_participants {
+        if info.num_participants != room.num_participants {
             updated = true;
-            state.info.num_participants = room.num_participants;
+            info.num_participants = room.num_participants;
         }
-        if state.info.num_publishers != room.num_publishers {
+        if info.num_publishers != room.num_publishers {
             updated = true;
-            state.info.num_publishers = room.num_publishers;
+            info.num_publishers = room.num_publishers;
         }
-        if state.info.active_recording != room.active_recording {
+        if info.active_recording != room.active_recording {
             updated = true;
-            state.info.active_recording = room.active_recording;
+            info.active_recording = room.active_recording;
         }
-        state.info.creation_time = room.creation_time_ms;
-        let current = state.info.clone();
+        info.creation_time = room.creation_time_ms;
+        let current = info.clone();
         // The events take their place under the lock, and the sends come after the unlock.
         if metadata_changed {
             self.dispatcher.enqueue(RoomEvent::RoomMetadataChanged {
@@ -2038,7 +1991,7 @@ impl RoomSession {
         if updated {
             self.dispatcher.enqueue(RoomEvent::RoomUpdated { room: current });
         }
-        drop(state);
+        drop(info);
         self.dispatcher.flush();
         if let Some(sid) = sid_to_resolve {
             let _ = self.sid_promise.resolve(sid);
@@ -2062,7 +2015,7 @@ impl RoomSession {
         if let Some(room) = moved.room {
             self.handle_room_update(room);
         }
-        let info = self.state.read().value.info.clone();
+        let info = self.info.read().clone();
         self.dispatcher.dispatch(&RoomEvent::Moved { room: info });
     }
 
@@ -2112,7 +2065,7 @@ impl RoomSession {
         }
 
         // Remove existing participants/subscriptions on full reconnect
-        let participants = self.state.read().value.remote_participants.clone();
+        let participants = self.remote_participants.read().clone();
         for (_, participant) in participants.iter() {
             self.clone().handle_participant_disconnect(participant.clone());
         }
@@ -2215,7 +2168,7 @@ impl RoomSession {
         self.dispatcher.dispatch(&RoomEvent::Disconnected { reason });
         log::info!(
             "Disconnected from room \"{}\" with reason: {:?}",
-            self.state.read().value.info.name,
+            self.info.read().name,
             reason
         );
         if reason != DisconnectReason::ClientInitiated {
@@ -2252,7 +2205,6 @@ impl RoomSession {
         // Update participant's data encryption status for regular data messages
         if let Some(ref p) = participant {
             use crate::e2ee::EncryptionType;
-
             let is_encrypted = EncryptionType::from(encryption_type) != EncryptionType::None;
             p.update_data_encryption_status(is_encrypted);
         }
@@ -2338,7 +2290,6 @@ impl RoomSession {
             self.get_participant_by_identity(&participant_identity.clone().into())
         {
             use crate::e2ee::EncryptionType;
-
             let is_encrypted = EncryptionType::from(encryption_type) != EncryptionType::None;
             participant.update_data_encryption_status(is_encrypted);
         }
@@ -2403,19 +2354,20 @@ impl RoomSession {
         kind: DataPacketKind,
         threshold: u64,
     ) {
-        let mut state = self.state.write();
-        if state.is_terminal() {
+        let mut info = self.info.write();
+        if self.revision.is_terminal() {
             return;
         }
         match kind {
             DataPacketKind::Lossy => {
-                state.info.lossy_dc_options.buffered_amount_low_threshold = threshold;
+                info.lossy_dc_options.buffered_amount_low_threshold = threshold;
             }
             DataPacketKind::Reliable => {
-                state.info.reliable_dc_options.buffered_amount_low_threshold = threshold;
+                info.reliable_dc_options.buffered_amount_low_threshold = threshold;
             }
         }
-        drop(state);
+        // The send wakes the reader, which can read this state.
+        drop(info);
         let event = RoomEvent::DataChannelBufferedAmountLowThresholdChanged { kind, threshold };
         self.dispatcher.dispatch(&event);
     }
@@ -2544,7 +2496,7 @@ impl RoomSession {
         sid: ParticipantSid,
         identity: ParticipantIdentity,
         name: String,
-        participant_state: participant::ParticipantState,
+        state: participant::ParticipantState,
         metadata: String,
         attributes: HashMap<String, String>,
         joined_at: i64,
@@ -2552,8 +2504,8 @@ impl RoomSession {
         client_protocol: i32,
         capabilities: Vec<ClientCapability>,
     ) -> Option<RemoteParticipant> {
-        let mut state = self.state.write();
-        if state.closing {
+        let mut participants = self.remote_participants.write();
+        if self.closing.load(Ordering::Relaxed) {
             log::debug!("ignoring participant {identity}: room is closing");
             return None;
         }
@@ -2564,7 +2516,7 @@ impl RoomSession {
             sid.clone(),
             identity.clone(),
             name,
-            participant_state,
+            state,
             metadata,
             attributes,
             joined_at,
@@ -2686,7 +2638,7 @@ impl RoomSession {
             }
         });
 
-        state.remote_participants.insert(identity, participant.clone());
+        participants.insert(identity, participant.clone());
         Some(participant)
     }
 
@@ -2697,13 +2649,9 @@ impl RoomSession {
             remote_participant.unpublish_track(&sid);
         }
 
-        let mut state = self.state.write();
-        // A late disconnect must still tear down the child/RPC/streams below, but
-        // cannot mutate room membership after the terminal revision.
-        if !state.is_terminal() {
-            state.remote_participants.remove(&remote_participant.identity());
-        }
-        drop(state);
+        let mut participants = self.remote_participants.write();
+        participants.remove(&remote_participant.identity());
+        drop(participants);
 
         // Terminate any data streams this participant was still sending; otherwise their
         // readers would hang waiting for chunks that will never arrive.
@@ -2720,21 +2668,19 @@ impl RoomSession {
     }
 
     fn get_participant_by_sid(&self, sid: &ParticipantSid) -> Option<RemoteParticipant> {
-        self.state.read().value.remote_participants.values().find(|x| &x.sid() == sid).cloned()
+        self.remote_participants.read().values().find(|x| &x.sid() == sid).cloned()
     }
 
     fn get_participant_by_identity(
         &self,
         identity: &ParticipantIdentity,
     ) -> Option<RemoteParticipant> {
-        self.state.read().value.remote_participants.get(identity).cloned()
+        self.remote_participants.read().get(identity).cloned()
     }
 
     pub(crate) fn get_remote_client_protocol(&self, identity: &ParticipantIdentity) -> i32 {
-        self.state
+        self.remote_participants
             .read()
-            .value
-            .remote_participants
             .get(identity)
             .map(|p| p.client_protocol())
             .unwrap_or(CLIENT_PROTOCOL_DEFAULT)
@@ -2814,17 +2760,11 @@ impl livekit_common::RemoteParticipantRegistry for RoomSession {
     }
 
     fn remote_capabilities(&self, identity: &ParticipantIdentity) -> Vec<ClientCapability> {
-        self.state
-            .read()
-            .value
-            .remote_participants
-            .get(identity)
-            .map(|p| p.capabilities())
-            .unwrap_or_default()
+        self.remote_participants.read().get(identity).map(|p| p.capabilities()).unwrap_or_default()
     }
 
     fn remote_identities(&self) -> Vec<ParticipantIdentity> {
-        self.state.read().value.remote_participants.keys().cloned().collect()
+        self.remote_participants.read().keys().cloned().collect()
     }
 }
 
@@ -2968,15 +2908,6 @@ fn unpack_stream_id(stream_id: &str) -> Option<(&str, &str)> {
     }
 }
 
-/// Core-owned room information and deterministic live participant membership.
-#[derive(Clone, Debug)]
-pub struct RoomObservation {
-    pub info: RoomInfo,
-    pub remote_participants: Vec<(ParticipantIdentity, RemoteParticipant)>,
-    /// Speaker ordering is significant; individual activity values belong to participants.
-    pub active_speakers: Vec<Participant>,
-}
-
 #[cfg(test)]
 mod ordered_state_tests {
     use super::*;
@@ -2987,8 +2918,8 @@ mod ordered_state_tests {
         task::{Context, Wake, Waker},
     };
 
-    // Pause at kio's wake, after state unlock. In the broken implementation the
-    // plain channel enqueue has not happened yet, making the race deterministic.
+    // Pause at the wake of the revision, after the state unlock. In the broken implementation
+    // the plain channel enqueue has not happened yet, making the race deterministic.
     struct PauseWake {
         entered: sync_mpsc::SyncSender<()>,
         resume: std::sync::Mutex<sync_mpsc::Receiver<()>>,
@@ -3004,7 +2935,7 @@ mod ordered_state_tests {
     struct ReadOnWake(Arc<RoomSession>, sync_mpsc::SyncSender<ConnectionState>);
     impl Wake for ReadOnWake {
         fn wake(self: Arc<Self>) {
-            let _ = self.1.try_send(self.0.state.read().value.info.state);
+            let _ = self.1.try_send(self.0.info.read().state);
         }
     }
 
@@ -3022,16 +2953,25 @@ mod ordered_state_tests {
             .unwrap();
         let url = std::env::var("LK_TEST_URL").unwrap_or_else(|_| "ws://127.0.0.1:7880".into());
         let (room, mut events) = Room::connect(&url, &token, Default::default()).await.unwrap();
-        while events.try_recv().is_ok() {}
         let (seen_tx, seen_rx) = sync_mpsc::sync_channel(1);
         let waker = Waker::from(Arc::new(ReadOnWake(room.inner.clone(), seen_tx)));
-        assert!(std::pin::pin!(events.recv()).poll(&mut Context::from_waker(&waker)).is_pending());
-
-        // The writer is on its own thread: a wake under the state lock blocks that thread only.
-        let inner = room.inner.clone();
-        std::thread::spawn(move || inner.update_connection_state(ConnectionState::Reconnecting));
-        let seen = seen_rx.recv_timeout(Duration::from_secs(5));
-        assert_eq!(seen, Ok(ConnectionState::Reconnecting), "the wake ran under the state lock");
+        let mut cx = Context::from_waker(&waker);
+        let (mut target, mut other) = (ConnectionState::Reconnecting, ConnectionState::Connected);
+        let seen = loop {
+            while std::pin::pin!(events.recv()).poll(&mut cx).is_ready() {}
+            // The writer is on its own thread: a wake under the state lock blocks that thread only.
+            let inner = room.inner.clone();
+            let writer = std::thread::spawn(move || inner.update_connection_state(target));
+            let seen = seen_rx.recv_timeout(Duration::from_secs(5));
+            if seen != Ok(other) {
+                break seen;
+            }
+            // Another event, such as a token refresh, woke the reader before the write. The
+            // reader parks again and the writer changes the state once more.
+            writer.join().unwrap();
+            std::mem::swap(&mut target, &mut other);
+        };
+        assert_eq!(seen, Ok(target), "the wake ran under the state lock");
         room.close().await.unwrap();
     }
 
@@ -3064,8 +3004,8 @@ mod ordered_state_tests {
         let connected =
             std::thread::spawn(move || inner.update_connection_state(ConnectionState::Connected));
         entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        // kio has removed this waiter before invoking its wake. The second commit
-        // can proceed while the first writer remains paused in wake().
+        // The wake runs under no lock. The second commit can proceed while the first writer
+        // remains paused in wake().
         room.inner.update_connection_state(ConnectionState::Disconnected);
         resume_tx.send(()).unwrap();
         assert!(connected.join().unwrap());

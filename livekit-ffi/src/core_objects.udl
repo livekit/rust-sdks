@@ -2,7 +2,7 @@ namespace livekit_ffi {};
 
 // Core handles retain identity and terminal observations without a second object model.
 [Remote]
-interface FfiParticipant {
+interface Participant {
     NativeParticipantState observation();
     ParticipantIdentity identity();
     float audio_level();
@@ -10,17 +10,35 @@ interface FfiParticipant {
 };
 // Effective mute samples the live local child; observation retains stored publication mute.
 [Remote]
-interface FfiTrackPublication {
-    boolean same_instance([ByRef] FfiTrackPublication other);
+interface TrackPublication {
+    boolean same_instance([ByRef] TrackPublication other);
     NativePublicationState observation();
     TrackSid sid();
     boolean is_muted();
     boolean is_remote();
+    [Async, Self=ByArc, Throws=FfiRoomError]
+    void set_muted(boolean muted);
+    [Async, Self=ByArc, Throws=FfiRoomError]
+    void set_subscribed(boolean subscribed);
+    [Async, Self=ByArc, Throws=FfiRoomError]
+    void set_enabled(boolean enabled);
+    [Async, Self=ByArc, Throws=FfiRoomError]
+    void set_video_quality(VideoQuality quality);
+    [Async, Self=ByArc, Throws=FfiRoomError]
+    void set_video_dimensions(u32 width, u32 height);
+    [Async, Self=ByArc, Throws=FfiRoomError]
+    sequence<RtcStats> statistics();
+    /// Decoded 48 kHz PCM of a subscribed remote audio track.
+    [Async, Self=ByArc, Throws=FfiRoomError]
+    NativeAudioFrames audio_frames(u32 channels, u32 capacity);
+    /// Decoded video of a subscribed remote video track.
+    [Async, Self=ByArc, Throws=FfiRoomError]
+    NativeVideoFrames video_frames(u32 capacity);
 };
 // Enabled/codec are native live queries, outside state revisions.
 [Remote]
-interface FfiTrack {
-    boolean same_instance([ByRef] FfiTrack other);
+interface Track {
+    boolean same_instance([ByRef] Track other);
     NativeTrackState observation();
     boolean is_enabled();
     boolean is_remote();
@@ -31,10 +49,10 @@ interface FfiTrack {
 // Each async command runs on the FFI runtime and fails with `Closed` after the room ended.
 [Remote]
 interface Room {
-    /// Room values and live membership at one room revision.
+    /// Room values at one room revision. Membership comes through the events.
     NativeRoomObservation observation();
     /// The local participant. It stays valid after the room closed.
-    FfiParticipant local();
+    Participant local();
 
     /// Asks the room to close, and returns at once. Does nothing after a close.
     /// This is the core method: no trait of this crate adapts it.
@@ -80,17 +98,7 @@ interface Room {
     string get_schema(DataTrackSchemaId id, string participant);
 
     [Async, Self=ByArc, Throws=FfiRoomError]
-    void set_publication_muted(FfiPublication publication, boolean muted);
-    [Async, Self=ByArc, Throws=FfiRoomError]
-    void unpublish(FfiPublication publication);
-    [Async, Self=ByArc, Throws=FfiRoomError]
-    void set_publication_subscribed(FfiPublication publication, boolean subscribed);
-    [Async, Self=ByArc, Throws=FfiRoomError]
-    void set_publication_enabled(FfiPublication publication, boolean enabled);
-    [Async, Self=ByArc, Throws=FfiRoomError]
-    void set_publication_video_quality(FfiPublication publication, VideoQuality quality);
-    [Async, Self=ByArc, Throws=FfiRoomError]
-    void set_publication_video_dimensions(FfiPublication publication, u32 width, u32 height);
+    void unpublish(TrackPublication publication);
 
     [Async, Self=ByArc, Throws=NativeRpcError]
     string perform_rpc(NativeRpcOptions options);
@@ -99,15 +107,6 @@ interface Room {
     void register_rpc_method(string method, FfiRoomEvents events);
     [Async, Self=ByArc, Throws=FfiRoomError]
     void unregister_rpc_method(string method);
-
-    [Async, Self=ByArc, Throws=FfiRoomError]
-    sequence<RtcStats> publication_statistics(FfiPublication publication);
-    /// Decoded 48 kHz PCM of a subscribed remote audio track.
-    [Async, Self=ByArc, Throws=FfiRoomError]
-    NativeAudioFrames audio_frames(FfiPublication publication, u32 channels, u32 capacity);
-    /// Decoded video of a subscribed remote video track.
-    [Async, Self=ByArc, Throws=FfiRoomError]
-    NativeVideoFrames video_frames(FfiPublication publication, u32 capacity);
 };
 
 [External="livekit_ffi"] typedef record NativeRoomObservation;
@@ -120,7 +119,6 @@ interface Room {
 [External="livekit_ffi"] typedef record ByteStreamInfo;
 [External="livekit_ffi"] typedef record DataTrackOptions;
 [External="livekit_ffi"] typedef record DataTrackSchemaId;
-[External="livekit_ffi"] typedef record FfiPublication;
 [External="livekit_ffi"] typedef record NativeRpcOptions;
 [External="livekit_ffi"] typedef record RtcStats;
 [External="livekit_ffi"] typedef enum FfiRoomError;

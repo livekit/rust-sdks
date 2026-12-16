@@ -18,8 +18,8 @@
 //! its publication loses the track, when the room closes, and after `cancel`.
 
 use super::media_frames::{dimensions, NativeAudioFrame, NativeVideoFrame};
-use super::publications::{current, invalid, remote};
-use super::{live, on_runtime, FfiPublication, FfiRoomError, FfiTrack, Room};
+use super::publications::{invalid, published, remote};
+use super::{live, on_runtime, FfiPublication, FfiRoomError, Room, Track};
 use futures_util::StreamExt;
 use livekit::{
     options::TrackPublishOptions,
@@ -168,7 +168,7 @@ impl NativeLocalAudioTrack {
     pub async fn get_statistics(&self) -> Result<Vec<crate::proto::RtcStats>, FfiRoomError> {
         self.0.statistics().await
     }
-    pub fn info(&self) -> Result<FfiTrack, FfiRoomError> {
+    pub fn info(&self) -> Result<Track, FfiRoomError> {
         Ok(self.0.get()?.track.clone().into())
     }
     pub async fn set_muted(&self, muted: bool) -> Result<(), FfiRoomError> {
@@ -235,7 +235,7 @@ impl NativeLocalVideoTrack {
     pub async fn get_statistics(&self) -> Result<Vec<crate::proto::RtcStats>, FfiRoomError> {
         self.0.statistics().await
     }
-    pub fn info(&self) -> Result<FfiTrack, FfiRoomError> {
+    pub fn info(&self) -> Result<Track, FfiRoomError> {
         Ok(self.0.get()?.track.clone().into())
     }
     pub async fn set_muted(&self, muted: bool) -> Result<(), FfiRoomError> {
@@ -269,7 +269,7 @@ impl NativeLocalVideoTrack {
 /// A local track to publish with the join. See [`connect_room`](super::connect_room).
 #[derive(uniffi::Record)]
 pub struct NativeStartupTrack {
-    pub track: Arc<FfiTrack>,
+    pub track: Arc<Track>,
     pub options: TrackPublishOptions,
 }
 
@@ -339,49 +339,39 @@ impl<S> Sink<S> {
     }
 }
 
-/// The media commands of the room. `core_objects.udl` exports them on [`Room`].
-pub(crate) trait RoomMedia {
-    /// Samples WebRTC statistics on the track of a current publication.
-    async fn publication_statistics(
-        self: Arc<Self>,
-        publication: FfiPublication,
-    ) -> Result<Vec<crate::proto::RtcStats>, FfiRoomError>;
+/// The media commands of a publication. `core_objects.udl` exports them on [`TrackPublication`].
+pub(crate) trait PublicationMedia {
+    /// Samples WebRTC statistics on the track of a publication.
+    async fn statistics(self: Arc<Self>) -> Result<Vec<crate::proto::RtcStats>, FfiRoomError>;
     /// Attaches a bounded decoded 48 kHz PCM16 sink (1..64 frames, mono/stereo).
     async fn audio_frames(
         self: Arc<Self>,
-        publication: FfiPublication,
         channels: u32,
         capacity: u32,
     ) -> Result<Arc<NativeAudioFrames>, FfiRoomError>;
     /// Attaches a bounded decoded video sink (1..8 frames). Slow consumers lose frames.
     async fn video_frames(
         self: Arc<Self>,
-        publication: FfiPublication,
         capacity: u32,
     ) -> Result<Arc<NativeVideoFrames>, FfiRoomError>;
 }
 
-impl RoomMedia for Room {
-    async fn publication_statistics(
-        self: Arc<Self>,
-        publication: FfiPublication,
-    ) -> Result<Vec<crate::proto::RtcStats>, FfiRoomError> {
-        let p = current(live(&self)?.as_ref(), &publication)?;
+impl PublicationMedia for TrackPublication {
+    async fn statistics(self: Arc<Self>) -> Result<Vec<crate::proto::RtcStats>, FfiRoomError> {
+        let p = published(&self)?;
         statistics(p.track().ok_or_else(|| invalid("publication has no track"))?).await
     }
 
     async fn audio_frames(
         self: Arc<Self>,
-        publication: FfiPublication,
         channels: u32,
         capacity: u32,
     ) -> Result<Arc<NativeAudioFrames>, FfiRoomError> {
         if !(1..=2).contains(&channels) || !(1..=64).contains(&capacity) {
             return Err(invalid("channels must be 1..2 and capacity 1..64"));
         }
-        let room = live(&self)?;
         on_runtime(async move {
-            let p = remote(&room, &publication)?;
+            let p = remote(&self)?;
             let Some(RemoteTrack::Audio(track)) = p.track() else {
                 return Err(invalid("audio track is not subscribed"));
             };
@@ -398,15 +388,13 @@ impl RoomMedia for Room {
 
     async fn video_frames(
         self: Arc<Self>,
-        publication: FfiPublication,
         capacity: u32,
     ) -> Result<Arc<NativeVideoFrames>, FfiRoomError> {
         if !(1..=8).contains(&capacity) {
             return Err(invalid("video capacity must be 1..8"));
         }
-        let room = live(&self)?;
         on_runtime(async move {
-            let p = remote(&room, &publication)?;
+            let p = remote(&self)?;
             let Some(RemoteTrack::Video(track)) = p.track() else {
                 return Err(invalid("video track is not subscribed"));
             };
@@ -429,7 +417,7 @@ pub struct NativeVideoFrames(Sink<NativeVideoStream>);
 
 #[uniffi::export]
 impl NativeAudioFrames {
-    pub fn matches_track(&self, track: Arc<FfiTrack>) -> bool {
+    pub fn matches_track(&self, track: Arc<Track>) -> bool {
         self.0.track.same_instance(&track)
     }
 
@@ -454,7 +442,7 @@ impl Drop for NativeAudioFrames {
 
 #[uniffi::export]
 impl NativeVideoFrames {
-    pub fn matches_track(&self, track: Arc<FfiTrack>) -> bool {
+    pub fn matches_track(&self, track: Arc<Track>) -> bool {
         self.0.track.same_instance(&track)
     }
 

@@ -17,7 +17,7 @@
 //! Core values retain their names; host SDKs qualify generated types at their compatibility boundary.
 
 use super::errors::{NativeRequestFailureCode, NativeRtcFailureKind, NativeSignalFailure};
-use super::{FfiParticipant, FfiTrack, FfiTrackPublication};
+use super::{Participant, Track, TrackPublication};
 pub use livekit::webrtc::native::frame_cryptor::EncryptionState;
 use std::{collections::HashMap, sync::Arc};
 
@@ -133,19 +133,6 @@ pub enum DataPacketKind {
     Reliable,
 }
 
-/// The lifecycle of a [`Room`](super::Room).
-///
-/// `Disconnected` is final. A new connection needs a new room.
-// This is room state, not a lossy replacement for core ConnectionState (also
-// exported directly below): no room exists before the connection, so the core
-// Connecting state never shows, and Disconnected is final.
-#[derive(uniffi::Enum, Clone, Copy, Debug, PartialEq, Eq)]
-pub enum NativeConnectionState {
-    Connected,
-    Reconnecting,
-    Disconnected,
-}
-
 /// The error type of the typed room surface.
 #[derive(uniffi::Error, thiserror::Error, Clone, Debug, PartialEq)]
 pub enum FfiRoomError {
@@ -251,8 +238,8 @@ pub use permissions::ParticipantPermission;
 /// Associates original core objects for ordered membership and instance-validated commands.
 #[derive(uniffi::Record, Clone, Debug)]
 pub struct FfiPublication {
-    pub participant: Arc<FfiParticipant>,
-    pub publication: Arc<FfiTrackPublication>,
+    pub participant: Arc<Participant>,
+    pub publication: Arc<TrackPublication>,
 }
 impl FfiPublication {
     pub(super) fn new(participant: &Participant, publication: &TrackPublication) -> Self {
@@ -270,8 +257,8 @@ impl FfiPublication {
 #[derive(uniffi::Record, Clone, Debug)]
 pub struct FfiRoomState {
     pub room: RoomInfo,
-    pub local_participant: Arc<FfiParticipant>,
-    pub remote_participants: Vec<Arc<FfiParticipant>>,
+    pub local_participant: Arc<Participant>,
+    pub remote_participants: Vec<Arc<Participant>>,
     /// Local and remote publications.
     pub publications: Vec<FfiPublication>,
 }
@@ -283,7 +270,7 @@ pub struct NativeDataPacket {
     pub topic: Option<String>,
     pub kind: DataPacketKind,
     /// `None` when the server sent the packet.
-    pub participant: Option<Arc<FfiParticipant>>,
+    pub participant: Option<Arc<Participant>>,
 }
 
 /// An ordered room event. Core-backed object properties are read live; owned values
@@ -324,8 +311,9 @@ pub enum NativeRoomEvent {
         sid: String,
     },
 
+    /// `Connected` or `Reconnecting`. The end of the room comes as [`Self::Disconnected`].
     ConnectionStateChanged {
-        state: NativeConnectionState,
+        state: ConnectionState,
     },
     /// The last event of a room.
     Disconnected {
@@ -346,59 +334,59 @@ pub enum NativeRoomEvent {
         token: String,
     },
     ParticipantConnected {
-        participant: Arc<FfiParticipant>,
+        participant: Arc<Participant>,
     },
     ParticipantDisconnected {
-        participant: Arc<FfiParticipant>,
+        participant: Arc<Participant>,
     },
     ParticipantActive {
-        participant: Arc<FfiParticipant>,
+        participant: Arc<Participant>,
     },
     ParticipantsUpdated {
-        participants: Vec<Arc<FfiParticipant>>,
+        participants: Vec<Arc<Participant>>,
     },
     ParticipantMetadataChanged {
-        participant: Arc<FfiParticipant>,
+        participant: Arc<Participant>,
         old_metadata: String,
         metadata: String,
     },
     ParticipantNameChanged {
-        participant: Arc<FfiParticipant>,
+        participant: Arc<Participant>,
         old_name: String,
         name: String,
     },
     ParticipantAttributesChanged {
-        participant: Arc<FfiParticipant>,
+        participant: Arc<Participant>,
         changed_attributes: HashMap<String, String>,
     },
     ParticipantPermissionChanged {
-        participant: Arc<FfiParticipant>,
+        participant: Arc<Participant>,
         permission: Option<ParticipantPermission>,
     },
     ParticipantEncryptionStatusChanged {
-        participant: Arc<FfiParticipant>,
+        participant: Arc<Participant>,
         is_encrypted: bool,
     },
     EncryptionStateChanged {
-        participant: Arc<FfiParticipant>,
+        participant: Arc<Participant>,
         state: EncryptionState,
     },
     /// Only the newest value for each participant is kept.
     ConnectionQualityChanged {
-        participant: Arc<FfiParticipant>,
+        participant: Arc<Participant>,
         quality: ConnectionQuality,
     },
     /// A participant that is absent from `speakers` stopped speaking. Only
     /// the newest value is kept.
     ActiveSpeakersChanged {
-        speakers: Vec<Arc<FfiParticipant>>,
+        speakers: Vec<Arc<Participant>>,
     },
     TrackPublished {
         publication: FfiPublication,
     },
     LocalTrackPublished {
         publication: FfiPublication,
-        track: Arc<FfiTrack>,
+        track: Arc<Track>,
     },
     TrackUnpublished {
         publication: FfiPublication,
@@ -408,7 +396,7 @@ pub enum NativeRoomEvent {
     LocalTrackRepublished {
         previous_sid: String,
         publication: FfiPublication,
-        track: Arc<FfiTrack>,
+        track: Arc<Track>,
     },
     TrackMuted {
         publication: FfiPublication,
@@ -418,14 +406,14 @@ pub enum NativeRoomEvent {
     },
     TrackSubscribed {
         publication: FfiPublication,
-        track: Arc<FfiTrack>,
+        track: Arc<Track>,
     },
     TrackUnsubscribed {
         publication: FfiPublication,
-        track: Arc<FfiTrack>,
+        track: Arc<Track>,
     },
     TrackSubscriptionFailed {
-        participant: Arc<FfiParticipant>,
+        participant: Arc<Participant>,
         track_sid: TrackSid,
         error: TrackError,
     },
@@ -436,7 +424,7 @@ pub enum NativeRoomEvent {
     DtmfReceived {
         code: u32,
         digit: Option<String>,
-        participant: Option<Arc<FfiParticipant>>,
+        participant: Option<Arc<Participant>>,
     },
 }
 
