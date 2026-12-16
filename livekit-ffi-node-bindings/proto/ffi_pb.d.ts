@@ -666,7 +666,7 @@ export declare class FfiRequest extends Message<FfiRequest> {
     case: "setRemoteTrackPublicationFecProtection";
   } | {
     /**
-     * @generated from field: livekit.proto.SetLocalTrackPublicationFecProtectionRequest set_local_track_publication_fec_protection = 95;
+     * @generated from field: livekit.proto.SetLocalTrackPublicationFecProtectionRequest set_local_track_publication_fec_protection = 96;
      */
     value: SetLocalTrackPublicationFecProtectionRequest;
     case: "setLocalTrackPublicationFecProtection";
@@ -1286,7 +1286,7 @@ export declare class FfiResponse extends Message<FfiResponse> {
     case: "setRemoteTrackPublicationFecProtection";
   } | {
     /**
-     * @generated from field: livekit.proto.SetLocalTrackPublicationFecProtectionResponse set_local_track_publication_fec_protection = 95;
+     * @generated from field: livekit.proto.SetLocalTrackPublicationFecProtectionResponse set_local_track_publication_fec_protection = 96;
      */
     value: SetLocalTrackPublicationFecProtectionResponse;
     case: "setLocalTrackPublicationFecProtection";
