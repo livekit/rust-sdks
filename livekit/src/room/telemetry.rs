@@ -14,58 +14,91 @@
 
 //! What a room reports to the process telemetry pipeline.
 //!
-//! Every hook does nothing when the `telemetry` feature is off, or when the host did not start
-//! the pipeline before the room connected. Call sites therefore need no `cfg`.
+//! Every hook does nothing when the `telemetry` feature is off, when the host did not start
+//! the pipeline before the room connected, or once that pipeline stopped. Call sites therefore
+//! need no `cfg`.
 
-use std::fmt::Debug;
 #[cfg(feature = "telemetry")]
 use std::sync::Arc;
 
 use livekit_protocol as proto;
 #[cfg(feature = "telemetry")]
 use livekit_telemetry::{self as lkt, SpanName, SpanStep};
+#[cfg(feature = "telemetry")]
+use parking_lot::Mutex;
+use parking_lot::RwLock;
 
 #[cfg(feature = "telemetry")]
 use super::track::{TrackKind, TrackSource};
 use super::{participant::LocalParticipant, publication::LocalTrackPublication, RoomInfo};
+use crate::{rtc_engine::EngineError, RoomError};
 
 /// One room's session on the telemetry pipeline. Cheap to clone, and holds nothing of the room.
 #[derive(Clone, Default)]
 pub(crate) struct RoomTelemetry {
+    /// Shared by the clones: the first hook that finds the pipeline stopped lets the session go
+    /// for all of them, and a new pipeline never revives it.
     #[cfg(feature = "telemetry")]
-    scope: Option<lkt::Scope>,
+    session: Arc<Mutex<Option<Session>>>,
+}
+
+/// The session of a room on a running pipeline.
+#[cfg(feature = "telemetry")]
+#[derive(Clone)]
+struct Session {
+    scope: lkt::Scope,
     /// The URL the room connected to, which decides where its records go.
-    #[cfg(feature = "telemetry")]
     url: Arc<str>,
 }
 
-#[cfg_attr(not(feature = "telemetry"), allow(unused_variables))]
 impl RoomTelemetry {
     /// A session for a room that connects to `url` with `token`.
+    #[cfg_attr(not(feature = "telemetry"), expect(unused_variables, reason = "no session"))]
     pub fn new(url: &str, token: &str) -> Self {
         #[cfg(feature = "telemetry")]
-        let telemetry = Self { scope: lkt::global::scope(), url: url.into() };
+        {
+            let session = lkt::global::scope().map(|scope| Session { scope, url: url.into() });
+            let telemetry = Self { session: Arc::new(Mutex::new(session)) };
+            telemetry.token_refreshed(token);
+            telemetry
+        }
         #[cfg(not(feature = "telemetry"))]
-        let telemetry = Self::default();
-        telemetry.token_refreshed(token);
-        telemetry
+        Self::default()
+    }
+
+    /// The session while its pipeline runs. Releases a stopped one, outside the lock.
+    #[cfg(feature = "telemetry")]
+    fn live(&self) -> Option<Session> {
+        let mut session = self.session.lock();
+        let stopped = session.take_if(|session| !session.scope.is_live());
+        let live = session.clone();
+        drop(session);
+        drop(stopped);
+        live
     }
 
     /// The room holds a new token: the pipeline authorizes its uploads with it.
+    #[cfg_attr(not(feature = "telemetry"), expect(unused_variables, reason = "no session"))]
     pub fn token_refreshed(&self, token: &str) {
         #[cfg(feature = "telemetry")]
-        if let Some(scope) = &self.scope {
-            scope.set_server(&self.url, token);
+        if let Some(Session { scope, url }) = self.live() {
+            scope.set_server(&url, token);
         }
     }
 
-    /// The room and the local participant, attached to every record from now on.
-    pub fn set_room(&self, room: &RoomInfo, local: &LocalParticipant) {
+    /// The room and the local participant, attached to every record from now on. Reads `room`
+    /// only for a live session, and calls the pipeline after releasing it.
+    #[cfg_attr(not(feature = "telemetry"), expect(unused_variables, reason = "no session"))]
+    pub fn set_room(&self, room: &RwLock<RoomInfo>, local: &LocalParticipant) {
         #[cfg(feature = "telemetry")]
-        if let Some(scope) = &self.scope {
+        if let Some(Session { scope, .. }) = self.live() {
+            let (sid, name) = {
+                let room = room.read();
+                (room.sid.as_ref().map(ToString::to_string), room.name.clone())
+            };
             scope.set_room(lkt::RoomIdentity {
-                sid: room.sid.as_ref().map(ToString::to_string),
-                name: Some(room.name.clone()),
+                sid,
+                name: Some(name),
                 participant_sid: Some(local.sid().to_string()),
                 participant_identity: Some(local.identity().to_string()),
             });
@@ -73,9 +106,10 @@ impl RoomTelemetry {
     }
 
     /// The room is disconnected for good.
+    #[cfg_attr(not(feature = "telemetry"), expect(unused_variables, reason = "no session"))]
     pub fn disconnected(&self, reason: proto::DisconnectReason) {
         #[cfg(feature = "telemetry")]
-        if let Some(scope) = &self.scope {
+        if let Some(Session { scope, .. }) = self.live() {
             scope.disconnected((reason as i32).into());
         }
     }
@@ -89,6 +123,7 @@ impl RoomTelemetry {
     }
 
     /// Starts `lk.reconnect`.
+    #[cfg_attr(not(feature = "telemetry"), expect(unused_variables, reason = "no span"))]
     pub fn reconnect_span(&self, reason: proto::ReconnectReason) -> OpSpan {
         #[cfg(feature = "telemetry")]
         return self.span(SpanName::Reconnect { reason: (reason as i32).into() });
@@ -106,7 +141,30 @@ impl RoomTelemetry {
 
     #[cfg(feature = "telemetry")]
     fn span(&self, name: SpanName) -> OpSpan {
-        OpSpan { span: self.scope.as_ref().map(|scope| scope.start(name, None)) }
+        OpSpan { span: self.live().map(|session| session.scope.start(name, None)) }
+    }
+}
+
+#[cfg(feature = "telemetry")]
+impl From<TrackKind> for lkt::TrackKind {
+    fn from(kind: TrackKind) -> Self {
+        match kind {
+            TrackKind::Audio => Self::Audio,
+            TrackKind::Video => Self::Video,
+        }
+    }
+}
+
+#[cfg(feature = "telemetry")]
+impl From<TrackSource> for lkt::TrackSource {
+    fn from(source: TrackSource) -> Self {
+        match source {
+            TrackSource::Camera => Self::Camera,
+            TrackSource::Microphone => Self::Microphone,
+            TrackSource::Screenshare => Self::ScreenShare,
+            TrackSource::ScreenshareAudio => Self::ScreenShareAudio,
+            TrackSource::Unknown => Self::Unknown,
+        }
     }
 }
 
@@ -118,7 +176,6 @@ pub(crate) struct OpSpan {
     span: Option<Arc<lkt::Span>>,
 }
 
-#[cfg_attr(not(feature = "telemetry"), allow(unused_variables))]
 impl OpSpan {
     /// The publisher connection exists before the join, as in single peer connection mode.
     pub fn early_pc_created(&self) {
@@ -147,6 +204,7 @@ impl OpSpan {
     }
 
     /// Join attempt `number`, from 1, of a connect that retries.
+    #[cfg_attr(not(feature = "telemetry"), expect(unused_variables, reason = "no span"))]
     pub fn join_attempt(&self, number: u32) {
         #[cfg(feature = "telemetry")]
         if let Some(span) = &self.span {
@@ -158,29 +216,22 @@ impl OpSpan {
     }
 
     /// Attempt `number`, from 1, of a reconnect: a full one, or a resume.
+    #[cfg_attr(not(feature = "telemetry"), expect(unused_variables, reason = "no span"))]
     pub fn reconnect_attempt(&self, number: u32, full: bool) {
         #[cfg(feature = "telemetry")]
         self.steps([SpanStep::Attempt { number, full }]);
     }
 
     /// Ends a publish with its result.
-    pub fn published<E: Debug>(&self, result: &Result<LocalTrackPublication, E>) {
+    #[cfg_attr(not(feature = "telemetry"), expect(unused_variables, reason = "no span"))]
+    pub fn published(&self, result: &Result<LocalTrackPublication, RoomError>) {
         #[cfg(feature = "telemetry")]
         match (result, &self.span) {
             (Ok(publication), Some(span)) => {
                 span.set_track(lkt::SpanTrack {
                     sid: Some(publication.sid().to_string()),
-                    kind: match publication.kind() {
-                        TrackKind::Audio => lkt::TrackKind::Audio,
-                        TrackKind::Video => lkt::TrackKind::Video,
-                    },
-                    source: match publication.source() {
-                        TrackSource::Camera => lkt::TrackSource::Camera,
-                        TrackSource::Microphone => lkt::TrackSource::Microphone,
-                        TrackSource::Screenshare => lkt::TrackSource::ScreenShare,
-                        TrackSource::ScreenshareAudio => lkt::TrackSource::ScreenShareAudio,
-                        TrackSource::Unknown => lkt::TrackSource::Unknown,
-                    },
+                    kind: publication.kind().into(),
+                    source: publication.source().into(),
                     remote_identity: None,
                 });
                 self.ok();
@@ -199,7 +250,8 @@ impl OpSpan {
     }
 
     /// Ends the span as a failure. Only the variant names of `error` leave the device.
-    pub fn fail(&self, error: &impl Debug) {
+    #[cfg_attr(not(feature = "telemetry"), expect(unused_variables, reason = "no span"))]
+    pub fn fail(&self, error: &impl ErrorType) {
         #[cfg(feature = "telemetry")]
         if let Some(span) = &self.span {
             span.fail(error_type(error));
@@ -225,21 +277,92 @@ impl Drop for OpSpan {
     }
 }
 
-/// The `error.type` of a failed span: the variant names of `error`, outermost first, as in
-/// `Engine.Signal.Timeout`. Read from the derived `Debug` output, which nests one variant per
-/// parenthesis, and cut at the first payload that is not a bare word or number. A status code
-/// is kept (`Engine.Signal.Client.401`), and a message, URL or token never is.
-#[cfg(feature = "telemetry")]
-fn error_type(error: &impl Debug) -> String {
-    let debug = format!("{error:?}");
-    let names: Vec<&str> = debug
-        .split('(')
-        .map(|part| part.split(|c: char| !c.is_alphanumeric()).next().unwrap_or_default())
-        .take_while(|name| !name.is_empty())
-        .collect();
-    if names.is_empty() {
-        return "unknown".to_owned();
+/// An error that a failed span can name. Only its variants are named, never their payloads:
+/// a message, a server response, a URL or a status code does not leave the device.
+#[cfg_attr(not(feature = "telemetry"), expect(dead_code, reason = "no span to name it on"))]
+pub(crate) trait ErrorType {
+    /// Appends the variant names of `self` to `names`, outermost first.
+    fn variant_names(&self, names: &mut Vec<&'static str>);
+}
+
+impl ErrorType for RoomError {
+    fn variant_names(&self, names: &mut Vec<&'static str>) {
+        match self {
+            Self::Engine(error) => {
+                names.push("Engine");
+                error.variant_names(names);
+            }
+            Self::Internal(_) => names.push("Internal"),
+            Self::Rtc(error) => {
+                names.push("Rtc");
+                error.variant_names(names);
+            }
+            Self::TrackAlreadyPublished => names.push("TrackAlreadyPublished"),
+            Self::AlreadyClosed => names.push("AlreadyClosed"),
+            Self::Request { .. } => names.push("Request"),
+        }
     }
+}
+
+impl ErrorType for EngineError {
+    fn variant_names(&self, names: &mut Vec<&'static str>) {
+        match self {
+            Self::Signal(error) => {
+                names.push("Signal");
+                error.variant_names(names);
+            }
+            Self::Rtc(error) => {
+                names.push("Rtc");
+                error.variant_names(names);
+            }
+            Self::Connection(_) => names.push("Connection"),
+            Self::Internal(_) => names.push("Internal"),
+        }
+    }
+}
+
+impl ErrorType for livekit_signaling::SignalError {
+    fn variant_names(&self, names: &mut Vec<&'static str>) {
+        use livekit_signaling::SignalError as E;
+        names.push(match self {
+            E::UrlParse(_) => "UrlParse",
+            E::TokenFormat => "TokenFormat",
+            E::Client(..) => "Client",
+            E::Server(..) => "Server",
+            E::Handshake { .. } => "Handshake",
+            E::ProtoParse(_) => "ProtoParse",
+            E::Timeout(_) => "Timeout",
+            E::SendError => "SendError",
+            E::Connection(_) => "Connection",
+            E::Closed => "Closed",
+            E::InvalidState(_) => "InvalidState",
+            E::TransportNotConfigured => "TransportNotConfigured",
+            E::RegionError(_) => "RegionError",
+            E::LeaveRequest { .. } => "LeaveRequest",
+            E::Cancelled => "Cancelled",
+            // A variant added later is named once it is listed here.
+            _ => "Unknown",
+        });
+    }
+}
+
+impl ErrorType for libwebrtc::RtcError {
+    fn variant_names(&self, names: &mut Vec<&'static str>) {
+        use libwebrtc::RtcErrorType as T;
+        names.push(match self.error_type {
+            T::Internal => "Internal",
+            T::InvalidSdp => "InvalidSdp",
+            T::InvalidState => "InvalidState",
+        });
+    }
+}
+
+/// The `error.type` of a failed span: the variant names of `error`, outermost first, as in
+/// `Engine.Signal.Timeout`.
+#[cfg(feature = "telemetry")]
+fn error_type(error: &impl ErrorType) -> String {
+    let mut names = Vec::new();
+    error.variant_names(&mut names);
     names.join(".")
 }
 
@@ -248,7 +371,6 @@ mod tests {
     use livekit_signaling::SignalError;
 
     use super::*;
-    use crate::{rtc_engine::EngineError, RoomError};
 
     fn span(name: SpanName) -> (OpSpan, Arc<lkt::Span>) {
         let span = lkt::Span::detached(name);
@@ -290,33 +412,78 @@ mod tests {
         assert!(span.describe().contains("attempt 1 quick"), "{}", span.describe());
     }
 
+    fn room_on(telemetry: &lkt::Telemetry) -> RoomTelemetry {
+        let session =
+            Session { scope: telemetry.begin_scope(), url: "wss://a.livekit.cloud".into() };
+        RoomTelemetry { session: Arc::new(Mutex::new(Some(session))) }
+    }
+
+    /// A connected room holds its session only while the pipeline of that session runs: after
+    /// a shutdown or an opt-out no hook reaches it, every clone (the engine holds one) lets it
+    /// go, and a new pipeline does not bring it back.
+    #[tokio::test]
+    async fn a_room_lets_its_session_go_once_its_pipeline_stops() {
+        let pipeline = || {
+            let transport = lkt::NetTransport::from_registry().expect("an HTTP client");
+            lkt::Telemetry::new(Default::default(), Arc::new(transport))
+        };
+        let released = |room: &RoomTelemetry| room.session.lock().is_none();
+
+        let (telemetry, exporter) = pipeline();
+        let room = room_on(&telemetry);
+        let engine = room.clone();
+        assert!(room.publish_span().span.is_some(), "a running pipeline gets spans");
+        drop(exporter);
+        let (_next, _next_exporter) = pipeline();
+        assert!(engine.publish_span().span.is_none(), "no span once the exporter stopped");
+        assert!(released(&room), "every clone let the stopped session go");
+        room.token_refreshed("refreshed");
+        assert!(room.reconnect_span(proto::ReconnectReason::RrUnknown).span.is_none());
+
+        // An opt-out counts at once, before its exporter, held here and never run, stops.
+        let (telemetry, _held_exporter) = pipeline();
+        let room = room_on(&telemetry);
+        let purge = tokio::spawn(async move { telemetry.purge().await });
+        tokio::task::yield_now().await;
+        assert!(room.connect_span().span.is_none(), "no span after the opt-out");
+        assert!(released(&room));
+        purge.abort();
+    }
+
     #[test]
     fn without_a_pipeline_every_hook_is_a_no_op() {
         let telemetry = RoomTelemetry::default();
         let connect = telemetry.connect_span();
-        connect.fail(&"unused");
+        connect.fail(&RoomError::AlreadyClosed);
         telemetry.token_refreshed("token");
         telemetry.disconnected(proto::DisconnectReason::ClientInitiated);
     }
 
+    /// The names come from the variants: no payload is formatted, so a server body, however
+    /// long and whatever it contains, never shows, and costs nothing to classify.
     #[test]
-    fn an_error_type_names_variants_and_never_a_message() {
+    fn an_error_type_names_variants_and_never_a_payload() {
         let timeout = RoomError::Engine(EngineError::Signal(SignalError::Timeout(
             "wss://project.livekit.cloud timed out".into(),
         )));
         assert_eq!(error_type(&timeout), "Engine.Signal.Timeout");
+        let body = format!("denied (PrivateMarker) {}", "(x".repeat(1 << 20));
         let refused = RoomError::Engine(EngineError::Signal(SignalError::Client(
             http::StatusCode::UNAUTHORIZED,
-            "invalid token".into(),
+            body,
         )));
-        assert_eq!(error_type(&refused), "Engine.Signal.Client.401");
+        assert_eq!(error_type(&refused), "Engine.Signal.Client");
         let internal = RoomError::Internal("publish (again) failed".into());
         assert_eq!(error_type(&internal), "Internal");
         let request = RoomError::Request {
             reason: proto::request_response::Reason::NotFound,
-            message: "secret".into(),
+            message: "secret (PrivateMarker)".into(),
         };
         assert_eq!(error_type(&request), "Request");
-        assert_eq!(error_type(&"a message"), "unknown");
+        let rtc = EngineError::Rtc(libwebrtc::RtcError {
+            error_type: libwebrtc::RtcErrorType::InvalidSdp,
+            message: "PrivateMarker".into(),
+        });
+        assert_eq!(error_type(&rtc), "Rtc.InvalidSdp");
     }
 }
