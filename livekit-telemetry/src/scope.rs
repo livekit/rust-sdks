@@ -646,6 +646,15 @@ impl Scope {
         self.telemetry.stats_window_ms() / 2
     }
 
+    /// Whether a record of this session can still leave the device: `false` once the app opted
+    /// out, or once the exporter of the pipeline of this session stopped (a shutdown, or its
+    /// handle dropped). It never turns `true` again, also when a new pipeline starts, so a
+    /// platform that holds a session can let it go here.
+    pub fn is_live(&self) -> bool {
+        let shared = &self.telemetry.shared;
+        !shared.revoked() && shared.exporter_alive.has_changed().is_ok()
+    }
+
     /// No media within this long ends `lk.subscribe` with `error.type = timed_out`.
     pub const SUBSCRIBE_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -1449,5 +1458,78 @@ mod tests {
         let parents: Vec<_> =
             ended.iter().map(|s| (s.session.trace_id, s.parent_span_id)).collect();
         assert_eq!(parents, [(b.state.trace_id, None), (b.state.trace_id, Some(own))]);
+    }
+
+    #[test]
+    fn a_session_is_live_until_its_pipeline_stops() {
+        let (telemetry, exporter) = pipeline();
+        let room = telemetry.begin_scope();
+        assert!(room.is_live());
+        drop(exporter);
+        assert!(!room.is_live(), "a stopped exporter retires the session");
+        let (_next, _next_exporter) = pipeline();
+        assert!(!room.is_live(), "a new pipeline does not revive it");
+
+        let (telemetry, _exporter) = pipeline();
+        let room = telemetry.begin_scope();
+        telemetry.shared.revoke();
+        assert!(!room.is_live(), "an opt-out retires the session");
+    }
+
+    /// A refresh past its early check commits under the opt-out's barrier: while an opt-out
+    /// revokes, the refresh waits for it and then keeps nothing.
+    #[test]
+    fn a_refresh_racing_the_opt_out_keeps_no_new_server() {
+        use std::sync::{mpsc, Mutex};
+
+        let (telemetry, _exporter) = pipeline();
+        let room = telemetry.begin_scope();
+        let token = crate::destination::tests::granted(3600);
+        let (paused, at_commit) = mpsc::channel();
+        let (go, resume) = mpsc::channel::<()>();
+        let (paused, resume) = (Mutex::new(paused), Mutex::new(resume));
+        *telemetry.shared.pause.lock().expect("lock") = Some(Arc::new(move || {
+            let _ = paused.lock().expect("lock").send(());
+            let _ = resume.lock().expect("lock").recv_timeout(Duration::from_secs(5));
+        }));
+        std::thread::scope(|threads| {
+            let refresh = threads.spawn(|| room.set_server("wss://a.livekit.cloud", &token));
+            at_commit.recv_timeout(Duration::from_secs(5)).expect("the refresh did not pause");
+            // `revoke`, held open while the refresh goes on.
+            let revoking = telemetry.shared.admission.write().expect("lock");
+            go.send(()).expect("resume");
+            // The refresh cannot commit while the opt-out holds its barrier, so it does not
+            // return in this window. One that does not wait returns at once, and fails here.
+            let window = std::time::Instant::now() + Duration::from_millis(200);
+            while std::time::Instant::now() < window {
+                assert!(!refresh.is_finished(), "the refresh did not wait for the opt-out");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            telemetry.shared.revoked.store(true, std::sync::atomic::Ordering::SeqCst);
+            drop(revoking);
+            refresh.join().expect("refresh");
+        });
+        *telemetry.shared.pause.lock().expect("lock") = None;
+        assert!(
+            !room.state.same_server("wss://a.livekit.cloud", &token),
+            "a refresh that the opt-out overtook is not kept"
+        );
+    }
+
+    #[test]
+    fn a_revoked_session_keeps_no_new_server() {
+        let (telemetry, _exporter) = pipeline();
+        let room = telemetry.begin_scope();
+        let token = crate::destination::tests::granted(3600);
+        room.set_server("wss://a.livekit.cloud", &token);
+        assert!(room.state.same_server("wss://a.livekit.cloud", &token));
+
+        telemetry.shared.revoke();
+        let refreshed = crate::destination::tests::granted(7200);
+        room.set_server("wss://a.livekit.cloud", &refreshed);
+        assert!(
+            !room.state.same_server("wss://a.livekit.cloud", &refreshed),
+            "a refresh after the opt-out is not kept"
+        );
     }
 }
