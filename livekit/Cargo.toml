@@ -32,7 +32,12 @@ __rustls-tls = ["livekit-signaling/__rustls-tls"]
 
 # Client telemetry for LiveKit Cloud. The feature compiles the reporting into `Room`; nothing
 # is collected until the application calls `livekit::telemetry::start`.
-telemetry = ["dep:livekit-telemetry", "dep:os_info", "dep:device-info"]
+telemetry = [
+    "dep:livekit-telemetry",
+    "dep:os_info",
+    "dep:device-info",
+    "livekit-signaling/telemetry",
+]
 __lk-internal = [] # internal features (used by livekit-ffi)
 __lk-e2e-test = ["livekit-data-stream/test-utils"] # end-to-end testing with a LiveKit server
 
@@ -87,6 +92,9 @@ bmrng = "0.5.2"
 
 [dev-dependencies]
 livekit-token = { workspace = true }
+# The signal client's connect span, so a test can set one with and without `telemetry`.
+livekit-signaling = { workspace = true, features = ["telemetry"] }
+livekit-telemetry = { workspace = true }
 # Room service client, so an e2e test can delete the room it joined.
 livekit-api = { workspace = true, default-features = false, features = ["services"] }
 # Enable data-stream test constructors (e.g. TextStreamReader::new_for_test) for our test suites.

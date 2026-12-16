@@ -16,7 +16,10 @@ use anyhow::{Context, Result};
 use chrono::Utc;
 use futures_util::future::try_join_all;
 use libwebrtc::native::create_random_uuid;
-use livekit::{rtc_engine::RtcEngine, Room, RoomEvent, RoomOptions};
+use livekit::{
+    rtc_engine::{EngineEvent, EngineOptions, RtcEngine},
+    Room, RoomEvent, RoomOptions,
+};
 use livekit_token::{AccessToken, VideoGrants};
 use std::{env, time::Duration};
 use tokio::{
@@ -138,6 +141,14 @@ pub async fn test_rooms_with_options(
 /// internals. Going through [`Room`] would keep the engine alive through the
 /// room's own ownership edges, masking what is being asserted.
 pub async fn test_engine() -> Result<RtcEngine> {
+    let (engine, _) = test_engine_with_options(EngineOptions::default()).await?;
+    Ok(engine)
+}
+
+/// [`test_engine`] with `options`, and the events of the engine.
+pub async fn test_engine_with_options(
+    options: EngineOptions,
+) -> Result<(RtcEngine, UnboundedReceiver<EngineEvent>)> {
     let test_env = TestEnvironment::from_env_or_defaults();
     let room_name = format!("test_room_{}", create_random_uuid());
 
@@ -149,10 +160,10 @@ pub async fn test_engine() -> Result<RtcEngine> {
         .to_jwt()
         .context("Failed to generate JWT")?;
 
-    let (engine, ..) =
-        RtcEngine::connect(&test_env.server_url, &token, Default::default(), None, &[])
+    let (engine, _, events, _) =
+        RtcEngine::connect(&test_env.server_url, &token, options, None, &[])
             .await
             .context("Failed to connect to engine")?;
 
-    Ok(engine)
+    Ok((engine, events))
 }
