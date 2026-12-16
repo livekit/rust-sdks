@@ -622,7 +622,9 @@ impl Telemetry {
             }
             self.shared.before_commit();
             // A revoked generation keeps no new credential: an opt-out does not wait for the
-            // rooms that still hold its sessions.
+            // rooms that still hold its sessions. Checked and committed under the opt-out's
+            // barrier, so no credential lands once `revoke` has returned.
+            let _admission = self.shared.admission.read().unwrap_or_else(|e| e.into_inner());
             if self.shared.revoked() {
                 return None;
             }

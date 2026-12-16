@@ -68,7 +68,7 @@ use crate::{
     participant::ConnectionQuality,
     prelude::*,
     registered_audio_filter_plugins,
-    room::telemetry::RoomTelemetry,
+    room::telemetry::{OpSpan, RoomTelemetry},
     rtc_engine::{
         EngineError, EngineEvent, EngineEvents, EngineOptions, EngineResult, RtcEngine,
         SessionStats, INITIAL_BUFFERED_AMOUNT_LOW_THRESHOLD,
@@ -699,6 +699,10 @@ impl Room {
             EncryptionType::None => &publish_tracks,
             _ => &[],
         };
+        // The join request carries these publishes, so their spans start before it is sent. A
+        // connect that fails drops them, and they end `cancelled`.
+        let join_publish_spans: Vec<_> =
+            join_publish_tracks.iter().map(|_| telemetry.publish_span()).collect();
         let (rtc_engine, join_response, engine_events, pre_publish_receivers) =
             RtcEngine::connect_with_telemetry(
                 url,
@@ -1001,7 +1005,9 @@ impl Room {
 
         let room = Self { inner };
         let close_on_cancel = CloseOnDrop(Some((room.inner.clone(), restore_on_failure)));
-        let published = room.complete_pre_publish(publish_tracks, pre_publish_receivers).await;
+        let published = room
+            .complete_pre_publish(publish_tracks, pre_publish_receivers, join_publish_spans)
+            .await;
         let (inner, restore_on_failure) = close_on_cancel.disarm();
         if let Err(err) = published {
             // Spawned so that cancelling `connect` cannot interrupt the cleanup. Restored after
@@ -1025,16 +1031,19 @@ impl Room {
     }
 
     /// Completes the join-time publishes; tracks the server never saw are published normally.
+    /// `spans` are those of the first tracks, which the join request carried.
     async fn complete_pre_publish(
         &self,
         tracks: Vec<(LocalTrack, TrackPublishOptions)>,
         receivers: Vec<(String, oneshot::Receiver<EngineResult<proto::TrackInfo>>)>,
+        spans: Vec<OpSpan>,
     ) -> RoomResult<()> {
         let mut receivers: HashMap<_, _> = receivers.into_iter().collect();
+        let mut spans = spans.into_iter();
         let local_participant = &self.inner.local_participant;
         for (track, options) in tracks {
             // One span per track, whether the join completes it or it is published normally.
-            let span = self.inner.telemetry.publish_span();
+            let span = spans.next().unwrap_or_else(|| self.inner.telemetry.publish_span());
             let cid = track.rtc_track().id();
             let mut publication = None;
             let completed = match receivers.remove(&cid) {
