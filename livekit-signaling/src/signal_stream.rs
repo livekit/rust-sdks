@@ -20,7 +20,7 @@ use tokio_util::task::AbortOnDropHandle;
 
 use tokio::sync::{mpsc, oneshot};
 
-use super::{SignalError, SignalResult};
+use super::{SignalError, SignalOptions, SignalResult};
 
 /// Upper bound for the writer to flush its Close frame during `close`; a peer
 /// that never answers must not hold the stream lock hostage.
@@ -62,8 +62,9 @@ impl SignalStream {
     pub async fn connect(
         url: url::Url,
         token: &str,
-        connect_timeout: Duration,
+        options: &SignalOptions,
     ) -> SignalResult<(Self, mpsc::UnboundedReceiver<Box<proto::signal_response::Message>>)> {
+        let connect_timeout = options.connect_timeout;
         log::info!("connecting to {}", livekit_net::redact_url(&url));
 
         // Reject a malformed token before touching the transport, so it surfaces
@@ -86,6 +87,7 @@ impl SignalStream {
         .await
         .map_err(|_| SignalError::Timeout("signal connection timed out".into()))??
         .connection;
+        options.ws_opened();
 
         Ok(Self::spawn(conn))
     }
