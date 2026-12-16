@@ -15,8 +15,9 @@
 //! What a room reports to the process telemetry pipeline.
 //!
 //! Every hook does nothing when the `telemetry` feature is off, when the host did not start
-//! the pipeline before the room connected, or once that pipeline stopped. Call sites therefore
-//! need no `cfg`.
+//! the pipeline with `livekit::telemetry::start` before the room connected, or once that
+//! pipeline stopped. A pipeline that another caller installed through `livekit-telemetry` gets
+//! no room. Call sites therefore need no `cfg`.
 
 #[cfg(feature = "telemetry")]
 use std::sync::Arc;
@@ -58,7 +59,7 @@ impl RoomTelemetry {
     pub fn new(url: &str, token: &str) -> Self {
         #[cfg(feature = "telemetry")]
         {
-            let session = lkt::global::scope().map(|scope| Session { scope, url: url.into() });
+            let session = crate::telemetry::scope().map(|scope| Session { scope, url: url.into() });
             let telemetry = Self { session: Arc::new(Mutex::new(session)) };
             telemetry.token_refreshed(token);
             telemetry
@@ -76,6 +77,12 @@ impl RoomTelemetry {
         drop(session);
         drop(stopped);
         live
+    }
+
+    /// Whether the room reports to a running pipeline.
+    #[cfg(all(test, feature = "telemetry"))]
+    pub(crate) fn enrolled(&self) -> bool {
+        self.live().is_some()
     }
 
     /// The room holds a new token: the pipeline authorizes its uploads with it.

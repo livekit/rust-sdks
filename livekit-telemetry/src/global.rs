@@ -270,10 +270,16 @@ fn erase_refused_storage(storage_dir: Option<&str>) {
 /// Returns whether opt-out refuses configuration, not whether erasure completed. Failed
 /// erasure stays registered for the next opt-out. This bridge helper keeps admission outside
 /// cache construction and uses the same configured-directory policy as [`install`].
+///
+/// An admitted `storage_dir` is registered for later opt-outs, as [`install`] registers it, so
+/// one that comes before the configuration installs, or fails, still erases it.
 #[doc(hidden)]
 pub fn refuse_configuration(storage_dir: Option<&str>) -> bool {
     let lifecycle = lifecycle();
     if !is_disabled() {
+        if let Some(dir) = storage_dir {
+            GENERATIONS.lock().unwrap_or_else(|e| e.into_inner()).stored.insert(PathBuf::from(dir));
+        }
         return false;
     }
     drop(lifecycle);
@@ -863,6 +869,25 @@ mod tests {
         assert!(!replaced_first, "the first install replaced something");
         assert_eq!((handed_back, registered, installed), (0, 1, true));
         assert!(purged && released, "purged {purged}, released {released}");
+    }
+
+    /// A configuration that the opt-out admits can still fail before it installs, for example
+    /// without an HTTP client. An opt-out that comes after it still erases what an earlier launch
+    /// left in its storage directory.
+    #[tokio::test]
+    async fn an_opt_out_after_an_admitted_configuration_erases_its_storage() {
+        let _global = TEST_LOCK.lock().await;
+        reset_for_test();
+        let dir = crate::cache::temp_dir("admitted-then-failed");
+        fs::create_dir_all(&dir).unwrap();
+        let batch = dir.join("00000000000000000001-000001-1-l.otlp");
+        fs::write(&batch, b"from an earlier launch").unwrap();
+        assert!(!refuse_configuration(Some(&dir.to_string_lossy())), "admitted");
+        let erased = disable().await;
+        let left = batch.exists();
+        reset_for_test();
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(erased && !left, "erased {erased}, the batch left {left}");
     }
 
     #[tokio::test]
