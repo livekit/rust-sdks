@@ -621,6 +621,11 @@ impl Telemetry {
                 return None;
             }
             self.shared.before_commit();
+            // A revoked generation keeps no new credential: an opt-out does not wait for the
+            // rooms that still hold its sessions.
+            if self.shared.revoked() {
+                return None;
+            }
             let host = self.shared.destinations.lock().unwrap_or_else(|e| e.into_inner()).set(
                 url,
                 token,

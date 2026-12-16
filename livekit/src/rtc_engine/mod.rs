@@ -30,6 +30,7 @@ use tokio::sync::{
 };
 use tokio::task::JoinHandle;
 
+pub(crate) use self::rtc_session::RtcSession;
 pub use self::rtc_session::{SessionStats, INITIAL_BUFFERED_AMOUNT_LOW_THRESHOLD};
 use crate::prelude::ParticipantIdentity;
 use crate::{
@@ -42,7 +43,7 @@ use crate::{
     },
     rtc_engine::{
         lk_runtime::LkRuntime,
-        rtc_session::{RtcSession, SessionEvent, SessionEvents},
+        rtc_session::{SessionEvent, SessionEvents},
     },
     DataPacketKind,
 };
@@ -562,6 +563,11 @@ impl RtcEngine {
     pub async fn get_stats(&self) -> EngineResult<SessionStats> {
         let session = self.inner.running_handle.read().session.clone();
         session.get_stats().await
+    }
+
+    /// The telemetry session of the room of this engine.
+    pub(crate) fn telemetry(&self) -> &RoomTelemetry {
+        &self.inner.telemetry
     }
 
     pub fn session(&self) -> Arc<RtcSession> {

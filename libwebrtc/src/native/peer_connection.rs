@@ -443,16 +443,22 @@ impl PeerConnection {
             return Ok(vec![]);
         }
 
-        // Unwrap because it should not happens
-        Ok(serde_json::from_str(&stats).unwrap())
+        serde_json::from_str(&stats).map_err(|err| RtcError {
+            error_type: RtcErrorType::Internal,
+            message: format!("get_stats returned a malformed report: {err}"),
+        })
     }
 
-    pub async fn get_stats_json(&self) -> Result<String, RtcError> {
+    /// The `getStats()` report as the JSON that WebRTC wrote; empty when there is no stat.
+    pub(crate) async fn get_stats_json(&self) -> Result<String, RtcError> {
         let (tx, rx) = oneshot::channel::<String>();
         let ctx = Box::new(sys_pc::PeerContext(Box::new(tx)));
 
         self.sys_handle.get_stats(ctx, |ctx, stats| {
-            let tx = ctx.0.downcast::<oneshot::Sender<String>>().unwrap();
+            let tx = ctx
+                .0
+                .downcast::<oneshot::Sender<String>>()
+                .expect("the context of get_stats is the sender paired above");
             let _ = tx.send(stats);
         });
 
