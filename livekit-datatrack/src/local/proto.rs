@@ -117,6 +117,18 @@ pub fn publish_result_from_request_response(
     Some(event)
 }
 
+/// Converts an SFU confirmation that an unpublish request's handle is already absent.
+pub fn unpublish_result_from_request_response(
+    msg: &proto::RequestResponse,
+) -> Option<SfuUnpublishResponse> {
+    use proto::request_response::{Reason, Request};
+    if msg.reason() != Reason::NotFound {
+        return None;
+    }
+    let Request::UnpublishDataTrack(request) = msg.request.as_ref()? else { return None };
+    Some(SfuUnpublishResponse { handle: request.pub_handle.try_into().ok()? })
+}
+
 // MARK: - Sync state support
 
 impl From<DataTrackInfo> for proto::DataTrackInfo {
@@ -256,6 +268,24 @@ mod tests {
         let event = publish_result_from_request_response(&response).expect("Expected event");
         assert_eq!(event.handle, 1u32.try_into().unwrap());
         assert!(matches!(event.result, Err(PublishError::NotAllowed)));
+    }
+
+    #[test]
+    fn test_unpublish_not_found_confirms_absence() {
+        use proto::request_response::{Reason, Request};
+        let mut response = proto::RequestResponse {
+            request: Request::UnpublishDataTrack(proto::UnpublishDataTrackRequest {
+                pub_handle: 1,
+            })
+            .into(),
+            reason: Reason::NotFound.into(),
+            ..Default::default()
+        };
+        let event = unpublish_result_from_request_response(&response).unwrap();
+        assert_eq!(u16::from(event.handle), 1);
+
+        response.reason = Reason::NotAllowed.into();
+        assert!(unpublish_result_from_request_response(&response).is_none());
     }
 
     #[test]

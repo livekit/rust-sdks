@@ -107,12 +107,11 @@ impl LocalDataTrackManager {
             return Err(HandleSignalResponseError::UnsupportedType);
         };
 
-        let Some(publish_res) = local::publish_result_from_request_response(&msg) else {
-            // Not from data track publish request.
-            return Ok(());
-        };
-        let event: local::InputEvent = publish_res.into();
-        _ = self.input.send(event);
+        if let Some(event) = local::publish_result_from_request_response(&msg) {
+            _ = self.input.send(event.into());
+        } else if let Some(event) = local::unpublish_result_from_request_response(&msg) {
+            _ = self.input.send(event.into());
+        }
 
         Ok(())
     }
@@ -126,6 +125,24 @@ impl LocalDataTrackManager {
         };
 
         let event: local::SfuPublishResponse =
+            msg.try_into().map_err(HandleSignalResponseError::Internal)?;
+        _ = self.input.send(event.into());
+
+        Ok(())
+    }
+
+    /// Handles a serialized `UnpublishDataTrackResponse` signal response from the SFU.
+    pub fn handle_sfu_unpublish_response(
+        &self,
+        res: &[u8],
+    ) -> Result<(), HandleSignalResponseError> {
+        let proto::signal_response::Message::UnpublishDataTrackResponse(msg) =
+            deserialize_signal_response(res)?
+        else {
+            return Err(HandleSignalResponseError::UnsupportedType);
+        };
+
+        let event: local::SfuUnpublishResponse =
             msg.try_into().map_err(HandleSignalResponseError::Internal)?;
         _ = self.input.send(event.into());
 
