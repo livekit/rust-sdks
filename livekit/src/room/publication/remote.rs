@@ -316,10 +316,11 @@ impl RemoteTrackPublication {
 
     /// Requests FlexFEC repair packets from the SFU for this video track.
     ///
-    /// The SFU only sends repairs when downstream FlexFEC is enabled on the server and
-    /// `flexfec-03` was negotiated for the subscription; otherwise the request has no effect.
-    /// The setting is kept across resubscriptions and changes without renegotiation.
-    /// [`FecProtection::DISABLED`], the default, stops the repairs.
+    /// With [`RoomOptions::flex_fec`](crate::RoomOptions::flex_fec) enabled, the default, every
+    /// subscribed video track requests adaptive repairs until this changes it; when disabled, the
+    /// request is ignored. The SFU only sends repairs when downstream FlexFEC is enabled on the
+    /// server. The setting is kept across resubscriptions and full reconnects, and changes without
+    /// renegotiation. [`FecProtection::DISABLED`] stops the repairs.
     pub fn set_fec_protection(&self, protection: FecProtection) {
         if self.kind() != TrackKind::Video {
             log::warn!("Cannot set FEC protection for a track that is not video");
@@ -338,6 +339,11 @@ impl RemoteTrackPublication {
         {
             fec_protection_changed(self.clone(), protection)
         }
+    }
+
+    /// Protection last requested through [`Self::set_fec_protection`], if any.
+    pub(crate) fn requested_fec_protection(&self) -> Option<FecProtection> {
+        self.remote.info.read().fec_protection
     }
 
     /// Quality last requested through [`Self::set_video_quality`], if it is still in effect.

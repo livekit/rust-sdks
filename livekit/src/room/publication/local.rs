@@ -24,7 +24,13 @@ use livekit_protocol::{self as proto, AudioTrackFeature, PacketTrailerFeature};
 use parking_lot::Mutex;
 
 use super::TrackPublicationInner;
-use crate::{e2ee::EncryptionType, options::TrackPublishOptions, prelude::*};
+use libwebrtc::RtcError;
+
+use crate::{
+    e2ee::EncryptionType,
+    options::{FecProtection, TrackPublishOptions},
+    prelude::*,
+};
 
 #[derive(Default)]
 struct LocalInfo {
@@ -93,6 +99,25 @@ impl LocalTrackPublication {
 
     pub fn publish_options(&self) -> TrackPublishOptions {
         self.local.publish_options.lock().clone()
+    }
+
+    /// Changes the FlexFEC protection this published video track sends, without renegotiation.
+    ///
+    /// The protection is kept in [`Self::publish_options`], so a full reconnect republishes the
+    /// track with it. It has no effect on audio or simulcast tracks, which do not negotiate
+    /// `flexfec-03`, or when [`RoomOptions::flex_fec`](crate::RoomOptions::flex_fec) is disabled.
+    pub fn set_fec_protection(&self, protection: FecProtection) -> Result<(), RtcError> {
+        self.local.publish_options.lock().fec = protection;
+        let Some(LocalTrack::Video(track)) = self.track() else {
+            return Ok(());
+        };
+        let Some(transceiver) = track.transceiver() else {
+            return Ok(());
+        };
+        let sender = transceiver.sender();
+        let mut params = sender.parameters();
+        params.set_fec_protection(Some(protection.into()));
+        sender.set_parameters(params)
     }
 
     pub fn mute(&self) {

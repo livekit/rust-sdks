@@ -283,6 +283,20 @@ fn on_set_remote_track_publication_fec_protection(
     Ok(proto::SetRemoteTrackPublicationFecProtectionResponse {})
 }
 
+fn on_set_local_track_publication_fec_protection(
+    server: &'static FfiServer,
+    request: proto::SetLocalTrackPublicationFecProtectionRequest,
+) -> FfiResult<proto::SetLocalTrackPublicationFecProtectionResponse> {
+    let ffi_publication =
+        server.retrieve_handle::<FfiPublication>(request.track_publication_handle)?;
+
+    let TrackPublication::Local(publication) = &ffi_publication.publication else {
+        return Err(FfiError::InvalidRequest("publication is not a LocalPublication".into()));
+    };
+    let error = publication.set_fec_protection(request.protection.into()).err();
+    Ok(proto::SetLocalTrackPublicationFecProtectionResponse { error: error.map(|e| e.to_string()) })
+}
+
 fn on_set_local_metadata(
     server: &'static FfiServer,
     set_local_metadata: proto::SetLocalMetadataRequest,
@@ -1521,6 +1535,9 @@ pub fn handle_request(
         }
         Request::SetRemoteTrackPublicationFecProtection(req) => {
             on_set_remote_track_publication_fec_protection(server, req)?.into()
+        }
+        Request::SetLocalTrackPublicationFecProtection(req) => {
+            on_set_local_track_publication_fec_protection(server, req)?.into()
         }
         Request::SendStreamHeader(req) => on_send_stream_header(server, req)?.into(),
         Request::SendStreamChunk(req) => on_send_stream_chunk(server, req)?.into(),

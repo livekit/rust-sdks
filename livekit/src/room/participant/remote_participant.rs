@@ -547,11 +547,21 @@ impl RemoteParticipant {
         publication.on_fec_protection_changed({
             let rtc_engine = self.inner.rtc_engine.clone();
             move |publication, protection| {
+                if !rtc_engine.flex_fec() {
+                    log::warn!(
+                        "ignoring FEC protection {protection:?} for track {}: FlexFEC is disabled in the room options",
+                        publication.sid()
+                    );
+                    return;
+                }
                 let rtc_engine = rtc_engine.clone();
                 tokio::spawn(async move {
                     // The SFU replaces every setting but FEC on each update, so
                     // repeat the current state alongside the new protection: the
                     // requested quality if the app set one, else the dimensions.
+                    // Requests are sent from separate tasks, which may run out of order: send
+                    // the latest protection, so the last update to arrive carries it.
+                    let protection = publication.requested_fec_protection().unwrap_or(protection);
                     let mut update_track_settings = proto::UpdateTrackSettings {
                         track_sids: vec![publication.sid().into()],
                         disabled: !publication.is_enabled(),

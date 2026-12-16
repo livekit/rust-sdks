@@ -65,6 +65,7 @@ pub use crate::rtc_engine::HoldSignalCloses;
 pub use crate::rtc_engine::SimulateScenario;
 use crate::{
     e2ee::data_track::{DataTrackDecryptionProvider, DataTrackEncryptionProvider},
+    options::FecProtection,
     participant::ConnectionQuality,
     prelude::*,
     registered_audio_filter_plugins,
@@ -463,6 +464,14 @@ pub struct RoomOptions {
     /// before `connect` returns. If any of them fails to publish, the room is closed and
     /// `connect` returns the error. Each track may be listed only once.
     pub publish_tracks: Vec<(LocalTrack, TrackPublishOptions)>,
+    /// Negotiate FlexFEC for video, `true` by default.
+    ///
+    /// When enabled, published video tracks without simulcast send repair packets as set by
+    /// [`TrackPublishOptions::fec`], which defaults to adaptive, and subscribed video tracks
+    /// request adaptive repairs from the server until changed with
+    /// [`RemoteTrackPublication::set_fec_protection`]. When disabled, `flexfec-03` is not
+    /// negotiated in either direction and per-track FEC protection is ignored.
+    pub flex_fec: bool,
 }
 
 impl Default for RoomOptions {
@@ -482,6 +491,7 @@ impl Default for RoomOptions {
             connect_timeout: SIGNAL_CONNECT_TIMEOUT,
             data_stream: Default::default(),
             publish_tracks: Vec::new(),
+            flex_fec: true,
         }
     }
 }
@@ -552,6 +562,10 @@ pub(crate) struct RoomSession {
     /// Publication events received while `connect` registers the join-time publications they
     /// may refer to; `None` once they are handled directly.
     deferred_publication_events: Mutex<Option<Vec<PublicationEvent>>>,
+    /// FEC protection the application requested for remote video tracks before a full
+    /// reconnect, keyed by track SID. The SFU forgets subscription settings with the old
+    /// session, so each entry is restored when the same track is published again.
+    fec_protections_to_restore: Arc<Mutex<HashMap<TrackSid, FecProtection>>>,
 }
 
 /// A server event about a local track publication.
@@ -721,6 +735,7 @@ impl Room {
                 signal_options,
                 join_retries: options.join_retries,
                 single_peer_connection: options.single_peer_connection,
+                flex_fec: options.flex_fec,
             },
             Some(e2ee_manager.clone()),
             join_publish_tracks,
@@ -892,6 +907,7 @@ impl Room {
             disconnected: AtomicBool::new(false),
             closing: AtomicBool::new(false),
             deferred_publication_events: Mutex::new((!publish_tracks.is_empty()).then(Vec::new)),
+            fec_protections_to_restore: Default::default(),
         });
         inner.local_participant.set_session(Arc::downgrade(&inner));
 
@@ -1104,6 +1120,22 @@ impl Room {
     #[cfg(feature = "__lk-e2e-test")]
     pub fn hold_signal_closes(&self, until: HoldSignalCloses) {
         self.inner.rtc_engine.hold_signal_closes(until);
+    }
+
+    /// Test-only: the current answer of every peer connection, which holds what was negotiated.
+    #[cfg(feature = "__lk-e2e-test")]
+    pub fn current_answers(&self) -> Vec<String> {
+        let session = self.inner.rtc_engine.session();
+        std::iter::once(session.publisher())
+            .chain(session.subscriber())
+            .flat_map(|transport| {
+                let pc = transport.peer_connection();
+                [pc.current_local_description(), pc.current_remote_description()]
+            })
+            .flatten()
+            .filter(|sdp| sdp.sdp_type() == libwebrtc::session_description::SdpType::Answer)
+            .map(|sdp| sdp.to_string())
+            .collect()
     }
 
     /// Test-only: how many signal closes are held.
@@ -2018,6 +2050,18 @@ impl RoomSession {
 
         // Remove existing participants/subscriptions on full reconnect
         let participants = self.remote_participants.read().clone();
+
+        // Remember requested FEC protection, so it can be restored on the new session. Entries
+        // for tracks that do not come back are replaced on the next full reconnect.
+        let fec_protections = participants
+            .values()
+            .flat_map(|participant| participant.track_publications())
+            .filter_map(|(sid, publication)| {
+                publication.requested_fec_protection().map(|protection| (sid, protection))
+            })
+            .collect();
+        *self.fec_protections_to_restore.lock() = fec_protections;
+
         for (_, participant) in participants.iter() {
             self.clone().handle_participant_disconnect(participant.clone());
         }
@@ -2475,7 +2519,16 @@ impl RoomSession {
 
         participant.on_track_published({
             let dispatcher = self.dispatcher.clone();
+            let fec_protections_to_restore = self.fec_protections_to_restore.clone();
+            let flex_fec = self.options.flex_fec;
             move |participant, publication| {
+                // Set before the subscription has a track, so it is sent once it does: the
+                // protection requested before a full reconnect, else adaptive.
+                let restored = fec_protections_to_restore.lock().remove(&publication.sid());
+                if flex_fec && publication.kind() == TrackKind::Video {
+                    publication
+                        .set_fec_protection(restored.unwrap_or_else(FecProtection::adaptive));
+                }
                 dispatcher.dispatch(&RoomEvent::TrackPublished { participant, publication });
             }
         });

@@ -212,13 +212,24 @@ impl PeerTransport {
         Ok(())
     }
 
+    /// Answers `offer`. Without `flex_fec`, video receivers do not negotiate `flexfec-03`.
     pub async fn create_anwser(
         &self,
         offer: SessionDescription,
         options: AnswerOptions,
+        flex_fec: bool,
     ) -> EngineResult<SessionDescription> {
         let offer_sdp = offer.to_string();
         self.set_remote_description(offer).await?;
+        if !flex_fec {
+            for transceiver in self.peer_connection().transceivers() {
+                let receives_video =
+                    matches!(transceiver.receiver().track(), Some(MediaStreamTrack::Video(_)));
+                if receives_video && transceiver.direction() == RtpTransceiverDirection::RecvOnly {
+                    super::rtc_session::exclude_flexfec_from_receiver(&transceiver);
+                }
+            }
+        }
         let answer = self.peer_connection().create_answer(options).await?;
         let answer = Self::munge_opus_nack_for_answer(&answer.to_string(), &offer_sdp)
             .and_then(|munged| Self::parse_munged(&munged, answer.sdp_type()))
@@ -1529,7 +1540,8 @@ a=rtpmap:0 PCMU/8000\r\n"
                 proto::SignalTarget::Subscriber,
                 /* single_pc_mode= */ false,
             );
-            let answer = transport.create_anwser(offer, AnswerOptions::default()).await.unwrap();
+            let answer =
+                transport.create_anwser(offer, AnswerOptions::default(), true).await.unwrap();
             assert_eq!(audio_nack(&answer.to_string()), [offer_nack], "offer_nack={offer_nack}");
             let local = transport.peer_connection().current_local_description().unwrap();
             assert_eq!(audio_nack(&local.to_string()), [offer_nack]);
