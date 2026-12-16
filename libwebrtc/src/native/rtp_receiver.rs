@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::time::Duration;
+
 use cxx::SharedPtr;
 use tokio::sync::oneshot;
 use webrtc_sys::rtp_receiver as sys_rr;
@@ -77,5 +79,45 @@ impl RtpReceiver {
 
     pub fn parameters(&self) -> RtpParameters {
         self.sys_handle.get_parameters().into()
+    }
+
+    pub fn set_jitter_buffer_minimum_delay(&self, delay: Option<Duration>) {
+        self.sys_handle.set_jitter_buffer_minimum_delay(
+            delay.is_some(),
+            delay.map_or(0.0, |d| d.as_secs_f64()),
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use crate::{
+        peer_connection_factory::{PeerConnectionFactory, RtcConfiguration},
+        rtp_transceiver::{RtpTransceiverDirection, RtpTransceiverInit},
+        MediaType,
+    };
+
+    #[tokio::test]
+    async fn set_jitter_buffer_minimum_delay() {
+        let factory = PeerConnectionFactory::default();
+        let pc = factory.create_peer_connection(RtcConfiguration::default()).unwrap();
+        let transceiver = pc
+            .add_transceiver_for_media(
+                MediaType::Audio,
+                RtpTransceiverInit {
+                    direction: RtpTransceiverDirection::RecvOnly,
+                    stream_ids: vec![],
+                    send_encodings: vec![],
+                },
+            )
+            .unwrap();
+
+        // Before negotiation the receiver keeps the value for its media channel.
+        let receiver = transceiver.receiver();
+        receiver.set_jitter_buffer_minimum_delay(Some(Duration::from_millis(40)));
+        receiver.set_jitter_buffer_minimum_delay(None);
+        pc.close();
     }
 }
