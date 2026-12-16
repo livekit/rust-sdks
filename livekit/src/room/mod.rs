@@ -469,7 +469,9 @@ pub struct RoomOptions {
     /// When enabled, published video tracks without simulcast send repair packets as set by
     /// [`TrackPublishOptions::fec`], which defaults to adaptive, and subscribed video tracks
     /// request adaptive repairs from the server until changed with
-    /// [`RemoteTrackPublication::set_fec_protection`]. When disabled, `flexfec-03` is not
+    /// [`RemoteTrackPublication::set_fec_protection`]. With `adaptive_stream`, subscribed tracks
+    /// make no request until the app sets one, so the default does not change the video layer
+    /// the server picks. When disabled, `flexfec-03` is not
     /// negotiated in either direction and per-track FEC protection is ignored.
     pub flex_fec: bool,
 }
@@ -2512,6 +2514,7 @@ impl RoomSession {
             attributes,
             joined_at,
             self.options.auto_subscribe,
+            self.options.adaptive_stream,
             permission,
             client_protocol,
             capabilities,
@@ -2523,11 +2526,13 @@ impl RoomSession {
             let flex_fec = self.options.flex_fec;
             move |participant, publication| {
                 // Set before the subscription has a track, so it is sent once it does: the
-                // protection requested before a full reconnect, else adaptive.
+                // protection requested before a full reconnect, else the adaptive default.
                 let restored = fec_protections_to_restore.lock().remove(&publication.sid());
                 if flex_fec && publication.kind() == TrackKind::Video {
-                    publication
-                        .set_fec_protection(restored.unwrap_or_else(FecProtection::adaptive));
+                    match restored {
+                        Some(protection) => publication.set_fec_protection(protection),
+                        None => publication.set_default_fec_protection(FecProtection::adaptive()),
+                    }
                 }
                 dispatcher.dispatch(&RoomEvent::TrackPublished { participant, publication });
             }

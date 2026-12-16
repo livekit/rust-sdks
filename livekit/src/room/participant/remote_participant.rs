@@ -22,7 +22,7 @@ use std::{
 use libwebrtc::prelude::*;
 use livekit_protocol as proto;
 use parking_lot::Mutex;
-use tokio::time::timeout;
+use tokio::{sync::watch, time::timeout};
 
 use super::{
     ClientCapability, ConnectionQuality, ParticipantInner, ParticipantKind, ParticipantKindDetail,
@@ -52,6 +52,7 @@ struct RemoteEvents {
 struct RemoteInfo {
     events: Arc<RemoteEvents>,
     auto_subscribe: bool, // better way to access this from room?
+    adaptive_stream: bool,
     /// Serializes publication mutation with teardown; true permanently rejects new updates.
     closed: Mutex<bool>,
 }
@@ -86,6 +87,7 @@ impl RemoteParticipant {
         attributes: HashMap<String, String>,
         joined_at: i64,
         auto_subscribe: bool,
+        adaptive_stream: bool,
         permission: Option<proto::ParticipantPermission>,
         client_protocol: i32,
         capabilities: Vec<ClientCapability>,
@@ -109,6 +111,7 @@ impl RemoteParticipant {
             remote: Arc::new(RemoteInfo {
                 events: Default::default(),
                 auto_subscribe,
+                adaptive_stream,
                 closed: Mutex::new(false),
             }),
         }
@@ -546,41 +549,41 @@ impl RemoteParticipant {
 
         publication.on_fec_protection_changed({
             let rtc_engine = self.inner.rtc_engine.clone();
-            move |publication, protection| {
+            let adaptive_stream = self.remote.adaptive_stream;
+            // One task per publication sends the updates in order, always the latest one. It
+            // starts with the first update and ends when this callback, which owns the sender, is
+            // dropped.
+            let sender: Mutex<Option<watch::Sender<proto::UpdateTrackSettings>>> = Mutex::new(None);
+            move |publication, _| {
+                let Some(update) = fec_track_settings(&publication, adaptive_stream) else {
+                    return;
+                };
                 if !rtc_engine.flex_fec() {
                     log::warn!(
-                        "ignoring FEC protection {protection:?} for track {}: FlexFEC is disabled in the room options",
+                        "ignoring FEC protection {:?} for track {}: FlexFEC is disabled in the room options",
+                        update.fec,
                         publication.sid()
                     );
                     return;
                 }
+                let mut sender = sender.lock();
+                if let Some(sender) = sender.as_ref() {
+                    sender.send_replace(update);
+                    return;
+                }
+                let (tx, mut rx) = watch::channel(update);
+                *sender = Some(tx);
                 let rtc_engine = rtc_engine.clone();
                 tokio::spawn(async move {
-                    // The SFU replaces every setting but FEC on each update, so
-                    // repeat the current state alongside the new protection: the
-                    // requested quality if the app set one, else the dimensions.
-                    // Requests are sent from separate tasks, which may run out of order: send
-                    // the latest protection, so the last update to arrive carries it.
-                    let protection = publication.requested_fec_protection().unwrap_or(protection);
-                    let mut update_track_settings = proto::UpdateTrackSettings {
-                        track_sids: vec![publication.sid().into()],
-                        disabled: !publication.is_enabled(),
-                        fec: Some(protection.into()),
-                        ..Default::default()
-                    };
-                    if let Some(quality) = publication.requested_video_quality() {
-                        update_track_settings.quality = proto::VideoQuality::from(quality).into();
-                    } else {
-                        let TrackDimension(width, height) = publication.dimension();
-                        update_track_settings.width = width;
-                        update_track_settings.height = height;
+                    loop {
+                        let update = rx.borrow_and_update().clone();
+                        let _ = rtc_engine
+                            .send_request(proto::signal_request::Message::TrackSetting(update))
+                            .await;
+                        if rx.changed().await.is_err() {
+                            break;
+                        }
                     }
-
-                    rtc_engine
-                        .send_request(proto::signal_request::Message::TrackSetting(
-                            update_track_settings,
-                        ))
-                        .await
                 });
             }
         });
@@ -599,6 +602,7 @@ impl RemoteParticipant {
             publication.on_subscription_update_needed(|_, _| {});
             publication.on_subscribed(|_, _| {});
             publication.on_unsubscribed(|_, _| {});
+            publication.on_fec_protection_changed(|_, _| {});
         }
 
         publication
@@ -704,5 +708,108 @@ impl RemoteParticipant {
             &super::Participant::Remote(self.clone()),
             is_encrypted,
         );
+    }
+}
+
+/// Builds the track settings that carry the publication's FEC protection, or `None` when the room
+/// default would be sent with adaptive stream on.
+///
+/// The SFU replaces every setting but FEC on each update, so the update repeats the current state:
+/// the quality or dimensions the app requested. Without either it never sends the publisher's
+/// dimensions, which would raise the layer: with adaptive stream on, the room default is not sent
+/// at all, so the SFU keeps its initial layer, and a request from the app leaves the quality at
+/// its default, the low layer adaptive stream starts on; with it off, it requests the high layer,
+/// as a subscription does by default.
+fn fec_track_settings(
+    publication: &RemoteTrackPublication,
+    adaptive_stream: bool,
+) -> Option<proto::UpdateTrackSettings> {
+    if adaptive_stream && publication.requested_fec_protection().is_none() {
+        return None;
+    }
+    let protection = publication.fec_protection()?;
+    let mut update = proto::UpdateTrackSettings {
+        track_sids: vec![publication.sid().into()],
+        disabled: !publication.is_enabled(),
+        fec: Some(protection.into()),
+        ..Default::default()
+    };
+    if let Some(quality) = publication.requested_video_quality() {
+        update.quality = proto::VideoQuality::from(quality).into();
+    } else if let Some(TrackDimension(width, height)) = publication.requested_video_dimensions() {
+        update.width = width;
+        update.height = height;
+    } else if !adaptive_stream {
+        update.quality = proto::VideoQuality::High.into();
+    }
+    Some(update)
+}
+
+#[cfg(test)]
+mod tests {
+    use livekit_protocol as proto;
+
+    use super::fec_track_settings;
+    use crate::{
+        options::{FecProtection, FecProtectionLevel},
+        prelude::*,
+        track::VideoQuality,
+    };
+
+    /// A simulcast track whose info carries the publisher's 1080p dimensions.
+    fn video_publication() -> RemoteTrackPublication {
+        let info = proto::TrackInfo {
+            sid: "TR_video".into(),
+            r#type: proto::TrackType::Video as i32,
+            simulcast: true,
+            width: 1920,
+            height: 1080,
+            ..Default::default()
+        };
+        RemoteTrackPublication::new(info, None, true)
+    }
+
+    #[test]
+    fn default_fec_requests_the_high_layer_without_adaptive_stream() {
+        let publication = video_publication();
+        publication.set_default_fec_protection(FecProtection::adaptive());
+
+        let update = fec_track_settings(&publication, false).unwrap();
+        assert_eq!(update.fec, Some(FecProtection::adaptive().into()));
+        assert_eq!(update.quality, proto::VideoQuality::High as i32);
+        assert_eq!((update.width, update.height), (0, 0));
+    }
+
+    /// With adaptive stream the SFU starts on a low layer; the default must not raise it.
+    #[test]
+    fn default_fec_is_not_sent_with_adaptive_stream() {
+        let publication = video_publication();
+        publication.set_default_fec_protection(FecProtection::adaptive());
+        assert!(fec_track_settings(&publication, true).is_none());
+
+        let protection = FecProtection::fixed(FecProtectionLevel::High);
+        publication.set_fec_protection(protection);
+        let update = fec_track_settings(&publication, true).unwrap();
+        assert_eq!(update.fec, Some(protection.into()));
+        assert_eq!(update.quality, proto::VideoQuality::Low as i32);
+        assert_eq!((update.width, update.height), (0, 0));
+    }
+
+    #[test]
+    fn fec_repeats_the_requested_quality() {
+        let publication = video_publication();
+        publication.set_fec_protection(FecProtection::adaptive());
+        publication.set_video_quality(VideoQuality::Medium);
+
+        for adaptive_stream in [false, true] {
+            let update = fec_track_settings(&publication, adaptive_stream).unwrap();
+            assert_eq!(update.quality, proto::VideoQuality::Medium as i32);
+            assert_eq!((update.width, update.height), (0, 0));
+        }
+    }
+
+    #[test]
+    fn fec_without_protection_sends_nothing() {
+        assert!(fec_track_settings(&video_publication(), false).is_none());
     }
 }

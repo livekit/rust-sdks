@@ -21,6 +21,10 @@
 //! cargo test -p livekit --features "__lk-e2e-test,native-tls" --test flexfec_test \
 //!   -- --nocapture --test-threads=1
 //! ```
+//!
+//! `subscriber_adaptive_under_loss` also needs packet loss on the path to the subscriber, set up
+//! outside the test (for example with `tc netem` on Linux), and runs only when
+//! `LIVEKIT_FEC_LOSS_TEST=1` says it is in place.
 
 #[cfg(feature = "__lk-e2e-test")]
 use {
@@ -126,15 +130,23 @@ async fn wait_subscribed(
     .await?
 }
 
+/// Runs a full reconnect and returns the publications the room republished during it.
 #[cfg(feature = "__lk-e2e-test")]
-async fn full_reconnect(room: &Room, events: &mut UnboundedReceiver<RoomEvent>) -> Result<()> {
+async fn full_reconnect(
+    room: &Room,
+    events: &mut UnboundedReceiver<RoomEvent>,
+) -> Result<Vec<LocalTrackPublication>> {
     room.simulate_scenario(SimulateScenario::FullReconnect)
         .await
         .map_err(|e| anyhow!("simulate_scenario failed: {e:?}"))?;
     timeout(Duration::from_secs(30), async {
+        let mut republished = Vec::new();
         while let Some(event) = events.recv().await {
             match event {
-                RoomEvent::Reconnected => return Ok(()),
+                RoomEvent::LocalTrackRepublished { publication, .. } => {
+                    republished.push(publication)
+                }
+                RoomEvent::Reconnected => return Ok(republished),
                 RoomEvent::Disconnected { reason } => bail!("disconnected: {reason:?}"),
                 _ => {}
             }
@@ -166,6 +178,18 @@ async fn inbound_fec_ratio(label: &str, track: &RemoteVideoTrack) -> Result<f64>
     let ratio = fec as f64 / media as f64;
     log::info!("{label}: media={media} fec={fec} ratio={ratio:.3}");
     Ok(ratio)
+}
+
+/// Width of the frames decoded on `track` once the subscription has settled.
+#[cfg(feature = "__lk-e2e-test")]
+async fn received_width(track: &RemoteVideoTrack) -> Result<u32> {
+    time::sleep(SETTLE + MEASURE).await;
+    for stats in track.get_stats().await? {
+        if let RtcStats::InboundRtp(s) = stats {
+            return Ok(s.inbound.frame_width);
+        }
+    }
+    bail!("no inbound-rtp stats")
 }
 
 /// Total FlexFEC packets the server received from publishers, from its Prometheus metrics at
@@ -230,6 +254,14 @@ fn room_options(flex_fec: bool, single_peer_connection: bool) -> TestRoomOptions
     let mut options = RoomOptions::default();
     options.flex_fec = flex_fec;
     options.single_peer_connection = single_peer_connection;
+    options.into()
+}
+
+#[cfg(feature = "__lk-e2e-test")]
+fn adaptive_stream_options(flex_fec: bool) -> TestRoomOptions {
+    let mut options = RoomOptions::default();
+    options.flex_fec = flex_fec;
+    options.adaptive_stream = true;
     options.into()
 }
 
@@ -397,9 +429,103 @@ async fn publisher_fec_after_full_reconnect() -> Result<()> {
     }
     assert!(fixed >= 0.2, "fixed HIGH sends repairs");
 
-    full_reconnect(&pub_room, &mut pub_events).await?;
+    let republished = full_reconnect(&pub_room, &mut pub_events).await?;
     let after =
         upstream_fec_ratio("publisher, after full reconnect", &noise.track).await?.unwrap_or(0.0);
     assert!(after >= 0.2, "repairs continue after a full reconnect");
+
+    // The publication from before the reconnect no longer drives a sender; its replacement does.
+    assert!(
+        noise.publication.set_fec_protection(FecProtection::DISABLED).is_err(),
+        "the replaced publication rejects FEC changes"
+    );
+    let [publication] = republished.as_slice() else {
+        bail!("expected one republished track, got {}", republished.len());
+    };
+    publication.set_fec_protection(FecProtection::DISABLED)?;
+    let disabled =
+        upstream_fec_ratio("publisher, republished, disabled", &noise.track).await?.unwrap_or(0.0);
+    assert_eq!(disabled, 0.0, "the republished publication changes the protection");
+    Ok(())
+}
+
+/// Protection changes made in quick succession take effect in order: the last one wins.
+#[cfg(feature = "__lk-e2e-test")]
+#[test_log::test(tokio::test(flavor = "multi_thread", worker_threads = 4))]
+async fn subscriber_latest_protection_wins() -> Result<()> {
+    let mut rooms = test_rooms(2).await?;
+    let (_sub_room, mut sub_events) = rooms.pop().unwrap();
+    let (pub_room, _pub_events) = rooms.pop().unwrap();
+
+    let _noise = publish_noise(&pub_room, false, Some(FecProtection::DISABLED)).await?;
+    let (track, publication) = wait_subscribed(&mut sub_events).await?;
+
+    let high = FecProtection::fixed(FecProtectionLevel::High);
+    for protection in [FecProtection::DISABLED, high, FecProtection::DISABLED, high] {
+        publication.set_fec_protection(protection);
+    }
+    let fixed = inbound_fec_ratio("subscriber, last request fixed HIGH", &track).await?;
+    if fixed == 0.0 {
+        log::warn!("skipping: the server sends no downstream FlexFEC");
+        return Ok(());
+    }
+    assert!(fixed >= 0.2, "the last request, fixed HIGH, is in effect");
+
+    for protection in [high, FecProtection::DISABLED, high, FecProtection::DISABLED] {
+        publication.set_fec_protection(protection);
+    }
+    let disabled = inbound_fec_ratio("subscriber, last request disabled", &track).await?;
+    assert_eq!(disabled, 0.0, "the last request, disabled, is in effect");
+    Ok(())
+}
+
+/// With adaptive stream, the default FEC request does not change the layer the SFU picks for a
+/// simulcast track the app made no resolution request for.
+#[cfg(feature = "__lk-e2e-test")]
+#[test_log::test(tokio::test)]
+async fn default_fec_keeps_the_adaptive_stream_layer() -> Result<()> {
+    let mut widths = Vec::new();
+    for flex_fec in [false, true] {
+        let mut rooms = test_rooms_with_options([
+            room_options(flex_fec, false),
+            adaptive_stream_options(flex_fec),
+        ])
+        .await?;
+        let (_sub_room, mut sub_events) = rooms.pop().unwrap();
+        let (pub_room, _pub_events) = rooms.pop().unwrap();
+
+        let _noise = publish_noise(&pub_room, true, None).await?;
+        let (track, _publication) = wait_subscribed(&mut sub_events).await?;
+        let width = received_width(&track).await?;
+        log::info!("adaptive stream, flex_fec={flex_fec}: width={width}");
+        widths.push(width);
+    }
+    assert_eq!(widths[0], widths[1], "the default FEC request leaves the layer unchanged");
+    Ok(())
+}
+
+/// Under loss, the default adaptive protection sends repairs, and disabling it stops them.
+#[cfg(feature = "__lk-e2e-test")]
+#[test_log::test(tokio::test)]
+async fn subscriber_adaptive_under_loss() -> Result<()> {
+    if std::env::var("LIVEKIT_FEC_LOSS_TEST").as_deref() != Ok("1") {
+        log::warn!("skipping: LIVEKIT_FEC_LOSS_TEST=1 is not set, so no loss is simulated");
+        return Ok(());
+    }
+    let mut rooms = test_rooms(2).await?;
+    let (_sub_room, mut sub_events) = rooms.pop().unwrap();
+    let (pub_room, _pub_events) = rooms.pop().unwrap();
+
+    let _noise = publish_noise(&pub_room, false, Some(FecProtection::DISABLED)).await?;
+    let (track, publication) = wait_subscribed(&mut sub_events).await?;
+
+    // The SFU raises adaptive protection once it sees the loss reported by the subscriber.
+    inbound_fec_ratio("subscriber, default adaptive under loss (warm-up)", &track).await?;
+    let adaptive = inbound_fec_ratio("subscriber, default adaptive under loss", &track).await?;
+    publication.set_fec_protection(FecProtection::DISABLED);
+    let disabled = inbound_fec_ratio("subscriber, disabled under loss", &track).await?;
+
+    assert!(adaptive > 0.0, "adaptive protection sends repairs under loss");
+    assert_eq!(disabled, 0.0, "disabling stops the repairs");
     Ok(())
 }
