@@ -98,6 +98,7 @@ class PeerConnectionFactory {
   webrtc::Environment env_;
 };
 
+void set_field_trials(rust::Str field_trials);
 std::shared_ptr<PeerConnectionFactory> create_peer_connection_factory();
 std::shared_ptr<PeerConnectionFactory>
 create_peer_connection_factory_with_zero_playout_delay();

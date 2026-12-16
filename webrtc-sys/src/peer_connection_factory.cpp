@@ -16,7 +16,10 @@
 
 #include "livekit/peer_connection_factory.h"
 
+#include <algorithm>
 #include <memory>
+#include <mutex>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -133,11 +136,58 @@ class CompositeFieldTrials final : public webrtc::FieldTrialsView {
   std::vector<std::unique_ptr<webrtc::FieldTrialsView>> views_;
 };
 
+// Field trials set with set_field_trials(), in the
+// "Name1/Value1/Name2/Value2/" format of webrtc::FieldTrials.
+std::mutex g_field_trials_mutex;
+std::string g_field_trials;
+
+// webrtc::FieldTrials is not part of the prebuilt libwebrtc, so the string is
+// parsed here.
+class StringFieldTrials final : public webrtc::FieldTrialsView {
+ public:
+  explicit StringFieldTrials(std::string trials) : trials_(std::move(trials)) {}
+
+  std::string Lookup(absl::string_view key) const override {
+    absl::string_view rest(trials_);
+    while (!rest.empty()) {
+      size_t name_end = rest.find('/');
+      if (name_end == absl::string_view::npos) {
+        break;
+      }
+      size_t value_end = rest.find('/', name_end + 1);
+      if (value_end == absl::string_view::npos) {
+        value_end = rest.size();
+      }
+      if (rest.substr(0, name_end) == key) {
+        return std::string(
+            rest.substr(name_end + 1, value_end - name_end - 1));
+      }
+      rest.remove_prefix(std::min(value_end + 1, rest.size()));
+    }
+    return "";
+  }
+
+  std::unique_ptr<webrtc::FieldTrialsView> CreateCopy() const override {
+    return std::make_unique<StringFieldTrials>(trials_);
+  }
+
+ private:
+  std::string trials_;
+};
+
 // FlexFEC, zero_playout_delay, and enable_warp are independent and may all be
 // enabled; compose their views into one.
 webrtc::Environment CreateEnvironment(bool zero_playout_delay,
                                       bool enable_warp) {
   std::vector<std::unique_ptr<webrtc::FieldTrialsView>> views;
+  {
+    // First, so that the application's trials take precedence.
+    std::lock_guard<std::mutex> lock(g_field_trials_mutex);
+    if (!g_field_trials.empty()) {
+      RTC_LOG(LS_INFO) << "WebRTC field trials: " << g_field_trials;
+      views.push_back(std::make_unique<StringFieldTrials>(g_field_trials));
+    }
+  }
   // Always advertise and accept FlexFEC repair streams. How much protection a
   // sender generates is set per track through RtpParameters::fec_protection.
   views.push_back(std::make_unique<EnableFlexFecFieldTrials>());
@@ -153,6 +203,11 @@ webrtc::Environment CreateEnvironment(bool zero_playout_delay,
 }
 
 }  // namespace
+
+void set_field_trials(rust::Str field_trials) {
+  std::lock_guard<std::mutex> lock(g_field_trials_mutex);
+  g_field_trials = std::string(field_trials);
+}
 
 class PeerConnectionObserver;
 

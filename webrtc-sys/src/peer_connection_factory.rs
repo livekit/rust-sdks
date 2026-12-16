@@ -88,6 +88,10 @@ pub mod ffi {
         type PeerConnection = crate::peer_connection::ffi::PeerConnection;
         type PeerConnectionFactory;
 
+        /// Sets WebRTC field trials, as `"Name1/Value1/Name2/Value2/"`, for every
+        /// [`PeerConnectionFactory`] created afterwards. They take precedence over
+        /// the trials the factory sets itself; an empty string clears them.
+        fn set_field_trials(field_trials: &str);
         fn create_peer_connection_factory() -> SharedPtr<PeerConnectionFactory>;
         fn create_peer_connection_factory_with_zero_playout_delay(
         ) -> SharedPtr<PeerConnectionFactory>;
@@ -326,5 +330,31 @@ impl PeerConnectionObserverWrapper {
 
     fn on_interesting_usage(&self, usage_pattern: i32) {
         self.observer.on_interesting_usage(usage_pattern);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ffi::{create_peer_connection_factory, set_field_trials};
+    use crate::webrtc::ffi::MediaType;
+
+    fn sends_flexfec() -> bool {
+        create_peer_connection_factory()
+            .rtp_sender_capabilities(MediaType::Video)
+            .codecs
+            .iter()
+            .any(|codec| codec.name.eq_ignore_ascii_case("flexfec-03"))
+    }
+
+    #[test]
+    fn field_trials_take_precedence() {
+        assert!(sends_flexfec(), "the factory enables FlexFEC by default");
+
+        set_field_trials("WebRTC-Unrelated/Enabled/WebRTC-FlexFEC-03-Advertised/Disabled/");
+        let disabled = !sends_flexfec();
+        set_field_trials("");
+
+        assert!(disabled, "set_field_trials should override the factory's own trials");
+        assert!(sends_flexfec(), "an empty string should clear the trials");
     }
 }
