@@ -21,30 +21,21 @@
 
 use std::{
     collections::VecDeque,
-    sync::{
-        atomic::{AtomicUsize, Ordering},
-        LazyLock,
-    },
+    sync::atomic::{AtomicUsize, Ordering},
 };
 
 use log::{Level, LevelFilter};
-
-/// Converts a condition into the answer of a kio wait predicate.
-fn ready_if(condition: bool) -> std::task::Poll<()> {
-    if condition {
-        std::task::Poll::Ready(())
-    } else {
-        std::task::Poll::Pending
-    }
-}
 
 /// Largest number of entries that wait for the consumer.
 // ponytail: fixed bound, the oldest entry goes first. Make it an argument if a host needs more.
 const MAX_ENTRIES: usize = 1024;
 
 static FILTER: AtomicUsize = AtomicUsize::new(LevelFilter::Off as usize);
-/// kio wakes the consumer after each new entry.
-static ENTRIES: LazyLock<kio::Shared<VecDeque<LogForwardEntry>>> = LazyLock::new(Default::default);
+static ENTRIES: parking_lot::Mutex<VecDeque<LogForwardEntry>> =
+    parking_lot::Mutex::new(VecDeque::new());
+/// Wakes the consumer after each new entry. It keeps one wake for a consumer that is not
+/// waiting yet.
+static ADDED: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
 /// Returns `true` when a record of `level` is forwarded.
 pub(crate) fn enabled(level: Level) -> bool {
@@ -63,11 +54,15 @@ pub(crate) fn observe(record: &log::Record) {
         line: record.line(),
         message: record.args().to_string(),
     };
-    let mut entries = ENTRIES.lock();
-    if entries.len() >= MAX_ENTRIES {
-        entries.pop_front();
+    {
+        let mut entries = ENTRIES.lock();
+        if entries.len() >= MAX_ENTRIES {
+            entries.pop_front();
+        }
+        entries.push_back(entry);
     }
-    entries.push_back(entry);
+    // After the unlock: the wake can run the consumer inline.
+    ADDED.notify_one();
 }
 
 /// Starts log forwarding, or changes its level.
@@ -87,7 +82,12 @@ pub(crate) fn log_forward_bootstrap(level: LevelFilter) {
 /// surface never returns `None`.
 #[uniffi::export]
 pub(crate) async fn log_forward_receive() -> Option<LogForwardEntry> {
-    ENTRIES.wait(|entries| ready_if(!entries.is_empty())).await.pop_front()
+    loop {
+        if let Some(entry) = ENTRIES.lock().pop_front() {
+            return Some(entry);
+        }
+        ADDED.notified().await;
+    }
 }
 
 /// Filters process-wide diagnostics independently from Room event and state lifetimes.

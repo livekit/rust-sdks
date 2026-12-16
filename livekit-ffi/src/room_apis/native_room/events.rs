@@ -24,9 +24,7 @@ use parking_lot::Mutex;
 use tokio::sync::mpsc::{self, UnboundedReceiver};
 use tokio_util::sync::CancellationToken;
 
-use super::{
-    FfiPublication, NativeConnectionState, NativeDataPacket, NativeRoomEvent, NativeRpcInvocation,
-};
+use super::{FfiPublication, NativeDataPacket, NativeRoomEvent, NativeRpcInvocation};
 use crate::data_track::remote::RemoteDataTrack;
 
 /// Most incoming RPC requests that wait for the consumer.
@@ -116,14 +114,9 @@ impl FfiRoomEvents {
         use NativeRoomEvent as Out;
         let remote = |p: RemoteParticipant| Arc::new(Participant::Remote(p));
         Some(match event {
-            RoomEvent::ConnectionStateChanged(state) => Out::ConnectionStateChanged {
-                state: match state {
-                    ConnectionState::Connected => NativeConnectionState::Connected,
-                    ConnectionState::Reconnecting => NativeConnectionState::Reconnecting,
-                    // `Disconnected` carries the reason and arrives next.
-                    ConnectionState::Disconnected => return None,
-                },
-            },
+            // `Disconnected` carries the reason and arrives next.
+            RoomEvent::ConnectionStateChanged(ConnectionState::Disconnected) => return None,
+            RoomEvent::ConnectionStateChanged(state) => Out::ConnectionStateChanged { state },
             RoomEvent::Disconnected { reason } => Out::Disconnected { reason: reason.into() },
             RoomEvent::RoomMetadataChanged { old_metadata, metadata } => {
                 let mut room = self.room.upgrade()?.info();
@@ -285,8 +278,24 @@ impl FfiRoomEvents {
                     participant: participant.map(remote),
                 },
             },
-            // `Reconnecting` and `Reconnected` repeat `ConnectionStateChanged`.
-            _ => return None,
+            // `connect_room` consumed `Connected`. The next two repeat `ConnectionStateChanged`.
+            RoomEvent::Connected { .. } | RoomEvent::Reconnecting | RoomEvent::Reconnected => {
+                return None
+            }
+            // The raw parts of a stream. The readers of the `…StreamOpened` events carry them.
+            RoomEvent::StreamHeaderReceived { .. }
+            | RoomEvent::StreamChunkReceived { .. }
+            | RoomEvent::StreamTrailerReceived { .. } => return None,
+            // ponytail: not exported. Add a variant when a binding needs one of these.
+            RoomEvent::LocalTrackSubscribed { .. }
+            | RoomEvent::TranscriptionReceived { .. }
+            | RoomEvent::ChatMessage { .. }
+            | RoomEvent::DataChannelBufferedAmountLowThresholdChanged { .. } => return None,
+            // `RoomEvent` is non-exhaustive: a new core event shows here, and is not lost silently.
+            other => {
+                log::warn!("room event without a binding: {other:?}");
+                return None;
+            }
         })
     }
 }

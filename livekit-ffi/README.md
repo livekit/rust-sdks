@@ -193,7 +193,7 @@ was sent or acknowledged by the SFU. Current core
 may retain stale permission/attached-track status after revoking an existing subscription;
 the wrapper does not synthesize status or callbacks to conceal that limit.
 
-`Room.set_publication_video_quality(publication, VideoQuality::{Low, Medium, High})`
+`TrackPublication.set_video_quality(VideoQuality::{Low, Medium, High})`
 requires a remote video publication and requests the highest acceptable simulcast
 layer. Core ignores requests for non-simulcast tracks and may select lower quality
 under bandwidth pressure. This does not add FPS, volume or server-layer diagnostics.
@@ -227,6 +227,12 @@ the end. `cancel()` is synchronous and ends the stream. The queue is not bounded
 core. Events carry no revision: the consumer starts from the state of `connect_room` and
 applies each event. Values are read from the core on demand and can be newer than an event.
 
+State has two reads. Membership (participants, publications, active speakers) comes through
+the events, in order. The values of one object come through `observation()`, which returns
+the core values with a revision and a `terminal` flag. A `NativeStateWait` waits for a
+revision that the caller did not see. A record holds values only, so no record repeats the
+membership.
+
 The readers (`next()` of events, `closed()`, the state waits) are polled in
 place, on the thread of the caller. No task holds a value that a dropped call could lose.
 The core sends an event only after it released its state lock, so a waker can read the room.
@@ -237,8 +243,9 @@ dropped caller aborts it, and an ordinary completion joins it.
 A track publication that the caller drops removes only its own pending registration. This
 does not retract an AddTrack request that the server already has.
 
-Publication commands validate the supplied participant/publication instances against current
-core membership after the runtime hop. Unpublish compares the expected instance at removal;
-a replaced SID cannot redirect a command. Removal may race after validation, and accepted
-commands do not promise SFU acknowledgment. Error adapters preserve core codes and convert non-exportable payloads (HTTP status,
+Publication commands are methods of the publication object, so a command acts on the
+instance that the caller holds and a replaced SID cannot redirect it. A publication that
+ended returns `Closed`. `Room.unpublish(publication)` compares the instance at removal.
+Removal may race after the check, and accepted commands do not promise SFU acknowledgment.
+Error adapters preserve core codes and convert non-exportable payloads (HTTP status,
 borrowed strings and WebRTC errors); v2 error classification belongs in Swift.

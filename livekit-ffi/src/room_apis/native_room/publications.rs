@@ -12,73 +12,60 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Commands use the supplied core association: IDs alone cannot prove publication provenance.
-use super::{live, FfiPublication, FfiRoomError, Room};
+//! Commands of one publication. Each acts on the object that the caller holds, so a command
+//! cannot reach a publication that replaced it.
+use super::{live, on_runtime, FfiRoomError, Room, VideoQuality};
 use livekit::prelude::*;
 use std::sync::Arc;
 
-fn current(room: &Room, association: &FfiPublication) -> Result<TrackPublication, FfiRoomError> {
-    if !room.contains_publication(&association.participant, &association.publication) {
-        return Err(invalid("publication is not a current member of this room"));
-    }
-    Ok(association.publication.as_ref().clone())
-}
-fn remote(
-    room: &Room,
-    association: &FfiPublication,
-) -> Result<RemoteTrackPublication, FfiRoomError> {
-    match current(room, association)? {
-        TrackPublication::Remote(value) => Ok(value),
-        _ => Err(invalid("operation requires a remote publication")),
+/// The remote publication behind `publication`, while it is published.
+///
+/// The core ignores a command after the end of a publication. This check turns that into an
+/// error. The core guard still covers a publication that ends after this check.
+fn remote(publication: &TrackPublication) -> Result<RemoteTrackPublication, FfiRoomError> {
+    match published(publication)? {
+        TrackPublication::Remote(value) => Ok(value.clone()),
+        TrackPublication::Local(_) => Err(invalid("operation requires a remote publication")),
     }
 }
 
-pub(crate) trait RoomPublications {
-    /// Mutes the supplied local instance; validation runs after the runtime hop and cannot retarget a replacement.
-    async fn set_publication_muted(
+fn published(publication: &TrackPublication) -> Result<&TrackPublication, FfiRoomError> {
+    match publication.observed_state().terminal {
+        true => Err(FfiRoomError::Closed),
+        false => Ok(publication),
+    }
+}
+
+fn video(publication: &TrackPublication) -> Result<RemoteTrackPublication, FfiRoomError> {
+    let value = remote(publication)?;
+    match value.kind() {
+        TrackKind::Video => Ok(value),
+        _ => Err(invalid("not a video publication")),
+    }
+}
+
+/// `core_objects.udl` exports these on [`TrackPublication`].
+pub(crate) trait PublicationCommands {
+    /// Mutes or unmutes a local publication.
+    async fn set_muted(self: Arc<Self>, muted: bool) -> Result<(), FfiRoomError>;
+    /// Sets whether the room wants this remote publication. The SFU does not confirm it.
+    async fn set_subscribed(self: Arc<Self>, subscribed: bool) -> Result<(), FfiRoomError>;
+    /// Pauses or resumes the subscribed track of a remote publication.
+    async fn set_enabled(self: Arc<Self>, enabled: bool) -> Result<(), FfiRoomError>;
+    /// Requests the highest simulcast layer to receive. The core can choose a lower one.
+    async fn set_video_quality(self: Arc<Self>, quality: VideoQuality) -> Result<(), FfiRoomError>;
+    /// Requests the dimensions to receive for a remote video publication.
+    async fn set_video_dimensions(
         self: Arc<Self>,
-        publication: FfiPublication,
-        muted: bool,
-    ) -> Result<(), FfiRoomError>;
-    /// Atomically removes only the expected local instance; a reused SID never selects its replacement.
-    async fn unpublish(self: Arc<Self>, publication: FfiPublication) -> Result<(), FfiRoomError>;
-    /// Sets subscription desire on the validated remote instance, not an SFU acknowledgement.
-    async fn set_publication_subscribed(
-        self: Arc<Self>,
-        publication: FfiPublication,
-        subscribed: bool,
-    ) -> Result<(), FfiRoomError>;
-    /// Toggles the captured remote track; concurrent removal cannot select a new publication.
-    async fn set_publication_enabled(
-        self: Arc<Self>,
-        publication: FfiPublication,
-        enabled: bool,
-    ) -> Result<(), FfiRoomError>;
-    /// Requests the maximum acceptable simulcast quality; core may choose a lower layer.
-    async fn set_publication_video_quality(
-        self: Arc<Self>,
-        publication: FfiPublication,
-        quality: super::VideoQuality,
-    ) -> Result<(), FfiRoomError>;
-    /// Requests dimensions on the validated remote video instance; no FPS control is implied.
-    async fn set_publication_video_dimensions(
-        self: Arc<Self>,
-        publication: FfiPublication,
         width: u32,
         height: u32,
     ) -> Result<(), FfiRoomError>;
 }
 
-impl RoomPublications for Room {
-    async fn set_publication_muted(
-        self: Arc<Self>,
-        publication: FfiPublication,
-        muted: bool,
-    ) -> Result<(), FfiRoomError> {
-        let shared = self;
-        super::on_runtime(async move {
-            let room = live(&shared)?;
-            let TrackPublication::Local(value) = current(&room, &publication)? else {
+impl PublicationCommands for TrackPublication {
+    async fn set_muted(self: Arc<Self>, muted: bool) -> Result<(), FfiRoomError> {
+        on_runtime(async move {
+            let TrackPublication::Local(value) = published(&self)? else {
                 return Err(invalid("only local publications can be muted"));
             };
             if muted {
@@ -91,79 +78,51 @@ impl RoomPublications for Room {
         .await
     }
 
-    async fn unpublish(self: Arc<Self>, publication: FfiPublication) -> Result<(), FfiRoomError> {
-        let shared = self;
-        super::on_runtime(async move {
-            let room = live(&shared)?;
-            let TrackPublication::Local(value) = current(&room, &publication)? else {
-                return Err(invalid("only local publications can be unpublished"));
-            };
-            room.local_participant()
-                .unpublish_publication(&value)
-                .await
-                .map(|_| ())
-                .map_err(Into::into)
-        })
-        .await
+    async fn set_subscribed(self: Arc<Self>, subscribed: bool) -> Result<(), FfiRoomError> {
+        on_runtime(async move { Ok(remote(&self)?.set_subscribed(subscribed)) }).await
     }
 
-    async fn set_publication_subscribed(
-        self: Arc<Self>,
-        publication: FfiPublication,
-        subscribed: bool,
-    ) -> Result<(), FfiRoomError> {
-        let shared = self;
-        super::on_runtime(async move {
-            remote(live(&shared)?.as_ref(), &publication)?.set_subscribed(subscribed);
-            Ok(())
-        })
-        .await
+    async fn set_enabled(self: Arc<Self>, enabled: bool) -> Result<(), FfiRoomError> {
+        on_runtime(async move { Ok(remote(&self)?.set_enabled(enabled)) }).await
     }
 
-    async fn set_publication_enabled(
-        self: Arc<Self>,
-        publication: FfiPublication,
-        enabled: bool,
-    ) -> Result<(), FfiRoomError> {
-        let shared = self;
-        super::on_runtime(async move {
-            remote(live(&shared)?.as_ref(), &publication)?.set_enabled(enabled);
-            Ok(())
-        })
-        .await
+    async fn set_video_quality(self: Arc<Self>, quality: VideoQuality) -> Result<(), FfiRoomError> {
+        on_runtime(async move { Ok(video(&self)?.set_video_quality(quality)) }).await
     }
 
-    async fn set_publication_video_quality(
+    async fn set_video_dimensions(
         self: Arc<Self>,
-        publication: FfiPublication,
-        quality: super::VideoQuality,
-    ) -> Result<(), FfiRoomError> {
-        let shared = self;
-        super::on_runtime(async move {
-            let value = remote(live(&shared)?.as_ref(), &publication)?;
-            if value.kind() != TrackKind::Video {
-                return Err(invalid("not a video publication"));
-            }
-            value.set_video_quality(quality);
-            Ok(())
-        })
-        .await
-    }
-
-    async fn set_publication_video_dimensions(
-        self: Arc<Self>,
-        publication: FfiPublication,
         width: u32,
         height: u32,
     ) -> Result<(), FfiRoomError> {
-        let shared = self;
-        super::on_runtime(async move {
-            let value = remote(live(&shared)?.as_ref(), &publication)?;
-            if value.kind() != TrackKind::Video {
-                return Err(invalid("not a video publication"));
-            }
-            value.update_video_dimensions(TrackDimension(width, height));
-            Ok(())
+        on_runtime(async move {
+            Ok(video(&self)?.update_video_dimensions(TrackDimension(width, height)))
+        })
+        .await
+    }
+}
+
+/// `core_objects.udl` exports this on [`Room`].
+pub(crate) trait RoomPublications {
+    /// Unpublishes a local publication. The core removes this instance only, so a publication
+    /// that replaced it stays.
+    async fn unpublish(
+        self: Arc<Self>,
+        publication: Arc<TrackPublication>,
+    ) -> Result<(), FfiRoomError>;
+}
+
+impl RoomPublications for Room {
+    async fn unpublish(
+        self: Arc<Self>,
+        publication: Arc<TrackPublication>,
+    ) -> Result<(), FfiRoomError> {
+        on_runtime(async move {
+            let room = live(&self)?;
+            let TrackPublication::Local(value) = publication.as_ref() else {
+                return Err(invalid("only local publications can be unpublished"));
+            };
+            Ok(room.local_participant().unpublish_publication(value).await.map(|_| ())?)
         })
         .await
     }

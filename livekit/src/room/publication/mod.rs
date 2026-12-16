@@ -119,7 +119,8 @@ impl TrackPublication {
                 kind: info.kind,
                 source: info.source,
                 simulcasted: info.simulcasted,
-                dimension: info.dimension,
+                width: info.dimension.0,
+                height: info.dimension.1,
                 mime_type: info.mime_type.clone(),
                 // Stored publication mute; effective local mute belongs to the live child track.
                 muted: info.muted,
@@ -342,7 +343,8 @@ pub struct PublicationValues {
     pub kind: TrackKind,
     pub source: TrackSource,
     pub simulcasted: bool,
-    pub dimension: TrackDimension,
+    pub width: u32,
+    pub height: u32,
     pub mime_type: String,
     pub muted: bool,
     pub encryption_type: EncryptionType,
@@ -458,7 +460,7 @@ mod observation_tests {
         });
         let changed = publication.state_did_change(Some(desired.revision)).await.unwrap();
         assert_eq!(changed.value.values.name, "after");
-        assert_eq!(changed.value.values.dimension, TrackDimension(640, 480));
+        assert_eq!((changed.value.values.width, changed.value.values.height), (640, 480));
         assert_eq!(changed.value.values.source, TrackSource::Camera);
         assert_eq!(changed.value.values.kind, TrackKind::Video);
         assert_eq!(changed.value.values.mime_type, "video/VP8");
@@ -470,5 +472,67 @@ mod observation_tests {
         remote.set_subscribed(true);
         assert!(publication.state_did_change(Some(terminal.revision)).await.is_none());
         assert_eq!(publication.observed_state().value.values.desired, Some(false));
+    }
+
+    /// A command reaches the room through these handlers. A publication that ended calls none.
+    #[test]
+    fn a_publication_that_ended_rejects_every_command() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let sent = Arc::new(AtomicUsize::new(0));
+        let count = || {
+            let sent = sent.clone();
+            move || drop(sent.fetch_add(1, Ordering::SeqCst))
+        };
+        let remote = || {
+            let remote = RemoteTrackPublication::new(
+                proto::TrackInfo {
+                    sid: "TR_ended".into(),
+                    r#type: proto::TrackType::Video as i32,
+                    simulcast: true,
+                    ..Default::default()
+                },
+                None,
+                true,
+            );
+            let (a, b, c, d) = (count(), count(), count(), count());
+            remote.on_subscription_update_needed(move |_, _| a());
+            remote.on_video_quality_changed(move |_, _| b());
+            remote.on_video_dimensions_changed(move |_, _| c());
+            remote.on_enabled_status_changed(move |_, _| d());
+            remote
+        };
+        let local = || {
+            let local = LocalTrackPublication {
+                unpublished_for_republish: Default::default(),
+                inner: new_inner(
+                    proto::TrackInfo { sid: "TR_local".into(), ..Default::default() },
+                    None,
+                ),
+            };
+            let (a, b) = (count(), count());
+            local.on_muted(move |_| a());
+            local.on_unmuted(move |_| b());
+            local
+        };
+        let command = |remote: &RemoteTrackPublication, local: &LocalTrackPublication| {
+            remote.set_subscribed(false);
+            remote.set_video_quality(crate::track::VideoQuality::Low);
+            remote.update_video_dimensions(TrackDimension(640, 480));
+            remote.set_enabled(false);
+            local.mute();
+            local.unmute();
+        };
+
+        // The control: a live publication sends the four commands that need no track.
+        command(&remote(), &local());
+        assert_eq!(sent.swap(0, Ordering::SeqCst), 4);
+
+        let (remote, local) = (remote(), local());
+        TrackPublication::Remote(remote.clone()).finish_observation();
+        TrackPublication::Local(local.clone()).finish_observation();
+        command(&remote, &local);
+        assert_eq!(sent.load(Ordering::SeqCst), 0);
+        assert_eq!(remote.is_desired(), true);
+        assert_eq!(remote.requested_video_quality(), None);
     }
 }

@@ -1,10 +1,13 @@
 [bindings.swift]
 ffi_module_name = "RustLiveKitFFI"
 
-# The exported room is the core `livekit::Room` under its own name. The mobile SDKs have a public
-# `Room` class of their own, so their bindings give the core room a different name.
+# The exported objects are the core `livekit` types under their own names. The mobile SDKs have
+# public classes with the same names, so their bindings give the core types a different name.
 [bindings.swift.rename]
 Room = "FfiRoom"
+Participant = "FfiParticipant"
+TrackPublication = "FfiTrackPublication"
+Track = "FfiTrack"
 
 [bindings.kotlin]
 android = true
@@ -53,6 +56,9 @@ omit_checksums = true
 "SignalSession.close" = "close_session"
 # See [bindings.swift.rename].
 Room = "FfiRoom"
+Participant = "FfiParticipant"
+TrackPublication = "FfiTrackPublication"
+Track = "FfiTrack"
 
 # `WsConnection.close` needs the same treatment, but a rename table only reaches items from the
 # crate whose uniffi.toml it came from -- see livekit-net/uniffi.toml.

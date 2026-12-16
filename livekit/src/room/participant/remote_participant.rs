@@ -115,7 +115,7 @@ impl RemoteParticipant {
     }
 
     pub(crate) fn internal_track_publications(&self) -> HashMap<TrackSid, TrackPublication> {
-        self.inner.state.read().value.track_publications.clone()
+        self.inner.track_publications.read().clone()
     }
 
     /// Silently unlinks publication callbacks and prevents in-flight updates from restoring them.
@@ -302,7 +302,7 @@ impl RemoteParticipant {
         }
 
         // remove tracks that are no longer valid
-        let tracks = self.inner.state.read().value.track_publications.clone();
+        let tracks = self.inner.track_publications.read().clone();
         for sid in tracks.keys() {
             if valid_tracks.contains(sid) {
                 continue;
@@ -598,7 +598,7 @@ impl RemoteParticipant {
     }
 
     pub fn get_track_publication(&self, sid: &TrackSid) -> Option<RemoteTrackPublication> {
-        self.inner.state.read().value.track_publications.get(sid).map(|track| {
+        self.inner.track_publications.read().get(sid).map(|track| {
             if let TrackPublication::Remote(remote) = track {
                 return remote.clone();
             }
@@ -607,39 +607,37 @@ impl RemoteParticipant {
     }
 
     pub fn sid(&self) -> ParticipantSid {
-        self.inner.state.read().value.info.sid.clone()
+        self.inner.info.read().sid.clone()
     }
 
     pub fn identity(&self) -> ParticipantIdentity {
-        self.inner.state.read().value.info.identity.clone()
+        self.inner.info.read().identity.clone()
     }
 
     pub fn name(&self) -> String {
-        self.inner.state.read().value.info.name.clone()
+        self.inner.info.read().name.clone()
     }
 
     pub fn state(&self) -> ParticipantState {
-        self.inner.state.read().value.info.state
+        self.inner.info.read().state
     }
 
     pub fn metadata(&self) -> String {
-        self.inner.state.read().value.info.metadata.clone()
+        self.inner.info.read().metadata.clone()
     }
 
     pub fn attributes(&self) -> HashMap<String, String> {
-        self.inner.state.read().value.info.attributes.clone()
+        self.inner.info.read().attributes.clone()
     }
 
     pub fn is_speaking(&self) -> bool {
-        self.inner.state.read().value.info.speaking
+        self.inner.info.read().speaking
     }
 
     pub fn track_publications(&self) -> HashMap<TrackSid, RemoteTrackPublication> {
         self.inner
-            .state
-            .read()
-            .value
             .track_publications
+            .read()
             .clone()
             .into_iter()
             .map(|(sid, track)| {
@@ -652,44 +650,44 @@ impl RemoteParticipant {
     }
 
     pub fn audio_level(&self) -> f32 {
-        self.inner.state.read().value.info.audio_level
+        self.inner.info.read().audio_level
     }
 
     pub fn connection_quality(&self) -> ConnectionQuality {
-        self.inner.state.read().value.info.connection_quality
+        self.inner.info.read().connection_quality
     }
 
     pub fn kind(&self) -> ParticipantKind {
-        self.inner.state.read().value.info.kind
+        self.inner.info.read().kind
     }
 
     pub fn kind_details(&self) -> Vec<ParticipantKindDetail> {
-        self.inner.state.read().value.info.kind_details.clone()
+        self.inner.info.read().kind_details.clone()
     }
 
     pub fn disconnect_reason(&self) -> DisconnectReason {
-        self.inner.state.read().value.info.disconnect_reason
+        self.inner.info.read().disconnect_reason
     }
 
     pub fn joined_at(&self) -> i64 {
-        self.inner.state.read().value.info.joined_at
+        self.inner.info.read().joined_at
     }
 
     pub fn permission(&self) -> Option<proto::ParticipantPermission> {
-        self.inner.state.read().value.info.permission.clone()
+        self.inner.info.read().permission.clone()
     }
 
     pub fn client_protocol(&self) -> i32 {
-        self.inner.state.read().value.info.client_protocol
+        self.inner.info.read().client_protocol
     }
 
     /// The capabilities this remote participant's client advertised at join.
     pub fn capabilities(&self) -> Vec<ClientCapability> {
-        self.inner.state.read().value.info.capabilities.clone()
+        self.inner.info.read().capabilities.clone()
     }
 
     pub fn is_encrypted(&self) -> bool {
-        self.inner.state.read().value.info.is_encrypted
+        self.inner.info.read().is_encrypted
     }
 
     #[doc(hidden)]

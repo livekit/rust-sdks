@@ -30,7 +30,7 @@ use std::{collections::HashMap, future::Future, sync::Arc};
 use livekit::prelude::*;
 
 pub(crate) mod core_objects;
-pub use core_objects::{FfiParticipant, FfiTrack, FfiTrackPublication, Room};
+pub use core_objects::{Participant, Room, Track, TrackPublication};
 mod observation;
 pub use observation::*;
 mod options;

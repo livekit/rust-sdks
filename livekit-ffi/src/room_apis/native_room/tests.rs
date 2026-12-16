@@ -39,7 +39,7 @@ use std::{
 use livekit_token::{AccessToken, VideoGrants};
 
 use super::{
-    core_objects::{ParticipantView, PublicationView, RoomView},
+    core_objects::{ParticipantView, RoomView},
     *,
 };
 
@@ -289,7 +289,7 @@ impl Peer {
         let FfiRoomConnection { room: connected, events, state: first } =
             connect(url(), token(room, identity), options).expect("connect");
 
-        assert_eq!(connected.observation().values.connection, NativeConnectionState::Connected);
+        assert_eq!(connected.observation().values.state, ConnectionState::Connected);
         assert_eq!(first.room.name, room);
         assert_eq!(first.local_participant.identity().as_str(), identity);
         assert!(first.local_participant.is_local());
@@ -341,8 +341,8 @@ impl Peer {
 
         let state = self.room.observation();
         assert!(state.terminal);
-        assert_eq!(state.values.connection, NativeConnectionState::Disconnected);
-        assert!(state.remote_participants.is_empty());
+        assert_eq!(state.values.state, ConnectionState::Disconnected);
+        assert!(self.room.remote_participants().is_empty());
         // The first state is a value. The room did not change it.
         assert_eq!(self.first.room.state, ConnectionState::Connected);
 
@@ -353,7 +353,7 @@ impl Peer {
     }
 }
 
-fn remote_identities(participants: &[Arc<FfiParticipant>]) -> Vec<String> {
+fn remote_identities(participants: &[Arc<Participant>]) -> Vec<String> {
     let mut identities: Vec<_> = participants.iter().map(|p| p.identity().to_string()).collect();
     identities.sort_unstable();
     identities
@@ -369,14 +369,14 @@ fn payloads(events: &[NativeRoomEvent]) -> Vec<&[u8]> {
         .collect()
 }
 
-fn joined(event: &NativeRoomEvent) -> Option<Arc<FfiParticipant>> {
+fn joined(event: &NativeRoomEvent) -> Option<Arc<Participant>> {
     match event {
         NativeRoomEvent::ParticipantConnected { participant } => Some(participant.clone()),
         _ => None,
     }
 }
 
-fn left(event: &NativeRoomEvent) -> Option<Arc<FfiParticipant>> {
+fn left(event: &NativeRoomEvent) -> Option<Arc<Participant>> {
     match event {
         NativeRoomEvent::ParticipantDisconnected { participant } => Some(participant.clone()),
         _ => None,
@@ -503,15 +503,15 @@ fn two_rooms_exchange_state_and_data() {
         attributes,
         "retained handles read current core values"
     );
-    let current = bob.room.observation();
-    assert_eq!(current.remote_participants[0].attributes(), attributes);
-    assert_eq!(current.remote_participants[0].name(), "Alice A");
-    assert_eq!(current.remote_participants[0].observation().values.name, "Alice A");
+    let current = bob.room.remote_participants().into_values().next().expect("alice");
+    assert_eq!(current.attributes(), attributes);
+    assert_eq!(current.name(), "Alice A");
+    assert_eq!(Participant::Remote(current).observation().values.name, "Alice A");
 
     // Room A ends for alice. Bob sees it, and room B keeps working.
     let alice_events = alice.leave();
     assert_eq!(bob.expect(left).identity().as_str(), "alice");
-    assert!(bob.room.observation().remote_participants.is_empty());
+    assert!(bob.room.remote_participants().is_empty());
     dave.send(b"still-b", true, None);
     assert_eq!(carol.expect_data().payload, b"still-b");
 
@@ -537,7 +537,7 @@ fn lifecycle_orders_events_ends_and_rejects_commands() {
     let mut peer = Peer::join(&unique("lifecycle"), "a");
     let room = peer.room.clone();
     let before = room.observation();
-    assert_eq!(before.values.connection, NativeConnectionState::Connected);
+    assert_eq!(before.values.state, ConnectionState::Connected);
     let local = room.local();
     assert_eq!(local.identity(), peer.first.local_participant.identity());
 
@@ -561,7 +561,7 @@ fn lifecycle_orders_events_ends_and_rejects_commands() {
 
     let after = room.observation();
     assert!(after.terminal && after.revision > before.revision);
-    assert_eq!(after.values.connection, NativeConnectionState::Disconnected);
+    assert_eq!(after.values.state, ConnectionState::Disconnected);
     assert!(local.observation().terminal);
     // The state wait returns the terminal state one time, and then ends.
     let wait = NativeStateWait::new();
@@ -626,14 +626,14 @@ fn server_disconnect_ends_the_events_and_the_room() {
         state = block_on(wait.room_did_change(first.room.clone(), Some(state.revision)))
             .expect("a state before the terminal state");
     }
-    assert_eq!(state.values.connection, NativeConnectionState::Disconnected);
+    assert_eq!(state.values.state, ConnectionState::Disconnected);
     assert_eq!(block_on(first.room.clone().set_name("late".into())), Err(FfiRoomError::Closed));
     end(first.room.clone());
     let room = Arc::downgrade(&first.room);
     drop(first);
     assert!(room.upgrade().is_none());
 
-    assert_eq!(second.room.observation().values.connection, NativeConnectionState::Connected);
+    assert_eq!(second.room.observation().values.state, ConnectionState::Connected);
     second.leave();
 }
 
@@ -667,7 +667,7 @@ fn drop_without_disconnect_closes_the_room() {
         wait_until(|| local.observation().terminal),
         "the dropped room did not finish its teardown"
     );
-    assert!(observer.room.observation().remote_participants.is_empty());
+    assert!(observer.room.remote_participants().is_empty());
     observer.leave();
 }
 
@@ -842,7 +842,7 @@ fn rpc_request_fails_after_the_callee_cancelled_its_events() {
     assert!(block_on(callee.events.clone().next()).is_none());
 
     // The cancel ends the events, not the room.
-    assert_eq!(callee.room.observation().values.connection, NativeConnectionState::Connected);
+    assert_eq!(callee.room.observation().values.state, ConnectionState::Connected);
     block_on(callee.room.clone().set_name("still here".into())).expect("command after the cancel");
 
     // To release the events has the same effect as the cancel.
@@ -895,7 +895,7 @@ fn cancel_races_a_real_connect() {
             // The connection completed before the cancel, and the caller owns the room.
             Ok(connection) => {
                 let state = connection.room.observation();
-                assert_eq!(state.values.connection, NativeConnectionState::Connected);
+                assert_eq!(state.values.state, ConnectionState::Connected);
                 end(connection.room.clone());
             }
             Err(error) => assert_eq!(error, FfiRoomError::Cancelled),
@@ -905,17 +905,8 @@ fn cancel_races_a_real_connect() {
     // A connection that completes after its cancel has no owner, and nothing reports its end.
     // Give each one the time to complete, so that a room left open shows below.
     thread::sleep(Duration::from_secs(4));
-    let mut state = observer.room.observation();
-    let wait = NativeStateWait::new();
-    let deadline = Instant::now() + LIMIT;
-    while !state.remote_participants.is_empty() {
-        let behind = remote_identities(&state.remote_participants);
-        assert!(Instant::now() < deadline, "left behind: {behind:?}");
-        let newer = wait.room_did_change(observer.room.clone(), Some(state.revision));
-        if let Some(newer) = poll_for(Duration::from_millis(500), newer) {
-            state = newer.expect("observer state");
-        }
-    }
+    let behind = || observer.room.remote_participants().into_keys().collect::<Vec<_>>();
+    assert!(wait_until(|| behind().is_empty()), "left behind: {:?}", behind());
     observer.leave();
 }
 
@@ -1498,7 +1489,7 @@ fn state_waits_are_independent_and_terminal_without_a_runtime() {
     let _ = (settled(&first_room), settled(&second_room));
     let initial = block_on(first.room_did_change(first_room.clone(), None)).unwrap();
     let other_initial = block_on(other.room_did_change(second_room.clone(), None)).unwrap();
-    assert_eq!(initial.values.connection, NativeConnectionState::Connected);
+    assert_eq!(initial.values.state, ConnectionState::Connected);
     assert!(!initial.terminal);
     assert_eq!(first_room.observation().revision, initial.revision);
     assert!(poll_for(
@@ -1508,12 +1499,12 @@ fn state_waits_are_independent_and_terminal_without_a_runtime() {
     .is_none());
     first.cancel();
     assert!(block_on(first.room_did_change(first_room.clone(), Some(initial.revision))).is_none());
-    assert_eq!(first_room.observation().values.connection, NativeConnectionState::Connected);
+    assert_eq!(first_room.observation().values.state, ConnectionState::Connected);
     end(first_room.clone());
     let terminal =
         block_on(sibling.room_did_change(first_room.clone(), Some(initial.revision))).unwrap();
     assert!(terminal.terminal);
-    assert_eq!(terminal.values.connection, NativeConnectionState::Disconnected);
+    assert_eq!(terminal.values.state, ConnectionState::Disconnected);
     assert!(
         block_on(sibling.room_did_change(first_room.clone(), Some(terminal.revision))).is_none()
     );
@@ -1523,7 +1514,7 @@ fn state_waits_are_independent_and_terminal_without_a_runtime() {
         other.room_did_change(second_room.clone(), Some(other_initial.revision))
     )
     .is_none());
-    assert_eq!(second_room.observation().values.connection, NativeConnectionState::Connected);
+    assert_eq!(second_room.observation().values.state, ConnectionState::Connected);
     end(second_room.clone());
     for wait in [&other, &other_sibling] {
         let state =
@@ -1541,49 +1532,60 @@ fn state_waits_are_independent_and_terminal_without_a_runtime() {
 #[serial_test::serial]
 #[test]
 #[ignore = "needs a local livekit-server"]
-fn room_state_wait_parks_wakes_skips_and_cancels() {
+fn state_wait_parks_wakes_skips_and_cancels() {
     let name = unique("wait");
     let alice = Peer::join(&name, "alice");
     let room = alice.room.clone();
-    let owners = Arc::strong_count(&room);
+    // The local participant: its name changes when this test says so.
+    let local = room.local();
+    let rename = |name: &str| block_on(room.clone().set_name(name.into())).expect("set name");
+    let quiet = |local: &Arc<Participant>| {
+        let (wait, mut state) = (NativeStateWait::new(), local.observation());
+        while let Some(Some(newer)) = poll_for(
+            Duration::from_millis(300),
+            wait.participant_did_change(local.clone(), Some(state.revision)),
+        ) {
+            state = newer;
+        }
+        state
+    };
     let wait = NativeStateWait::new();
     let wakes = Arc::new(WakeCount::default());
     let waker = Waker::from(wakes.clone());
     let mut context = Context::from_waker(&waker);
-    let seen = settled(&room).revision;
+    let seen = quiet(&local).revision;
 
     // Parked first: a change must wake the registered wait.
-    let mut parked = Box::pin(wait.room_did_change(room.clone(), Some(seen)));
+    let mut parked = Box::pin(wait.participant_did_change(local.clone(), Some(seen)));
     assert!(parked.as_mut().poll(&mut context).is_pending());
-    let bob = Peer::join(&name, "bob");
+    rename("first");
     assert!(wait_until(|| wakes.count() > 0), "the change did not wake the parked wait");
     // State is the latest value: more changes before the read are one result.
-    let carol = Peer::join(&name, "carol");
-    assert!(wait_until(|| room.observation().remote_participants.len() == 2));
-    let current = settled(&room);
-    assert!(current.revision > seen + 1, "the room changed more than one time");
+    rename("second");
+    assert!(wait_until(|| local.observation().values.name == "second"));
+    let current = quiet(&local);
+    assert!(current.revision > seen + 1, "the participant changed more than one time");
     let Poll::Ready(Some(latest)) = parked.as_mut().poll(&mut context) else {
         panic!("the woken wait found no newer state")
     };
     assert!(latest.revision >= current.revision);
-    assert_eq!(remote_identities(&latest.remote_participants), ["bob", "carol"]);
-    assert_eq!(latest.values.connection, NativeConnectionState::Connected);
+    assert_eq!(latest.values.name, "second");
 
     // Changed between the creation of the wait and its first poll: the wait
     // compares revisions before it parks, so it needs no wake.
-    let mut late = Box::pin(wait.room_did_change(room.clone(), Some(latest.revision)));
-    carol.leave();
-    assert!(wait_until(|| room.observation().revision != latest.revision));
+    let mut late = Box::pin(wait.participant_did_change(local.clone(), Some(latest.revision)));
+    rename("third");
+    assert!(wait_until(|| local.observation().revision != latest.revision));
     let Poll::Ready(Some(newer)) = late.as_mut().poll(&mut context) else {
-        panic!("a wait that starts behind the room parked")
+        panic!("a wait that starts behind the participant parked")
     };
     assert!(newer.revision > latest.revision);
 
-    // A cancel wakes a parked wait and releases its room. Other waits continue.
-    let current = settled(&room).revision;
+    // A cancel wakes a parked wait and releases its object. Other waits continue.
+    let current = quiet(&local).revision;
     let other = NativeStateWait::new();
-    let mut cancelled = Box::pin(wait.room_did_change(room.clone(), Some(current)));
-    let mut kept = Box::pin(other.room_did_change(room.clone(), Some(current)));
+    let mut cancelled = Box::pin(wait.participant_did_change(local.clone(), Some(current)));
+    let mut kept = Box::pin(other.participant_did_change(local.clone(), Some(current)));
     assert!(cancelled.as_mut().poll(&mut context).is_pending());
     assert!(kept.as_mut().poll(&mut context).is_pending());
     let wakes_before = wakes.count();
@@ -1592,12 +1594,12 @@ fn room_state_wait_parks_wakes_skips_and_cancels() {
     assert!(matches!(cancelled.as_mut().poll(&mut context), Poll::Ready(None)));
     assert!(kept.as_mut().poll(&mut context).is_pending());
     drop((parked, late, cancelled, kept));
-    assert_eq!(Arc::strong_count(&room), owners, "a finished or released wait kept its room");
+    assert_eq!(Arc::strong_count(&local), 1, "a finished or released wait kept its object");
     // The cancel is final for the object, and does not end the room.
+    assert!(block_on(wait.participant_did_change(local.clone(), None)).is_none());
     assert!(block_on(wait.room_did_change(room.clone(), None)).is_none());
-    assert_eq!(room.observation().values.connection, NativeConnectionState::Connected);
+    assert_eq!(room.observation().values.state, ConnectionState::Connected);
     drop(room);
-    bob.leave();
     alice.leave();
 }
 
@@ -1607,7 +1609,7 @@ fn a_cancel_wins_over_a_state_that_changed_before_the_next_poll() {
     let waker = Waker::from(Arc::new(WakeCount::default()));
     let mut context = Context::from_waker(&waker);
     let audio = test_audio_track("cancelled");
-    let track = Arc::new(FfiTrack::LocalAudio(audio.clone()));
+    let track = Arc::new(Track::LocalAudio(audio.clone()));
 
     // Both orders of the two changes: the parked wait is polled again only
     // after both happened, and the cancel must decide the result.
@@ -1633,43 +1635,11 @@ fn a_cancel_wins_over_a_state_that_changed_before_the_next_poll() {
     }
 }
 
-/// The same rule for the state of a room, which only the server changes.
-#[serial_test::serial]
-#[test]
-#[ignore = "needs a local livekit-server"]
-fn a_cancel_wins_over_a_room_state_that_changed_before_the_next_poll() {
-    let waker = Waker::from(Arc::new(WakeCount::default()));
-    let mut context = Context::from_waker(&waker);
-    let name = unique("cancel-wins");
-    let alice = Peer::join(&name, "alice");
-
-    for cancel_first in [true, false] {
-        let wait = NativeStateWait::new();
-        let seen = settled(&alice.room).revision;
-        let mut parked = Box::pin(wait.room_did_change(alice.room.clone(), Some(seen)));
-        assert!(parked.as_mut().poll(&mut context).is_pending());
-        if cancel_first {
-            wait.cancel();
-        }
-        // A join changes the membership of the room.
-        let other = Peer::join(&name, "other");
-        assert!(wait_until(|| alice.room.observation().revision != seen), "a newer state is ready");
-        wait.cancel();
-        assert!(
-            matches!(parked.as_mut().poll(&mut context), Poll::Ready(None)),
-            "a cancelled room wait returned a state"
-        );
-        drop(parked);
-        other.leave();
-    }
-    alice.leave();
-}
-
 #[test]
 fn track_state_is_immutable_coalesces_and_wait_cancel_is_local() {
     use super::core_objects::TrackView;
     let audio = test_audio_track("observed");
-    let track = Arc::new(FfiTrack::LocalAudio(audio.clone()));
+    let track = Arc::new(Track::LocalAudio(audio.clone()));
     let first = NativeStateWait::new();
     let sibling = NativeStateWait::new();
     let initial = block_on(first.track_did_change(track.clone(), None)).unwrap();
@@ -1728,22 +1698,21 @@ fn room_publication_commands_validate_associations_and_terminal_handles() {
         NativeRoomEvent::TrackSubscribed { publication, .. } => Some(publication.clone()),
         _ => None,
     });
-    // Same room name/SID are insufficient: these handles belong to different connection instances.
-    assert!(block_on(receiver.room.clone().set_publication_muted(local.clone(), true)).is_err());
-    let mismatched = FfiPublication {
-        participant: local.participant.clone(),
-        publication: remote.publication.clone(),
-    };
-    assert!(block_on(sender.room.clone().set_publication_enabled(mismatched, false)).is_err());
-    block_on(sender.room.clone().set_publication_muted(local.clone(), true)).unwrap();
+    // A command acts on the object that the caller holds, and each side has its own commands.
+    assert!(block_on(remote.publication.clone().set_muted(true)).is_err());
+    assert!(block_on(local.publication.clone().set_enabled(false)).is_err());
+    // Another room cannot unpublish it: the core removes the instance of its own participant.
+    assert!(block_on(receiver.room.clone().unpublish(local.publication.clone())).is_err());
+    block_on(local.publication.clone().set_muted(true)).unwrap();
     assert!(local.publication.is_muted());
-    block_on(receiver.room.clone().set_publication_enabled(remote.clone(), false)).unwrap();
-    block_on(receiver.room.clone().set_publication_enabled(remote.clone(), true)).unwrap();
-    block_on(receiver.room.clone().set_publication_subscribed(remote.clone(), false)).unwrap();
-    block_on(sender.room.clone().unpublish(local.clone())).unwrap();
+    block_on(remote.publication.clone().set_enabled(false)).unwrap();
+    block_on(remote.publication.clone().set_enabled(true)).unwrap();
+    block_on(remote.publication.clone().set_subscribed(false)).unwrap();
+    block_on(sender.room.clone().unpublish(local.publication.clone())).unwrap();
     assert!(local.publication.observed_state().terminal);
-    assert!(block_on(sender.room.clone().unpublish(local.clone())).is_err());
-    assert!(block_on(sender.room.clone().set_publication_muted(local, false)).is_err());
+    assert!(block_on(sender.room.clone().unpublish(local.publication.clone())).is_err());
+    // A publication that ended rejects every command.
+    assert_eq!(block_on(local.publication.clone().set_muted(false)), Err(FfiRoomError::Closed));
     receiver.leave();
     sender.leave();
     assert!(remote.participant.observed_state().terminal);
@@ -1774,12 +1743,7 @@ fn subscription_dimensions_preserve_core_layout_requests() {
         _ => None,
     });
     for (width, height) in [(1440, 2560), (2160, 3840), (375, 667), (1, 1), (0, 0), (8192, 8192)] {
-        block_on(receiver.room.clone().set_publication_video_dimensions(
-            remote.clone(),
-            width,
-            height,
-        ))
-        .unwrap();
+        block_on(remote.publication.clone().set_video_dimensions(width, height)).unwrap();
         assert_eq!(remote.publication.dimension(), livekit::track::TrackDimension(width, height));
     }
     receiver.leave();
