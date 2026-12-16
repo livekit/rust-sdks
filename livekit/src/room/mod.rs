@@ -554,7 +554,7 @@ pub(crate) struct RoomSession {
     /// Publication events received while `connect` registers the join-time publications they
     /// may refer to; `None` once they are handled directly.
     deferred_publication_events: Mutex<Option<Vec<PublicationEvent>>>,
-    pub(crate) telemetry: RoomTelemetry,
+    telemetry: RoomTelemetry,
 }
 
 /// A server event about a local track publication.
@@ -672,18 +672,22 @@ impl Room {
         signal_options.single_peer_connection = options.single_peer_connection;
         signal_options.connect_timeout = options.connect_timeout;
 
+        let telemetry = RoomTelemetry::new(url, token);
+        let connect_span = telemetry.connect_span();
         let encryption_type = e2ee_manager.encryption_type();
         let mut publish_tracks = std::mem::take(&mut options.publish_tracks);
         // Requests and their responses are matched by track cid.
         let mut cids = HashSet::new();
         if !publish_tracks.iter().all(|(track, _)| cids.insert(track.rtc_track().id())) {
-            return Err(RoomError::Internal(
-                "publish_tracks contains the same track more than once".into(),
-            ));
+            let err =
+                RoomError::Internal("publish_tracks contains the same track more than once".into());
+            connect_span.fail(&err);
+            return Err(err);
         }
         for (track, options) in &mut publish_tracks {
             if let LocalTrack::Video(_) = track {
-                options.video_codec = participant::negotiable_video_codec(options)?;
+                options.video_codec = participant::negotiable_video_codec(options)
+                    .inspect_err(|err| connect_span.fail(err))?;
             }
         }
 
@@ -695,8 +699,6 @@ impl Room {
             EncryptionType::None => &publish_tracks,
             _ => &[],
         };
-        let telemetry = RoomTelemetry::new(url, token);
-        let connect_span = telemetry.connect_span();
         let (rtc_engine, join_response, engine_events, pre_publish_receivers) =
             RtcEngine::connect_with_telemetry(
                 url,
@@ -884,7 +886,7 @@ impl Room {
             telemetry,
         });
         inner.local_participant.set_session(Arc::downgrade(&inner));
-        inner.telemetry.set_room(&inner.info.read(), &inner.local_participant);
+        inner.telemetry.set_room(&inner.info, &inner.local_participant);
 
         e2ee_manager.on_state_changed({
             let dispatcher = dispatcher.clone();
@@ -1031,28 +1033,35 @@ impl Room {
         let mut receivers: HashMap<_, _> = receivers.into_iter().collect();
         let local_participant = &self.inner.local_participant;
         for (track, options) in tracks {
+            // One span per track, whether the join completes it or it is published normally.
+            let span = self.inner.telemetry.publish_span();
             let cid = track.rtc_track().id();
-            let Some(rx) = receivers.remove(&cid) else {
-                local_participant.publish_track(track, options).await?;
-                continue;
+            let mut publication = None;
+            let completed = match receivers.remove(&cid) {
+                Some(rx) => {
+                    self.inner
+                        .rtc_engine
+                        .complete_join_track(cid, rx, |track_info| {
+                            publication = Some(local_participant.complete_publish(
+                                track.clone(),
+                                options.clone(),
+                                track_info,
+                            ));
+                        })
+                        .await
+                }
+                None => Ok(false),
             };
-            let completed = self
-                .inner
-                .rtc_engine
-                .complete_join_track(cid, rx, |track_info| {
-                    local_participant.complete_publish(track.clone(), options.clone(), track_info);
-                })
-                .await;
-            match completed {
-                Ok(true) => {}
-                Ok(false) => {
-                    local_participant.publish_track(track, options).await?;
-                }
-                Err(err) => {
+            let published = match (completed, publication) {
+                (Ok(true), Some(publication)) => Ok(publication),
+                (Ok(_), _) => local_participant.publish_track_untraced(track, options).await,
+                (Err(err), _) => {
                     log::error!("failed to publish track {} with join: {}", track.name(), err);
-                    return Err(err.into());
+                    Err(err.into())
                 }
-            }
+            };
+            span.published(&published);
+            published?;
         }
         Ok(())
     }
@@ -1523,6 +1532,8 @@ impl RoomSession {
                 || participant_identity == self.local_participant.identity()
             {
                 self.local_participant.clone().update_info(pi);
+                // The server can give the local participant a new sid without a room update.
+                self.telemetry.set_room(&self.info, &self.local_participant);
                 participants.push(Participant::Local(self.local_participant.clone()));
                 continue;
             }
@@ -1939,11 +1950,12 @@ impl RoomSession {
             info.active_recording = room.active_recording;
         }
         info.creation_time = room.creation_time_ms;
-        // The room sid can arrive after the join, and a restart or a move changes the identity.
-        self.telemetry.set_room(&info, &self.local_participant);
         if updated {
             self.dispatcher.dispatch(&RoomEvent::RoomUpdated { room: info.clone() });
         }
+        drop(info);
+        // The room sid can arrive after the join, and a restart or a move changes the identity.
+        self.telemetry.set_room(&self.info, &self.local_participant);
     }
 
     fn handle_room_moved(self: &Arc<Self>, moved: proto::RoomMovedResponse) {
@@ -1960,8 +1972,10 @@ impl RoomSession {
             moved.other_participants.iter().map(|pi| pi.identity.clone().into()),
         );
         self.handle_participant_update(moved.other_participants);
-        if let Some(room) = moved.room {
-            self.handle_room_update(room);
+        // A room update reports the final room and participant together.
+        match moved.room {
+            Some(room) => self.handle_room_update(room),
+            None => self.telemetry.set_room(&self.info, &self.local_participant),
         }
         let info = self.info.read();
         self.dispatcher.dispatch(&RoomEvent::Moved { room: info.clone() });

@@ -514,12 +514,25 @@ impl LocalParticipant {
         track: LocalTrack,
         options: TrackPublishOptions,
     ) -> RoomResult<LocalTrackPublication> {
-        let span = self.session().map(|session| session.telemetry.publish_span());
-        let published = self.publish_track_with_video_send_encodings(track, options, None).await;
+        // Without the feature there is no span, and no session lookup for one.
+        let span = cfg!(feature = "telemetry")
+            .then(|| self.session())
+            .flatten()
+            .map(|session| session.telemetry.publish_span());
+        let published = self.publish_track_untraced(track, options).await;
         if let Some(span) = span {
             span.published(&published);
         }
         published
+    }
+
+    /// [`publish_track`](Self::publish_track) for a caller that reports the publish itself.
+    pub(in crate::room) async fn publish_track_untraced(
+        &self,
+        track: LocalTrack,
+        options: TrackPublishOptions,
+    ) -> RoomResult<LocalTrackPublication> {
+        self.publish_track_with_video_send_encodings(track, options, None).await
     }
 
     /// Publishes a track without providing video send encodings to WebRTC.
