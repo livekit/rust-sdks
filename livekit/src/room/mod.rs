@@ -575,6 +575,8 @@ struct Handle {
     local_dt_forward_task: JoinHandle<()>,
     remote_dt_task: JoinHandle<()>,
     remote_dt_forward_task: JoinHandle<()>,
+    /// `None` if the room does not report to telemetry.
+    stats_poll_task: Option<JoinHandle<()>>,
     close_tx: broadcast::Sender<()>,
 }
 
@@ -1011,6 +1013,9 @@ impl Room {
             inner.clone().remote_dt_forward_task(remote_dt_output, close_rx.resubscribe()),
         );
 
+        let stats_poll_task =
+            inner.telemetry.spawn_stats_poll(Arc::downgrade(&inner), close_rx.resubscribe());
+
         let room_handle = tokio::spawn(inner.clone().room_task(engine_events, close_rx));
 
         let handle = Handle {
@@ -1022,6 +1027,7 @@ impl Room {
             local_dt_forward_task,
             remote_dt_task,
             remote_dt_forward_task,
+            stats_poll_task,
             close_tx,
         };
         inner.handle.lock().await.replace(handle);
@@ -1093,6 +1099,7 @@ impl Room {
                 }
             };
             span.published(&published);
+            self.inner.telemetry.poll_stats_soon();
             published?;
         }
         Ok(())
@@ -1173,6 +1180,13 @@ impl Room {
     #[cfg(feature = "__lk-e2e-test")]
     pub fn publisher_senders(&self) -> Vec<libwebrtc::rtp_sender::RtpSender> {
         self.inner.rtc_engine.session().publisher_senders()
+    }
+
+    /// Test-only: how long the telemetry stats poll of the room waits now: one second while a
+    /// subscribe waits for its first media. `None` without a running telemetry pipeline.
+    #[cfg(all(feature = "__lk-e2e-test", feature = "telemetry"))]
+    pub fn telemetry_stats_poll_interval(&self) -> Option<std::time::Duration> {
+        self.inner.telemetry.stats_poll_interval()
     }
 
     /// Test-only: returns a probe that reports whether the room session has been dropped.
@@ -1507,6 +1521,9 @@ impl RoomSession {
         let _ = handle.local_dt_task.await;
         let _ = handle.remote_dt_forward_task.await;
         let _ = handle.remote_dt_task.await;
+        if let Some(stats_poll_task) = handle.stats_poll_task {
+            let _ = stats_poll_task.await;
+        }
         let _ = handle.room_handle.await;
 
         self.dispatcher.clear();
@@ -2524,14 +2541,20 @@ impl RoomSession {
 
         participant.on_track_published({
             let dispatcher = self.dispatcher.clone();
+            let telemetry = self.telemetry.clone();
             move |participant, publication| {
+                if publication.is_desired() {
+                    telemetry.subscribe_started(&publication, &participant);
+                }
                 dispatcher.dispatch(&RoomEvent::TrackPublished { participant, publication });
             }
         });
 
         participant.on_track_unpublished({
             let dispatcher = self.dispatcher.clone();
+            let telemetry = self.telemetry.clone();
             move |participant, publication| {
+                telemetry.track_ended(&publication.sid());
                 dispatcher.dispatch(&RoomEvent::TrackUnpublished { participant, publication });
             }
         });
@@ -2539,7 +2562,9 @@ impl RoomSession {
         participant.on_track_subscribed({
             let dispatcher = self.dispatcher.clone();
             let e2ee_manager = self.e2ee_manager.clone();
+            let telemetry = self.telemetry.clone();
             move |participant, publication, track| {
+                telemetry.subscribed(&publication, &participant);
                 let event = RoomEvent::TrackSubscribed {
                     participant: participant.clone(),
                     track: track.clone(),
@@ -2553,7 +2578,9 @@ impl RoomSession {
         participant.on_track_unsubscribed({
             let dispatcher = self.dispatcher.clone();
             let e2ee_manager = self.e2ee_manager.clone();
+            let telemetry = self.telemetry.clone();
             move |participant, publication, track| {
+                telemetry.track_ended(&publication.sid());
                 let event = RoomEvent::TrackUnsubscribed {
                     participant: participant.clone(),
                     track: track.clone(),
@@ -2566,7 +2593,9 @@ impl RoomSession {
 
         participant.on_track_subscription_failed({
             let dispatcher = self.dispatcher.clone();
+            let telemetry = self.telemetry.clone();
             move |participant, track_sid, error| {
+                telemetry.subscribe_failed(&track_sid, &error);
                 dispatcher.dispatch(&RoomEvent::TrackSubscriptionFailed {
                     participant,
                     track_sid,
