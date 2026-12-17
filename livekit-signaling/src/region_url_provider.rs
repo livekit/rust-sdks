@@ -324,7 +324,7 @@ pub(crate) async fn fetch_from_endpoint(
             .and_then(|h| parse_max_age(&h.value));
 
         let parsed: RegionsResponse = serde_json::from_slice(&res.body)
-            .map_err(|e| SignalError::RegionError(error_with_chain(&e)))?;
+            .map_err(|e| SignalError::RegionError(crate::logging::malformed_regions(&e)))?;
         Ok((parsed.regions.into_iter().map(|i| i.url).collect(), max_age))
     };
 

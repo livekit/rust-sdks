@@ -89,7 +89,8 @@ const CLIENT_PROTOCOL_VERSION: i32 = CLIENT_PROTOCOL_DATA_STREAM_V2;
 /// [`Client`](Self::Client) and [`Server`](Self::Server) carry what the server answered. That
 /// text is for the application: it is in the fields, in `Display` and in `Debug`. With the
 /// `telemetry` feature, the copy of a log line that telemetry takes has `<redacted>` in its
-/// place, and keeps the status.
+/// place, and keeps the status. That copy also leaves out what the parser quotes of a malformed
+/// region response ([`RegionError`](Self::RegionError)).
 #[derive(Error)]
 #[non_exhaustive]
 pub enum SignalError {
@@ -151,7 +152,11 @@ pub enum SignalError {
     /// - **Network connectivity issues**: The container cannot reach LiveKit Cloud endpoints.
     ///
     /// - **Invalid or expired access token**: The token used for authentication is not valid.
-    #[error("failed to retrieve region info: {0}")]
+    ///
+    /// After a response that is no region list, the message has the detail of the parser, which
+    /// can quote the response. With the `telemetry` feature, the copy of a log line that
+    /// telemetry takes has the kind of the fault and its position, and not that detail.
+    #[error("failed to retrieve region info: {text}", text = logging::RegionText(.0))]
     RegionError(String),
     #[error("server sent leave during reconnect: reason={reason:?}, action={action:?}")]
     LeaveRequest { reason: proto::DisconnectReason, action: proto::leave_request::Action },
@@ -184,7 +189,9 @@ impl Debug for SignalError {
             Self::Closed => f.write_str("Closed"),
             Self::InvalidState(text) => f.debug_tuple("InvalidState").field(text).finish(),
             Self::TransportNotConfigured => f.write_str("TransportNotConfigured"),
-            Self::RegionError(text) => f.debug_tuple("RegionError").field(text).finish(),
+            Self::RegionError(text) => {
+                f.debug_tuple("RegionError").field(&logging::RegionText(text)).finish()
+            }
             Self::LeaveRequest { reason, action } => f
                 .debug_struct("LeaveRequest")
                 .field("reason", reason)

@@ -41,6 +41,8 @@
 //!      (exercises the `error_with_chain` mapping in `fetch_from_endpoint`)
 //!    - URL contains the marker `badjson` → 200 + non-JSON body
 //!      (exercises the serde parse-error path)
+//!    - URL contains the marker `privatejson` → 200 + JSON with [`PRIVATE_REGION_VALUE`] where
+//!      the region list belongs (the parser quotes the value in its error)
 //!    - otherwise (validate or any other endpoint) → 200 + empty body
 
 use livekit_net::{
@@ -50,6 +52,9 @@ use livekit_protocol as proto;
 use prost::Message as _;
 use std::sync::{Arc, Mutex, Once};
 use tokio::sync::Mutex as AsyncMutex;
+
+/// A value that only the response of a `privatejson` URL carries.
+pub(crate) const PRIVATE_REGION_VALUE: &str = "PrivateRegionValue-41c9";
 
 /// Every URL the mock's HTTP client was asked for. Tests share it, so assert on a host unique
 /// to the test.
@@ -242,6 +247,10 @@ impl livekit_net::HttpClient for MockTransport {
                 headers: vec![],
                 body: b"this is not json".to_vec(),
             });
+        }
+        if url.contains("privatejson") {
+            let body = format!(r#"{{"regions":"{PRIVATE_REGION_VALUE}"}}"#);
+            return Ok(HttpResponse { status: 200, headers: vec![], body: body.into_bytes() });
         }
         if url.contains("/settings/regions") {
             // Serve a canned RegionUrlResponse JSON for region discovery tests.

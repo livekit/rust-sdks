@@ -12,8 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
-
 use log::{Level, LevelFilter, Log, Record};
 use once_cell::sync::OnceCell;
 use tokio::sync::{mpsc, Mutex};
@@ -26,19 +24,16 @@ static LOGGER: OnceCell<Logger> = OnceCell::new();
 /// Generally, you will invoke this once early in program execution. However,
 /// subsequent invocations are allowed to change the log level.
 ///
-/// Also turns on the telemetry copy of the core's own warnings and errors (see
-/// `telemetry_copy`), whatever `level` is: `level` filters only what is forwarded here. `Off`
-/// forwards nothing to the platform's console; the telemetry copy stays on. Don't pass the
-/// forwarded entries on to `telemetry_log`.
+/// The forwarded entries are for the console of the platform. Don't pass them on to
+/// `telemetry_log`: an entry does not say which room logged it, and `telemetry_log` reports to
+/// the newest project of the process. The core reports its own warnings and errors where it
+/// knows their room (see `SignalOptions::telemetry`), whatever `level` is.
 ///
 #[uniffi::export]
 fn log_forward_bootstrap(level: LevelFilter) {
     let logger = LOGGER.get_or_init(Logger::new);
     _ = log::set_logger(logger); // Returns an error if already set (ignore)
-    logger.forward.store(level as usize, Ordering::Relaxed);
-    // Never stricter than `Warn`: the telemetry copy needs the core's warnings even when the
-    // platform forwards only errors.
-    log::set_max_level(level.max(LevelFilter::Warn));
+    log::set_max_level(level);
 }
 
 /// Asynchronously receives a forwarded log entry.
@@ -87,33 +82,22 @@ pub struct LogForwardEntry {
 struct Logger {
     tx: mpsc::UnboundedSender<LogForwardEntry>,
     rx: Mutex<mpsc::UnboundedReceiver<LogForwardEntry>>,
-    /// The platform's level (a `LevelFilter` as `usize`): what is forwarded to it. The global
-    /// `log` max level may be looser, for the telemetry copy.
-    forward: AtomicUsize,
 }
 
 impl Logger {
     fn new() -> Self {
         let (tx, rx) = mpsc::unbounded_channel();
-        Self { tx, rx: rx.into(), forward: AtomicUsize::new(LevelFilter::Trace as usize) }
+        Self { tx, rx: rx.into() }
     }
 }
 
+// This logger copies nothing to telemetry. A record does not say which room logged it, and its
+// target is the choice of its caller, so neither can pick the project that receives a copy.
 impl Log for Logger {
     fn enabled(&self, _metadata: &log::Metadata) -> bool {
         true
     }
     fn log(&self, record: &Record) {
-        // Telemetry gets its copy first, built from the borrowed record and only when a pipeline
-        // is installed at the call; the console entry below is exactly what it always was. A
-        // record telemetry never copies does not even look the pipeline up.
-        if copied(record) {
-            livekit_telemetry::global::log_with(|| telemetry_copy(record));
-        }
-        // `Level` and `LevelFilter` share their numbering (`Error` = 1 … `Trace` = 5).
-        if record.level() as usize > self.forward.load(Ordering::Relaxed) {
-            return;
-        }
         let record = LogForwardEntry {
             level: record.metadata().level(),
             target: record.target().to_string(),
@@ -127,37 +111,10 @@ impl Log for Logger {
     fn flush(&self) {}
 }
 
-/// The core's own warnings and errors — `livekit*` targets at `Warn` or `Error` — as telemetry
-/// log records, so no platform has to route them there itself. Works once the platform has
-/// installed this forwarder (`log_forward_bootstrap`): Rust allows one logger per process, and
-/// without it the core's `log` records go nowhere. Platforms must therefore not also feed these
-/// forwarded entries into `telemetry_log`, or they would be counted twice.
-///
-/// Never the telemetry crate's own records (`livekit_telemetry*`): a record about a failed
-/// upload must not produce another upload. The pipeline applies the same guard again.
-fn telemetry_copy(record: &Record) -> Option<livekit_telemetry::LogRecord> {
-    if !copied(record) {
-        return None;
-    }
-    Some(livekit_telemetry::LogRecord::core(
-        record.level().into(),
-        record.target(),
-        record.file(),
-        record.line(),
-        *record.args(),
-    ))
-}
-
-/// Whether telemetry copies `record`: a core warning or error, never the telemetry crate's own.
-fn copied(record: &Record) -> bool {
-    let target = record.target();
-    record.level() <= Level::Warn
-        && target.starts_with("livekit")
-        && !target.starts_with("livekit_telemetry")
-}
-
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
 
     fn record<'a>(level: Level, target: &'a str, args: std::fmt::Arguments<'a>) -> Record<'a> {
@@ -171,97 +128,223 @@ mod tests {
             .build()
     }
 
-    /// The core's own warnings and errors reach telemetry; nothing else does, and never the
-    /// telemetry crate's own (no feedback loop).
-    #[test]
-    fn only_the_cores_own_warnings_and_errors_are_copied() {
-        let copied = |level, target| telemetry_copy(&record(level, target, format_args!("boom")));
-        let copy = copied(Level::Warn, "livekit::rtc_engine").expect("a core warning");
-        assert_eq!(copy.severity, livekit_telemetry::Severity::Warn);
-        assert_eq!(copy.source, livekit_telemetry::LogSource::Ffi);
-        assert_eq!(
-            (copy.body.as_str(), copy.logger.as_deref()),
-            ("boom", Some("livekit::rtc_engine"))
-        );
-        assert_eq!((copy.file.as_deref(), copy.line), (Some("f.rs"), Some(7)));
-        assert_eq!(copy.function, None, "the module path is already the logger");
-        assert!(copied(Level::Error, "livekit_datatrack").is_some());
-        assert!(copied(Level::Info, "livekit::room").is_none(), "info stays on the console");
-        assert!(copied(Level::Error, "livekit_telemetry::exporter").is_none(), "no feedback loop");
-        assert!(copied(Level::Error, "hyper::client").is_none(), "not the core's");
-        assert!(copied(Level::Error, "my_app").is_none());
-    }
+    /// A collector that keeps every upload.
+    #[derive(Default)]
+    struct Collector(std::sync::Mutex<Vec<livekit_telemetry::ExportRequest>>);
 
-    /// A token quoted in a core error never reaches telemetry; the console still gets the line.
-    #[test]
-    fn tokens_in_copied_records_are_masked() {
-        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJib2IifQ.c2lnbmF0dXJl-_x";
-        let copy = telemetry_copy(&record(
-            Level::Error,
-            "livekit::signal_client",
-            format_args!("connect failed: wss://x/rtc?access_token={jwt}&auto=1 ({jwt})"),
-        ))
-        .expect("copied");
-        assert_eq!(copy.body, "connect failed: wss://x/rtc?access_token=<redacted>&auto=1 (<jwt>)");
-        // A valid token need not start `eyJ` — a header `{ "alg":…` and a payload with leading
-        // whitespace encode differently — and a transport error may quote the bearer value itself.
-        let spaced = "eyAiYWxnIjoiSFMyNTYiLCJ0eXAiOiJKV1QifQ\
-                      .CiAgeyJzdWIiOiJib2IiLCJ2aWRlbyI6eyJyb29tIjoiciJ9fQ.c2lnbmF0dXJlLWJ5dGVz";
-        let copy = telemetry_copy(&record(
-            Level::Warn,
-            "livekit_signaling",
-            format_args!(
-                "signal transport error: HTTP 401 for request with Authorization: Bearer opaque-\
-                 credential; token {spaced}. retrying"
-            ),
-        ))
-        .expect("copied");
-        assert_eq!(
-            copy.body,
-            "signal transport error: HTTP 401 for request with Authorization: Bearer <redacted>; \
-             token <jwt>. retrying"
-        );
-    }
-
-    /// A platform forwarding only errors (`OSLogger(minLevel: .error)`) still gets the core's
-    /// warnings into telemetry, and its console still sees only errors.
-    #[test]
-    fn the_platforms_level_filters_the_console_not_the_telemetry_copy() {
-        log_forward_bootstrap(LevelFilter::Error);
-        assert_eq!(log::max_level(), LevelFilter::Warn, "warnings still reach the logger");
-        let logger = Logger::new();
-        logger.forward.store(LevelFilter::Error as usize, Ordering::Relaxed);
-        let warning = record(Level::Warn, "livekit::room", format_args!("careful"));
-        assert!(telemetry_copy(&warning).is_some(), "telemetry copies the warning");
-        logger.log(&warning);
-        logger.log(&record(Level::Error, "livekit::room", format_args!("boom")));
-        let mut rx = logger.rx.try_lock().expect("rx");
-        assert_eq!(rx.try_recv().expect("forwarded").level, Level::Error, "the error is forwarded");
-        assert!(rx.try_recv().is_err(), "the warning is not: the console is unchanged");
-        drop(rx);
-        log_forward_bootstrap(LevelFilter::Debug);
-        assert_eq!(log::max_level(), LevelFilter::Debug, "a looser level is kept as is");
-    }
-
-    /// With telemetry off, a core warning costs the telemetry copy nothing: its message is not
-    /// even formatted.
-    #[test]
-    fn telemetry_off_builds_no_copy() {
-        let _off = crate::telemetry::PROCESS_PIPELINE.lock().unwrap_or_else(|e| e.into_inner());
-        assert!(livekit_telemetry::global::stats().is_none(), "precondition: telemetry is off");
-        /// Counts how often it is formatted.
-        struct Counted<'a>(&'a AtomicUsize);
-        impl std::fmt::Display for Counted<'_> {
-            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                self.0.fetch_add(1, Ordering::Relaxed);
-                f.write_str("careful")
-            }
+    #[async_trait::async_trait]
+    impl livekit_telemetry::TelemetryTransport for Collector {
+        async fn send(
+            &self,
+            request: livekit_telemetry::ExportRequest,
+        ) -> Result<livekit_telemetry::ExportResponse, livekit_telemetry::ExportError> {
+            self.0.lock().expect("lock").push(request);
+            Ok(livekit_telemetry::ExportResponse::accepted())
         }
-        let formatted = AtomicUsize::new(0);
-        let logger = Logger::new();
-        logger.forward.store(LevelFilter::Error as usize, Ordering::Relaxed);
-        logger.log(&record(Level::Warn, "livekit::room", format_args!("{}", Counted(&formatted))));
-        assert_eq!(formatted.load(Ordering::Relaxed), 0, "nothing was built for telemetry");
+    }
+
+    impl Collector {
+        /// The text of each log record that the collector of `host` decodes, sorted. Every
+        /// upload to `host` is authorized with `token`, and every record is the core's.
+        fn bodies(&self, host: &str, token: &str) -> Vec<String> {
+            use opentelemetry_proto::tonic::{
+                collector::logs::v1::ExportLogsServiceRequest, common::v1::any_value::Value,
+            };
+            use prost::Message;
+
+            let mut bodies = Vec::new();
+            let uploads = self.0.lock().expect("lock");
+            let url = format!("https://{host}/observability/client/logs/otlp/v0");
+            for upload in uploads.iter().filter(|upload| upload.url == url) {
+                assert_eq!(upload.headers["Authorization"], format!("Bearer {token}"), "{url}");
+                let request = ExportLogsServiceRequest::decode(&gunzip(&upload.body)[..]);
+                let records = request
+                    .expect("OTLP")
+                    .resource_logs
+                    .into_iter()
+                    .flat_map(|resource| resource.scope_logs)
+                    .flat_map(|scope| scope.log_records);
+                for record in records {
+                    let text = |value: Option<Value>| match value {
+                        Some(Value::StringValue(text)) => text,
+                        other => panic!("not text: {other:?}"),
+                    };
+                    let source = record.attributes.iter().find(|a| a.key == "lk.log.source");
+                    let source = source.and_then(|a| a.value.clone()).and_then(|v| v.value);
+                    assert_eq!(text(source), "ffi");
+                    bodies.push(text(record.body.and_then(|body| body.value)));
+                }
+            }
+            bodies.sort();
+            bodies
+        }
+
+        /// The hosts that received an upload, and every decoded body as one text.
+        fn hosts_and_text(&self) -> (std::collections::BTreeSet<String>, String) {
+            let uploads = self.0.lock().expect("lock");
+            let host = |url: &str| url.split('/').nth(2).expect("an absolute URL").to_owned();
+            let hosts = uploads.iter().map(|upload| host(&upload.url)).collect();
+            let text = uploads.iter().map(|upload| gunzip(&upload.body)).collect::<Vec<_>>();
+            (hosts, String::from_utf8_lossy(&text.concat()).into_owned())
+        }
+    }
+
+    fn gunzip(body: &[u8]) -> Vec<u8> {
+        let mut decoded = Vec::new();
+        std::io::Read::read_to_end(&mut flate2::read::GzDecoder::new(body), &mut decoded)
+            .expect("gzip");
+        decoded
+    }
+
+    /// A token of `identity` that grants the upload of client telemetry.
+    fn token(identity: &str) -> String {
+        livekit_token::AccessToken::with_api_key("key", "secret")
+            .with_identity(identity)
+            .with_observability_grants(livekit_token::ObservabilityGrants::default().with_write())
+            .to_jwt()
+            .expect("token")
+    }
+
+    /// `future`, or a failure that names `what` once it takes longer than ten seconds.
+    async fn bounded<F: std::future::Future>(what: &str, future: F) -> F::Output {
+        let waited = tokio::time::timeout(std::time::Duration::from_secs(10), future).await;
+        waited.unwrap_or_else(|_| panic!("{what} did not finish within ten seconds"))
+    }
+
+    /// Removes the process pipeline when the test ends, also when it fails.
+    struct Uninstall;
+
+    impl Drop for Uninstall {
+        fn drop(&mut self) {
+            drop(livekit_telemetry::global::uninstall());
+        }
+    }
+
+    /// The route of a shipped platform: this forwarder as the logger of the process, the
+    /// process pipeline, the telemetry sessions of three rooms, and the signal connections of
+    /// those rooms. Two rooms are on LiveKit Cloud projects and one is on a self-hosted server.
+    /// Every connect fails and logs warnings.
+    ///
+    /// The collector of each project decodes the lines of its own room, once, authorized with
+    /// the token of that room. No line of the self-hosted room, of a connection with no
+    /// session or of a caller that names a target of the core leaves the device, and neither
+    /// does the answer of a server or a token. The console gets every line in full.
+    #[test]
+    fn a_core_line_goes_to_the_project_of_its_session_and_nowhere_else() {
+        use crate::signaling::{
+            connect_signal_session,
+            tests::{options, with_mock_transport, SERVER_ANSWER, UNREACHABLE},
+            SignalError, SignalOptions,
+        };
+        use crate::telemetry::{telemetry_scope, TelemetryScope, PROCESS_PIPELINE};
+
+        const A: &str = "forwarder-a.livekit.cloud";
+        const B: &str = "forwarder-b.livekit.cloud";
+        const APP_TEXT: &str = "AppText-91be";
+
+        let _process = PROCESS_PIPELINE.lock().unwrap_or_else(|e| e.into_inner());
+        let collector = Arc::new(Collector::default());
+        with_mock_transport(async {
+            log_forward_bootstrap(LevelFilter::Warn);
+            let console = || {
+                let mut rx = LOGGER.get().expect("bootstrapped").rx.try_lock().expect("rx");
+                std::iter::from_fn(|| rx.try_recv().ok()).map(|e| e.message).collect::<Vec<_>>()
+            };
+            console();
+
+            let config = livekit_telemetry::TelemetryConfig::default();
+            let (telemetry, exporter) =
+                livekit_telemetry::Telemetry::new(config, collector.clone());
+            let exporting = tokio::spawn(exporter.run());
+            assert!(livekit_telemetry::global::install(telemetry.clone(), vec![]).is_none());
+            let _uninstall = Uninstall;
+
+            let room = |host: &str, token: &str| {
+                let session = telemetry_scope().expect("the pipeline is installed");
+                session.set_server(format!("wss://{host}"), token.to_owned());
+                session
+            };
+            let (token_a, token_b, token_hosted) = (token("a"), token("b"), token("hosted"));
+            let a = room(A, &token_a);
+            let hosted = room(UNREACHABLE, &token_hosted);
+            // The project of `b` is the newest, so a record of the process goes to it.
+            let b = room(B, &token_b);
+
+            let refused = |host: &str, token: &str, session: Option<&Arc<TelemetryScope>>| {
+                let options = SignalOptions { telemetry: session.cloned(), ..options() };
+                let connect = connect_signal_session(
+                    format!("wss://{host}"),
+                    token.to_owned(),
+                    options,
+                    None,
+                );
+                async move {
+                    match bounded("the connect", connect).await {
+                        Ok(_) => panic!("the server refuses the connect"),
+                        Err(error) => error,
+                    }
+                }
+            };
+            let cloud = refused(A, &token_a, Some(&a)).await;
+            assert!(matches!(cloud, SignalError::Handshake { status: 503 }), "{cloud:?}");
+            refused(B, &token_b, Some(&b)).await;
+            refused(UNREACHABLE, &token_hosted, Some(&hosted)).await;
+            // A connection that names no session, while the process reports to `b`.
+            refused(UNREACHABLE, &token_hosted, None).await;
+            refused(A, &token_a, None).await;
+
+            // Lines that a caller gives to the logger with a target of the core, in the
+            // session of `a` and outside every session. The logger reports neither.
+            a.0.in_context(async { log::error!(target: "livekit_signaling", "{APP_TEXT}") }).await;
+            log::warn!(target: "livekit::room", "{APP_TEXT}");
+
+            // A connect that succeeds keeps its session for the resumes, and its release
+            // releases the session.
+            let local = room("localhost:7880", &token_hosted);
+            let options = SignalOptions { telemetry: Some(local.clone()), ..options() };
+            let (url, token) = ("ws://localhost:7880".to_owned(), token_hosted.clone());
+            let connected = connect_signal_session(url, token, options, None).await;
+            let connected = connected.expect("the mock answers with a JoinResponse");
+            assert_eq!(Arc::strong_count(&local), 2, "the signal session holds it");
+            drop(connected);
+            for session in [&a, &b, &hosted, &local] {
+                let released = async {
+                    while Arc::strong_count(session) > 1 {
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                };
+                bounded("the release of a telemetry session", released).await;
+            }
+
+            bounded("the flush", telemetry.flush()).await;
+            let dropped = telemetry.stats().dropped_disabled;
+            let on_console = console();
+            exporting.abort();
+            let _ = exporting.await;
+
+            let refused_lines = [
+                "failed to fetch region urls: client error: 500 Internal Server Error - \
+                 <redacted>; surfacing original connection error",
+                "signal connection failed on v0 path: Handshake { status: 503 }",
+                "unexpected signal error: handshake error: 503 Service Unavailable",
+            ];
+            assert_eq!(collector.bodies(A, &token_a), refused_lines, "the project of a");
+            assert_eq!(collector.bodies(B, &token_b), refused_lines, "the project of b");
+            let (hosts, text) = collector.hosts_and_text();
+            assert_eq!(hosts.into_iter().collect::<Vec<_>>(), [A, B], "no other destination");
+            for private in [SERVER_ANSWER, UNREACHABLE, APP_TEXT, &token_a, &token_b, &token_hosted]
+            {
+                assert!(!text.contains(private), "{private} left the device");
+            }
+            assert!(dropped >= 1, "the line of the self-hosted room was refused");
+
+            // The console of the platform has each line, in full.
+            let count = |text: &str| on_console.iter().filter(|line| line.contains(text)).count();
+            assert_eq!(count(SERVER_ANSWER), 3, "one for each connect to a project");
+            let unreachable = format!(r#"Connection("no route to {UNREACHABLE}")"#);
+            assert_eq!(count(&unreachable), 2, "one for each connect to the self-hosted server");
+            assert_eq!(count(APP_TEXT), 2);
+        });
     }
 
     /// Run the ignored test `name` alone in a child process: `None` when it did not end within
@@ -373,7 +456,7 @@ mod tests {
         }
     }
 
-    /// The console entry is unchanged by the copy.
+    /// The console entry has the level, the target, the text, the file and the line of its record.
     #[test]
     fn the_console_entry_is_what_it_always_was() {
         let logger = Logger::new();
