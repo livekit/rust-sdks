@@ -15,12 +15,17 @@
 //! The session that a task works for.
 //!
 //! Rust has no ambient context, so a log line does not know its room. A room runs its work
-//! inside [`Scope::in_context`], and [`log`] files each line of that work under the session of
-//! the room. The session decides where the line goes: to the project of its room, or nowhere
-//! when that room reports nothing.
+//! inside [`Scope::in_context`] and starts its tasks with [`inherit`], and [`fn@log`] files each
+//! line of that work under the session of the room. The session decides where the line goes:
+//! to the project of its room, or nowhere when that room reports nothing.
 //!
-//! A line outside a session has no owner, and [`log`] does not report it. It never goes to the
-//! project of another room.
+//! A line outside a session has no owner, and [`fn@log`] does not report it. It never goes to the
+//! project of another room. Work with no session that runs inside the work of a room takes
+//! [`without_session`], so that it stays outside the session of that room.
+//!
+//! A context does not own its session. The room holds the [`Scope`], and a task of the room
+//! only refers to it. However long a task runs, it keeps neither the session nor its pipeline
+//! alive. A line is reported only while the session still exists.
 //!
 //! A caller that receives a session from someone else, and cannot know that the session belongs
 //! to its work, runs the work inside [`Scope::in_context_of`]. A line of that work is reported
@@ -53,19 +58,49 @@
 //! assert_eq!(evaluated, 0);
 //! ```
 
-use std::{cell::Cell, fmt, future::Future};
+use std::{
+    cell::Cell,
+    fmt,
+    future::Future,
+    sync::{Arc, Weak},
+};
 
-use crate::{cache::logged_after, LogRecord, Scope, Severity};
+use tokio::sync::mpsc::WeakUnboundedSender;
+
+use crate::{
+    cache::logged_after,
+    exporter::Command,
+    scope::ScopeState,
+    telemetry::{Shared, Telemetry},
+    LogRecord, Scope, Severity,
+};
 
 tokio::task_local! {
-    static SESSION: Session;
+    /// `None` is the context of work with no session. It is installed like a session, so that
+    /// such work stays without one wherever it is polled.
+    static SESSION: Option<WeakSession>;
 }
 
 /// What a task works for: a session and, for [`Scope::in_context_of`], the one connection of
-/// that session that the task serves.
+/// that session that the task serves. The task refers to the session, and keeps neither the
+/// session nor its pipeline alive.
+#[derive(Clone)]
+struct WeakSession {
+    scope: WeakScope,
+    connection: Option<Arc<Connection>>,
+}
+
+impl WeakSession {
+    /// The session, while it exists.
+    fn upgrade(&self) -> Option<Session> {
+        Some(Session { scope: self.scope.upgrade()?, connection: self.connection.clone() })
+    }
+}
+
+/// A [`WeakSession`] whose session exists, for the time of one line.
 struct Session {
     scope: Scope,
-    connection: Option<Connection>,
+    connection: Option<Arc<Connection>>,
 }
 
 /// The server and the token of a connection, as its owner gave them to `Scope::set_server`.
@@ -74,16 +109,44 @@ struct Connection {
     token: String,
 }
 
+/// A [`Scope`] that keeps neither its session nor its pipeline alive.
+#[derive(Clone)]
+struct WeakScope {
+    shared: Weak<Shared>,
+    commands: WeakUnboundedSender<Command>,
+    state: Weak<ScopeState>,
+}
+
+impl From<&Scope> for WeakScope {
+    fn from(scope: &Scope) -> Self {
+        Self {
+            shared: Arc::downgrade(&scope.telemetry.shared),
+            commands: scope.telemetry.commands.downgrade(),
+            state: Arc::downgrade(&scope.state),
+        }
+    }
+}
+
+impl WeakScope {
+    /// The session, while it exists.
+    fn upgrade(&self) -> Option<Scope> {
+        let state = self.state.upgrade()?;
+        let telemetry =
+            Telemetry { shared: self.shared.upgrade()?, commands: self.commands.upgrade()? };
+        Some(Scope { telemetry, state })
+    }
+}
+
 thread_local! {
     /// Whether this thread formats a line for telemetry at this moment.
     static REPORTING: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Whether the current thread formats a [`log`] line for telemetry at this moment.
+/// Whether the current thread formats a [`fn@log`] line for telemetry at this moment.
 ///
 /// A value whose text must stay on the device, such as what a server answered, asks this when
 /// it is formatted, and writes a placeholder when the answer is `true`. The logger of the
-/// application formats the same line outside [`log`], and reads the text.
+/// application formats the same line outside [`fn@log`], and reads the text.
 ///
 /// ```
 /// use std::fmt;
@@ -122,16 +185,19 @@ impl Drop for Reporting {
 }
 
 impl Scope {
-    /// Runs `future` with this session as the context of its task: a [`log`] line from `future`
+    /// Runs `future` with this session as the context of its task: a [`fn@log`] line from `future`
     /// is filed under this session.
     ///
-    /// A task that `future` spawns starts with no context.
+    /// The context does not keep the session alive. Hold this `Scope`, or a clone of it, for as
+    /// long as the lines of `future` must be reported.
+    ///
+    /// A task that `future` spawns starts with no context: wrap it in [`inherit`].
     pub fn in_context<F: Future>(&self, future: F) -> impl Future<Output = F::Output> {
-        SESSION.scope(Session { scope: self.clone(), connection: None }, future)
+        SESSION.scope(Some(WeakSession { scope: self.into(), connection: None }), future)
     }
 
     /// Runs `future`, the work of the connection to `url` with `token`, like
-    /// [`in_context`](Self::in_context). A [`log`] line from `future` is filed under this
+    /// [`in_context`](Self::in_context). A [`fn@log`] line from `future` is filed under this
     /// session only while the session reports for that connection: while `url` and `token` are
     /// the pair that [`set_server`](Self::set_server) last received.
     ///
@@ -165,9 +231,35 @@ impl Scope {
         token: &str,
         future: F,
     ) -> impl Future<Output = F::Output> {
-        let connection = Connection { url: url.to_owned(), token: token.to_owned() };
-        SESSION.scope(Session { scope: self.clone(), connection: Some(connection) }, future)
+        let connection = Arc::new(Connection { url: url.to_owned(), token: token.to_owned() });
+        let session = WeakSession { scope: self.into(), connection: Some(connection) };
+        SESSION.scope(Some(session), future)
     }
+}
+
+/// `future` with the session of the calling task, for a task that the caller spawns. The new
+/// task refers to the session and does not keep it alive, like [`Scope::in_context`].
+///
+/// The context is the one of this call, not of the task that polls `future` later. Without a
+/// session in the caller, such as on a thread that runs no task, `future` runs without one,
+/// also when the work of a room polls it.
+pub fn inherit<F: Future>(future: F) -> impl Future<Output = F::Output> {
+    let session = SESSION.try_with(Clone::clone).ok().flatten();
+    SESSION.scope(session, future)
+}
+
+/// `future` with no session, whatever the context of its caller and of the task that polls it.
+///
+/// For work that belongs to no session and can run inside the work of one, such as the work of
+/// a room that reports nothing. Its lines are not reported, and a task that it starts with
+/// [`inherit`] has no session either.
+pub fn without_session<F: Future>(future: F) -> impl Future<Output = F::Output> {
+    SESSION.scope(None, future)
+}
+
+/// The session of the current task, while it exists.
+fn session() -> Option<Session> {
+    SESSION.try_with(|session| session.as_ref().and_then(WeakSession::upgrade)).ok().flatten()
 }
 
 /// Runs `dial`, a dial of the connection of the current task that sends `token`.
@@ -197,12 +289,13 @@ pub fn with_token<F: Future>(token: &str, dial: F) -> impl Future<Output = F::Ou
     async move {
         // Read on the task that runs the dial, which is the task that has the session.
         let of_dial = SESSION.try_with(|session| {
-            let Connection { url, .. } = session.connection.as_ref()?;
-            let connection = Connection { url: url.clone(), token };
-            Some(Session { scope: session.scope.clone(), connection: Some(connection) })
+            let session = session.as_ref()?;
+            let Connection { url, .. } = session.connection.as_deref()?;
+            let connection = Arc::new(Connection { url: url.clone(), token });
+            Some(WeakSession { scope: session.scope.clone(), connection: Some(connection) })
         });
         match of_dial {
-            Ok(Some(session)) => SESSION.scope(session, dial).await,
+            Ok(Some(session)) => SESSION.scope(Some(session), dial).await,
             _ => dial.await,
         }
     }
@@ -218,26 +311,26 @@ pub fn for_application<R>(hand_over: impl FnOnce() -> R) -> R {
     hand_over()
 }
 
-/// Whether [`log`] takes a line of `severity` from the current task at this moment.
+/// Whether [`fn@log`] takes a line of `severity` from the current task at this moment.
 ///
 /// A caller asks before it evaluates the arguments of a line, and skips them when nothing else
-/// takes the line either. [`log`] decides again when it runs, so a line that an opt-out
+/// takes the line either. [`fn@log`] decides again when it runs, so a line that an opt-out
 /// overtakes is not reported.
 ///
 /// The answer is `false` without a session, while the session does not report for the
 /// connection of the task ([`Scope::in_context_of`]), below the log level of the pipeline,
 /// after an opt-out, once the pipeline of the session stopped, and when the project of the
 /// session receives nothing. The last case counts the line as dropped, so a caller that got
-/// `false` does not call [`log`] for that line.
+/// `false` does not call [`fn@log`] for that line.
 pub fn admits(severity: Severity) -> bool {
-    SESSION.try_with(|session| session.admits_log(severity)).unwrap_or(false)
+    session().is_some_and(|session| session.admits_log(severity))
 }
 
 impl Session {
     /// Whether the session reports for the connection of this task. A task with no connection
     /// is the work of the owner of the session.
     fn owns_connection(&self) -> bool {
-        let Some(Connection { url, token }) = &self.connection else { return true };
+        let Some(Connection { url, token }) = self.connection.as_deref() else { return true };
         self.scope.state.reports_for(url, token)
     }
 
@@ -274,11 +367,12 @@ impl Session {
 /// the session of the current task. The crates call this next to their `log` macro, so the
 /// record does not depend on the logger of the application.
 ///
-/// Without a session, the line is not reported. `body` is formatted only when the session
-/// takes the line: not while the session does not report for the connection of the task
-/// ([`Scope::in_context_of`]), when the line is below the log level of the pipeline, after an
-/// opt-out, once the pipeline of the session stopped, or when the project of the session
-/// receives nothing. [`is_reporting`] is `true` while `body` is formatted.
+/// Without a session, or once the session is gone, the line is not reported. `body` is
+/// formatted only when the session takes the line: not while the session does not report for
+/// the connection of the task ([`Scope::in_context_of`]), when the line is below the log level
+/// of the pipeline, after an opt-out, once the pipeline of the session stopped, or when the
+/// project of the session receives nothing. [`is_reporting`] is `true` while `body` is
+/// formatted.
 pub fn log(
     severity: Severity,
     logger: &str,
@@ -287,15 +381,14 @@ pub fn log(
     body: fmt::Arguments<'_>,
 ) {
     // Outside a task, or in a task with no session, there is nothing to do.
-    let _ = SESSION.try_with(|session| {
-        if session.admits_log(severity) {
-            let record = {
-                let _reporting = Reporting::hold(true);
-                LogRecord::core(severity, logger, file, line, body)
-            };
-            session.log(record);
-        }
-    });
+    let Some(session) = session() else { return };
+    if session.admits_log(severity) {
+        let record = {
+            let _reporting = Reporting::hold(true);
+            LogRecord::core(severity, logger, file, line, body)
+        };
+        session.log(record);
+    }
 }
 
 #[cfg(test)]
@@ -359,12 +452,17 @@ mod tests {
             b.in_context(turns("b")),
             turns("no room"),
         );
-        // A task that a room spawns, a task of the application and a thread that is no task
-        // have no session.
-        let spawned = a.in_context(async { tokio::spawn(async { line("spawned") }).await }).await;
-        spawned.expect("task");
-        tokio::spawn(async { line("application task") }).await.expect("task");
-        std::thread::spawn(|| line("callback thread")).join().expect("thread");
+        // A task that a room spawns without `inherit`, a task of the application and a thread
+        // that is no task have no session. Neither has a task that such a thread spawns.
+        let spawned = async { bounded(tokio::spawn(async { line("spawned") })).await };
+        a.in_context(spawned).await.expect("task");
+        bounded(tokio::spawn(inherit(async { line("application task") }))).await.expect("task");
+        let runtime = tokio::runtime::Handle::current();
+        let callback = std::thread::spawn(move || {
+            line("callback thread");
+            runtime.spawn(inherit(async { line("task of a callback thread") }))
+        });
+        bounded(callback.join().expect("thread")).await.expect("task");
         // A record of the process keeps its own route.
         telemetry.log(LogRecord {
             severity: Severity::Warn,
@@ -392,6 +490,71 @@ mod tests {
                 (host.to_owned(), bodies.into_iter().map(str::to_owned).collect())
             })
             .collect();
+        assert_eq!(bodies_by_host(&transport), expected);
+    }
+
+    /// A task of a task of a room reports to the project of that room.
+    #[tokio::test(start_paused = true)]
+    async fn a_task_that_inherits_reports_under_the_session_of_its_caller() {
+        let transport = FakeTransport::scripted([]);
+        let telemetry = start_cloud(test_config(), transport.clone());
+        let (a, b) = (telemetry.begin_scope(), telemetry.begin_scope());
+        a.set_server("wss://a.livekit.cloud", &granted(3600));
+        b.set_server("wss://b.livekit.cloud", &granted(3601));
+
+        let tasks = |room: &'static str| async move {
+            let inner = inherit(async move { line(&format!("{room}: task of a task")) });
+            let outer = tokio::spawn(inherit(async move {
+                line(&format!("{room}: task"));
+                bounded(tokio::spawn(inner)).await
+            }));
+            bounded(outer).await.expect("outer task").expect("inner task");
+        };
+        tokio::join!(a.in_context(tasks("a")), b.in_context(tasks("b")));
+
+        bounded(telemetry.flush()).await;
+        let expected = [
+            ("a.livekit.cloud", vec!["a: task", "a: task of a task"]),
+            ("b.livekit.cloud", vec!["b: task", "b: task of a task"]),
+        ];
+        let expected: BTreeMap<String, Vec<String>> = expected
+            .into_iter()
+            .map(|(host, bodies)| {
+                (host.to_owned(), bodies.into_iter().map(str::to_owned).collect())
+            })
+            .collect();
+        assert_eq!(bodies_by_host(&transport), expected);
+    }
+
+    /// A future keeps the context of the call that made it, also when that is no session. The
+    /// work of a room that polls it later lends it no session.
+    #[tokio::test(start_paused = true)]
+    async fn a_future_keeps_the_context_of_its_maker_wherever_it_is_polled() {
+        let transport = FakeTransport::scripted([]);
+        let telemetry = start_cloud(test_config(), transport.clone());
+        let (a, b) = (telemetry.begin_scope(), telemetry.begin_scope());
+        a.set_server("wss://a.livekit.cloud", &granted(3600));
+        b.set_server("wss://b.livekit.cloud", &granted(3601));
+
+        // Made outside every room.
+        let unowned = inherit(async { line("made outside a room") });
+        let unowned_task = inherit(async { line("made outside a room, for a task") });
+        // Made by the work of `a`. In a tuple: the block returns the future and does not run it.
+        let (of_a,) = a.in_context(async { (inherit(async { line("made by a") }),) }).await;
+        // The work of `b` polls all three: on its own task, and on a task that it starts.
+        b.in_context(async move {
+            unowned.await;
+            of_a.await;
+            bounded(tokio::spawn(inherit(unowned_task))).await.expect("task");
+            line("b: its own");
+        })
+        .await;
+
+        bounded(telemetry.flush()).await;
+        let expected = BTreeMap::from([
+            ("a.livekit.cloud".to_owned(), vec!["made by a".to_owned()]),
+            ("b.livekit.cloud".to_owned(), vec!["b: its own".to_owned()]),
+        ]);
         assert_eq!(bodies_by_host(&transport), expected);
     }
 
@@ -441,7 +604,7 @@ mod tests {
         assert_eq!(formatted.get(), 1, "an opt-out ends it");
     }
 
-    /// [`admits`] answers for the session of the task what [`log`] then does. `log` decides
+    /// [`admits`] answers for the session of the task what [`fn@log`] then does. `log` decides
     /// again, so an opt-out between the two ends the line before it is formatted.
     #[tokio::test(start_paused = true)]
     async fn admits_answers_before_the_arguments_of_a_line_are_read() {
@@ -774,6 +937,34 @@ mod tests {
         assert_eq!(bodies_by_host(&transport), expected);
     }
 
+    /// Work with no session runs inside the work of a room. Neither its own lines nor the lines
+    /// of its tasks go to that room, and the room has its session again afterward.
+    #[tokio::test(start_paused = true)]
+    async fn work_with_no_session_stays_out_of_the_session_of_its_caller() {
+        let transport = FakeTransport::scripted([]);
+        let telemetry = start_cloud(test_config(), transport.clone());
+        let a = telemetry.begin_scope();
+        a.set_server("wss://a.livekit.cloud", &granted(3600));
+        a.in_context(async {
+            line("a: before");
+            let unowned = without_session(async {
+                line("no session");
+                let task = tokio::spawn(inherit(async { line("no session: task") }));
+                bounded(task).await.expect("task");
+            });
+            unowned.await;
+            line("a: after");
+        })
+        .await;
+        bounded(telemetry.flush()).await;
+        // Sorted, as the helper returns them.
+        let of_a = vec!["a: after".to_owned(), "a: before".to_owned()];
+        assert_eq!(
+            bodies_by_host(&transport),
+            BTreeMap::from([("a.livekit.cloud".to_owned(), of_a)])
+        );
+    }
+
     /// The owner of a session that reports to a project gives it a URL with no host. That URL
     /// names no server, so the session keeps the route of the project. The connection to that
     /// URL is not a connection to the project, and none of its lines goes there. The same
@@ -909,6 +1100,37 @@ mod tests {
         assert_eq!(bodies_by_host(&transport), expected);
     }
 
+    /// A task that a dial starts keeps the token of the dial. Work with no session inside the
+    /// work of a connection stays without one, also for a dial of its own, and the connection
+    /// has its context again afterward.
+    #[tokio::test(start_paused = true)]
+    async fn a_dial_token_follows_its_tasks_and_not_work_with_no_session() {
+        const A: &str = "wss://a.livekit.cloud";
+
+        let transport = FakeTransport::scripted([]);
+        let telemetry = start_cloud(test_config(), transport.clone());
+        let (before, refreshed) = (granted(3600), granted(3601));
+        let session = telemetry.begin_scope();
+        // The owner of the session already has the refreshed token.
+        session.set_server(A, &refreshed);
+        let task = |body: &'static str| async move {
+            bounded(tokio::spawn(inherit(async move { line(body) }))).await.expect("task")
+        };
+        let work = async {
+            task("a task of the work, with the token of the work").await;
+            with_token(&refreshed, task("a: a task of the dial")).await;
+            let unowned = with_token(&refreshed, task("a task of a dial with no session"));
+            without_session(unowned).await;
+            with_token(&refreshed, async { line("a: the dial after it") }).await;
+        };
+        session.in_context_of(A, &before, work).await;
+
+        bounded(telemetry.flush()).await;
+        let of_a = ["a: a task of the dial", "a: the dial after it"].map(str::to_owned).to_vec();
+        let expected = BTreeMap::from([("a.livekit.cloud".to_owned(), of_a)]);
+        assert_eq!(bodies_by_host(&transport), expected);
+    }
+
     /// The pipeline warns about a full queue and about a flood while it queues a line of a
     /// connection. Both warnings reach the logger of the host once the session transition lock
     /// is released. This logger calls back into the session: it gives the session its server
@@ -955,47 +1177,79 @@ mod tests {
         assert!(reentered.get() >= 1, "the logger called back into the session");
     }
 
-    /// A session lives no longer than the work that runs in its context.
+    /// A task of a room can run for the whole call. It keeps neither the session nor the
+    /// pipeline alive once the room let the session go and the pipeline stopped.
     #[tokio::test]
-    async fn the_context_releases_its_session_with_its_future() {
-        let telemetry = start_cloud(test_config(), FakeTransport::scripted([]));
+    async fn a_context_keeps_neither_its_session_nor_its_pipeline_alive() {
+        let (telemetry, exporter) = Telemetry::new(test_config(), FakeTransport::scripted([]));
         let session = telemetry.begin_scope();
-        let state = std::sync::Arc::downgrade(&session.state);
+        session.set_server("wss://a.livekit.cloud", &granted(3600));
+        let state = Arc::downgrade(&session.state);
+        let pipeline = Arc::downgrade(&telemetry.shared);
 
-        let task = tokio::spawn(session.in_context(std::future::pending::<()>()));
-        drop(session);
-        assert!(state.upgrade().is_some(), "the work holds its session");
-
-        task.abort();
-        assert!(bounded(task).await.expect_err("cancelled").is_cancelled());
-        assert!(state.upgrade().is_none(), "the cancelled work released it");
-
-        // The same for the work of a connection.
-        let session = telemetry.begin_scope();
-        let state = std::sync::Arc::downgrade(&session.state);
-        let work =
-            session.in_context_of("wss://a.livekit.cloud", "t", std::future::pending::<()>());
-        let task = tokio::spawn(work);
-        drop(session);
-        assert!(state.upgrade().is_some(), "the work holds its session");
-        task.abort();
-        assert!(bounded(task).await.expect_err("cancelled").is_cancelled());
-        assert!(state.upgrade().is_none(), "the cancelled work released it");
-
-        // And for a dial of that work, which holds the session a second time.
-        let session = telemetry.begin_scope();
-        let state = std::sync::Arc::downgrade(&session.state);
-        let (started, dialing) = tokio::sync::oneshot::channel();
+        // The work of the room logs a line, and starts a task that logs once the test lets it.
+        let (go, wait) = tokio::sync::oneshot::channel::<()>();
+        let (started, task) = tokio::sync::oneshot::channel();
+        let work = session.in_context(async move {
+            line("during the call");
+            let _ = started.send(tokio::spawn(inherit(async move {
+                let _ = wait.await;
+                line("after the session");
+            })));
+        });
+        bounded(work).await;
+        let task = bounded(task).await.expect("the work started its task");
+        assert!(state.upgrade().is_some(), "the room holds its session");
+        // The work of a connection refers to the session in the same way, and so does a dial
+        // of that work, which has a context of its own.
+        let pending = std::future::pending::<()>();
+        let connection = tokio::spawn(session.in_context_of("wss://a.livekit.cloud", "t", pending));
+        let (began, dialing) = tokio::sync::oneshot::channel();
         let dial = with_token("refreshed", async {
-            let _ = started.send(());
+            let _ = began.send(());
             std::future::pending::<()>().await
         });
-        let task = tokio::spawn(session.in_context_of("wss://a.livekit.cloud", "t", dial));
+        let dial = tokio::spawn(session.in_context_of("wss://a.livekit.cloud", "t", dial));
         bounded(dialing).await.expect("the dial began");
-        drop(session);
-        assert!(state.upgrade().is_some(), "the dial holds its session");
-        task.abort();
-        assert!(bounded(task).await.expect_err("cancelled").is_cancelled());
-        assert!(state.upgrade().is_none(), "the cancelled dial released it");
+
+        drop((session, telemetry, exporter));
+        assert!(!task.is_finished() && !connection.is_finished() && !dial.is_finished());
+        assert!(state.upgrade().is_none(), "a task kept the session");
+        assert!(pipeline.upgrade().is_none(), "a task kept the stopped pipeline");
+
+        go.send(()).expect("the task waits");
+        bounded(task).await.expect("a line with no session left is dropped");
+        for work in [connection, dial] {
+            work.abort();
+            let stopped = bounded(work).await.expect_err("the work never ends by itself");
+            assert!(stopped.is_cancelled(), "the work of the connection panicked: {stopped}");
+        }
+    }
+
+    /// A task that the work of a connection starts keeps the connection of that work. The
+    /// session is asked for the lines of the task too.
+    #[tokio::test(start_paused = true)]
+    async fn a_task_of_a_connection_keeps_the_connection() {
+        const A: &str = "wss://a.livekit.cloud";
+
+        let transport = FakeTransport::scripted([]);
+        let telemetry = start_cloud(test_config(), transport.clone());
+        let (token, other) = (granted(3600), granted(3601));
+        let session = telemetry.begin_scope();
+        let task = |body: &'static str| {
+            let task =
+                async move { bounded(tokio::spawn(inherit(async move { line(body) }))).await };
+            session.in_context_of(A, &token, task)
+        };
+
+        session.set_server(A, &token);
+        task("a: the connection of the session").await.expect("task");
+        session.set_server("wss://b.livekit.cloud", &other);
+        task("a: the session left").await.expect("task");
+
+        bounded(telemetry.flush()).await;
+        let reported = vec!["a: the connection of the session".to_owned()];
+        let expected = BTreeMap::from([("a.livekit.cloud".to_owned(), reported)]);
+        assert_eq!(bodies_by_host(&transport), expected);
     }
 }
