@@ -19,8 +19,9 @@
 //! the session of the room that the current task works for, whatever logger and level the
 //! application uses. A line from a task with no session is not reported.
 //!
-//! With the feature, the arguments of a line are evaluated once, also when `log` skips the line.
-//! The line is formatted once for each of the two that takes it.
+//! With or without the feature, the arguments of a line are evaluated once when something takes
+//! the line, and not at all when nothing does. With the feature, the line is formatted once for
+//! each of the two that takes it: the logger of the application and the session of the task.
 
 #[cfg(not(feature = "telemetry"))]
 macro_rules! log_and_report {
@@ -29,24 +30,36 @@ macro_rules! log_and_report {
     };
 }
 
-// `format_args!` evaluates the arguments, once. `log` and the session of the task each format
-// the line only if they take it.
+// The first condition is the one that `log::log!` tests before it reads its arguments.
+// `format_args!` then evaluates the arguments, once, and each of the two that takes the line
+// formats it.
 #[cfg(feature = "telemetry")]
 macro_rules! log_and_report {
-    ($level:ident, $($arg:tt)+) => {
-        match format_args!($($arg)+) {
-            line => {
-                log::log!(log::Level::$level, "{}", line);
-                livekit_telemetry::context::log(
-                    log::Level::$level.into(),
-                    module_path!(),
-                    Some(file!()),
-                    Some(line!()),
-                    line,
-                );
+    ($level:ident, $($arg:tt)+) => {{
+        let level = log::Level::$level;
+        let local = level <= log::STATIC_MAX_LEVEL && level <= log::max_level();
+        let reported = livekit_telemetry::context::admits(level.into());
+        if local || reported {
+            match format_args!($($arg)+) {
+                line => {
+                    if local {
+                        livekit_telemetry::context::for_application(|| {
+                            log::log!(level, "{}", line)
+                        });
+                    }
+                    if reported {
+                        livekit_telemetry::context::log(
+                            level.into(),
+                            module_path!(),
+                            Some(file!()),
+                            Some(line!()),
+                            line,
+                        );
+                    }
+                }
             }
         }
-    };
+    }};
 }
 
 /// [`log::warn!`], and a telemetry log record with the `telemetry` feature.
@@ -95,11 +108,30 @@ mod tests {
             Telemetry::new(TelemetryConfig::default(), Arc::new(transport));
         let session = telemetry.begin_scope();
         let formatted = Arc::new(AtomicU32::new(0));
+        let mut evaluated = 0;
 
-        warn!("{}", Counted(formatted.clone()));
-        assert_eq!(formatted.load(Ordering::Relaxed), 0, "no session: the line is not built");
+        warn!("{} {}", Counted(formatted.clone()), {
+            evaluated += 1;
+            evaluated
+        });
+        assert_eq!(
+            (formatted.load(Ordering::Relaxed), evaluated),
+            (0, 0),
+            "no logger and no session: the arguments are not read"
+        );
 
-        session.in_context(async { error!("{}", Counted(formatted.clone())) }).await;
-        assert_eq!(formatted.load(Ordering::Relaxed), 1, "the session took the line");
+        session
+            .in_context(async {
+                error!("{} {}", Counted(formatted.clone()), {
+                    evaluated += 1;
+                    evaluated
+                })
+            })
+            .await;
+        assert_eq!(
+            (formatted.load(Ordering::Relaxed), evaluated),
+            (1, 1),
+            "the session took the line: arguments read once, one copy"
+        );
     }
 }

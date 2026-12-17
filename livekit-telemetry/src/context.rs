@@ -24,6 +24,29 @@
 //!
 //! The application and telemetry each format a line for themselves. A value whose text must
 //! stay on the device asks [`is_reporting`] which of the two reads it.
+//!
+//! A caller that also gives the line to the logger of the application asks [`admits`] first,
+//! so the arguments of a line that neither takes are not evaluated:
+//!
+//! ```
+//! use livekit_telemetry::{context, Severity};
+//!
+//! let mut evaluated = 0;
+//! let application = false; // What the logger of the application answers.
+//! let reported = context::admits(Severity::Warn);
+//! if application || reported {
+//!     evaluated += 1;
+//!     let line = format_args!("attempt {evaluated} failed");
+//!     if application {
+//!         context::for_application(|| println!("{line}"));
+//!     }
+//!     if reported {
+//!         context::log(Severity::Warn, module_path!(), Some(file!()), Some(line!()), line);
+//!     }
+//! }
+//! // This thread works for no session, and the application skipped the line.
+//! assert_eq!(evaluated, 0);
+//! ```
 
 use std::{cell::Cell, fmt, future::Future};
 
@@ -62,14 +85,15 @@ pub fn is_reporting() -> bool {
     REPORTING.get()
 }
 
-/// Holds [`is_reporting`] at `true` until it drops, then restores what it replaced.
+/// Holds [`is_reporting`] at one answer until it drops, then restores what it replaced. It
+/// also drops when the formatting of a line unwinds.
 struct Reporting {
     before: bool,
 }
 
 impl Reporting {
-    fn begin() -> Self {
-        Self { before: REPORTING.replace(true) }
+    fn hold(reporting: bool) -> Self {
+        Self { before: REPORTING.replace(reporting) }
     }
 }
 
@@ -86,6 +110,37 @@ impl Scope {
     /// A task that `future` spawns starts with no context.
     pub fn in_context<F: Future>(&self, future: F) -> impl Future<Output = F::Output> {
         SESSION.scope(self.clone(), future)
+    }
+}
+
+/// Runs `hand_over`, which gives a line to the logger of the application, with
+/// [`is_reporting`] at `false`.
+///
+/// A line can be logged while telemetry formats another line, from the `Display` of a value of
+/// that line. The application then still reads the inner line in full.
+pub fn for_application<R>(hand_over: impl FnOnce() -> R) -> R {
+    let _local = Reporting::hold(false);
+    hand_over()
+}
+
+/// Whether [`log`] takes a line of `severity` from the current task at this moment.
+///
+/// A caller asks before it evaluates the arguments of a line, and skips them when nothing else
+/// takes the line either. [`log`] decides again when it runs, so a line that an opt-out
+/// overtakes is not reported.
+///
+/// The answer is `false` without a session, below the log level of the pipeline, after an
+/// opt-out, once the pipeline of the session stopped, and when the project of the session
+/// receives nothing. The last case counts the line as dropped, so a caller that got `false`
+/// does not call [`log`] for that line.
+pub fn admits(severity: Severity) -> bool {
+    SESSION.try_with(|session| session.admits_log(severity)).unwrap_or(false)
+}
+
+impl Scope {
+    /// Whether this session takes a log line of `severity` at this moment.
+    fn admits_log(&self, severity: Severity) -> bool {
+        self.is_live() && self.telemetry.admits_log(severity, &self.state)
     }
 }
 
@@ -106,9 +161,9 @@ pub fn log(
 ) {
     // Outside a task, or in a task with no session, there is nothing to do.
     let _ = SESSION.try_with(|session| {
-        if session.is_live() && session.telemetry.admits_log(severity, &session.state) {
+        if session.admits_log(severity) {
             let record = {
-                let _reporting = Reporting::begin();
+                let _reporting = Reporting::hold(true);
                 LogRecord::core(severity, logger, file, line, body)
             };
             session.log(record);
@@ -258,6 +313,106 @@ mod tests {
         assert_eq!(formatted.get(), 1, "an opt-out ends it");
     }
 
+    /// [`admits`] answers for the session of the task what [`log`] then does. `log` decides
+    /// again, so an opt-out between the two ends the line before it is formatted.
+    #[tokio::test(start_paused = true)]
+    async fn admits_answers_before_the_arguments_of_a_line_are_read() {
+        let telemetry = start_cloud(test_config(), FakeTransport::scripted([]));
+        let (cloud, hosted) = (telemetry.begin_scope(), telemetry.begin_scope());
+        cloud.set_server("wss://a.livekit.cloud", &granted(3600));
+        hosted.set_server("wss://sfu.example.com", &granted(3601));
+        let disabled = || telemetry.stats().dropped_disabled;
+
+        assert!(!admits(Severity::Error), "no session");
+        assert!(!hosted.in_context(async { admits(Severity::Error) }).await, "no project");
+        assert_eq!(disabled(), 1, "the line of the room with no project is counted once");
+        assert!(!cloud.in_context(async { admits(Severity::Info) }).await, "below the level");
+        assert!(cloud.in_context(async { admits(Severity::Warn) }).await);
+        assert_eq!(disabled(), 1);
+
+        let (stopped, exporter) = Telemetry::new(test_config(), FakeTransport::scripted([]));
+        let late = stopped.begin_scope();
+        late.set_server("wss://a.livekit.cloud", &granted(3602));
+        drop(exporter);
+        assert!(!late.in_context(async { admits(Severity::Error) }).await, "a stopped pipeline");
+
+        let formatted = Cell::new(0);
+        cloud
+            .in_context(async {
+                assert!(admits(Severity::Error));
+                telemetry.shared.revoke();
+                let line = format_args!("{}", Counted(&formatted));
+                log(Severity::Error, "livekit::room", None, None, line);
+                assert!(!admits(Severity::Error), "an opt-out ends it");
+            })
+            .await;
+        assert_eq!(formatted.get(), 0, "the opt-out overtook the line");
+    }
+
+    /// An opt-out that takes effect while telemetry formats a line: the line is built, and it
+    /// does not leave the device.
+    #[tokio::test(start_paused = true)]
+    async fn a_line_that_an_opt_out_overtakes_is_not_uploaded() {
+        struct OptsOut<'a>(&'a Telemetry);
+
+        impl fmt::Display for OptsOut<'_> {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                self.0.shared.revoke();
+                f.write_str("too late")
+            }
+        }
+
+        let transport = FakeTransport::scripted([]);
+        let telemetry = start_cloud(test_config(), transport.clone());
+        let cloud = telemetry.begin_scope();
+        cloud.set_server("wss://a.livekit.cloud", &granted(3600));
+        cloud
+            .in_context(async {
+                line("before");
+                let late = format_args!("{}", OptsOut(&telemetry));
+                log(Severity::Error, "livekit::room", None, None, late);
+            })
+            .await;
+        assert!(!is_reporting());
+        bounded(telemetry.shared.purge()).await;
+        assert_eq!(bodies_by_host(&transport), BTreeMap::new(), "nothing left the device");
+    }
+
+    /// A value that panics while telemetry formats its line ends the report of that line: the
+    /// application reads the next value in full, and the next line is reported.
+    #[tokio::test(start_paused = true)]
+    async fn a_report_that_unwinds_is_over() {
+        struct Panics;
+
+        impl fmt::Display for Panics {
+            fn fmt(&self, _: &mut fmt::Formatter<'_>) -> fmt::Result {
+                assert!(is_reporting());
+                panic!("this value cannot be formatted")
+            }
+        }
+
+        let transport = FakeTransport::scripted([]);
+        let telemetry = start_cloud(test_config(), transport.clone());
+        let cloud = telemetry.begin_scope();
+        cloud.set_server("wss://a.livekit.cloud", &granted(3600));
+        let seen = Cell::new(Vec::new());
+        cloud
+            .in_context(async {
+                let unwound = std::panic::catch_unwind(|| {
+                    log(Severity::Warn, "livekit::room", None, None, format_args!("{Panics}"))
+                });
+                assert!(unwound.is_err(), "the formatting panicked");
+                assert!(!is_reporting(), "the report ended with the unwind");
+                assert_eq!(Answer(&seen).to_string(), "no permissions");
+                line("after");
+            })
+            .await;
+
+        bounded(telemetry.flush()).await;
+        let expected = BTreeMap::from([("a.livekit.cloud".to_owned(), vec!["after".to_owned()])]);
+        assert_eq!(bodies_by_host(&transport), expected, "the session still reports");
+    }
+
     /// Reads [`is_reporting`] each time it is formatted.
     struct Answer<'a>(&'a Cell<Vec<bool>>);
 
@@ -332,6 +487,40 @@ mod tests {
             .await;
         assert_eq!(seen.take(), [true], "still the report of the outer line");
         assert!(!is_reporting());
+    }
+
+    /// A line that is given to the application while telemetry formats another line: the
+    /// application reads its values in full, and the outer report goes on.
+    #[tokio::test(start_paused = true)]
+    async fn the_application_reads_a_line_in_full_inside_a_report() {
+        struct Nested<'a>(&'a Cell<Vec<bool>>, &'a Cell<String>);
+
+        impl fmt::Display for Nested<'_> {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                self.1.set(for_application(|| format!("inner: {}", Answer(self.0))));
+                write!(f, "outer: {}", Answer(self.0))
+            }
+        }
+
+        let transport = FakeTransport::scripted([]);
+        let telemetry = start_cloud(test_config(), transport.clone());
+        let cloud = telemetry.begin_scope();
+        cloud.set_server("wss://a.livekit.cloud", &granted(3600));
+        let (seen, application) = (Cell::new(Vec::new()), Cell::new(String::new()));
+        cloud
+            .in_context(async {
+                let outer = format_args!("{}", Nested(&seen, &application));
+                log(Severity::Warn, "livekit::room", None, None, outer)
+            })
+            .await;
+        assert_eq!(seen.take(), [false, true], "the application, then the outer report");
+        assert_eq!(application.take(), "inner: no permissions");
+        assert!(!is_reporting());
+
+        bounded(telemetry.flush()).await;
+        let expected =
+            BTreeMap::from([("a.livekit.cloud".to_owned(), vec!["outer: <redacted>".to_owned()])]);
+        assert_eq!(bodies_by_host(&transport), expected);
     }
 
     /// A session lives no longer than the work that runs in its context.
