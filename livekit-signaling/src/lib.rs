@@ -987,16 +987,17 @@ impl SignalInner {
             last_pong_timestamp: self.last_pong_timestamp.load(Ordering::Relaxed),
         };
         let token = self.token.lock().clone();
-        let lk_url = get_livekit_url(
-            &self.url,
-            &self.options,
-            self.single_pc_mode_active,
-            Some(&resume),
-            None,
-        )
-        .unwrap();
 
         let attempt = async {
+            // Inside the attempt, because the URL of a single peer connection warns about an
+            // unknown SDK name, and that line belongs to the dial too.
+            let lk_url = get_livekit_url(
+                &self.url,
+                &self.options,
+                self.single_pc_mode_active,
+                Some(&resume),
+                None,
+            )?;
             let (new_stream, mut events) = cancel
                 .run_until_cancelled(SignalStream::connect(lk_url, &token, &self.options))
                 .await
@@ -1006,7 +1007,7 @@ impl SignalInner {
             SignalResult::Ok((new_stream, reconnect_response, events))
         };
         // The server can refresh the token after the caller of the resume read it. The lines
-        // of this dial belong to the session of the token that the dial sends.
+        // of this attempt belong to the session of the token that the dial sends.
         #[cfg(feature = "telemetry")]
         let attempt = livekit_telemetry::context::with_token(&token, attempt);
         match attempt.await {
@@ -2275,11 +2276,14 @@ mod tests {
 
     /// A resume dials with the token that the client holds when it dials. The server can
     /// refresh that token after the caller of the resume read it, so the caller can name an
-    /// older token than the dial sends. The lines of the dial are reported under the session
-    /// that has the token of the dial, and not under a session that has the older token.
+    /// older token than the dial sends. The lines of the attempt are reported under the
+    /// session that has the token of the dial, and not under a session that has the older
+    /// token.
     ///
     /// The mock answers a resume with a message that is no `ReconnectResponse` and then ends
-    /// the stream. The client warns about that message inside the dial.
+    /// the stream. The client warns about that message inside the dial. With a single peer
+    /// connection and an SDK name that the protocol does not know, the client also warns when
+    /// it builds the URL of the dial.
     #[cfg(feature = "telemetry")]
     #[tokio::test]
     async fn a_resume_reports_under_the_session_of_the_token_that_it_dials_with() {
@@ -2288,15 +2292,26 @@ mod tests {
             TelemetryTransport,
         };
 
-        /// Keeps the URL and the credential of every upload.
+        const UNKNOWN_SDK: &str = "unknown SDK name in signal options: not-an-sdk";
+
+        /// Keeps the URL and the credential of every upload, and how many times its body
+        /// has [`UNKNOWN_SDK`].
         #[derive(Default)]
-        struct Uploads(std::sync::Mutex<Vec<(String, String)>>);
+        struct Uploads(std::sync::Mutex<Vec<(String, String, usize)>>);
 
         #[async_trait::async_trait]
         impl TelemetryTransport for Uploads {
             async fn send(&self, request: ExportRequest) -> Result<ExportResponse, ExportError> {
                 let credential = request.headers.get("Authorization").cloned().unwrap_or_default();
-                self.0.lock().expect("lock").push((request.url, credential));
+                let mut body = Vec::new();
+                std::io::Read::read_to_end(
+                    &mut flate2::read::GzDecoder::new(request.body.as_slice()),
+                    &mut body,
+                )
+                .expect("a gzip body");
+                let warnings =
+                    body.windows(UNKNOWN_SDK.len()).filter(|w| *w == UNKNOWN_SDK.as_bytes());
+                self.0.lock().expect("lock").push((request.url, credential, warnings.count()));
                 Ok(ExportResponse::accepted())
             }
         }
@@ -2314,42 +2329,61 @@ mod tests {
         }
 
         crate::test_transport::install_mock_transport();
-        const URL: &str = "wss://resume-token.livekit.cloud";
-        let uploads = Arc::new(Uploads::default());
-        let (telemetry, exporter) = Telemetry::new(TelemetryConfig::default(), uploads.clone());
-        let exporting = tokio::spawn(exporter.run());
         let (before, refreshed) = (token("before"), token("refreshed"));
+        // The host, the peer connection mode, the SDK name, and the warnings about that name.
+        for (host, single_pc, sdk, sdk_warnings) in [
+            ("resume-token.livekit.cloud", false, "rust", 0),
+            ("resume-token-v1.livekit.cloud", true, "not-an-sdk", 1),
+        ] {
+            let url = format!("wss://{host}");
+            let uploads = Arc::new(Uploads::default());
+            let (telemetry, exporter) = Telemetry::new(TelemetryConfig::default(), uploads.clone());
+            let exporting = tokio::spawn(exporter.run());
 
-        // The owner of `current` passed the refreshed token on. The owner of `stale` did not.
-        let (current, stale) = (telemetry.begin_scope(), telemetry.begin_scope());
-        current.set_server(URL, &refreshed);
-        stale.set_server(URL, &before);
-        for session in [&current, &stale] {
-            let mut inner = make_stub_inner_with(resumable_join());
-            let stub = Arc::get_mut(&mut inner).expect("no other owner yet");
-            stub.url = URL.into();
-            // The client holds the refreshed token, and the caller of the resume read the
-            // token before it.
-            *stub.token.lock() = refreshed.clone();
-            let resume = inner.restart(proto::ReconnectReason::RrUnknown);
-            let resume = session.in_context_of(URL, &before, resume);
-            let ended = tokio::time::timeout(Duration::from_secs(5), resume)
+            // The owner of `current` passed the refreshed token on. The owner of `stale` did
+            // not.
+            let (current, stale) = (telemetry.begin_scope(), telemetry.begin_scope());
+            current.set_server(&url, &refreshed);
+            stale.set_server(&url, &before);
+            for session in [&current, &stale] {
+                let mut inner = make_stub_inner_with(resumable_join());
+                let stub = Arc::get_mut(&mut inner).expect("no other owner yet");
+                stub.url = url.clone();
+                stub.single_pc_mode_active = single_pc;
+                stub.options.sdk_options.sdk = sdk.into();
+                // The client holds the refreshed token, and the caller of the resume read the
+                // token before it.
+                *stub.token.lock() = refreshed.clone();
+                let resume = inner.restart(proto::ReconnectReason::RrUnknown);
+                let resume = session.in_context_of(&url, &before, resume);
+                let ended = tokio::time::timeout(Duration::from_secs(5), resume)
+                    .await
+                    .expect("the resume did not end");
+                assert!(matches!(ended, Err(SignalError::Closed)), "the mock ends the stream");
+            }
+
+            tokio::time::timeout(Duration::from_secs(10), telemetry.flush())
                 .await
-                .expect("the resume did not end");
-            assert!(matches!(ended, Err(SignalError::Closed)), "the mock ends the stream");
-        }
+                .expect("the flush did not end");
+            exporting.abort();
+            let _ = exporting.await;
 
-        tokio::time::timeout(Duration::from_secs(10), telemetry.flush())
-            .await
-            .expect("the flush did not end");
-        exporting.abort();
-        let _ = exporting.await;
-        let logs = "https://resume-token.livekit.cloud/observability/client/logs/otlp/v0";
-        assert_eq!(
-            *uploads.0.lock().expect("lock"),
-            [(logs.to_owned(), format!("Bearer {refreshed}"))],
-            "one upload, of the session that has the token of the dial"
-        );
+            let path = if single_pc { "/rtc/v1?" } else { "/rtc?" };
+            let dials = crate::test_transport::WS_DIALS.lock().unwrap().clone();
+            let dials: Vec<_> = dials.iter().filter(|(url, _)| url.contains(host)).collect();
+            assert_eq!(dials.len(), 2, "one dial for each session: {dials:?}");
+            for (dialed, credential) in dials {
+                assert!(dialed.contains(path), "{dialed} is not a dial to {path}");
+                assert_eq!(*credential, format!("Bearer {refreshed}"), "the token of the dial");
+            }
+
+            let logs = format!("https://{host}/observability/client/logs/otlp/v0");
+            assert_eq!(
+                *uploads.0.lock().expect("lock"),
+                [(logs, format!("Bearer {refreshed}"), sdk_warnings)],
+                "one upload, of the session that has the token of the dial ({host})"
+            );
+        }
     }
 
     /// The join response stamps `signal` and `join_recv`, and the options then let the span
