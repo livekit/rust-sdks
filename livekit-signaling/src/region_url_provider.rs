@@ -163,9 +163,7 @@ impl RegionUrlProvider {
             // one rather than failing outright.
             Err(err) => match stale {
                 Some(urls) => {
-                    log::warn!(
-                        "region fetch failed ({err}); using stale cached regions for {host}"
-                    );
+                    warn!("region fetch failed ({err}); using stale cached regions for {host}");
                     Ok(urls)
                 }
                 None => Err(err),
@@ -338,7 +336,7 @@ pub(crate) async fn fetch_from_endpoint(
             .and_then(|h| parse_max_age(&h.value));
 
         let parsed: RegionsResponse = serde_json::from_slice(&res.body)
-            .map_err(|e| SignalError::RegionError(error_with_chain(&e)))?;
+            .map_err(|e| SignalError::RegionError(crate::logging::malformed_regions(&e)))?;
         Ok((parsed.regions.into_iter().map(|i| i.url).collect(), max_age))
     };
 
