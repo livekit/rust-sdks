@@ -54,7 +54,9 @@ async fn test_close_releases_a_reporting_room_session() -> Result<()> {
         assert!(session_dropped(), "telemetry retained the room session after close");
     }
 
-    telemetry.shutdown().await;
+    timeout(Duration::from_secs(20), telemetry.shutdown())
+        .await
+        .context("telemetry did not shut down")?;
     Ok(())
 }
 
@@ -68,7 +70,9 @@ async fn test_a_shutdown_retires_a_connected_reporting_room() -> Result<()> {
     let (room, events) = test_rooms(1).await?.pop().context("room")?;
     assert!(room.telemetry_stats_poll_interval().is_some(), "the room reports");
 
-    telemetry.shutdown().await;
+    timeout(Duration::from_secs(20), telemetry.shutdown())
+        .await
+        .context("telemetry did not shut down")?;
     assert!(room.telemetry_stats_poll_interval().is_none(), "the room kept its session");
     let session_dropped = room.drop_probe();
     timeout(Duration::from_secs(10), room.close())
@@ -130,6 +134,8 @@ async fn test_only_a_withdrawal_ends_a_pending_remote_subscription() -> Result<(
     for room in [subscriber, publisher] {
         timeout(Duration::from_secs(10), room.close()).await.context("room close")??;
     }
-    telemetry.shutdown().await;
+    timeout(Duration::from_secs(20), telemetry.shutdown())
+        .await
+        .context("telemetry did not shut down")?;
     Ok(())
 }
