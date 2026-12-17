@@ -21,6 +21,41 @@
 //!
 //! With the feature, the arguments of a line are evaluated once, also when `log` skips the line.
 //! The line is formatted once for each of the two that takes it.
+//!
+//! What a server answered stays on the device: an error prints it as a [`ServerText`], which
+//! telemetry reads as [`REDACTED`].
+
+use std::fmt;
+
+/// What telemetry reads in place of a [`ServerText`].
+pub(crate) const REDACTED: &str = "<redacted>";
+
+/// What a server answered, as an error carries it. The application reads the text, in the
+/// error and in the line that its logger receives. The copy of a line that telemetry formats
+/// has [`REDACTED`] in its place.
+pub(crate) struct ServerText<'a>(pub &'a str);
+
+impl ServerText<'_> {
+    /// Whether telemetry formats this text at this moment.
+    fn reported() -> bool {
+        #[cfg(feature = "telemetry")]
+        return livekit_telemetry::context::is_reporting();
+        #[cfg(not(feature = "telemetry"))]
+        false
+    }
+}
+
+impl fmt::Display for ServerText<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(if Self::reported() { REDACTED } else { self.0 })
+    }
+}
+
+impl fmt::Debug for ServerText<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(if Self::reported() { REDACTED } else { self.0 }, f)
+    }
+}
 
 #[cfg(not(feature = "telemetry"))]
 macro_rules! log_and_report {
@@ -63,10 +98,47 @@ macro_rules! error {
     };
 }
 
+/// The application reads an error as `derive(Debug)` and the `error` attributes write it.
+#[cfg(test)]
+mod server_text {
+    use http::StatusCode;
+    use livekit_protocol::{leave_request::Action, DisconnectReason};
+
+    use crate::SignalError;
+
+    #[test]
+    fn the_application_reads_what_the_server_answered() {
+        let refused = SignalError::Client(StatusCode::UNAUTHORIZED, "no \"permissions\"".into());
+        assert_eq!(refused.to_string(), "client error: 401 Unauthorized - no \"permissions\"");
+        assert_eq!(format!("{refused:?}"), r#"Client(401, "no \"permissions\"")"#);
+        let failed = SignalError::Server(StatusCode::BAD_GATEWAY, "down".into());
+        assert_eq!(failed.to_string(), "server error: 502 Bad Gateway - down");
+        assert_eq!(format!("{failed:?}"), r#"Server(502, "down")"#);
+
+        // The variants with no answer of a server, in each shape that `Debug` has.
+        let upgrade = SignalError::Handshake { status: StatusCode::NOT_FOUND };
+        assert_eq!(format!("{upgrade:?}"), "Handshake { status: 404 }");
+        assert_eq!(format!("{:?}", SignalError::Timeout("late".into())), r#"Timeout("late")"#);
+        assert_eq!(format!("{:?}", SignalError::Closed), "Closed");
+        let leave = SignalError::LeaveRequest {
+            reason: DisconnectReason::ServerShutdown,
+            action: Action::Reconnect,
+        };
+        assert_eq!(
+            format!("{leave:?}"),
+            "LeaveRequest { reason: ServerShutdown, action: Reconnect }"
+        );
+        assert_eq!(
+            format!("{leave:#?}"),
+            "LeaveRequest {\n    reason: ServerShutdown,\n    action: Reconnect,\n}"
+        );
+    }
+}
+
 #[cfg(all(test, feature = "telemetry"))]
 mod tests {
     use std::{
-        cell::Cell,
+        cell::{Cell, RefCell},
         fmt,
         sync::{Arc, Mutex},
     };
@@ -82,6 +154,16 @@ mod tests {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             self.0.set(self.0.get() + 1);
             f.write_str("boom")
+        }
+    }
+
+    /// Keeps how its error read, as `Display` and as `Debug`, each time it is formatted.
+    struct Read<'a>(&'a crate::SignalError, &'a RefCell<Vec<String>>);
+
+    impl fmt::Display for Read<'_> {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            self.1.borrow_mut().push(format!("{0} / {0:?}", self.0));
+            write!(f, "{}", self.0)
         }
     }
 
@@ -160,5 +242,29 @@ mod tests {
         session.in_context(async { error!("{}", Counted(&formatted)) }).await;
         assert_eq!((formatted.get(), received().len()), (4, 2));
         assert_eq!(received()[1].0, log::Level::Error);
+
+        // An error with the answer of a server. The application reads the answer, in the error
+        // and in its record. The session reads the status and a placeholder, for `Display`
+        // and for `Debug`.
+        let refused =
+            crate::SignalError::Client(http::StatusCode::UNAUTHORIZED, "no permissions".into());
+        let read = RefCell::new(Vec::new());
+        session.in_context(async { warn!("refused ({})", Read(&refused, &read)) }).await;
+        assert_eq!(
+            read.take(),
+            [
+                r#"client error: 401 Unauthorized - no permissions / Client(401, "no permissions")"#,
+                r#"client error: 401 Unauthorized - <redacted> / Client(401, "<redacted>")"#,
+            ],
+            "first the application, then the session"
+        );
+        assert_eq!(received()[2].3, "refused (client error: 401 Unauthorized - no permissions)");
+        assert_eq!(refused.to_string(), "client error: 401 Unauthorized - no permissions");
+        let failed = crate::SignalError::Server(http::StatusCode::BAD_GATEWAY, "down".into());
+        session.in_context(async { error!("{}", Read(&failed, &read)) }).await;
+        assert_eq!(
+            read.take()[1],
+            r#"server error: 502 Bad Gateway - <redacted> / Server(502, "<redacted>")"#
+        );
     }
 }
