@@ -30,7 +30,6 @@ use tokio::sync::{
 };
 use tokio::task::JoinHandle;
 
-pub(crate) use self::rtc_session::RtcSession;
 pub use self::rtc_session::{SessionStats, INITIAL_BUFFERED_AMOUNT_LOW_THRESHOLD};
 use crate::prelude::ParticipantIdentity;
 use crate::{
@@ -43,7 +42,7 @@ use crate::{
     },
     rtc_engine::{
         lk_runtime::LkRuntime,
-        rtc_session::{SessionEvent, SessionEvents},
+        rtc_session::{RtcSession, SessionEvent, SessionEvents},
     },
     DataPacketKind,
 };
@@ -1441,7 +1440,8 @@ impl EngineInner {
         // This has the drawback to not being able to use the new session on the SignalRestarted
         // event.
         let mut handle = self.running_handle.write();
-        handle.session = Arc::new(new_session);
+        // A stats reading of the old session is not recorded after this.
+        self.telemetry.replace_peers(|| handle.session = Arc::new(new_session));
         handle.full_reconnect = false;
         handle.replaced_signal_closes = 0;
 

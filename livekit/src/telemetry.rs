@@ -31,7 +31,8 @@
 //! - A line from a call that the application makes after the connect, such as `close` or
 //!   `publish_track`, or from a WebRTC callback thread, runs outside the tasks of the room. It
 //!   is not reported.
-//! - The reported text has the tokens masked. The mask covers the text of the line only.
+//! - The reported text has the tokens masked. The mask covers the text of the line only. A line
+//!   can quote what the server of its room answered, such as the reason of a refused join.
 //! - The arguments of a line are evaluated once, also when the logger of the application skips
 //!   the line. The line is formatted for telemetry only when its room reports.
 //!
@@ -49,19 +50,22 @@ use std::{
     future::Future,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
+        Arc, Mutex, Weak,
     },
+    time::Duration,
 };
 
 use livekit_telemetry::{
-    global::{self, Refused},
+    global::{self, NotInstalled},
     NetTransport, Sdk, Telemetry, TelemetryConfig, TelemetryResource,
 };
 use thiserror::Error;
 use tokio::{
     runtime::{Handle, Runtime},
-    task::JoinHandle,
+    task::{AbortHandle, JoinHandle},
 };
+
+use crate::room::telemetry::{Session, SessionCell};
 
 /// What [`start`] needs from the application.
 #[derive(Debug, Clone, Default)]
@@ -97,16 +101,46 @@ pub enum StartError {
 /// pipeline that another caller installed through the core gets no room.
 static STARTED: Mutex<Option<Arc<Started>>> = Mutex::new(None);
 
-/// What [`start`] started: the pipeline and the runtime of its upload task.
+/// What [`start`] started: the pipeline and the rooms that report to it.
 struct Started {
     telemetry: Telemetry,
-    runtime: Handle,
+    /// The sessions of the rooms that joined this pipeline, and `None` once it retired. Weak:
+    /// a room owns its session, and the entry of a room that is gone goes at the next join.
+    rooms: Mutex<Option<Vec<Weak<SessionCell>>>>,
 }
 
-/// A session for a room that connects now, on the pipeline that [`start`] started, while it runs.
-pub(crate) fn scope() -> Option<livekit_telemetry::Scope> {
-    let started = STARTED.lock().unwrap_or_else(|e| e.into_inner()).clone()?;
-    Some(started.telemetry.begin_scope()).filter(livekit_telemetry::Scope::is_live)
+impl Started {
+    /// Lets go of the session of every room, and takes no room from now on. A room that stays
+    /// idle would otherwise hold its session, and with it this pipeline, until its next hook.
+    fn release_rooms(&self) {
+        let rooms = self.rooms.lock().unwrap_or_else(|e| e.into_inner()).take();
+        for room in rooms.into_iter().flatten().filter_map(|room| room.upgrade()) {
+            // Dropped outside both locks: the session can be the last owner of the pipeline.
+            let released = room.lock().take();
+            drop(released);
+        }
+    }
+}
+
+/// The session of a room that connects to `url` now: empty unless the pipeline that [`start`]
+/// started runs. That pipeline empties it again when it retires.
+pub(crate) fn enroll(url: &str) -> Arc<SessionCell> {
+    let cell = Arc::new(SessionCell::default());
+    let Some(started) = STARTED.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
+        return cell;
+    };
+    let scope = started.telemetry.begin_scope();
+    if !scope.is_live() {
+        return cell;
+    }
+    let mut rooms = started.rooms.lock().unwrap_or_else(|e| e.into_inner());
+    // Retired meanwhile, so the room joins nothing.
+    let Some(rooms) = rooms.as_mut() else { return cell };
+    rooms.retain(|room| room.strong_count() > 0);
+    rooms.push(Arc::downgrade(&cell));
+    // Filled under the lock of the list, so a retirement that comes now finds it.
+    *cell.lock() = Some(Session::new(scope, url));
+    cell
 }
 
 /// Whether the upload task of a started pipeline still runs. That task owns
@@ -114,11 +148,14 @@ pub(crate) fn scope() -> Option<livekit_telemetry::Scope> {
 static EXPORTING: AtomicBool = AtomicBool::new(false);
 
 /// Clears [`EXPORTING`] when the upload task ends, also when it is aborted or its runtime
-/// shuts down.
-struct Exporting;
+/// shuts down. No record leaves after that, so the rooms let their sessions go as well.
+struct Exporting(Weak<Started>);
 
 impl Drop for Exporting {
     fn drop(&mut self) {
+        if let Some(started) = self.0.upgrade() {
+            started.release_rooms();
+        }
         EXPORTING.store(false, Ordering::SeqCst);
     }
 }
@@ -132,21 +169,44 @@ impl Drop for Exporting {
 /// After [`disable`], this deletes the batches that `storage_dir` keeps from an earlier launch
 /// and fails.
 pub fn start(options: TelemetryOptions) -> Result<TelemetryHandle, StartError> {
+    start_with(options, TelemetryConfig::default())
+}
+
+/// [`start`] on top of `config`, which a test shortens.
+fn start_with(
+    options: TelemetryOptions,
+    config: TelemetryConfig,
+) -> Result<TelemetryHandle, StartError> {
     // One start at a time, so two callers cannot both find no pipeline.
     static STARTING: Mutex<()> = Mutex::new(());
     let _starting = STARTING.lock().unwrap_or_else(|e| e.into_inner());
 
-    // Checked before the directory is registered: a start that a running pipeline rejects never
-    // owns its directory, so no later opt-out erases it. After the opt-out, the check below
-    // erases the directory whether or not an upload task still stops.
-    if !global::is_disabled() && (EXPORTING.load(Ordering::SeqCst) || global::is_installed()) {
-        return Err(StartError::AlreadyStarted);
-    }
-    // Also erases what the directory kept, or retains it for the next opt-out.
-    if global::refuse_configuration(options.storage_dir.as_deref()) {
+    let storage_dir = options.storage_dir.as_deref();
+    if global::is_disabled() {
+        // Erases what the directory kept, or retains it for the next opt-out.
+        global::refuse_configuration(storage_dir);
         return Err(StartError::Disabled);
     }
-    let transport = NetTransport::from_registry().ok_or(StartError::NoHttpClient)?;
+    // A start that a running pipeline rejects never owns its directory: nothing opens or
+    // registers it, so no later opt-out erases it.
+    if EXPORTING.load(Ordering::SeqCst) || global::is_installed() {
+        return Err(StartError::AlreadyStarted);
+    }
+    #[cfg(test)]
+    tests::after_the_vacancy_check();
+    // A start that fails from here on still names a directory that an earlier launch can have
+    // left batches in. The core reads the slot again under its lock: an opt-out that came
+    // meanwhile erases the directory now, a vacant slot keeps it known to the next opt-out, and
+    // a pipeline that took the slot meanwhile keeps it out.
+    let unstartable = |error: StartError| {
+        if global::refuse_configuration(storage_dir) {
+            StartError::Disabled
+        } else {
+            error
+        }
+    };
+    let transport =
+        NetTransport::from_registry().ok_or_else(|| unstartable(StartError::NoHttpClient))?;
     let (runtime, owned) = match Handle::try_current() {
         Ok(handle) => (handle, None),
         Err(_) => {
@@ -155,7 +215,7 @@ pub fn start(options: TelemetryOptions) -> Result<TelemetryHandle, StartError> {
                 .thread_name("livekit-telemetry")
                 .enable_all()
                 .build()
-                .map_err(|_| StartError::NoRuntime)?;
+                .map_err(|_| unstartable(StartError::NoRuntime))?;
             (runtime.handle().clone(), Some(runtime))
         }
     };
@@ -169,29 +229,63 @@ pub fn start(options: TelemetryOptions) -> Result<TelemetryHandle, StartError> {
             os_version: os.version().to_string(),
             device_model: device_info::device_info().ok().map(|info| info.model),
         }),
-        storage_dir: options.storage_dir,
-        ..Default::default()
+        storage_dir: options.storage_dir.clone(),
+        ..config
     };
-    let (telemetry, exporter) = Telemetry::new(config, Arc::new(transport));
-    // Installed before its exporter is spawned: a refused pipeline's exporter never runs, and
-    // is dropped here with it.
-    if let Err(refused) = global::install_if_vacant(telemetry.clone(), Vec::new()) {
-        // Outside any runtime, so dropping the owned one may block.
-        drop(owned);
-        return Err(match refused {
-            Refused::Disabled(_) => StartError::Disabled,
-            Refused::Occupied(_) => StartError::AlreadyStarted,
-        });
-    }
+    // Built only once the slot is won, as one step with the install: the pipeline opens its
+    // directory and deletes other files in it, which a start that loses the slot must not do.
+    let build = || Telemetry::new(config, Arc::new(transport));
+    let (telemetry, exporter) = match global::install_new_if_vacant(build, Vec::new()) {
+        Ok(built) => built,
+        Err(reason) => {
+            // Outside any runtime, so dropping the owned one may block.
+            drop(owned);
+            return Err(match reason {
+                NotInstalled::Disabled => {
+                    global::refuse_configuration(storage_dir);
+                    StartError::Disabled
+                }
+                NotInstalled::Occupied => StartError::AlreadyStarted,
+            });
+        }
+    };
+    // Installed before its exporter is spawned, so no exporter runs for a start that failed.
+    let started = Arc::new(Started { telemetry, rooms: Mutex::new(Some(Vec::new())) });
     EXPORTING.store(true, Ordering::SeqCst);
-    let exporting = Exporting;
+    let exporting = Exporting(Arc::downgrade(&started));
     let exporter = runtime.spawn(async move {
         let _exporting = exporting;
         exporter.run().await;
     });
-    let started = Arc::new(Started { telemetry, runtime });
     *STARTED.lock().unwrap_or_else(|e| e.into_inner()) = Some(started.clone());
-    Ok(TelemetryHandle { started, exporter, owned })
+    Ok(TelemetryHandle { started, abort: exporter.abort_handle(), exporter: Some(exporter), owned })
+}
+
+/// How long [`TelemetryHandle::shutdown`] waits for the upload task to end, once it told the
+/// task to stop.
+const JOIN_GRACE: Duration = Duration::from_secs(1);
+
+/// Runs `work` on a thread of its own, with a Tokio timer. `work` waits on Tokio timers, which
+/// the executor of the caller may not drive, and its own thread also keeps it from waiting on
+/// a runtime that does not run. The returned future resolves on any executor, to `None` when
+/// the thread or its runtime could not start.
+fn on_own_runtime<T: Send + 'static>(
+    thread: &str,
+    work: impl Future<Output = T> + Send + 'static,
+) -> impl Future<Output = Option<T>> + Send + 'static {
+    let (done, result) = tokio::sync::oneshot::channel();
+    let spawned = std::thread::Builder::new().name(thread.to_owned()).spawn(move || {
+        match tokio::runtime::Builder::new_current_thread().enable_time().build() {
+            Ok(runtime) => {
+                let _ = done.send(runtime.block_on(work));
+            }
+            Err(err) => log::warn!("telemetry: no runtime for its cleanup ({err})"),
+        }
+    });
+    if let Err(err) = spawned {
+        log::warn!("telemetry: no thread for its cleanup ({err})");
+    }
+    async move { result.await.ok() }
 }
 
 /// Opts this process out of telemetry for good: it stops collecting at once, and [`start`]
@@ -202,17 +296,12 @@ pub fn start(options: TelemetryOptions) -> Result<TelemetryHandle, StartError> {
 /// of it could not be deleted. Await it on any executor, or drop it.
 pub fn disable() -> impl Future<Output = bool> + Send + 'static {
     let purge = global::disable();
-    let (done, deleted) = tokio::sync::oneshot::channel();
-    // The purge waits on Tokio timers, which the caller's executor may not drive. A thread of its
-    // own also keeps it from waiting on a runtime that the caller blocks.
-    let spawned =
-        std::thread::Builder::new().name("livekit-telemetry-disable".into()).spawn(move || {
-            let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build();
-            let _ = done.send(runtime.is_ok_and(|runtime| runtime.block_on(purge)));
-        });
-    if let Err(err) = spawned {
-        log::warn!("telemetry opt-out: cached telemetry is not deleted ({err})");
+    // No record of a room leaves from here on, so an idle room lets its session go now.
+    let started = STARTED.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some(started) = started {
+        started.release_rooms();
     }
+    let deleted = on_own_runtime("livekit-telemetry-disable", purge);
     async move { deleted.await.unwrap_or(false) }
 }
 
@@ -223,7 +312,10 @@ pub fn disable() -> impl Future<Output = bool> + Send + 'static {
 #[must_use = "dropping the handle stops telemetry"]
 pub struct TelemetryHandle {
     started: Arc<Started>,
-    exporter: JoinHandle<()>,
+    /// The upload task, until [`shutdown`](Self::shutdown) waits for it.
+    exporter: Option<JoinHandle<()>>,
+    /// Stops the upload task, also when no shutdown waited for it.
+    abort: AbortHandle,
     /// The runtime of the upload task, when [`start`] built it because it was called outside one.
     owned: Option<Runtime>,
 }
@@ -241,19 +333,30 @@ impl TelemetryHandle {
     /// Work already under way, such as a cache write, can still run past that. With a
     /// [`storage_dir`](TelemetryOptions::storage_dir), a batch that is still in the cache can be
     /// sent by a later launch. Returns once the upload task has stopped. The caller can await
-    /// it on any executor: the wait runs on the runtime of the upload task.
+    /// it on any executor: the wait runs on a thread of its own.
+    ///
+    /// The upload task runs on the runtime that called [`start`]. When that runtime does not
+    /// run, as a current-thread runtime that nothing drives, the task cannot upload or stop.
+    /// This then returns after the budget above and one more second, and the task stops when
+    /// that runtime runs again or is dropped. [`start`] fails with
+    /// [`StartError::AlreadyStarted`] until then.
     pub async fn shutdown(mut self) {
         self.retire();
-        // An opt-out already stopped the exporter, and a drain would wait for it in vain.
-        if !self.exporter.is_finished() {
-            let telemetry = self.started.telemetry.clone();
-            let _ = self.started.runtime.spawn(async move { telemetry.shutdown().await }).await;
-        }
-        self.exporter.abort();
-        let _ = (&mut self.exporter).await;
+        let Some(exporter) = self.exporter.take() else { return };
+        let telemetry = self.started.telemetry.clone();
+        let stopped = on_own_runtime("livekit-telemetry-shutdown", async move {
+            // An opt-out already stopped the exporter, and a drain would wait for it in vain.
+            if !exporter.is_finished() {
+                telemetry.shutdown().await;
+            }
+            exporter.abort();
+            let _ = tokio::time::timeout(JOIN_GRACE, exporter).await;
+        });
+        stopped.await;
     }
 
-    /// No room joins this pipeline from now on, and it is no longer the installed one.
+    /// No room joins this pipeline from now on, no room holds a session of it, and it is no
+    /// longer the installed one.
     fn retire(&self) {
         let mut started = STARTED.lock().unwrap_or_else(|e| e.into_inner());
         // A later start can own the slot once this upload task stopped.
@@ -261,6 +364,7 @@ impl TelemetryHandle {
         let retired = if ours { started.take() } else { None };
         drop(started);
         drop(retired);
+        self.started.release_rooms();
         drop(global::uninstall_if_current(&self.started.telemetry));
     }
 }
@@ -268,7 +372,7 @@ impl TelemetryHandle {
 impl Drop for TelemetryHandle {
     fn drop(&mut self) {
         self.retire();
-        self.exporter.abort();
+        self.abort.abort();
         // Not dropped here: dropping a runtime blocks, which an async caller must not do.
         if let Some(runtime) = self.owned.take() {
             runtime.shutdown_background();
@@ -314,6 +418,25 @@ mod tests {
         matches!(result, Err(StartError::AlreadyStarted))
     }
 
+    /// Runs once, inside the next [`start`], right after it found the slot vacant.
+    static AFTER_THE_VACANCY_CHECK: Mutex<Option<Box<dyn FnOnce() + Send>>> = Mutex::new(None);
+
+    pub(super) fn after_the_vacancy_check() {
+        let hook = AFTER_THE_VACANCY_CHECK.lock().expect("lock").take();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    /// A directory with one file that is not a batch: a pipeline that opens it deletes the file.
+    fn dir_with_a_file(tag: &str) -> (String, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("lk-telemetry-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let kept = dir.join("kept");
+        std::fs::write(&kept, b"not telemetry").expect("file");
+        (dir.to_string_lossy().into_owned(), kept)
+    }
+
     /// Whether a room that connects now reports.
     fn enrolled() -> bool {
         RoomTelemetry::new("wss://a.livekit.cloud", "token").enrolled()
@@ -355,14 +478,8 @@ mod tests {
         assert!(enrolled(), "a room reports once telemetry started");
         // A start that a running pipeline rejects does not own its directory: the opt-out
         // further down leaves it alone.
-        let unowned =
-            std::env::temp_dir().join(format!("lk-telemetry-unowned-{}", std::process::id()));
-        std::fs::create_dir_all(&unowned).expect("unowned dir");
-        let kept = unowned.join("kept");
-        std::fs::write(&kept, b"not telemetry").expect("kept file");
-        let rejected = || {
-            start(TelemetryOptions { storage_dir: Some(unowned.to_string_lossy().into_owned()) })
-        };
+        let (unowned, kept) = dir_with_a_file("unowned");
+        let rejected = || start(TelemetryOptions { storage_dir: Some(unowned.clone()) });
         assert!(already_started(rejected()));
         telemetry.shutdown().await;
         assert!(!global::is_installed(), "shutdown removes the pipeline");
@@ -388,7 +505,24 @@ mod tests {
         })
         .await
         .expect("the aborted upload task did not release the pipeline");
+        // An idle room holds its session only until its pipeline retires. No hook of the room
+        // runs here, and what the session owned is destroyed.
+        let idle = RoomTelemetry::new("wss://a.livekit.cloud", "token");
+        let session = idle.session_probe().expect("the room joined the pipeline");
         restarted.shutdown().await;
+        assert!(session.upgrade().is_none(), "a shutdown released the session of the idle room");
+        let dropped = start(TelemetryOptions::default()).expect("start for the dropped handle");
+        let idle = RoomTelemetry::new("wss://a.livekit.cloud", "token");
+        let session = idle.session_probe().expect("the room joined the pipeline");
+        drop(dropped);
+        assert!(session.upgrade().is_none(), "a dropped handle released the session too");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while EXPORTING.load(Ordering::SeqCst) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the aborted upload task did not stop");
 
         // A pipeline that another caller installed through the core is not replaced, and the
         // refused start leaves nothing behind.
@@ -402,6 +536,51 @@ mod tests {
         // The opt-out below would wait for an exporter that is held but never runs.
         drop(other_exporter);
 
+        // A pipeline that another caller installs right after `start` found the slot vacant
+        // wins the slot. The start that lost it never opens or registers its directory, so the
+        // file survives the start, and the opt-out further down.
+        let (raced, raced_kept) = dir_with_a_file("raced");
+        let transport = NetTransport::from_registry().expect("an HTTP client");
+        let (rival, rival_exporter) = Telemetry::new(Default::default(), Arc::new(transport));
+        let installing = rival.clone();
+        *AFTER_THE_VACANCY_CHECK.lock().expect("lock") = Some(Box::new(move || {
+            assert!(global::install(installing, Vec::new()).is_none(), "the slot was vacant");
+        }));
+        assert!(already_started(start(TelemetryOptions { storage_dir: Some(raced.clone()) })));
+        assert!(raced_kept.exists(), "the start that lost the slot opened its directory");
+        assert!(!EXPORTING.load(Ordering::SeqCst), "the start that lost spawned no upload task");
+        assert!(global::uninstall_if_current(&rival).is_some(), "the rival stays installed");
+        drop(rival_exporter);
+
+        // Started inside a current-thread runtime that nothing drives afterwards: the upload
+        // task cannot run, and a shutdown that another thread awaits still returns in its bound.
+        std::thread::spawn(|| {
+            let parked = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("a current-thread runtime");
+            let config = TelemetryConfig { export_timeout_ms: 1000, ..Default::default() };
+            let telemetry = parked
+                .block_on(async { start_with(TelemetryOptions::default(), config) })
+                .expect("start inside block_on");
+            let bound = telemetry.started.telemetry.shutdown_bound() + JOIN_GRACE;
+            let (done, returned) = std::sync::mpsc::channel();
+            let waiter = std::thread::spawn(move || {
+                block_on(telemetry.shutdown());
+                let _ = done.send(());
+            });
+            returned
+                .recv_timeout(bound + Duration::from_secs(5))
+                .expect("the shutdown did not return while the runtime of start stays parked");
+            waiter.join().expect("the thread that awaited the shutdown");
+            assert!(!global::is_installed(), "the shutdown removed the pipeline");
+            assert!(EXPORTING.load(Ordering::SeqCst), "the parked upload task still owns storage");
+            drop(parked);
+            assert!(!EXPORTING.load(Ordering::SeqCst), "its dropped runtime ended the task");
+        })
+        .join()
+        .expect("parked runtime");
+
         // Outside any runtime, telemetry runs its own, and shuts down on any executor.
         std::thread::spawn(|| {
             assert!(Handle::try_current().is_err());
@@ -413,17 +592,42 @@ mod tests {
         .join()
         .expect("plain thread");
 
+        // An upload task that ends by itself, here with its runtime, retires its pipeline too:
+        // the idle room lets its session go, while the handle is still held.
+        std::thread::spawn(|| {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("a current-thread runtime");
+            let telemetry = runtime
+                .block_on(async { start(TelemetryOptions::default()) })
+                .expect("start inside block_on");
+            let idle = RoomTelemetry::new("wss://a.livekit.cloud", "token");
+            let session = idle.session_probe().expect("the room joined the pipeline");
+            drop(runtime);
+            assert!(session.upgrade().is_none(), "the ended upload task released the session");
+            drop(telemetry);
+        })
+        .join()
+        .expect("runtime dropped under a held handle");
+
         // The opt-out needs no runtime either, also while a pipeline runs.
         std::thread::spawn(|| {
             let telemetry = start(TelemetryOptions::default()).expect("start before the opt-out");
-            assert!(block_on(disable()), "nothing to delete, so the purge is complete");
+            let idle = RoomTelemetry::new("wss://a.livekit.cloud", "token");
+            let session = idle.session_probe().expect("the room joined the pipeline");
+            let purge = disable();
+            assert!(session.upgrade().is_none(), "the opt-out released the idle room's session");
+            assert!(block_on(purge), "nothing to delete, so the purge is complete");
             assert!(!global::is_installed() && !enrolled());
             block_on(telemetry.shutdown());
         })
         .join()
         .expect("opt-out on a plain thread");
         assert!(kept.exists(), "the opt-out left the directory of the rejected starts alone");
+        assert!(raced_kept.exists(), "the opt-out left the directory of the lost slot alone");
         let _ = std::fs::remove_dir_all(&unowned);
+        let _ = std::fs::remove_dir_all(&raced);
 
         // An opt-out that came first still erases what an earlier launch left in the storage.
         let dir = std::env::temp_dir().join(format!("lk-telemetry-start-{}", std::process::id()));

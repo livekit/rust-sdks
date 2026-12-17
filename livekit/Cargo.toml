@@ -109,3 +109,10 @@ test-case = "3.3"
 serial_test = "3.0"
 http = "1.1"
 rand = { workspace = true }
+# The collector test of the telemetry feature registers fake network clients and decodes the
+# uploads. Each of these is already built for `livekit-net` or `livekit-telemetry`. The stats
+# tests of a room decode the stats records too, which are `logs`.
+livekit-net = { workspace = true }
+async-trait = "0.1"
+flate2 = "1"
+opentelemetry-proto = { version = "0.32", default-features = false, features = ["logs", "trace", "gen-tonic-messages"] }
