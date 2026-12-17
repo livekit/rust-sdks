@@ -1005,6 +1005,10 @@ impl SignalInner {
                 close_on_err(new_stream, get_reconnect_response(&mut events), cancel).await?;
             SignalResult::Ok((new_stream, reconnect_response, events))
         };
+        // The server can refresh the token after the caller of the resume read it. The lines
+        // of this dial belong to the session of the token that the dial sends.
+        #[cfg(feature = "telemetry")]
+        let attempt = livekit_telemetry::context::with_token(&token, attempt);
         match attempt.await {
             Ok((new_stream, reconnect_response, events)) => {
                 state
@@ -2267,6 +2271,85 @@ mod tests {
             .expect("cancelled connect did not release its span");
         assert!(matches!(ended.expect("connect task panicked"), Err(SignalError::Cancelled)));
         assert_eq!(Arc::strong_count(&span), 1, "a connect that ended keeps no span");
+    }
+
+    /// A resume dials with the token that the client holds when it dials. The server can
+    /// refresh that token after the caller of the resume read it, so the caller can name an
+    /// older token than the dial sends. The lines of the dial are reported under the session
+    /// that has the token of the dial, and not under a session that has the older token.
+    ///
+    /// The mock answers a resume with a message that is no `ReconnectResponse` and then ends
+    /// the stream. The client warns about that message inside the dial.
+    #[cfg(feature = "telemetry")]
+    #[tokio::test]
+    async fn a_resume_reports_under_the_session_of_the_token_that_it_dials_with() {
+        use livekit_telemetry::{
+            ExportError, ExportRequest, ExportResponse, Telemetry, TelemetryConfig,
+            TelemetryTransport,
+        };
+
+        /// Keeps the URL and the credential of every upload.
+        #[derive(Default)]
+        struct Uploads(std::sync::Mutex<Vec<(String, String)>>);
+
+        #[async_trait::async_trait]
+        impl TelemetryTransport for Uploads {
+            async fn send(&self, request: ExportRequest) -> Result<ExportResponse, ExportError> {
+                let credential = request.headers.get("Authorization").cloned().unwrap_or_default();
+                self.0.lock().expect("lock").push((request.url, credential));
+                Ok(ExportResponse::accepted())
+            }
+        }
+
+        /// A token of `identity` that grants the upload of client telemetry.
+        fn token(identity: &str) -> String {
+            use livekit_token::{AccessToken, ObservabilityGrants, VideoGrants};
+            let join = VideoGrants { room_join: true, room: "room".into(), ..Default::default() };
+            AccessToken::with_api_key("key", "secret")
+                .with_identity(identity)
+                .with_grants(join)
+                .with_observability_grants(ObservabilityGrants::default().with_write())
+                .to_jwt()
+                .expect("token")
+        }
+
+        crate::test_transport::install_mock_transport();
+        const URL: &str = "wss://resume-token.livekit.cloud";
+        let uploads = Arc::new(Uploads::default());
+        let (telemetry, exporter) = Telemetry::new(TelemetryConfig::default(), uploads.clone());
+        let exporting = tokio::spawn(exporter.run());
+        let (before, refreshed) = (token("before"), token("refreshed"));
+
+        // The owner of `current` passed the refreshed token on. The owner of `stale` did not.
+        let (current, stale) = (telemetry.begin_scope(), telemetry.begin_scope());
+        current.set_server(URL, &refreshed);
+        stale.set_server(URL, &before);
+        for session in [&current, &stale] {
+            let mut inner = make_stub_inner_with(resumable_join());
+            let stub = Arc::get_mut(&mut inner).expect("no other owner yet");
+            stub.url = URL.into();
+            // The client holds the refreshed token, and the caller of the resume read the
+            // token before it.
+            *stub.token.lock() = refreshed.clone();
+            let resume = inner.restart(proto::ReconnectReason::RrUnknown);
+            let resume = session.in_context_of(URL, &before, resume);
+            let ended = tokio::time::timeout(Duration::from_secs(5), resume)
+                .await
+                .expect("the resume did not end");
+            assert!(matches!(ended, Err(SignalError::Closed)), "the mock ends the stream");
+        }
+
+        tokio::time::timeout(Duration::from_secs(10), telemetry.flush())
+            .await
+            .expect("the flush did not end");
+        exporting.abort();
+        let _ = exporting.await;
+        let logs = "https://resume-token.livekit.cloud/observability/client/logs/otlp/v0";
+        assert_eq!(
+            *uploads.0.lock().expect("lock"),
+            [(logs.to_owned(), format!("Bearer {refreshed}"))],
+            "one upload, of the session that has the token of the dial"
+        );
     }
 
     /// The join response stamps `signal` and `join_recv`, and the options then let the span

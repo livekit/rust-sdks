@@ -12,18 +12,21 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! `warn!` and `error!` for this crate.
+//! `warn!` and `error!` for this crate. Each takes a format string and its arguments, as the
+//! `log` macro of the same name does, and not a `target:` or key-values.
 //!
-//! Without the `telemetry` feature, each one is the `log` macro of the same name. With the
-//! feature, the application keeps its logger and gets a record with the same level, target,
-//! location and text, and the line is also reported to telemetry under the session of the room
-//! that the current task works for, whatever logger and level the application uses. A line
-//! from a task with no session is not reported.
+//! Without the `telemetry` feature, each one is that `log` macro. With the feature, the
+//! application keeps its logger and gets a record with the same level, target, location and
+//! text. The telemetry session of the room that the current task works for also gets the
+//! line, whatever logger and level the application uses, and reports it when it takes it: not
+//! below the log level of the telemetry pipeline, not after an opt-out, and not for a project
+//! that receives nothing. A line from a task with no session is not reported.
 //!
 //! The arguments of a line are evaluated once when the log level of the process admits the
 //! line, as for a `log` macro, or when the session of the task takes it. They are not
-//! evaluated when neither holds. Telemetry formats its copy of a line once. The logger of the
-//! application formats the line when and as often as it does for a `log` macro.
+//! evaluated when neither holds. Telemetry formats its copy of a line once, and no copy when
+//! the session stops taking lines in between. The logger of the application formats the line
+//! when and as often as it does for a `log` macro.
 
 #[cfg(not(feature = "telemetry"))]
 macro_rules! log_and_report {
@@ -64,14 +67,16 @@ macro_rules! log_and_report {
     }};
 }
 
-/// [`log::warn!`], and a telemetry log record with the `telemetry` feature.
+/// [`log::warn!`] for a format string and its arguments. With the `telemetry` feature, the
+/// session of the current task also gets the line.
 macro_rules! warn {
     ($($arg:tt)+) => {
         log_and_report!(Warn, $($arg)+)
     };
 }
 
-/// [`log::error!`], and a telemetry log record with the `telemetry` feature.
+/// [`log::error!`] for a format string and its arguments. With the `telemetry` feature, the
+/// session of the current task also gets the line.
 macro_rules! error {
     ($($arg:tt)+) => {
         log_and_report!(Error, $($arg)+)

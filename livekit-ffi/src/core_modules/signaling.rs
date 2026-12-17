@@ -353,7 +353,9 @@ impl SignalSession {
     /// closed.
     pub async fn restart(&self, reason: ReconnectReason) -> Result<Bytes, SignalError> {
         let client = self.client.clone();
-        // The resume dials with the token that the client holds at this moment.
+        // The token of the connection at this moment, for the lines before the dial. The
+        // server can still refresh it before the resume dials, so the signal client names the
+        // token that the dial sends (`context::with_token`).
         let (reporting, token) = (self.reporting.clone(), client.token());
         // Spawned for two reasons. `restart` spawns the replacement signal task, which must land
         // on this crate's runtime: uniffi polls this future through `async_compat`, whose
@@ -450,7 +452,13 @@ pub async fn connect_signal_session(
 /// with `url` and `token` before this call, and again with every refreshed token. A session of
 /// another server, another project or another room reports nothing of this connection. The
 /// same holds from the moment a session changes its server, for example before a resume, and
-/// after its `disconnected`.
+/// after its `disconnected`: a `set_server` that arrives later, such as a late token refresh,
+/// changes nothing until the session starts its next `lk.connect` span.
+///
+/// A `url` with no host names no server. A session that received it keeps the project that it
+/// had, and reports nothing of the connection to that `url`. A resume dials with the token
+/// that the connection holds when it dials, and reports under that token, also when the
+/// server refreshed the token while the resume began.
 ///
 /// The session is released with the [`SignalSession`], or with a connect that fails.
 #[uniffi::export(async_runtime = "tokio")]

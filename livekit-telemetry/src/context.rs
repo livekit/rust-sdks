@@ -24,7 +24,8 @@
 //!
 //! A caller that receives a session from someone else, and cannot know that the session belongs
 //! to its work, runs the work inside [`Scope::in_context_of`]. A line of that work is reported
-//! only while the session reports for the connection that the work serves.
+//! only while the session reports for the connection that the work serves. A dial of that
+//! connection names the token that it sends with [`with_token`](crate::context::with_token).
 //!
 //! The application and telemetry each format a line for themselves. A value whose text must
 //! stay on the device asks [`is_reporting`] which of the two reads it.
@@ -54,7 +55,7 @@
 
 use std::{cell::Cell, fmt, future::Future};
 
-use crate::{LogRecord, Scope, Severity};
+use crate::{cache::logged_after, LogRecord, Scope, Severity};
 
 tokio::task_local! {
     static SESSION: Session;
@@ -142,6 +143,14 @@ impl Scope {
     /// resumes them. A server change of the session waits for a line that is being queued, so
     /// no line follows the session to another project.
     ///
+    /// A `url` with no host names no server. The session keeps the project that it had, and
+    /// the work of the connection to that `url` is not reported. A `set_server` after
+    /// `disconnected`, such as a late token refresh, does not resume the lines. The next
+    /// `lk.connect` span of the session does.
+    ///
+    /// A connection can replace its token, and then dials with the new one. The work wraps
+    /// each such dial in [`with_token`].
+    ///
     /// ```
     /// # use livekit_telemetry::{context, Scope, Severity};
     /// # async fn connect(url: &str, token: &str) {}
@@ -158,6 +167,44 @@ impl Scope {
     ) -> impl Future<Output = F::Output> {
         let connection = Connection { url: url.to_owned(), token: token.to_owned() };
         SESSION.scope(Session { scope: self.clone(), connection: Some(connection) }, future)
+    }
+}
+
+/// Runs `dial`, a dial of the connection of the current task that sends `token`.
+///
+/// A connection can replace its token between two dials, as with a token that the server
+/// refreshed. Inside [`Scope::in_context_of`], a [`fn@log`] line from `dial` is filed under the
+/// session only while the session reports for the server of that work and `token`: the
+/// credential that the dial sends, and not the token that the work began with. Elsewhere,
+/// `dial` runs as it is: the owner of a session ([`Scope::in_context`]) reports its lines
+/// whatever the token, and a task with no session reports none.
+///
+/// ```
+/// # use livekit_telemetry::{context, Scope};
+/// # async fn dial(url: &str, token: &str) {}
+/// # fn refreshed_token() -> String { String::new() }
+/// async fn resume_for(session: &Scope, url: &str, token: &str) {
+///     let work = async {
+///         // The connection may hold a newer token by now.
+///         let token = refreshed_token();
+///         context::with_token(&token, dial(url, &token)).await
+///     };
+///     session.in_context_of(url, token, work).await
+/// }
+/// ```
+pub fn with_token<F: Future>(token: &str, dial: F) -> impl Future<Output = F::Output> {
+    let token = token.to_owned();
+    async move {
+        // Read on the task that runs the dial, which is the task that has the session.
+        let of_dial = SESSION.try_with(|session| {
+            let Connection { url, .. } = session.connection.as_ref()?;
+            let connection = Connection { url: url.clone(), token };
+            Some(Session { scope: session.scope.clone(), connection: Some(connection) })
+        });
+        match of_dial {
+            Ok(Some(session)) => SESSION.scope(session, dial).await,
+            _ => dial.await,
+        }
     }
 }
 
@@ -191,7 +238,7 @@ impl Session {
     /// is the work of the owner of the session.
     fn owns_connection(&self) -> bool {
         let Some(Connection { url, token }) = &self.connection else { return true };
-        self.scope.state.same_server(url, token)
+        self.scope.state.reports_for(url, token)
     }
 
     /// Whether the session takes a log line of `severity` from this task at this moment.
@@ -205,15 +252,21 @@ impl Session {
     /// Queues `record` under the session. For the work of a connection, the session is asked
     /// again under the lock that a server change holds: the session cannot leave the connection
     /// between the answer and the moment the record takes its project.
+    ///
+    /// The pipeline can warn while it queues the record, about a full queue or a flood. Those
+    /// warnings wait until the lock is released: the logger of the host may log through this
+    /// context again or give the session a server, and both take that lock.
     fn log(&self, record: LogRecord) {
         if self.connection.is_none() {
             return self.scope.log(record);
         }
-        let state = &self.scope.state;
-        let _transition = state.transition.lock().unwrap_or_else(|e| e.into_inner());
-        if self.owns_connection() {
-            self.scope.log(record);
-        }
+        logged_after(|| {
+            let state = &self.scope.state;
+            let _transition = state.transition.lock().unwrap_or_else(|e| e.into_inner());
+            if self.owns_connection() {
+                self.scope.log(record);
+            }
+        })
     }
 }
 
@@ -265,7 +318,8 @@ mod tests {
     /// The log bodies that each host received, sorted.
     fn bodies_by_host(transport: &FakeTransport) -> BTreeMap<String, Vec<String>> {
         let mut by_host: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        for request in transport.sent() {
+        // An upload of spans has no log record.
+        for request in transport.sent().into_iter().filter(|r| r.url.contains("/logs/")) {
             let host = request.url.split('/').nth(2).expect("an absolute URL").to_owned();
             for record in records(&request) {
                 match record.body.and_then(|body| body.value) {
@@ -720,6 +774,187 @@ mod tests {
         assert_eq!(bodies_by_host(&transport), expected);
     }
 
+    /// The owner of a session that reports to a project gives it a URL with no host. That URL
+    /// names no server, so the session keeps the route of the project. The connection to that
+    /// URL is not a connection to the project, and none of its lines goes there. The same
+    /// holds for a session whose first URL has no host: no line waits for its first project.
+    #[tokio::test(start_paused = true)]
+    async fn a_url_with_no_host_does_not_report_to_the_project_before_it() {
+        const A: &str = "wss://a.livekit.cloud";
+        const NO_HOST: &str = "wss://";
+
+        let transport = FakeTransport::scripted([]);
+        let telemetry = start_cloud(test_config(), transport.clone());
+        let (token, other) = (granted(3600), granted(3601));
+        let (session, fresh) = (telemetry.begin_scope(), telemetry.begin_scope());
+        let work = |session: &Scope, url: &'static str, token: &str, body: &'static str| {
+            let line = async move {
+                let reported = admits(Severity::Warn);
+                self::line(body);
+                reported
+            };
+            session.in_context_of(url, token, line)
+        };
+
+        session.set_server(A, &token);
+        assert!(work(&session, A, &token, "a: the connection of the session").await);
+        session.set_server(NO_HOST, &token);
+        assert!(!work(&session, NO_HOST, &token, "no host, after project a").await);
+        assert!(!work(&session, A, &token, "the connection that the session left").await);
+        // The session is still the session of its owner, on the route that it had.
+        session.in_context(async { line("a: the owner") }).await;
+
+        fresh.set_server(NO_HOST, &other);
+        assert!(!work(&fresh, NO_HOST, &other, "no host, before project a").await);
+        fresh.set_server(A, &other);
+        assert!(work(&fresh, A, &other, "a: the second session").await);
+        // A URL that is no URL at all.
+        fresh.set_server("not a url", &other);
+        assert!(!work(&fresh, "not a url", &other, "no url").await);
+
+        bounded(telemetry.flush()).await;
+        let of_a = ["a: the connection of the session", "a: the owner", "a: the second session"];
+        let expected =
+            BTreeMap::from([("a.livekit.cloud".to_owned(), of_a.map(str::to_owned).to_vec())]);
+        assert_eq!(bodies_by_host(&transport), expected);
+    }
+
+    /// A token refresh that arrives after the disconnect gives the session a server again. The
+    /// session is not back in its call, and the work of a connection is not reported, with the
+    /// late pair or with the pair of the call. The next connect of the session is a new call.
+    #[tokio::test(start_paused = true)]
+    async fn a_server_after_the_disconnect_does_not_report_for_a_connection() {
+        const A: &str = "wss://a.livekit.cloud";
+
+        let transport = FakeTransport::scripted([]);
+        let telemetry = start_cloud(test_config(), transport.clone());
+        let (token, refreshed) = (granted(3600), granted(3601));
+        let session = telemetry.begin_scope();
+        let work = |token: &str, body: &'static str| {
+            let line = async move {
+                let reported = admits(Severity::Warn);
+                self::line(body);
+                reported
+            };
+            session.in_context_of(A, token, line)
+        };
+
+        session.set_server(A, &token);
+        assert!(work(&token, "a: in the call").await);
+        session.disconnected(crate::DisconnectReason::ClientInitiated);
+        assert!(!work(&token, "after the disconnect").await);
+        session.set_server(A, &refreshed);
+        assert!(!work(&refreshed, "the late refresh").await);
+        session.set_server(A, &token);
+        assert!(!work(&token, "the pair of the call, again").await);
+
+        session.start(crate::SpanName::Connect, None).end(crate::SpanOutcome::Ok, None);
+        assert!(!work(&refreshed, "another token than the session has").await);
+        assert!(work(&token, "a: the next call").await);
+
+        bounded(telemetry.flush()).await;
+        let mut received = bodies_by_host(&transport);
+        // The record of the disconnect is the session's own.
+        received.values_mut().for_each(|bodies| bodies.retain(|b| !b.starts_with("disconnected")));
+        let of_a = ["a: in the call", "a: the next call"];
+        let expected =
+            BTreeMap::from([("a.livekit.cloud".to_owned(), of_a.map(str::to_owned).to_vec())]);
+        assert_eq!(received, expected);
+    }
+
+    /// A connection replaced its token, and its work dials with the new one. The lines of the
+    /// dial are reported while the session has the token of the dial, whatever token the work
+    /// began with. Outside the dial, the token of the work counts again.
+    #[tokio::test(start_paused = true)]
+    async fn a_dial_reports_under_the_session_of_the_token_that_it_sends() {
+        const A: &str = "wss://a.livekit.cloud";
+
+        let transport = FakeTransport::scripted([]);
+        let telemetry = start_cloud(test_config(), transport.clone());
+        let (before, refreshed, other) = (granted(3600), granted(3601), granted(3602));
+        let session = telemetry.begin_scope();
+        let dial = |body: &'static str| async move {
+            let reported = admits(Severity::Warn);
+            line(body);
+            reported
+        };
+
+        // The owner of the session already has the refreshed token.
+        session.set_server(A, &refreshed);
+        let stale_work = async {
+            assert!(!dial("before the dial, with the token of the work").await);
+            assert!(with_token(&refreshed, dial("a: the dial with the refreshed token")).await);
+            assert!(!with_token(&other, dial("a dial with another token")).await);
+            assert!(!dial("after the dial").await, "the token of the work counts again");
+        };
+        session.in_context_of(A, &before, stale_work).await;
+
+        // The owner of the session still has the token before the refresh.
+        session.set_server(A, &before);
+        let current_work = async {
+            assert!(dial("a: before the dial").await);
+            assert!(!with_token(&refreshed, dial("a dial that the session cannot know")).await);
+        };
+        session.in_context_of(A, &before, current_work).await;
+
+        // The owner of a session reports its lines whatever a dial sends, and a task with no
+        // session reports none.
+        assert!(session.in_context(with_token(&other, dial("a: the owner"))).await);
+        assert!(!with_token(&before, dial("no session")).await);
+
+        bounded(telemetry.flush()).await;
+        let of_a = ["a: before the dial", "a: the dial with the refreshed token", "a: the owner"];
+        let expected =
+            BTreeMap::from([("a.livekit.cloud".to_owned(), of_a.map(str::to_owned).to_vec())]);
+        assert_eq!(bodies_by_host(&transport), expected);
+    }
+
+    /// The pipeline warns about a full queue and about a flood while it queues a line of a
+    /// connection. Both warnings reach the logger of the host once the session transition lock
+    /// is released. This logger calls back into the session: it gives the session its server
+    /// and logs a line of the connection, and both take that lock.
+    #[tokio::test(start_paused = true)]
+    async fn a_pipeline_warning_reaches_the_host_logger_outside_the_transition() {
+        const A: &str = "wss://a.livekit.cloud";
+
+        crate::test_log::capture();
+        let config =
+            crate::TelemetryConfig { max_queue_size: 1, max_events_per_10min: 3, ..test_config() };
+        let telemetry = start_cloud(config, FakeTransport::scripted([]));
+        let token = granted(3600);
+        let session = telemetry.begin_scope();
+        session.set_server(A, &token);
+        crate::test_log::take();
+
+        let reentered = std::rc::Rc::new(Cell::new(0));
+        crate::test_log::mark_while({
+            let (session, token, reentered) = (session.clone(), token.clone(), reentered.clone());
+            move || {
+                let held = session.state.transition.try_lock().is_err();
+                // Under the lock, the calls below would wait for their own thread.
+                if !held && reentered.replace(reentered.get() + 1) == 0 {
+                    session.set_server(A, &token);
+                    line("from the logger of the host");
+                }
+                held
+            }
+        });
+        let work = async {
+            for body in ["first", "second", "third", "fourth"] {
+                line(body);
+            }
+        };
+        session.in_context_of(A, &token, work).await;
+        // The logger lets go of the session.
+        crate::test_log::mark_while(|| false);
+
+        let lines = crate::test_log::take();
+        assert!(lines.iter().any(|l| l.contains("queue full")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.contains("flood")), "{lines:?}");
+        assert!(lines.iter().all(|l| !l.starts_with("held: ")), "{lines:?}");
+        assert!(reentered.get() >= 1, "the logger called back into the session");
+    }
+
     /// A session lives no longer than the work that runs in its context.
     #[tokio::test]
     async fn the_context_releases_its_session_with_its_future() {
@@ -746,5 +981,21 @@ mod tests {
         task.abort();
         assert!(bounded(task).await.expect_err("cancelled").is_cancelled());
         assert!(state.upgrade().is_none(), "the cancelled work released it");
+
+        // And for a dial of that work, which holds the session a second time.
+        let session = telemetry.begin_scope();
+        let state = std::sync::Arc::downgrade(&session.state);
+        let (started, dialing) = tokio::sync::oneshot::channel();
+        let dial = with_token("refreshed", async {
+            let _ = started.send(());
+            std::future::pending::<()>().await
+        });
+        let task = tokio::spawn(session.in_context_of("wss://a.livekit.cloud", "t", dial));
+        bounded(dialing).await.expect("the dial began");
+        drop(session);
+        assert!(state.upgrade().is_some(), "the dial holds its session");
+        task.abort();
+        assert!(bounded(task).await.expect_err("cancelled").is_cancelled());
+        assert!(state.upgrade().is_none(), "the cancelled dial released it");
     }
 }
