@@ -1509,6 +1509,41 @@ mod tests {
         assert!(!stopped(&room).await, "before its exporter stops");
     }
 
+    /// A refresh past its early check commits under the opt-out's barrier: while an opt-out
+    /// revokes, the refresh waits for it and then keeps nothing.
+    #[test]
+    fn a_refresh_racing_the_opt_out_keeps_no_new_server() {
+        use std::sync::{mpsc, Mutex};
+
+        let (telemetry, _exporter) = pipeline();
+        let room = telemetry.begin_scope();
+        let token = crate::destination::tests::granted(3600);
+        let (paused, at_commit) = mpsc::channel();
+        let (go, resume) = mpsc::channel::<()>();
+        let (paused, resume) = (Mutex::new(paused), Mutex::new(resume));
+        *telemetry.shared.pause.lock().expect("lock") = Some(Arc::new(move || {
+            let _ = paused.lock().expect("lock").send(());
+            let _ = resume.lock().expect("lock").recv_timeout(Duration::from_secs(5));
+        }));
+        std::thread::scope(|threads| {
+            let refresh = threads.spawn(|| room.set_server("wss://a.livekit.cloud", &token));
+            at_commit.recv_timeout(Duration::from_secs(5)).expect("the refresh did not pause");
+            // `revoke`, held open while the refresh goes on.
+            let revoking = telemetry.shared.admission.write().expect("lock");
+            go.send(()).expect("resume");
+            // Long enough for the refresh to commit, unless it waits for the opt-out.
+            std::thread::sleep(Duration::from_millis(200));
+            telemetry.shared.revoked.store(true, std::sync::atomic::Ordering::SeqCst);
+            drop(revoking);
+            refresh.join().expect("refresh");
+        });
+        *telemetry.shared.pause.lock().expect("lock") = None;
+        assert!(
+            !room.state.same_server("wss://a.livekit.cloud", &token),
+            "a refresh that the opt-out overtook is not kept"
+        );
+    }
+
     #[test]
     fn a_revoked_session_keeps_no_new_server() {
         let (telemetry, _exporter) = pipeline();

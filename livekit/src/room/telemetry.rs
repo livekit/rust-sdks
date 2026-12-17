@@ -15,8 +15,9 @@
 //! What a room reports to the process telemetry pipeline.
 //!
 //! Every hook does nothing when the `telemetry` feature is off, when the host did not start
-//! the pipeline before the room connected, or once that pipeline stopped. Call sites therefore
-//! need no `cfg`.
+//! the pipeline with `livekit::telemetry::start` before the room connected, or once that
+//! pipeline stopped. A pipeline that another caller installed through `livekit-telemetry` gets
+//! no room. Call sites therefore need no `cfg`.
 
 use std::sync::Weak;
 #[cfg(feature = "telemetry")]
@@ -118,7 +119,7 @@ impl RoomTelemetry {
     pub fn new(url: &str, token: &str) -> Self {
         #[cfg(feature = "telemetry")]
         {
-            let session = lkt::global::scope().map(|scope| Session { scope, url: url.into() });
+            let session = crate::telemetry::scope().map(|scope| Session { scope, url: url.into() });
             let telemetry = Self { session: Arc::new(Mutex::new(session)), stats: Arc::default() };
             telemetry.token_refreshed(token);
             telemetry
@@ -136,6 +137,12 @@ impl RoomTelemetry {
         drop(session);
         drop(stopped);
         live
+    }
+
+    /// Whether the room reports to a running pipeline.
+    #[cfg(all(test, feature = "telemetry"))]
+    pub(crate) fn enrolled(&self) -> bool {
+        self.live().is_some()
     }
 
     /// The room holds a new token: the pipeline authorizes its uploads with it.
@@ -552,12 +559,13 @@ impl OpSpan {
     }
 
     /// Gives the span to the signal client of `options`, which stamps `ws_open`, `signal` and
-    /// `join_recv` on it during the connect.
+    /// `join_recv` on it during the connect. Without a span of its own, a span that the caller
+    /// of the engine set in `options` stays.
     #[cfg_attr(not(feature = "telemetry"), expect(unused_variables, reason = "no span"))]
     pub fn report_signaling(&self, options: &mut SignalOptions) {
         #[cfg(feature = "telemetry")]
-        {
-            options.connect_span = self.span.clone().map(Into::into);
+        if let Some(span) = &self.span {
+            options.connect_span = Some(span.clone().into());
         }
     }
 
