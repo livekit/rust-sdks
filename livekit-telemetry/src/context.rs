@@ -22,6 +22,10 @@
 //! A line outside a session has no owner, and [`log`] does not report it. It never goes to the
 //! project of another room.
 //!
+//! A caller that receives a session from someone else, and cannot know that the session belongs
+//! to its work, runs the work inside [`Scope::in_context_of`]. A line of that work is reported
+//! only while the session reports for the connection that the work serves.
+//!
 //! The application and telemetry each format a line for themselves. A value whose text must
 //! stay on the device asks [`is_reporting`] which of the two reads it.
 //!
@@ -53,7 +57,20 @@ use std::{cell::Cell, fmt, future::Future};
 use crate::{LogRecord, Scope, Severity};
 
 tokio::task_local! {
-    static SESSION: Scope;
+    static SESSION: Session;
+}
+
+/// What a task works for: a session and, for [`Scope::in_context_of`], the one connection of
+/// that session that the task serves.
+struct Session {
+    scope: Scope,
+    connection: Option<Connection>,
+}
+
+/// The server and the token of a connection, as its owner gave them to `Scope::set_server`.
+struct Connection {
+    url: String,
+    token: String,
 }
 
 thread_local! {
@@ -109,7 +126,38 @@ impl Scope {
     ///
     /// A task that `future` spawns starts with no context.
     pub fn in_context<F: Future>(&self, future: F) -> impl Future<Output = F::Output> {
-        SESSION.scope(self.clone(), future)
+        SESSION.scope(Session { scope: self.clone(), connection: None }, future)
+    }
+
+    /// Runs `future`, the work of the connection to `url` with `token`, like
+    /// [`in_context`](Self::in_context). A [`log`] line from `future` is filed under this
+    /// session only while the session reports for that connection: while `url` and `token` are
+    /// the pair that [`set_server`](Self::set_server) last received.
+    ///
+    /// For a caller that did not make this session and cannot know that it belongs to the
+    /// connection. A line is not reported before the first `set_server`, after a `set_server`
+    /// with another server or another token, or after
+    /// [`disconnected`](Self::disconnected). The session is asked for each line, so a session
+    /// that changes its server stops the lines of this work, and a session that changes back
+    /// resumes them. A server change of the session waits for a line that is being queued, so
+    /// no line follows the session to another project.
+    ///
+    /// ```
+    /// # use livekit_telemetry::{context, Scope, Severity};
+    /// # async fn connect(url: &str, token: &str) {}
+    /// async fn connect_for(session: &Scope, url: &str, token: &str) {
+    ///     // Reported only when `session` is the session of this server and this token.
+    ///     session.in_context_of(url, token, connect(url, token)).await
+    /// }
+    /// ```
+    pub fn in_context_of<F: Future>(
+        &self,
+        url: &str,
+        token: &str,
+        future: F,
+    ) -> impl Future<Output = F::Output> {
+        let connection = Connection { url: url.to_owned(), token: token.to_owned() };
+        SESSION.scope(Session { scope: self.clone(), connection: Some(connection) }, future)
     }
 }
 
@@ -129,18 +177,43 @@ pub fn for_application<R>(hand_over: impl FnOnce() -> R) -> R {
 /// takes the line either. [`log`] decides again when it runs, so a line that an opt-out
 /// overtakes is not reported.
 ///
-/// The answer is `false` without a session, below the log level of the pipeline, after an
-/// opt-out, once the pipeline of the session stopped, and when the project of the session
-/// receives nothing. The last case counts the line as dropped, so a caller that got `false`
-/// does not call [`log`] for that line.
+/// The answer is `false` without a session, while the session does not report for the
+/// connection of the task ([`Scope::in_context_of`]), below the log level of the pipeline,
+/// after an opt-out, once the pipeline of the session stopped, and when the project of the
+/// session receives nothing. The last case counts the line as dropped, so a caller that got
+/// `false` does not call [`log`] for that line.
 pub fn admits(severity: Severity) -> bool {
     SESSION.try_with(|session| session.admits_log(severity)).unwrap_or(false)
 }
 
-impl Scope {
-    /// Whether this session takes a log line of `severity` at this moment.
+impl Session {
+    /// Whether the session reports for the connection of this task. A task with no connection
+    /// is the work of the owner of the session.
+    fn owns_connection(&self) -> bool {
+        let Some(Connection { url, token }) = &self.connection else { return true };
+        self.scope.state.same_server(url, token)
+    }
+
+    /// Whether the session takes a log line of `severity` from this task at this moment.
     fn admits_log(&self, severity: Severity) -> bool {
-        self.is_live() && self.telemetry.admits_log(severity, &self.state)
+        let scope = &self.scope;
+        self.owns_connection()
+            && scope.is_live()
+            && scope.telemetry.admits_log(severity, &scope.state)
+    }
+
+    /// Queues `record` under the session. For the work of a connection, the session is asked
+    /// again under the lock that a server change holds: the session cannot leave the connection
+    /// between the answer and the moment the record takes its project.
+    fn log(&self, record: LogRecord) {
+        if self.connection.is_none() {
+            return self.scope.log(record);
+        }
+        let state = &self.scope.state;
+        let _transition = state.transition.lock().unwrap_or_else(|e| e.into_inner());
+        if self.owns_connection() {
+            self.scope.log(record);
+        }
     }
 }
 
@@ -149,9 +222,10 @@ impl Scope {
 /// record does not depend on the logger of the application.
 ///
 /// Without a session, the line is not reported. `body` is formatted only when the session
-/// takes the line: not when the line is below the log level of the pipeline, after an opt-out,
-/// once the pipeline of the session stopped, or when the project of the session receives
-/// nothing. [`is_reporting`] is `true` while `body` is formatted.
+/// takes the line: not while the session does not report for the connection of the task
+/// ([`Scope::in_context_of`]), when the line is below the log level of the pipeline, after an
+/// opt-out, once the pipeline of the session stopped, or when the project of the session
+/// receives nothing. [`is_reporting`] is `true` while `body` is formatted.
 pub fn log(
     severity: Severity,
     logger: &str,
@@ -523,6 +597,129 @@ mod tests {
         assert_eq!(bodies_by_host(&transport), expected);
     }
 
+    /// The log bodies that each host received, each with the trace id of its record.
+    fn traced_bodies(transport: &FakeTransport) -> BTreeMap<String, Vec<(String, String)>> {
+        let mut by_host: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+        for request in transport.sent() {
+            let host = request.url.split('/').nth(2).expect("an absolute URL").to_owned();
+            for record in records(&request) {
+                let trace = record.trace_id.iter().map(|byte| format!("{byte:02x}")).collect();
+                match record.body.and_then(|body| body.value) {
+                    Some(Value::StringValue(body)) => {
+                        by_host.entry(host.clone()).or_default().push((body, trace))
+                    }
+                    other => panic!("not a text body: {other:?}"),
+                }
+            }
+        }
+        by_host
+    }
+
+    /// The work of a connection runs with a session that someone else made. Its lines are
+    /// reported only while that session reports for the server and the token of the
+    /// connection, and then in the trace of that session, to the project of that server.
+    #[tokio::test(start_paused = true)]
+    async fn a_line_of_a_connection_needs_the_session_of_that_connection() {
+        const A: &str = "wss://a.livekit.cloud";
+        const B: &str = "wss://b.livekit.cloud";
+        const HOSTED: &str = "wss://sfu.example.com";
+
+        let transport = FakeTransport::scripted([]);
+        let telemetry = start_cloud(test_config(), transport.clone());
+        let (room_1, room_2, other) = (granted(3600), granted(3601), granted(3602));
+        let session = telemetry.begin_scope();
+        let formatted = Cell::new(0);
+        let work = |url: &'static str, token: &str, body: &'static str| {
+            let line = async {
+                let reported = admits(Severity::Warn);
+                let counted = Counted(&formatted);
+                log(Severity::Warn, "livekit_signaling", None, None, format_args!("{counted}"));
+                self::line(body);
+                reported
+            };
+            session.in_context_of(url, token, line)
+        };
+
+        assert!(!work(A, &room_1, "before the session has a server").await);
+        session.set_server(A, &room_1);
+        assert!(work(A, &room_1, "a: room 1").await);
+        assert_eq!(formatted.get(), 1);
+        // The session of room 1 of project A, given to the work of four other connections.
+        assert!(!work(HOSTED, &room_1, "a self-hosted server").await);
+        assert!(!work(B, &other, "another project").await);
+        assert!(!work(B, &room_1, "another project, the token of the session").await);
+        assert!(!work(A, &room_2, "another room of the project").await);
+        assert_eq!(formatted.get(), 1, "a line that is not reported is not formatted");
+        assert_eq!(telemetry.stats().dropped_disabled, 0, "and it met no project that is off");
+
+        // The owner moves the session to another project, and then back.
+        session.set_server(B, &other);
+        assert!(!work(A, &room_1, "a: the session left").await);
+        assert!(work(B, &other, "b: the connection of the session").await);
+        session.set_server(A, &room_1);
+        assert!(work(A, &room_1, "a: the session is back").await);
+        // A refreshed token is a new pair: the work of the old token waits for nothing.
+        session.set_server(A, &room_2);
+        assert!(!work(A, &room_1, "the token before the refresh").await);
+        assert!(work(A, &room_2, "a: the refreshed token").await);
+        session.disconnected(crate::DisconnectReason::ClientInitiated);
+        assert!(!work(A, &room_2, "after the disconnect").await);
+        assert_eq!(formatted.get(), 4, "one for each line that was reported");
+
+        bounded(telemetry.flush()).await;
+        let trace = session.trace_id();
+        let lines = |bodies: &[&str]| -> Vec<(String, String)> {
+            bodies.iter().map(|body| ((*body).to_owned(), trace.clone())).collect()
+        };
+        let mut received = traced_bodies(&transport);
+        received.values_mut().for_each(|lines| lines.retain(|(body, _)| body != "boom"));
+        // The last record of project A is the session's own.
+        let of_a = [
+            "a: room 1",
+            "a: the session is back",
+            "a: the refreshed token",
+            "disconnected: client_initiated",
+        ];
+        let expected = BTreeMap::from([
+            ("a.livekit.cloud".to_owned(), lines(&of_a)),
+            ("b.livekit.cloud".to_owned(), lines(&["b: the connection of the session"])),
+        ]);
+        assert_eq!(received, expected);
+    }
+
+    /// The owner of a session moves it to another project while telemetry formats a line of a
+    /// connection. The line is built for the old project, and it goes to no project.
+    #[tokio::test(start_paused = true)]
+    async fn a_line_does_not_follow_its_session_to_another_project() {
+        struct Moves<'a>(&'a Scope, &'a str);
+
+        impl fmt::Display for Moves<'_> {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                self.0.set_server("wss://b.livekit.cloud", self.1);
+                f.write_str("a line of the connection to a")
+            }
+        }
+
+        let transport = FakeTransport::scripted([]);
+        let telemetry = start_cloud(test_config(), transport.clone());
+        let (token_a, token_b) = (granted(3600), granted(3601));
+        let session = telemetry.begin_scope();
+        session.set_server("wss://a.livekit.cloud", &token_a);
+        let work = async {
+            assert!(admits(Severity::Warn));
+            let late = format_args!("{}", Moves(&session, &token_b));
+            log(Severity::Warn, "livekit_signaling", None, None, late);
+        };
+        session.in_context_of("wss://a.livekit.cloud", &token_a, work).await;
+        // The session itself still reports, to its new project.
+        session.in_context(async { line("b: the owner") }).await;
+
+        bounded(telemetry.flush()).await;
+        let expected =
+            BTreeMap::from([("b.livekit.cloud".to_owned(), vec!["b: the owner".to_owned()])]);
+        assert_eq!(bodies_by_host(&transport), expected);
+    }
+
     /// A session lives no longer than the work that runs in its context.
     #[tokio::test]
     async fn the_context_releases_its_session_with_its_future() {
@@ -534,6 +731,18 @@ mod tests {
         drop(session);
         assert!(state.upgrade().is_some(), "the work holds its session");
 
+        task.abort();
+        assert!(bounded(task).await.expect_err("cancelled").is_cancelled());
+        assert!(state.upgrade().is_none(), "the cancelled work released it");
+
+        // The same for the work of a connection.
+        let session = telemetry.begin_scope();
+        let state = std::sync::Arc::downgrade(&session.state);
+        let work =
+            session.in_context_of("wss://a.livekit.cloud", "t", std::future::pending::<()>());
+        let task = tokio::spawn(work);
+        drop(session);
+        assert!(state.upgrade().is_some(), "the work holds its session");
         task.abort();
         assert!(bounded(task).await.expect_err("cancelled").is_cancelled());
         assert!(state.upgrade().is_none(), "the cancelled work released it");

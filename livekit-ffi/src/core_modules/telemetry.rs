@@ -19,8 +19,8 @@
 //! - SDK init, first: `log_forward_bootstrap` (in `log_forward`), which installs the Rust logger
 //!   for the console of the platform. Do not pass the entries it forwards on to
 //!   [`telemetry_log`]: an entry does not say which room logged it. The core reports its own
-//!   warnings and errors where it knows their room: the signal client under the session in
-//!   `SignalOptions::telemetry`.
+//!   warnings and errors where it knows their room: the signal client under the session that
+//!   `connect_signal_session_reporting` receives.
 //! - SDK init, then: [`telemetry_configure`] (or [`telemetry_configure_pulled`] where foreign callbacks
 //!   are thread-bound) with storage and instruments. No endpoint, no headers: destinations come
 //!   from the rooms.

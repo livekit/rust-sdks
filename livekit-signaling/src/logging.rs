@@ -14,14 +14,16 @@
 
 //! `warn!` and `error!` for this crate.
 //!
-//! Each one is the `log` macro of the same name, so the application keeps its logger and sees
-//! the same records. With the `telemetry` feature, the line is also reported to telemetry under
-//! the session of the room that the current task works for, whatever logger and level the
-//! application uses. A line from a task with no session is not reported.
+//! Without the `telemetry` feature, each one is the `log` macro of the same name. With the
+//! feature, the application keeps its logger and gets a record with the same level, target,
+//! location and text, and the line is also reported to telemetry under the session of the room
+//! that the current task works for, whatever logger and level the application uses. A line
+//! from a task with no session is not reported.
 //!
-//! With or without the feature, the arguments of a line are evaluated once when something takes
-//! the line, and not at all when nothing does. With the feature, the line is formatted once for
-//! each of the two that takes it: the logger of the application and the session of the task.
+//! The arguments of a line are evaluated once when the log level of the process admits the
+//! line, as for a `log` macro, or when the session of the task takes it. They are not
+//! evaluated when neither holds. Telemetry formats its copy of a line once. The logger of the
+//! application formats the line when and as often as it does for a `log` macro.
 //!
 //! What a server answered stays on the device: an error prints it as a [`ServerText`], which
 //! telemetry reads as [`REDACTED`]. A region error prints its text as a [`RegionText`], which
@@ -118,9 +120,9 @@ macro_rules! log_and_report {
     };
 }
 
-// The first condition is the one that `log::log!` tests before it reads its arguments.
-// `format_args!` then evaluates the arguments, once, and each of the two that takes the line
-// formats it.
+// `local` is the condition that `log::log!` tests before it reads its arguments.
+// `format_args!` then evaluates the arguments, once. The logger of the application gets the
+// result as the one argument of its record, and telemetry formats it for its copy.
 #[cfg(feature = "telemetry")]
 macro_rules! log_and_report {
     ($level:ident, $($arg:tt)+) => {{
