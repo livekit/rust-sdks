@@ -16,6 +16,7 @@
 
 #include "jetson_mmapi_encoder.h"
 
+#include "jetson_dump_file.h"
 #include "jetson_plane_layout.h"
 #include "jetson_runtime_loader.h"
 
@@ -30,7 +31,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <fstream>
 #include <memory>
 #include <thread>
 #include <unordered_map>
@@ -1021,8 +1021,9 @@ bool JetsonMmapiEncoder::DequeueCaptureBuffer(std::vector<uint8_t>* encoded,
   }
 
   if (!dumped.load(std::memory_order_relaxed)) {
-    // LK_DUMP_H264 only switches the dump on. The file name is fixed so the
-    // environment cannot choose where the process writes.
+    // LK_DUMP_H264 only switches the dump on. The file name is fixed in the
+    // working directory and written without following links, so the environment
+    // and other local users cannot redirect where the process writes.
     const char* dump_enabled = std::getenv("LK_DUMP_H264");
     const char* dump_path = "lk_dump.h264";
     if (!dump_enabled || dump_enabled[0] == '\0') {
@@ -1035,8 +1036,7 @@ bool JetsonMmapiEncoder::DequeueCaptureBuffer(std::vector<uint8_t>* encoded,
       if (!logged_env.exchange(true)) {
         // Create/truncate the file so it's obvious the env var was applied,
         // even if the first dequeued buffers are empty.
-        std::ofstream out(dump_path, std::ios::binary);
-        if (out.good()) {
+        if (livekit::WriteJetsonDumpFile(dump_path, nullptr, 0)) {
           std::fprintf(
               stderr,
               "LK_DUMP_H264 set to %s but packet is empty (MMAPI); created "
@@ -1051,10 +1051,8 @@ bool JetsonMmapiEncoder::DequeueCaptureBuffer(std::vector<uint8_t>* encoded,
         }
       }
     } else {
-      std::ofstream out(dump_path, std::ios::binary);
-      if (out.good()) {
-        out.write(reinterpret_cast<const char*>(encoded->data()),
-                  static_cast<std::streamsize>(encoded->size()));
+      if (livekit::WriteJetsonDumpFile(dump_path, encoded->data(),
+                                       encoded->size())) {
         std::fprintf(stderr,
                      "Dumped H264 access unit to %s (MMAPI, bytes=%zu, "
                      "keyframe=%d)\n",

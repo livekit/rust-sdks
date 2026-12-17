@@ -20,12 +20,12 @@
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
-#include <fstream>
 
 #include "api/video/video_codec_constants.h"
 #include "api/video_codecs/scalability_mode.h"
 #include "common_video/libyuv/include/webrtc_libyuv.h"
 #include "../av1_bitstream.h"
+#include "jetson_dump_file.h"
 #include "livekit/dmabuf_video_frame_buffer.h"
 #include "modules/video_coding/include/video_codec_interface.h"
 #include "modules/video_coding/include/video_error_codes.h"
@@ -52,24 +52,22 @@ void DumpAv1PacketIfRequested(const std::vector<uint8_t>& packet,
     return;
   }
 
-  // LK_DUMP_AV1 only switches the dump on. The file name is fixed so the
-  // environment cannot choose where the process writes.
+  // LK_DUMP_AV1 only switches the dump on. The file name is fixed in the
+  // working directory and written without following links, so the environment
+  // and other local users cannot redirect where the process writes.
   const char* dump_enabled = std::getenv("LK_DUMP_AV1");
   if (!dump_enabled || dump_enabled[0] == '\0') {
     return;
   }
 
   const char* dump_path = "lk_dump.av1";
-  std::ofstream out(dump_path, std::ios::binary);
-  if (!out.good()) {
+  if (!livekit::WriteJetsonDumpFile(dump_path, packet.data(), packet.size())) {
     std::fprintf(stderr, "[AV1] Failed to open LK_DUMP_AV1 path: %s\n",
                  dump_path);
     std::fflush(stderr);
     return;
   }
 
-  out.write(reinterpret_cast<const char*>(packet.data()),
-            static_cast<std::streamsize>(packet.size()));
   dumped.store(true, std::memory_order_relaxed);
   std::fprintf(stderr, "[AV1] Dumped normalized access unit to %s (bytes=%zu, "
                        "keyframe=%d)\n",
