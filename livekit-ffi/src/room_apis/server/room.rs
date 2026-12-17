@@ -94,6 +94,8 @@ pub struct RoomInner {
 
 const ROOM_EVENT_READY_TIMEOUT: Duration = Duration::from_secs(15);
 const UNPUBLISH_EVENT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Deadline for stopping FFI workers while core shutdown continues to completion.
+const ROOM_CLOSE_TIMEOUT: Duration = Duration::from_secs(10);
 
 struct Handle {
     sid_handle: JoinHandle<()>,
@@ -378,7 +380,10 @@ impl FfiRoom {
         self.room_event_ready_notify.notify_one();
     }
 
-    /// Close the room and stop the tasks
+    /// Closes the room and waits for core teardown and FFI tasks to finish.
+    ///
+    /// The worker deadline starts draining FFI requests but does not bound this call.
+    /// Disconnect completion still waits for core teardown, including when it stalls.
     pub async fn close(&self, server: &'static FfiServer, reason: DisconnectReason) {
         // drop associated track handles
         for (_, &handle) in self.inner.track_handle_lookup.lock().iter() {
@@ -388,12 +393,17 @@ impl FfiRoom {
             }
         }
 
-        let _ = self.inner.room.close_with_reason(reason.into()).await;
-
-        let handle = self.handle.lock().await.take();
-        if let Some(handle) = handle {
-            handle.close().await;
-        }
+        close_room_and_workers(
+            self.inner.room.close_with_reason(reason.into()),
+            async {
+                let handle = self.handle.lock().await.take();
+                if let Some(handle) = handle {
+                    handle.close().await;
+                }
+            },
+            ROOM_CLOSE_TIMEOUT,
+        )
+        .await;
     }
 }
 
@@ -954,6 +964,69 @@ impl RoomInner {
     }
 }
 
+/// Stops FFI workers after the deadline without cancelling the core's teardown future.
+async fn close_room_and_workers<T>(
+    core_close: impl std::future::Future<Output = T>,
+    stop_workers: impl std::future::Future<Output = ()>,
+    deadline: Duration,
+) {
+    tokio::pin!(core_close);
+    if tokio::time::timeout(deadline, &mut core_close).await.is_err() {
+        log::warn!("room shutdown is slow; stopping FFI workers while core teardown continues");
+        // Core close takes its shutdown handles before awaiting. Dropping that future
+        // would detach tasks and make another close return AlreadyClosed. Keep driving
+        // it here, with the caller owning both teardown futures until they finish.
+        tokio::join!(core_close, stop_workers);
+    } else {
+        stop_workers.await;
+    }
+}
+
+/// Fail every request still queued when the room closes.
+///
+/// Each queued request is an `async_id` the FFI client is blocked on. Returning from a
+/// publish task drops its receiver along with everything still in it, and a dropped
+/// request produces no callback at all, so the caller waits forever.
+///
+/// Closing the receiver first means any request racing this teardown fails its
+/// `*_tx.send()` instead, and the request handler answers it with an error directly.
+async fn drain_queued_requests<T>(
+    server: &'static FfiServer,
+    rx: &mut mpsc::UnboundedReceiver<T>,
+    callback: impl Fn(T) -> proto::ffi_event::Message,
+) {
+    rx.close();
+    while let Some(request) = rx.recv().await {
+        let _ = server.send_event(callback(request));
+    }
+}
+
+const ROOM_CLOSED_ERROR: &str = "room closed before the request was sent";
+
+/// Reported for the request that was in flight when the room closed.
+///
+/// Deliberately not "was not sent": the operation had already been handed to the SDK, so
+/// whether it reached the wire is genuinely unknown from here.
+const ROOM_CLOSED_MID_REQUEST_ERROR: &str =
+    "room closed while the request was in flight; it may or may not have been sent";
+
+/// Runs `operation`, abandoning it if the room closes first.
+///
+/// `None` means shutdown won, and the task must stop and drain. Without this the active
+/// operation is awaited inside the handler of a resolved `select!` branch, where the
+/// shutdown signal cannot reach it: a publish stalled on a dead transport would then keep
+/// the task from ever reaching its drain, and every request queued behind it would go
+/// unanswered — exactly the hang draining exists to prevent.
+async fn until_room_closes<T>(
+    close_rx: &mut broadcast::Receiver<()>,
+    operation: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    tokio::select! {
+        result = operation => Some(result),
+        _ = close_rx.recv() => None,
+    }
+}
+
 // Task used to publish data without blocking the client thread
 async fn data_task(
     server: &'static FfiServer,
@@ -961,23 +1034,40 @@ async fn data_task(
     mut data_rx: mpsc::UnboundedReceiver<FfiDataPacket>,
     mut close_rx: broadcast::Receiver<()>,
 ) {
+    // A second view of the same signal, so the in-flight publish below can be raced
+    // against shutdown without borrowing the receiver the outer `select!` is using.
+    let mut inflight_close_rx = close_rx.resubscribe();
     loop {
         tokio::select! {
             Some(event) = data_rx.recv() => {
-                let res = inner.room.local_participant().publish_data(event.payload).await;
-
-                let cb = proto::PublishDataCallback {
-                    async_id: event.async_id,
-                    error: res.err().map(|e| e.to_string()),
+                let local = inner.room.local_participant();
+                let publish = local.publish_data(event.payload);
+                let (error, closing) = match until_room_closes(&mut inflight_close_rx, publish).await {
+                    Some(res) => (res.err().map(|e| e.to_string()), false),
+                    None => (Some(ROOM_CLOSED_MID_REQUEST_ERROR.to_string()), true),
                 };
 
+                let cb = proto::PublishDataCallback { async_id: event.async_id, error };
                 let _ = server.send_event(cb.into());
+
+                if closing {
+                    break;
+                }
             },
             _ = close_rx.recv() => {
                 break;
             }
         }
     }
+
+    drain_queued_requests(server, &mut data_rx, |event: FfiDataPacket| {
+        proto::PublishDataCallback {
+            async_id: event.async_id,
+            error: Some(ROOM_CLOSED_ERROR.to_string()),
+        }
+        .into()
+    })
+    .await;
 }
 
 // Task used to publish transcriptions without blocking the client thread
@@ -987,6 +1077,7 @@ async fn transcription_task(
     mut transcription_rx: mpsc::UnboundedReceiver<FfiTranscription>,
     mut close_rx: broadcast::Receiver<()>,
 ) {
+    let mut inflight_close_rx = close_rx.resubscribe();
     loop {
         tokio::select! {
             Some(event) = transcription_rx.recv() => {
@@ -1004,20 +1095,34 @@ async fn transcription_task(
                     segments,
                     track_id: event.track_id,
                 };
-                let res = inner.room.local_participant().publish_transcription(transcription).await;
-
-                let cb = proto::PublishTranscriptionCallback {
-                    async_id: event.async_id,
-                    error: res.err().map(|e| e.to_string()),
+                let local = inner.room.local_participant();
+                let publish = local.publish_transcription(transcription);
+                let (error, closing) = match until_room_closes(&mut inflight_close_rx, publish).await {
+                    Some(res) => (res.err().map(|e| e.to_string()), false),
+                    None => (Some(ROOM_CLOSED_MID_REQUEST_ERROR.to_string()), true),
                 };
 
+                let cb = proto::PublishTranscriptionCallback { async_id: event.async_id, error };
                 let _ = server.send_event(cb.into());
+
+                if closing {
+                    break;
+                }
             },
             _ = close_rx.recv() => {
                 break;
             }
         }
     }
+
+    drain_queued_requests(server, &mut transcription_rx, |event: FfiTranscription| {
+        proto::PublishTranscriptionCallback {
+            async_id: event.async_id,
+            error: Some(ROOM_CLOSED_ERROR.to_string()),
+        }
+        .into()
+    })
+    .await;
 }
 
 // Task used to publish sip dtmf messages without blocking the client thread
@@ -1027,23 +1132,38 @@ async fn sip_dtmf_task(
     mut dtmf_rx: mpsc::UnboundedReceiver<FfiSipDtmfPacket>,
     mut close_rx: broadcast::Receiver<()>,
 ) {
+    let mut inflight_close_rx = close_rx.resubscribe();
     loop {
         tokio::select! {
             Some(event) = dtmf_rx.recv() => {
-                let res = inner.room.local_participant().publish_dtmf(event.payload).await;
-
-                let cb = proto::PublishSipDtmfCallback {
-                    async_id: event.async_id,
-                    error: res.err().map(|e| e.to_string()),
+                let local = inner.room.local_participant();
+                let publish = local.publish_dtmf(event.payload);
+                let (error, closing) = match until_room_closes(&mut inflight_close_rx, publish).await {
+                    Some(res) => (res.err().map(|e| e.to_string()), false),
+                    None => (Some(ROOM_CLOSED_MID_REQUEST_ERROR.to_string()), true),
                 };
 
+                let cb = proto::PublishSipDtmfCallback { async_id: event.async_id, error };
                 let _ = server.send_event(cb.into());
+
+                if closing {
+                    break;
+                }
             },
             _ = close_rx.recv() => {
                 break;
             }
         }
     }
+
+    drain_queued_requests(server, &mut dtmf_rx, |event: FfiSipDtmfPacket| {
+        proto::PublishSipDtmfCallback {
+            async_id: event.async_id,
+            error: Some(ROOM_CLOSED_ERROR.to_string()),
+        }
+        .into()
+    })
+    .await;
 }
 
 // The utility of this struct is to know the state we're currently processing
@@ -1718,6 +1838,56 @@ fn build_initial_states(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A worker deadline must allow core teardown to finish and release its owner.
+    #[tokio::test]
+    async fn worker_deadline_preserves_core_teardown_and_releases_its_owner() {
+        for _ in 0..5 {
+            let owner = Arc::new(());
+            let dropped = Arc::downgrade(&owner);
+            let (release_tx, release_rx) = oneshot::channel();
+            let (workers_tx, workers_rx) = oneshot::channel();
+            let (finished_tx, finished_rx) = oneshot::channel();
+            let core_close = async move {
+                let _owner = owner;
+                release_rx.await.unwrap();
+                finished_tx.send(()).unwrap();
+            };
+            let stop_workers = async move {
+                workers_tx.send(()).unwrap();
+            };
+            let task = tokio::spawn(close_room_and_workers(
+                core_close,
+                stop_workers,
+                Duration::from_millis(1),
+            ));
+            tokio::time::timeout(Duration::from_secs(1), workers_rx).await.unwrap().unwrap();
+            assert!(
+                !task.is_finished(),
+                "core shutdown must still have an owner after the deadline"
+            );
+            assert!(dropped.upgrade().is_some());
+            release_tx.send(()).unwrap();
+            tokio::time::timeout(Duration::from_secs(1), task).await.unwrap().unwrap();
+            finished_rx.await.unwrap();
+            assert!(dropped.upgrade().is_none(), "shutdown retained the core owner");
+        }
+    }
+
+    /// Completed shutdown must stop workers without polling a completed future again.
+    #[tokio::test]
+    async fn completed_core_shutdown_stops_workers_without_polling_core_twice() {
+        let (done_tx, done_rx) = oneshot::channel();
+        close_room_and_workers(
+            async {},
+            async {
+                done_tx.send(()).unwrap();
+            },
+            Duration::from_secs(1),
+        )
+        .await;
+        done_rx.await.unwrap();
+    }
 
     /// Check that shutdown releases task-owned state with or without a resolved SID.
     async fn check_sid_task_shutdown(sid_resolved: bool) {

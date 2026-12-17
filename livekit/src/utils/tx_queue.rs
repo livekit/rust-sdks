@@ -100,6 +100,32 @@ mod tests {
         assert_eq!(queue.dequeue(), None);
     }
 
+    /// `trim` discards from the front until the queue fits the target, so it can only be
+    /// given a target the queue's contents are actually accounted against.
+    ///
+    /// The publisher trims the replay queue against the data channel's buffered amount.
+    /// Enqueuing a packet the channel never accepted adds bytes to this queue that the
+    /// buffered amount does not count, and the gap is paid for by the *oldest* entries —
+    /// packets that are still in flight and still needed for replay. Here C was never
+    /// sent, yet keeping it costs both A and B.
+    #[test]
+    fn trim_discards_live_entries_when_the_queue_outgrows_its_target() {
+        let mut queue = TxQueue::new();
+        queue.enqueue(vec![0u8; 100]); // A: accepted
+        queue.enqueue(vec![1u8; 100]); // B: accepted
+        queue.enqueue(vec![2u8; 100]); // C: rejected, so unaccounted
+
+        // A drained; only A and B were ever buffered, so the target is 100.
+        queue.trim(100);
+
+        assert_eq!(queue.buffered_size(), 100);
+        assert_eq!(
+            queue.peek(),
+            Some(&vec![2u8; 100]),
+            "B was evicted despite not having drained, and the unsent C was kept"
+        );
+    }
+
     #[test]
     fn test_trim() {
         let mut queue = TxQueue::new();

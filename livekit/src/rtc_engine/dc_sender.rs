@@ -137,7 +137,44 @@ pub struct DataChannelSender {
     low_buffer_threshold: u64,
 
     /// Number of bytes in the data channel's internal buffer.
-    buffered_amount: u64,
+    buffered_amount: BufferedAmount,
+}
+
+/// Local mirror of the data channel's `bufferedAmount`.
+///
+/// Only bytes the data channel actually accepted may stay counted: the channel reports
+/// drains through `BufferedAmountChange`, and it never reports bytes it rejected. Counting
+/// a rejected send permanently inflates this, and once it sits above the threshold the
+/// sender stops dispatching and stops accepting frames with no event that can bring it
+/// back down.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct BufferedAmount(u64);
+
+impl BufferedAmount {
+    /// Counts bytes about to be handed to the data channel.
+    fn reserve(&mut self, len: u64) {
+        self.0 += len;
+    }
+
+    /// Gives back bytes the data channel refused.
+    fn release(&mut self, len: u64) {
+        self.0 -= len;
+    }
+
+    /// Discounts bytes the data channel reports as sent.
+    fn on_sent(&mut self, bytes_sent: u64) {
+        if self.0 < bytes_sent {
+            log::error!("Unexpected buffer amount");
+            self.0 = 0;
+            return;
+        }
+        self.0 -= bytes_sent;
+    }
+
+    /// Whether there is room to dispatch more, i.e. backpressure has not kicked in.
+    fn has_headroom(&self, threshold: u64) -> bool {
+        self.0 <= threshold
+    }
 }
 
 impl DataChannelSender {
@@ -162,7 +199,7 @@ impl DataChannelSender {
             dc_event_rx,
             dc_event_tx,
             close_rx: options.close_rx,
-            buffered_amount: 0,
+            buffered_amount: BufferedAmount::default(),
         };
         (sender, queue)
     }
@@ -183,7 +220,7 @@ impl DataChannelSender {
                 }
                 packets = self.queue.recv(),
                     if self.in_flight.is_empty()
-                        && self.buffered_amount <= self.low_buffer_threshold =>
+                        && self.buffered_amount.has_headroom(self.low_buffer_threshold) =>
                 {
                     self.in_flight.extend(packets);
                     self.drain_in_flight();
@@ -205,27 +242,23 @@ impl DataChannelSender {
     /// buffered-amount low threshold, so each frame's packets go out in order
     /// while still respecting DC backpressure between them.
     fn drain_in_flight(&mut self) {
-        while self.buffered_amount <= self.low_buffer_threshold {
+        while self.buffered_amount.has_headroom(self.low_buffer_threshold) {
             let Some(packet) = self.in_flight.pop_front() else { break };
             self.dispatch(packet);
         }
     }
 
     fn dispatch(&mut self, payload: Bytes) {
-        self.buffered_amount += payload.len() as u64;
-        _ = self
-            .dc
-            .send(&payload, true)
-            .inspect_err(|err| log::error!("Failed to send data: {}", err));
+        let len = payload.len() as u64;
+        self.buffered_amount.reserve(len);
+        if let Err(err) = self.dc.send(&payload, true) {
+            self.buffered_amount.release(len);
+            log::error!("Failed to send data: {}", err);
+        }
     }
 
     fn handle_bytes_sent(&mut self, bytes_sent: u64) {
-        if self.buffered_amount < bytes_sent {
-            log::error!("Unexpected buffer amount");
-            self.buffered_amount = 0;
-            return;
-        }
-        self.buffered_amount -= bytes_sent;
+        self.buffered_amount.on_sent(bytes_sent);
     }
 
     fn register_dc_callbacks(&self) {
@@ -303,6 +336,58 @@ mod tests {
         assert_eq!(got.len(), newer.len());
         assert!(got.iter().all(|p| p[0] == 0x02));
         assert!(q.try_pop().is_none());
+    }
+
+    const THRESHOLD: u64 = 8 * 1024;
+
+    #[test]
+    fn released_bytes_do_not_consume_headroom() {
+        let mut buffered = BufferedAmount::default();
+
+        // A send the data channel refuses must leave no trace. The channel never
+        // accepted the bytes, so no BufferedAmountChange will ever discount them: any
+        // residue here is permanent.
+        for _ in 0..16 {
+            buffered.reserve(THRESHOLD);
+            buffered.release(THRESHOLD);
+        }
+
+        assert_eq!(buffered, BufferedAmount(0));
+        assert!(
+            buffered.has_headroom(THRESHOLD),
+            "repeated send failures must not wedge the sender"
+        );
+    }
+
+    #[test]
+    fn accepted_bytes_consume_headroom_until_reported_sent() {
+        let mut buffered = BufferedAmount::default();
+
+        buffered.reserve(THRESHOLD + 1);
+        assert!(!buffered.has_headroom(THRESHOLD), "in-flight bytes apply backpressure");
+
+        buffered.on_sent(THRESHOLD + 1);
+        assert!(buffered.has_headroom(THRESHOLD), "a drain releases backpressure");
+    }
+
+    #[test]
+    fn mixed_success_and_failure_tracks_only_accepted_bytes() {
+        let mut buffered = BufferedAmount::default();
+
+        buffered.reserve(100);
+        buffered.reserve(400);
+        buffered.release(400); // this one was refused
+        buffered.on_sent(100);
+
+        assert_eq!(buffered, BufferedAmount(0), "only accepted bytes stay counted");
+    }
+
+    #[test]
+    fn on_sent_clamps_rather_than_underflowing() {
+        let mut buffered = BufferedAmount::default();
+        buffered.reserve(10);
+        buffered.on_sent(999);
+        assert_eq!(buffered, BufferedAmount(0));
     }
 
     #[tokio::test]
