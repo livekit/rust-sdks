@@ -200,11 +200,16 @@ impl RoomTelemetry {
     /// Runs `future` as work of this room: the warnings and errors that it logs are reported
     /// under the session of the room. Its tasks keep that context if they start with
     /// [`spawn`](crate::logging::spawn).
+    ///
+    /// The work of a room with no session runs with no session, also when the caller works for
+    /// another room: its lines, and the lines of its tasks, are not filed under that room.
     pub async fn in_context<F: Future>(self, future: F) -> F::Output {
         #[cfg(feature = "telemetry")]
-        if let Some(Session { scope, .. }) = self.live() {
-            return scope.in_context(future).await;
-        }
+        return match self.live() {
+            Some(Session { scope, .. }) => scope.in_context(future).await,
+            None => lkt::context::without_session(future).await,
+        };
+        #[cfg(not(feature = "telemetry"))]
         future.await
     }
 
@@ -1201,6 +1206,11 @@ mod tests {
         }
     }
 
+    /// The result of `task`. Fails if the task panicked or does not end.
+    async fn joined<T>(task: JoinHandle<T>) -> T {
+        tokio::time::timeout(STOPS_WITHIN, task).await.expect("the task ran on").expect("task")
+    }
+
     /// Sends what is pending and stops the pipeline, then waits for `tasks`: its exporter, and
     /// a poll that the stop ends. Fails if one of them panicked or does not stop.
     async fn drain(telemetry: &lkt::Telemetry, tasks: impl IntoIterator<Item = JoinHandle<()>>) {
@@ -1745,10 +1755,7 @@ mod tests {
         let tasks = std::mem::take(&mut *tasks.lock());
         assert_eq!(tasks.len(), 8, "each setter started one request");
         for task in tasks {
-            tokio::time::timeout(STOPS_WITHIN, task)
-                .await
-                .expect("the request ran on")
-                .expect("task");
+            joined(task).await;
         }
 
         // A request that is still under way keeps no session. The pipeline stops, the room
@@ -1763,7 +1770,7 @@ mod tests {
         assert!(!other.enrolled() && !late.is_finished());
         assert!(session.upgrade().is_none(), "the pending request kept the session");
         go.send(()).expect("the request waits");
-        tokio::time::timeout(STOPS_WITHIN, late).await.expect("the request ran on").expect("task");
+        joined(late).await;
 
         let line = |host: &str, trace: &String, text: &str| {
             (host.to_owned(), trace.clone(), text.to_owned())
@@ -1777,6 +1784,41 @@ mod tests {
         ];
         expected.sort();
         assert_eq!(collector.lines(), expected);
+    }
+
+    /// A room with no session starts inside the work of room `a`: one that never enrolled, and
+    /// one whose pipeline stopped. Its startup and the tasks that it starts are not work of
+    /// `a`. No line of them is reported, and `a` reports again afterward.
+    #[tokio::test]
+    async fn a_room_with_no_session_does_not_work_for_its_caller() {
+        let (telemetry, collector, exporter) = collected();
+        let a = room_at(&telemetry, "wss://a.livekit.cloud");
+        let trace_a = scope(&a).trace_id();
+        let (stopped, stopped_exporter) = pipeline();
+        let retired = room_on(&stopped);
+        drop(stopped_exporter);
+
+        for (name, room) in [("never enrolled", RoomTelemetry::default()), ("retired", retired)] {
+            let startup = room.clone().in_context(async move {
+                warn!("{name}: inline");
+                let task = crate::logging::spawn(async move {
+                    warn!("{name}: task");
+                    joined(crate::logging::spawn(async move { warn!("{name}: task of a task") }))
+                        .await;
+                });
+                joined(task).await;
+            });
+            let work_of_a = a.clone().in_context(async move {
+                startup.await;
+                warn!("a: after {name}");
+            });
+            work_of_a.await;
+            assert!(!room.enrolled(), "{name}: the room has no session");
+        }
+        drain(&telemetry, [exporter]).await;
+
+        let of_a = |text: &str| ("a.livekit.cloud".to_owned(), trace_a.clone(), text.to_owned());
+        assert_eq!(collector.lines(), [of_a("a: after never enrolled"), of_a("a: after retired")]);
     }
 
     #[test]

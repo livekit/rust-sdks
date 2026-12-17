@@ -20,7 +20,8 @@
 //! to the project of its room, or nowhere when that room reports nothing.
 //!
 //! A line outside a session has no owner, and [`log`] does not report it. It never goes to the
-//! project of another room.
+//! project of another room. Work with no session that runs inside the work of a room takes
+//! [`without_session`], so that it stays outside the session of that room.
 //!
 //! A context does not own its session. The room holds the [`Scope`], and a task of the room
 //! only refers to it. However long a task runs, it keeps neither the session nor its pipeline
@@ -237,6 +238,15 @@ pub fn inherit<F: Future>(future: F) -> impl Future<Output = F::Output> {
     SESSION.scope(session, future)
 }
 
+/// `future` with no session, whatever the context of its caller and of the task that polls it.
+///
+/// For work that belongs to no session and can run inside the work of one, such as the work of
+/// a room that reports nothing. Its lines are not reported, and a task that it starts with
+/// [`inherit`] has no session either.
+pub fn without_session<F: Future>(future: F) -> impl Future<Output = F::Output> {
+    SESSION.scope(None, future)
+}
+
 /// The session of the current task, while it exists.
 fn session() -> Option<Session> {
     SESSION.try_with(|session| session.as_ref().and_then(WeakSession::upgrade)).ok().flatten()
@@ -388,9 +398,9 @@ mod tests {
         );
         // A task that a room spawns without `inherit`, a task of the application and a thread
         // that is no task have no session. Neither has a task that such a thread spawns.
-        let spawned = a.in_context(async { tokio::spawn(async { line("spawned") }).await }).await;
+        let spawned = a.in_context(bounded(tokio::spawn(async { line("spawned") }))).await;
         spawned.expect("task");
-        tokio::spawn(inherit(async { line("application task") })).await.expect("task");
+        bounded(tokio::spawn(inherit(async { line("application task") }))).await.expect("task");
         let runtime = tokio::runtime::Handle::current();
         let callback = std::thread::spawn(move || {
             line("callback thread");
@@ -440,9 +450,9 @@ mod tests {
             let inner = inherit(async move { line(&format!("{room}: task of a task")) });
             let outer = tokio::spawn(inherit(async move {
                 line(&format!("{room}: task"));
-                tokio::spawn(inner).await
+                bounded(tokio::spawn(inner)).await
             }));
-            outer.await.expect("outer task").expect("inner task");
+            bounded(outer).await.expect("outer task").expect("inner task");
         };
         tokio::join!(a.in_context(tasks("a")), b.in_context(tasks("b")));
 
@@ -479,7 +489,7 @@ mod tests {
         b.in_context(async move {
             unowned.await;
             of_a.await;
-            tokio::spawn(inherit(unowned_task)).await.expect("task");
+            bounded(tokio::spawn(inherit(unowned_task))).await.expect("task");
             line("b: its own");
         })
         .await;
@@ -869,6 +879,34 @@ mod tests {
         let expected =
             BTreeMap::from([("b.livekit.cloud".to_owned(), vec!["b: the owner".to_owned()])]);
         assert_eq!(bodies_by_host(&transport), expected);
+    }
+
+    /// Work with no session runs inside the work of a room. Neither its own lines nor the lines
+    /// of its tasks go to that room, and the room has its session again afterward.
+    #[tokio::test(start_paused = true)]
+    async fn work_with_no_session_stays_out_of_the_session_of_its_caller() {
+        let transport = FakeTransport::scripted([]);
+        let telemetry = start_cloud(test_config(), transport.clone());
+        let a = telemetry.begin_scope();
+        a.set_server("wss://a.livekit.cloud", &granted(3600));
+        a.in_context(async {
+            line("a: before");
+            let unowned = without_session(async {
+                line("no session");
+                let task = tokio::spawn(inherit(async { line("no session: task") }));
+                bounded(task).await.expect("task");
+            });
+            unowned.await;
+            line("a: after");
+        })
+        .await;
+        bounded(telemetry.flush()).await;
+        // Sorted, as the helper returns them.
+        let of_a = vec!["a: after".to_owned(), "a: before".to_owned()];
+        assert_eq!(
+            bodies_by_host(&transport),
+            BTreeMap::from([("a.livekit.cloud".to_owned(), of_a)])
+        );
     }
 
     /// A task of a room can run for the whole call. It keeps neither the session nor the

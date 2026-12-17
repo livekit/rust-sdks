@@ -109,6 +109,12 @@ mod tests {
 
     use livekit_telemetry::{NetTransport, Telemetry, TelemetryConfig};
 
+    /// The result of `task`. Fails if the task panicked or does not end.
+    async fn joined<T>(task: tokio::task::JoinHandle<T>) -> T {
+        let within = std::time::Duration::from_secs(60);
+        tokio::time::timeout(within, task).await.expect("the task ran on").expect("task")
+    }
+
     /// Counts how often it is formatted.
     struct Counted(Arc<AtomicU32>);
 
@@ -159,16 +165,17 @@ mod tests {
         let line = Counted(formatted.clone());
         session
             .in_context(async move {
-                let task =
-                    super::spawn(async move { super::spawn(async move { warn!("{line}") }).await });
-                task.await.expect("outer task").expect("inner task");
+                let task = super::spawn(async move {
+                    joined(super::spawn(async move { warn!("{line}") })).await;
+                });
+                joined(task).await;
             })
             .await;
         assert_eq!(formatted.load(Ordering::Relaxed), 2, "the session took the line of the task");
 
         // A task that the application starts has no session to keep.
         let line = Counted(formatted.clone());
-        super::spawn(async move { warn!("{line}") }).await.expect("task");
+        joined(super::spawn(async move { warn!("{line}") })).await;
         assert_eq!(formatted.load(Ordering::Relaxed), 2, "no session: the line is not built");
     }
 }
