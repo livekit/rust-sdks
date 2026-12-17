@@ -46,9 +46,10 @@ pub(crate) struct ScopeState {
     publishing: Mutex<HashMap<String, Instant>>,
     /// The project host this session's batches go to (`Scope::set_server`); `None` until then.
     route: Mutex<Option<String>>,
-    /// The last `(url, token)` handed over, so handing the same pair again costs a comparison;
+    /// The last `(url, token)` handed over, so handing the same pair again costs a comparison,
+    /// and whether that URL named a server, so that the route is the project of the pair;
     /// `None` again once disconnected (see [`ScopeState::in_call`]).
-    server: Mutex<Option<(String, String)>>,
+    server: Mutex<Option<(String, String, bool)>>,
     /// `lk.room.disconnected` was reported; a new `lk.connect` on the session clears it.
     disconnected: std::sync::atomic::AtomicBool,
     /// Held across a whole server change (see `Telemetry::set_server`): the remembered pair and
@@ -104,13 +105,26 @@ impl ScopeState {
     /// Whether `(url, token)` is what this session already has.
     pub fn same_server(&self, url: &str, token: &str) -> bool {
         let server = self.server.lock().unwrap_or_else(|e| e.into_inner());
-        server.as_ref().is_some_and(|(u, t)| u == url && t == token)
+        server.as_ref().is_some_and(|(u, t, _)| u == url && t == token)
     }
 
-    /// `(url, token)` is this session's server now: handing it over again is a no-op.
-    pub fn remember_server(&self, url: &str, token: &str) {
+    /// Whether this session reports for the connection to `url` with `token`: the pair is what
+    /// the session has, the URL named a server, so the route of the session is the project of
+    /// the pair and not of a pair before it, and the session did not disconnect since. A pair
+    /// handed over after the disconnect (a late token refresh) does not count until the next
+    /// `lk.connect`, as for [`in_call`](Self::in_call).
+    #[cfg(feature = "context")]
+    pub fn reports_for(&self, url: &str, token: &str) -> bool {
+        let server = self.server.lock().unwrap_or_else(|e| e.into_inner());
+        server.as_ref().is_some_and(|(u, t, routed)| *routed && u == url && t == token)
+            && !self.disconnected.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// `(url, token)` is this session's server now: handing it over again is a no-op. `routed`
+    /// says whether `url` named a server, which the route of the session then is.
+    pub fn remember_server(&self, url: &str, token: &str, routed: bool) {
         *self.server.lock().unwrap_or_else(|e| e.into_inner()) =
-            Some((url.to_owned(), token.to_owned()));
+            Some((url.to_owned(), token.to_owned(), routed));
     }
 
     pub fn route(&self) -> Option<String> {

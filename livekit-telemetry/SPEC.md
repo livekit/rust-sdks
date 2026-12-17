@@ -430,22 +430,46 @@ at `error`, the SDK and the core at the configured `log_severity`, the core's ow
 never. Only plain records at or above `log_severity` (default `warn`) leave the device. Lower ones
 are dropped in `emit`.
 
-The core's own warnings and errors (Rust `log` records from `livekit*` targets, never
-`livekit_telemetry*`) reach the pipeline by themselves through `livekit-ffi`'s log forwarder:
-it copies them as `ffi` records, with credentials masked so a token quoted in an error never
-leaves the device: every compact JWT (three base64url segments whose header and payload decode
-to JSON objects, wherever it sits) becomes `<jwt>`, and the value after `Bearer` or after a
-`token` key (`token=`, `access_token=`, `"token": …`) becomes `<redacted>`. The console entry is
-forwarded unchanged. Platform lines handed to `telemetry_log` or `TelemetryScope.log` are masked
-the same way. Only log bodies are masked: event bodies and attributes (`emit`, `emit_custom`,
-`set_attribute`, span attributes) are exported as given. The copy is active wherever the platform calls `log_forward_bootstrap` (Swift's
-default `OSLogger` with `ffi: true` does), whatever level it passes: that level filters only what
-is forwarded to the platform's console (the global `log` level is kept at `warn` or looser), so
-`log_forward_bootstrap(Off)` forwards nothing to the console while the telemetry copy stays on —
-Rust allows one logger per process, and without the forwarder the core's records go nowhere. Platforms must not feed forwarded Rust log entries
-(what `log_forward_receive` returns) to `telemetry_log` / `log(record)`: the core already copied
-them, so they would be counted twice. `telemetry_log` is for the platform's own and WebRTC's
-lines.
+The core's own warnings and errors reach the pipeline from their call sites, not from a logger:
+`livekit` and `livekit-signaling` report each one next to their `log` call, as an `ffi` record
+under the session of the room that the logging task works for (`context::log`). That session
+decides the destination: the project of its room, or nowhere when that room reports nothing. A
+line from a task with no session has no owner and is not reported. It never goes to the project
+of another room, and there is no process fallback. The arguments of a line are evaluated once
+when the logger of the application or the session takes the line, and not at all when neither
+does.
+
+A reported line is masked, so a token quoted in an error never leaves the device: every compact
+JWT (three base64url segments whose header and payload decode to JSON objects, wherever it
+sits) becomes `<jwt>`, and the value after `Bearer` or after a `token` key (`token=`,
+`access_token=`, `"token": …`) becomes `<redacted>`. What a server answered to a refused request
+also reads `<redacted>` in the reported copy, and a malformed region response reads as the kind
+of the fault and its position, without the detail of the parser. The logger of the application
+gets every line in full. Platform lines handed to `telemetry_log` or `TelemetryScope.log` are
+masked for credentials the same way. Only log bodies are masked: event bodies and attributes
+(`emit`, `emit_custom`, `set_attribute`, span attributes) are exported as given.
+
+On the `core-modules` surface of `livekit-ffi`, the signal client runs its connect and its
+resumes in the session that the platform passes to `connect_signal_session_reporting`, and
+reports nothing after a plain `connect_signal_session`. The core does not trust that session to
+belong to the connection (`Scope::in_context_of`): a line is reported only while the server and
+the token that the session last received in `set_server` are the server and the current token of
+the connection. A session of another server, another project or another room reports nothing of
+the connection, also from the moment its owner moves it, and a server change of a session waits
+for a line that is being queued. So a platform calls `set_server` before the connect and again
+with every refreshed token. Three cases follow from the same rule. A URL with no host names no
+server: the session keeps the project that it had, and reports nothing of the connection to that
+URL. A resume reports under the token that it dials with (`context::with_token`), also when the
+server refreshed the token after the resume began. After `disconnected`, a later `set_server`,
+such as a late token refresh, reports nothing until the session starts its next `lk.connect`
+span. The warnings that the pipeline raises while it queues a line, about a full queue or a
+flood, reach the logger of the host after the session lock is released, so that logger can call
+back into the session. The log forwarder (`log_forward_bootstrap`) feeds only the console
+of the platform: a forwarded entry does not say which room logged it, and its target is the choice of
+its caller, so the forwarder copies nothing to telemetry. For the same reason, platforms must
+not feed forwarded Rust log entries (what `log_forward_receive` returns) to `telemetry_log`,
+which reports to the newest project of the process. `telemetry_log` is for the platform's own
+and WebRTC's lines.
 
 ## App API: custom events, correlation attributes, opt-out
 
