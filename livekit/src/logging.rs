@@ -66,6 +66,10 @@ macro_rules! error {
 /// [`tokio::spawn`] for a task of this crate. With the `telemetry` feature, the task runs in the
 /// telemetry context of its caller, so its `warn!` and `error!` lines stay with that room. The
 /// task does not keep the session of the room alive.
+///
+/// The caller must be work of the room of the task. Work that a call from outside the tasks of
+/// a room starts for that room, such as a callback of a publication, takes
+/// [`RoomTelemetry::spawn`](crate::room::telemetry::RoomTelemetry::spawn) instead.
 #[track_caller]
 pub(crate) fn spawn<F>(future: F) -> tokio::task::JoinHandle<F::Output>
 where

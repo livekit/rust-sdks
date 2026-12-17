@@ -452,9 +452,10 @@ pub(super) fn add_publication(
         move |publication| {
             if let Some(cb) = events.track_muted.lock().as_ref() {
                 if !publication.is_remote() {
+                    let room = rtc_engine.telemetry().clone();
                     let rtc_engine = rtc_engine.clone();
                     let publication_cloned = publication.clone();
-                    crate::logging::spawn(async move {
+                    room.spawn(async move {
                         let engine_request = rtc_engine
                             .mute_track(proto::MuteTrackRequest {
                                 sid: publication_cloned.sid().to_string(),
@@ -478,9 +479,10 @@ pub(super) fn add_publication(
         move |publication| {
             if let Some(cb) = events.track_unmuted.lock().as_ref() {
                 if !publication.is_remote() {
+                    let room = rtc_engine.telemetry().clone();
                     let rtc_engine = rtc_engine.clone();
                     let publication_cloned = publication.clone();
-                    crate::logging::spawn(async move {
+                    room.spawn(async move {
                         let engine_request = rtc_engine
                             .mute_track(proto::MuteTrackRequest {
                                 sid: publication_cloned.sid().to_string(),

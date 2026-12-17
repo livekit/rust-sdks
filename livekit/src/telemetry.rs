@@ -30,7 +30,9 @@
 //!   a line that belongs to no room, are not reported.
 //! - A line from a call that the application makes after the connect, such as `close` or
 //!   `publish_track`, or from a WebRTC callback thread, runs outside the tasks of the room. It
-//!   is not reported.
+//!   is not reported. A request that such a call hands to the room, as a setter of a
+//!   publication or a mute does, runs in a task of that room and is reported with that room,
+//!   whichever task made the call.
 //! - The reported text has the tokens masked. The mask covers the text of the line only.
 //! - What a server answered to a refused request stays on the device. The application reads it
 //!   in the error and in its own log. The reported line keeps the status and has `<redacted>`
