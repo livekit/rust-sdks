@@ -1327,7 +1327,8 @@ mod tests {
 
     /// A local and a remote track can have the same WebRTC id. The collector gets the bytes
     /// sent under the sid of the local track and the bytes received under the sid of the remote
-    /// one, from one peer connection that sends and receives and from two.
+    /// one, from one peer connection that sends and receives and from two. The shutdown that
+    /// sends them also ends the poll of the room, which stays connected.
     #[tokio::test(start_paused = true)]
     async fn a_sent_and_a_received_track_with_one_webrtc_id_keep_their_sids() {
         let local = (track_key(false, "same"), "TR_local");
@@ -1365,9 +1366,12 @@ mod tests {
                 peer.report(&report);
             }
             until("every report was processed again", || fake.parsed() == peers.len() * 2).await;
-            stop(poll).await;
             telemetry.shutdown().await;
             exporter.await.expect("exporter");
+            tokio::time::timeout(Duration::from_millis(10), poll)
+                .await
+                .expect("the shutdown did not end the poll")
+                .expect("poll");
 
             let sample = |sid: &str, direction: &str, bytes| (sid.into(), direction.into(), bytes);
             assert_eq!(
