@@ -122,12 +122,15 @@ pub fn start(options: TelemetryOptions) -> Result<TelemetryHandle, StartError> {
     static STARTING: Mutex<()> = Mutex::new(());
     let _starting = STARTING.lock().unwrap_or_else(|e| e.into_inner());
 
+    // Checked before the directory is registered: a start that a running pipeline rejects never
+    // owns its directory, so no later opt-out erases it. After the opt-out, the check below
+    // erases the directory whether or not an upload task still stops.
+    if !global::is_disabled() && (EXPORTING.load(Ordering::SeqCst) || global::is_installed()) {
+        return Err(StartError::AlreadyStarted);
+    }
     // Also erases what the directory kept, or retains it for the next opt-out.
     if global::refuse_configuration(options.storage_dir.as_deref()) {
         return Err(StartError::Disabled);
-    }
-    if EXPORTING.load(Ordering::SeqCst) || global::is_installed() {
-        return Err(StartError::AlreadyStarted);
     }
     let transport = NetTransport::from_registry().ok_or(StartError::NoHttpClient)?;
     let (runtime, owned) = match Handle::try_current() {
@@ -336,7 +339,17 @@ mod tests {
         let telemetry = start(TelemetryOptions::default()).expect("first start");
         assert!(global::is_installed());
         assert!(enrolled(), "a room reports once telemetry started");
-        assert!(already_started(start(TelemetryOptions::default())));
+        // A start that a running pipeline rejects does not own its directory: the opt-out
+        // further down leaves it alone.
+        let unowned =
+            std::env::temp_dir().join(format!("lk-telemetry-unowned-{}", std::process::id()));
+        std::fs::create_dir_all(&unowned).expect("unowned dir");
+        let kept = unowned.join("kept");
+        std::fs::write(&kept, b"not telemetry").expect("kept file");
+        let rejected = || {
+            start(TelemetryOptions { storage_dir: Some(unowned.to_string_lossy().into_owned()) })
+        };
+        assert!(already_started(rejected()));
         telemetry.shutdown().await;
         assert!(!global::is_installed(), "shutdown removes the pipeline");
         assert!(!enrolled(), "no room reports after the shutdown");
@@ -350,7 +363,7 @@ mod tests {
         // until it has stopped.
         drop(start(TelemetryOptions::default()).expect("start after shutdown"));
         assert!(!global::is_installed(), "a dropped handle removes the pipeline");
-        assert!(already_started(start(TelemetryOptions::default())), "the old task still runs");
+        assert!(already_started(rejected()), "the old task still runs");
         let restarted = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 tokio::task::yield_now().await;
@@ -368,7 +381,7 @@ mod tests {
         let transport = NetTransport::from_registry().expect("an HTTP client");
         let (other, other_exporter) = Telemetry::new(Default::default(), Arc::new(transport));
         assert!(global::install(other.clone(), Vec::new()).is_none());
-        assert!(already_started(start(TelemetryOptions::default())));
+        assert!(already_started(rejected()));
         assert!(!EXPORTING.load(Ordering::SeqCst), "the refused start spawned no upload task");
         assert!(!enrolled(), "a pipeline that start did not install gets no room");
         assert!(global::uninstall_if_current(&other).is_some(), "the other pipeline stays");
@@ -395,6 +408,8 @@ mod tests {
         })
         .join()
         .expect("opt-out on a plain thread");
+        assert!(kept.exists(), "the opt-out left the directory of the rejected starts alone");
+        let _ = std::fs::remove_dir_all(&unowned);
 
         // An opt-out that came first still erases what an earlier launch left in the storage.
         let dir = std::env::temp_dir().join(format!("lk-telemetry-start-{}", std::process::id()));
