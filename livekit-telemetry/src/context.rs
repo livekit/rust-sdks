@@ -25,8 +25,12 @@
 //! A context does not own its session. The room holds the [`Scope`], and a task of the room
 //! only refers to it. However long a task runs, it keeps neither the session nor its pipeline
 //! alive. A line is reported only while the session still exists.
+//!
+//! The application and telemetry each format a line for themselves. A value whose text must
+//! stay on the device asks [`is_reporting`] which of the two reads it.
 
 use std::{
+    cell::Cell,
     fmt,
     future::Future,
     sync::{Arc, Weak},
@@ -73,6 +77,52 @@ impl WeakScope {
     }
 }
 
+thread_local! {
+    /// Whether this thread formats a line for telemetry at this moment.
+    static REPORTING: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether the current thread formats a [`log`] line for telemetry at this moment.
+///
+/// A value whose text must stay on the device, such as what a server answered, asks this when
+/// it is formatted, and writes a placeholder when the answer is `true`. The logger of the
+/// application formats the same line outside [`log`], and reads the text.
+///
+/// ```
+/// use std::fmt;
+///
+/// struct ServerAnswer(&'static str);
+///
+/// impl fmt::Display for ServerAnswer {
+///     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+///         let reported = livekit_telemetry::context::is_reporting();
+///         f.write_str(if reported { "<redacted>" } else { self.0 })
+///     }
+/// }
+///
+/// assert_eq!(ServerAnswer("no permissions").to_string(), "no permissions");
+/// ```
+pub fn is_reporting() -> bool {
+    REPORTING.get()
+}
+
+/// Holds [`is_reporting`] at `true` until it drops, then restores what it replaced.
+struct Reporting {
+    before: bool,
+}
+
+impl Reporting {
+    fn begin() -> Self {
+        Self { before: REPORTING.replace(true) }
+    }
+}
+
+impl Drop for Reporting {
+    fn drop(&mut self) {
+        REPORTING.set(self.before);
+    }
+}
+
 impl Scope {
     /// Runs `future` with this session as the context of its task: a [`log`] line from `future`
     /// is filed under this session.
@@ -106,7 +156,8 @@ pub fn inherit<F: Future>(future: F) -> impl Future<Output = F::Output> {
 /// Without a session, or once the session is gone, the line is not reported.
 /// `body` is formatted only when the session takes the line: not when the line is below the log
 /// level of the pipeline, after an opt-out, once the pipeline of the session stopped, or when
-/// the project of the session receives nothing.
+/// the project of the session receives nothing. [`is_reporting`] is `true` while `body` is
+/// formatted.
 pub fn log(
     severity: Severity,
     logger: &str,
@@ -117,7 +168,11 @@ pub fn log(
     // Outside a task, or in a task with no session, there is nothing to do.
     let Some(session) = SESSION.try_with(WeakScope::upgrade).ok().flatten() else { return };
     if session.is_live() && session.telemetry.admits_log(severity, &session.state) {
-        session.log(LogRecord::core(severity, logger, file, line, body));
+        let record = {
+            let _reporting = Reporting::begin();
+            LogRecord::core(severity, logger, file, line, body)
+        };
+        session.log(record);
     }
 }
 
@@ -299,6 +354,82 @@ mod tests {
         telemetry.shared.revoke();
         cloud.in_context(async { report(Severity::Error) }).await;
         assert_eq!(formatted.get(), 1, "an opt-out ends it");
+    }
+
+    /// Reads [`is_reporting`] each time it is formatted.
+    struct Answer<'a>(&'a Cell<Vec<bool>>);
+
+    impl fmt::Display for Answer<'_> {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            let mut seen = self.0.take();
+            seen.push(is_reporting());
+            self.0.set(seen);
+            f.write_str(if is_reporting() { "<redacted>" } else { "no permissions" })
+        }
+    }
+
+    /// A line with the answer of a server: the application reads the answer, and the record
+    /// that the project of the room receives has the placeholder.
+    #[tokio::test(start_paused = true)]
+    async fn a_value_knows_when_telemetry_formats_its_line() {
+        let transport = FakeTransport::scripted([]);
+        let telemetry = start_cloud(test_config(), transport.clone());
+        let (cloud, hosted) = (telemetry.begin_scope(), telemetry.begin_scope());
+        cloud.set_server("wss://a.livekit.cloud", &granted(3600));
+        hosted.set_server("wss://sfu.example.com", &granted(3601));
+        let seen = Cell::new(Vec::new());
+        let refused = || {
+            let line = format_args!("refused: {}", Answer(&seen));
+            log(Severity::Warn, "livekit::room", None, None, line)
+        };
+
+        // The application formats the line outside `log`.
+        assert_eq!(format!("refused: {}", Answer(&seen)), "refused: no permissions");
+        // No session and no project: nothing formats the line.
+        refused();
+        hosted.in_context(async { refused() }).await;
+        assert_eq!(seen.take(), [false], "only the application read the answer");
+
+        cloud.in_context(async { refused() }).await;
+        assert_eq!(seen.take(), [true], "telemetry formatted its copy");
+        assert!(!is_reporting(), "the report is over");
+        assert_eq!(Answer(&seen).to_string(), "no permissions", "the application reads it again");
+
+        bounded(telemetry.flush()).await;
+        let expected = BTreeMap::from([(
+            "a.livekit.cloud".to_owned(),
+            vec!["refused: <redacted>".to_owned()],
+        )]);
+        assert_eq!(bodies_by_host(&transport), expected);
+    }
+
+    /// A line that is logged while another line is formatted for telemetry keeps the answer of
+    /// [`is_reporting`] for the rest of the outer line.
+    #[tokio::test(start_paused = true)]
+    async fn a_nested_report_restores_the_outer_one() {
+        struct Nested<'a>(&'a Cell<Vec<bool>>);
+
+        impl fmt::Display for Nested<'_> {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                line("inner");
+                let mut seen = self.0.take();
+                seen.push(is_reporting());
+                self.0.set(seen);
+                f.write_str("outer")
+            }
+        }
+
+        let telemetry = start_cloud(test_config(), FakeTransport::scripted([]));
+        let cloud = telemetry.begin_scope();
+        cloud.set_server("wss://a.livekit.cloud", &granted(3600));
+        let seen = Cell::new(Vec::new());
+        cloud
+            .in_context(async {
+                log(Severity::Warn, "livekit::room", None, None, format_args!("{}", Nested(&seen)))
+            })
+            .await;
+        assert_eq!(seen.take(), [true], "still the report of the outer line");
+        assert!(!is_reporting());
     }
 
     /// A task of a room can run for the whole call. It keeps neither the session nor the

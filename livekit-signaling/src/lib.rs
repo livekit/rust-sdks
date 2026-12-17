@@ -84,16 +84,22 @@ pub use livekit_common::{
 /// clients should assume this client supports.
 const CLIENT_PROTOCOL_VERSION: i32 = CLIENT_PROTOCOL_DATA_STREAM_V2;
 
-#[derive(Error, Debug)]
+/// An error of the signal client.
+///
+/// [`Client`](Self::Client) and [`Server`](Self::Server) carry what the server answered. That
+/// text is for the application: it is in the fields, in `Display` and in `Debug`. With the
+/// `telemetry` feature, the copy of a log line that telemetry takes has `<redacted>` in its
+/// place, and keeps the status.
+#[derive(Error)]
 #[non_exhaustive]
 pub enum SignalError {
     #[error("failed to parse the url: {0}")]
     UrlParse(String),
     #[error("access token has invalid characters")]
     TokenFormat,
-    #[error("client error: {0} - {1}")]
+    #[error("client error: {0} - {answer}", answer = logging::ServerText(.1))]
     Client(StatusCode, String),
-    #[error("server error: {0} - {1}")]
+    #[error("server error: {0} - {answer}", answer = logging::ServerText(.1))]
     Server(StatusCode, String),
     /// HTTP status from a WebSocket upgrade, kept separate from the authoritative
     /// `rtc/validate` result in [`Client`](Self::Client)/[`Server`](Self::Server).
@@ -153,6 +159,40 @@ pub enum SignalError {
     /// resumed.
     #[error("signal session cancelled")]
     Cancelled,
+}
+
+// What `derive(Debug)` writes, except that the answer of a server is a `ServerText`.
+impl Debug for SignalError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use logging::ServerText;
+        match self {
+            Self::UrlParse(text) => f.debug_tuple("UrlParse").field(text).finish(),
+            Self::TokenFormat => f.write_str("TokenFormat"),
+            Self::Client(status, answer) => {
+                f.debug_tuple("Client").field(status).field(&ServerText(answer)).finish()
+            }
+            Self::Server(status, answer) => {
+                f.debug_tuple("Server").field(status).field(&ServerText(answer)).finish()
+            }
+            Self::Handshake { status } => {
+                f.debug_struct("Handshake").field("status", status).finish()
+            }
+            Self::ProtoParse(error) => f.debug_tuple("ProtoParse").field(error).finish(),
+            Self::Timeout(text) => f.debug_tuple("Timeout").field(text).finish(),
+            Self::SendError => f.write_str("SendError"),
+            Self::Connection(text) => f.debug_tuple("Connection").field(text).finish(),
+            Self::Closed => f.write_str("Closed"),
+            Self::InvalidState(text) => f.debug_tuple("InvalidState").field(text).finish(),
+            Self::TransportNotConfigured => f.write_str("TransportNotConfigured"),
+            Self::RegionError(text) => f.debug_tuple("RegionError").field(text).finish(),
+            Self::LeaveRequest { reason, action } => f
+                .debug_struct("LeaveRequest")
+                .field("reason", reason)
+                .field("action", action)
+                .finish(),
+            Self::Cancelled => f.write_str("Cancelled"),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -533,7 +573,7 @@ impl SignalClient {
             Err(err) => {
                 // fallback to region urls
                 if matches!(&err, SignalError::Handshake { status } if status.as_u16() != 403) {
-                    error!("unexpected signal error: {}", err.to_string());
+                    error!("unexpected signal error: {err}");
                 }
 
                 // Fetching region URLs is best-effort. `fetch_region_urls`
@@ -2198,7 +2238,14 @@ mod tests {
 
         let refused =
             SignalClient::connect("wss://unauthorized-span.test", "t", options.clone(), None);
-        assert!(refused.await.is_err());
+        let refused = tokio::time::timeout(Duration::from_secs(5), refused)
+            .await
+            .expect("the refused connect did not end");
+        assert!(
+            matches!(refused, Err(SignalError::Client(StatusCode::UNAUTHORIZED, _))),
+            "expected the 401 of the mock, got {:?}",
+            refused.err()
+        );
         assert!(!span.describe().contains("ws_open"), "a refused upgrade opens nothing");
 
         let cancel = options.cancellation_token.clone();

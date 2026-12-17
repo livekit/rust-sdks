@@ -15,12 +15,16 @@
 #[cfg(feature = "__lk-e2e-test")]
 use {
     anyhow::{anyhow, bail, Context, Ok, Result},
-    common::{test_engine, TestEnvironment},
+    common::{test_engine, test_engine_with_options, TestEnvironment},
     libwebrtc::{native::create_random_uuid, peer_connection_factory::IceTransportsType},
-    livekit::{Room, RoomOptions},
+    livekit::{
+        rtc_engine::{EngineEvent, EngineOptions, SimulateScenario},
+        DisconnectReason, Room, RoomOptions,
+    },
     livekit_api::services::room::RoomClient,
+    livekit_telemetry::{Span, SpanName},
     livekit_token::{AccessToken, VideoGrants},
-    std::time::Duration,
+    std::{sync::Arc, time::Duration},
     tokio::time::{self, timeout},
 };
 
@@ -103,5 +107,62 @@ async fn test_cancelled_connect_leaves_the_room() -> Result<()> {
     })
     .await
     .map_err(|_| anyhow!("participant left behind after the cancelled connect"))?;
+    Ok(())
+}
+
+/// The checkpoints of `span`, read from its description: `lk.connect: ws_open +0.01s, ...`.
+#[cfg(feature = "__lk-e2e-test")]
+fn checkpoints(span: &Span) -> Vec<String> {
+    let description = span.describe();
+    let (_, steps) = description.split_once(": ").unwrap_or_default();
+    steps.split(", ").filter_map(|step| Some(step.split_once(" +")?.0.to_owned())).collect()
+}
+
+/// A connect span that the caller of the engine sets reports the initial join through the
+/// public connect. A full reconnect then opens a new signal connection, which stamps nothing
+/// more on the span and holds no reference to it.
+///
+/// Runs with and without the `telemetry` feature: the dev-dependencies turn on the span of the
+/// signal client.
+#[cfg(feature = "__lk-e2e-test")]
+#[test_log::test(tokio::test)]
+async fn test_caller_connect_span_reports_only_the_initial_join() -> Result<()> {
+    let span = Span::detached(SpanName::Connect);
+    let mut options = EngineOptions::default();
+    options.signal_options.connect_span = Some(span.clone().into());
+    let (engine, mut events) =
+        timeout(Duration::from_secs(30), test_engine_with_options(options)).await??;
+    assert_eq!(checkpoints(&span), ["ws_open", "signal", "join_recv"]);
+    assert_eq!(Arc::strong_count(&span), 1, "the engine keeps the span after the join");
+
+    engine
+        .simulate_scenario(SimulateScenario::FullReconnect)
+        .await
+        .map_err(|e| anyhow!("simulate_scenario failed: {e:?}"))?;
+    // The engine waits for the answer of its owner at each stage of a restart.
+    let restarted = async {
+        loop {
+            match events.recv().await.context("the engine stopped before it restarted")? {
+                EngineEvent::Restarting(tx) | EngineEvent::SignalRestarted { tx, .. } => {
+                    let _ = tx.send(());
+                }
+                EngineEvent::Restarted(tx) => {
+                    let _ = tx.send(());
+                    return Ok(());
+                }
+                EngineEvent::Disconnected { reason } => bail!("no restart: {reason:?}"),
+                _ => {}
+            }
+        }
+    };
+    timeout(Duration::from_secs(30), restarted)
+        .await
+        .map_err(|_| anyhow!("the engine did not restart within 30 seconds"))??;
+    assert_eq!(checkpoints(&span), ["ws_open", "signal", "join_recv"], "the restart stamped");
+    assert_eq!(Arc::strong_count(&span), 1, "the restart keeps the span");
+
+    timeout(Duration::from_secs(10), engine.close(DisconnectReason::ClientInitiated))
+        .await
+        .map_err(|_| anyhow!("the close did not return within 10 seconds"))?;
     Ok(())
 }
