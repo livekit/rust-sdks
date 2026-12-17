@@ -58,6 +58,27 @@ async fn test_close_releases_a_reporting_room_session() -> Result<()> {
     Ok(())
 }
 
+/// A shutdown of telemetry retires the session of a room that stays connected: the room no
+/// longer reports, and its stats poll, which held the pipeline, is gone when the room closes.
+#[cfg(all(feature = "__lk-e2e-test", feature = "telemetry"))]
+#[test_log::test(tokio::test)]
+#[serial_test::serial(telemetry)]
+async fn test_a_shutdown_retires_a_connected_reporting_room() -> Result<()> {
+    let telemetry = telemetry::start(TelemetryOptions::default())?;
+    let (room, events) = test_rooms(1).await?.pop().context("room")?;
+    assert!(room.telemetry_stats_poll_interval().is_some(), "the room reports");
+
+    telemetry.shutdown().await;
+    assert!(room.telemetry_stats_poll_interval().is_none(), "the room kept its session");
+    let session_dropped = room.drop_probe();
+    timeout(Duration::from_secs(10), room.close())
+        .await
+        .context("room close did not finish: its stats poll did not stop")??;
+    drop((room, events));
+    assert!(session_dropped(), "telemetry retained the room session after close");
+    Ok(())
+}
+
 /// A remote subscription that the application withdraws before its track arrives ends at
 /// once, and unpublishing the sid of that remote track as if it were local does not end it.
 /// Observed through the stats poll interval: one second while a subscribe waits. The pipeline

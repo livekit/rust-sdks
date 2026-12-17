@@ -51,7 +51,7 @@ pub(crate) struct RoomTelemetry {
     /// Shared by the clones: the first hook that finds the pipeline stopped lets the session go
     /// for all of them, and a new pipeline never revives it.
     #[cfg(feature = "telemetry")]
-    session: Arc<Mutex<Option<Session>>>,
+    session: Arc<SessionCell>,
     /// Shared by the clones and the stats poll of the room.
     #[cfg(feature = "telemetry")]
     stats: Arc<StatsGate>,
@@ -76,6 +76,9 @@ struct TrackChanges {
     count: u64,
     /// The last change of each track sid: its count, and whether the track ended.
     by_sid: HashMap<String, (u64, bool)>,
+    /// The count when the room last replaced its peer connections: a reading that began before
+    /// is of a peer connection that the room no longer has.
+    peers_replaced: u64,
 }
 
 #[cfg(feature = "telemetry")]
@@ -86,14 +89,28 @@ impl TrackChanges {
         self.by_sid.insert(sid.to_owned(), (self.count, ended));
     }
 
-    /// Keeps the tracks of a reading that began at change `since` which neither ended nor
-    /// started again since: a late reading must not reopen an ended track or end a new
-    /// subscription with the media of the previous one.
-    fn admit(&self, since: u64, mut tracks: HashMap<String, String>) -> HashMap<String, String> {
+    /// The room replaces its peer connections, as a full reconnect does.
+    fn replace_peers(&mut self) {
+        self.count += 1;
+        self.peers_replaced = self.count;
+    }
+
+    /// The tracks that a reading which began at change `since` may record: those that neither
+    /// ended nor started again since, so a late reading cannot reopen an ended track or end a
+    /// new subscription with the media of the previous one. `None` if the room replaced its
+    /// peer connections since: the reading is of one that the room no longer has.
+    fn admit(
+        &self,
+        since: u64,
+        mut tracks: HashMap<String, String>,
+    ) -> Option<HashMap<String, String>> {
+        if self.peers_replaced > since {
+            return None;
+        }
         tracks.retain(|_, sid| {
             self.by_sid.get(sid).is_none_or(|&(count, ended)| !ended && count <= since)
         });
-        tracks
+        Some(tracks)
     }
 
     /// Forgets what no later reading needs: the starts before `since`, and the ends before
@@ -107,11 +124,24 @@ impl TrackChanges {
 /// The session of a room on a running pipeline.
 #[cfg(feature = "telemetry")]
 #[derive(Clone)]
-struct Session {
+pub(crate) struct Session {
     scope: lkt::Scope,
     /// The URL the room connected to, which decides where its records go.
     url: Arc<str>,
 }
+
+#[cfg(feature = "telemetry")]
+impl Session {
+    /// The session of a room that connected to `url`.
+    pub(crate) fn new(scope: lkt::Scope, url: &str) -> Self {
+        Self { scope, url: url.into() }
+    }
+}
+
+/// Where a room keeps its session. The room owns it, and the pipeline of the session empties
+/// it when it retires.
+#[cfg(feature = "telemetry")]
+pub(crate) type SessionCell = Mutex<Option<Session>>;
 
 impl RoomTelemetry {
     /// A session for a room that connects to `url` with `token`.
@@ -119,8 +149,7 @@ impl RoomTelemetry {
     pub fn new(url: &str, token: &str) -> Self {
         #[cfg(feature = "telemetry")]
         {
-            let session = crate::telemetry::scope().map(|scope| Session { scope, url: url.into() });
-            let telemetry = Self { session: Arc::new(Mutex::new(session)), stats: Arc::default() };
+            let telemetry = Self { session: crate::telemetry::enroll(url), stats: Arc::default() };
             telemetry.token_refreshed(token);
             telemetry
         }
@@ -153,6 +182,12 @@ impl RoomTelemetry {
             return scope.in_context(future).await;
         }
         future.await
+    }
+
+    /// Dies with the session of the room. Unlike a hook, taking it releases nothing.
+    #[cfg(all(test, feature = "telemetry"))]
+    pub(crate) fn session_probe(&self) -> Option<std::sync::Weak<str>> {
+        self.session.lock().as_ref().map(|session| Arc::downgrade(&session.url))
     }
 
     /// The room holds a new token: the pipeline authorizes its uploads with it.
@@ -231,7 +266,7 @@ impl RoomTelemetry {
         publisher: &RemoteParticipant,
     ) {
         #[cfg(feature = "telemetry")]
-        self.subscription(remote_track(publication, publisher), false);
+        self.subscription(|| remote_track(publication, publisher), false);
     }
 
     /// The media track of a subscription arrived. This also opens the span of a subscription
@@ -239,15 +274,16 @@ impl RoomTelemetry {
     #[cfg_attr(not(feature = "telemetry"), expect(unused_variables, reason = "no session"))]
     pub fn subscribed(&self, publication: &RemoteTrackPublication, publisher: &RemoteParticipant) {
         #[cfg(feature = "telemetry")]
-        self.subscription(remote_track(publication, publisher), true);
+        self.subscription(|| remote_track(publication, publisher), true);
     }
 
-    /// A subscription of `track` started, or its media track `arrived`.
+    /// A subscription of `track` started, or its media track `arrived`. Builds the track only
+    /// for a live session.
     #[cfg(feature = "telemetry")]
-    fn subscription(&self, track: lkt::SpanTrack, arrived: bool) {
-        let (Some(Session { scope, .. }), Some(sid)) = (self.live(), track.sid.clone()) else {
-            return;
-        };
+    fn subscription(&self, track: impl FnOnce() -> lkt::SpanTrack, arrived: bool) {
+        let Some(Session { scope, .. }) = self.live() else { return };
+        let track = track();
+        let Some(sid) = track.sid.clone() else { return };
         let mut changes = self.stats.changes.lock();
         changes.note(&sid, false);
         if arrived {
@@ -279,6 +315,19 @@ impl RoomTelemetry {
             changes.note(sid.as_str(), true);
             scope.track_ended(sid.as_str());
         }
+    }
+
+    /// Runs `replace`, in which the engine replaces the peer connections of the room at a full
+    /// reconnect. Ordered with the stats readings by the lock that orders the track changes: a
+    /// reading that began before `replace` is not recorded after it.
+    pub fn replace_peers(&self, replace: impl FnOnce()) {
+        #[cfg(feature = "telemetry")]
+        let _ordered = {
+            let mut changes = self.stats.changes.lock();
+            changes.replace_peers();
+            changes
+        };
+        replace();
     }
 
     /// A subscribe or a publish started, so the pipeline wants the next stats reading sooner.
@@ -341,13 +390,18 @@ trait StatsRoom {
     /// The peer connections to read now. `None` once the room is disconnected or gone.
     fn peers(&self) -> Option<Vec<Self::Peer>>;
 
+    /// The track sid of each track that `peer` carries now, keyed by [`track_key`]. Read when
+    /// a reading of `peer` begins: a report names a track by its WebRTC id, and a track that
+    /// is published again keeps that id under another sid.
+    fn tracks(&self, peer: &Self::Peer) -> HashMap<String, String>;
+
     /// The `getStats()` report of `peer`, as JSON.
     fn read(peer: &Self::Peer) -> impl Future<Output = Result<String, libwebrtc::RtcError>> + Send;
 
-    /// The track sid of each track that a report of `peer` can name, keyed by [`track_key`].
-    /// Read when the report is recorded, so it holds the tracks of the room at that time.
-    /// `None` if `peer` no longer belongs to the room, as after a full reconnect.
-    fn tracks(&self, peer: &Self::Peer) -> Option<HashMap<String, String>>;
+    /// The stats of a report. A test counts the reports that reach this step.
+    fn parse(&self, json: &str) -> Vec<lkt::RtcStat> {
+        parse_report(json)
+    }
 }
 
 /// The key of a WebRTC track id in the track map of a report. A local and a remote track can
@@ -358,13 +412,12 @@ fn track_key(received: bool, webrtc_id: &str) -> String {
     format!("{direction}/{webrtc_id}")
 }
 
-/// One peer connection of a room, and the engine session it belongs to.
+/// One peer connection of a room, and the directions of the tracks that it carries.
 #[cfg(feature = "telemetry")]
 struct RoomPeer {
-    /// Weak, to compare with the current session without keeping it.
-    session: Weak<crate::rtc_engine::RtcSession>,
     connection: libwebrtc::peer_connection::PeerConnection,
-    publisher: bool,
+    sends: bool,
+    receives: bool,
 }
 
 #[cfg(feature = "telemetry")]
@@ -377,41 +430,31 @@ impl StatsRoom for Weak<RoomSession> {
             return None;
         }
         let session = room.rtc_engine.session();
-        let generation = Arc::downgrade(&session);
         let subscriber = session.subscriber().map(|subscriber| RoomPeer {
-            session: generation.clone(),
             connection: subscriber.peer_connection(),
-            publisher: false,
+            sends: false,
+            receives: true,
         });
+        // With a single peer connection, the publisher also receives.
         let publisher = RoomPeer {
-            session: generation,
             connection: session.publisher().peer_connection(),
-            publisher: true,
+            sends: true,
+            receives: subscriber.is_none(),
         };
         Some([publisher].into_iter().chain(subscriber).collect())
     }
 
-    fn read(peer: &RoomPeer) -> impl Future<Output = Result<String, libwebrtc::RtcError>> + Send {
-        let connection = peer.connection.clone();
-        async move { connection.get_stats_json().await }
-    }
-
-    fn tracks(&self, peer: &RoomPeer) -> Option<HashMap<String, String>> {
-        let room = self.upgrade()?;
-        let session = room.rtc_engine.session();
-        if !Weak::ptr_eq(&peer.session, &Arc::downgrade(&session)) {
-            return None;
-        }
+    fn tracks(&self, peer: &RoomPeer) -> HashMap<String, String> {
         let mut tracks = HashMap::new();
-        if peer.publisher {
+        let Some(room) = self.upgrade() else { return tracks };
+        if peer.sends {
             let local = room.local_participant.track_publications().into_values();
             tracks.extend(local.filter_map(|publication| {
                 let key = track_key(false, &publication.track()?.rtc_track().id());
                 Some((key, publication.sid().to_string()))
             }));
         }
-        // With a single peer connection, the publisher also receives.
-        if !peer.publisher || session.subscriber().is_none() {
+        if peer.receives {
             for participant in room.remote_participants.read().values() {
                 let remote = participant.track_publications().into_values();
                 tracks.extend(remote.filter_map(|publication| {
@@ -420,13 +463,19 @@ impl StatsRoom for Weak<RoomSession> {
                 }));
             }
         }
-        Some(tracks)
+        tracks
+    }
+
+    fn read(peer: &RoomPeer) -> impl Future<Output = Result<String, libwebrtc::RtcError>> + Send {
+        let connection = peer.connection.clone();
+        async move { connection.get_stats_json().await }
     }
 }
 
 /// Reads the stats of the peer connections of `room` into `scope`, until the room is gone or
 /// the pipeline of `scope` stops. A stop ends a reading in flight, and no reading is parsed or
-/// started after it, also while the room stays connected.
+/// started after it, also while the room stays connected. A reading is recorded for the tracks
+/// that its peer connection carried when it began, unless they or the peer connection changed.
 #[cfg(feature = "telemetry")]
 async fn poll_stats<R: StatsRoom>(scope: &lkt::Scope, stats: &StatsGate, room: &R) {
     let interval = || Duration::from_millis(scope.stats_poll_interval_ms());
@@ -442,28 +491,32 @@ async fn poll_stats<R: StatsRoom>(scope: &lkt::Scope, stats: &StatsGate, room: &
         }
         let since = stats.changes.lock().count;
         // The room is not held across the reads below.
-        let Some(peers) = scope.is_live().then(|| room.peers()).flatten() else {
-            return;
-        };
+        let Some(peers) = room.peers() else { return };
         for peer in peers {
+            // An opt-out comes before its exporter stops: no read begins after it.
+            if !scope.is_live() {
+                return;
+            }
+            let tracks = room.tracks(&peer);
             let read = tokio::select! {
                 _ = scope.stopped() => return,
                 read = R::read(&peer) => read,
             };
-            // An opt-out comes before its exporter stops.
+            // Nor is a reading that completes after it parsed.
             if !scope.is_live() {
                 return;
             }
             let report = match read {
-                Ok(json) => parse_report(&json),
+                Ok(json) => room.parse(&json),
                 Err(err) => {
                     log::debug!("telemetry: no stats this poll: {err:?}");
                     continue;
                 }
             };
-            let Some(tracks) = room.tracks(&peer) else { continue };
             let changes = stats.changes.lock();
-            scope.record_peer_stats(report, changes.admit(since, tracks), None);
+            if let Some(tracks) = changes.admit(since, tracks) {
+                scope.record_peer_stats(report, tracks, None);
+            }
         }
         stats.changes.lock().forget_before(since);
         next = Instant::now() + interval();
@@ -562,10 +615,13 @@ pub(crate) struct OpSpan {
 impl OpSpan {
     /// The publisher connection exists before the join, as in single peer connection mode.
     pub fn early_pc_created(&self) {
+        // The name is allocated only for a span, so a room that reports nothing pays nothing.
         #[cfg(feature = "telemetry")]
-        self.steps([SpanStep::Custom {
-            name: proto::semconv::checkpoint::EARLY_PC_CREATED.to_owned(),
-        }]);
+        if let Some(span) = &self.span {
+            span.step(SpanStep::Custom {
+                name: proto::semconv::checkpoint::EARLY_PC_CREATED.to_owned(),
+            });
+        }
     }
 
     /// Gives the span to the signal client of `options`, which stamps `ws_open`, `signal` and
@@ -770,9 +826,19 @@ fn error_type(error: &impl ErrorType) -> String {
 
 #[cfg(all(test, feature = "telemetry"))]
 mod tests {
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+    use std::{
+        io::Read,
+        sync::atomic::{AtomicUsize, Ordering::SeqCst},
+        task::{Context, Waker},
+    };
 
+    use flate2::read::GzDecoder;
     use livekit_signaling::SignalError;
+    use opentelemetry_proto::tonic::{
+        collector::{logs::v1::ExportLogsServiceRequest, trace::v1::ExportTraceServiceRequest},
+        common::v1::{any_value::Value, KeyValue},
+    };
+    use prost::Message;
     use tokio::sync::Semaphore;
 
     use super::*;
@@ -831,10 +897,19 @@ mod tests {
         assert!(span.describe().contains("attempt 1 quick"), "{}", span.describe());
     }
 
+    /// A token that grants the upload of telemetry until 2100. Its claims are
+    /// `{"exp":4102444800,"observability":{"write":true}}`.
+    const GRANTED: &str =
+        "eyJhbGciOiJIUzI1NiJ9.eyJleHAiOjQxMDI0NDQ4MDAsIm9ic2VydmFiaWxpdHkiOnsid3JpdGUiOnRydWV9fQ.sig";
+
     fn room_on(telemetry: &lkt::Telemetry) -> RoomTelemetry {
         let session =
             Session { scope: telemetry.begin_scope(), url: "wss://a.livekit.cloud".into() };
-        RoomTelemetry { session: Arc::new(Mutex::new(Some(session))), stats: Arc::default() }
+        let room =
+            RoomTelemetry { session: Arc::new(Mutex::new(Some(session))), stats: Arc::default() };
+        // The project of the room takes its records.
+        room.token_refreshed(GRANTED);
+        room
     }
 
     fn pipeline() -> (lkt::Telemetry, lkt::Exporter) {
@@ -846,18 +921,124 @@ mod tests {
         room.live().expect("a live session").scope
     }
 
+    /// A collector that accepts every upload and keeps it.
+    #[derive(Default)]
+    struct Collector(Mutex<Vec<lkt::ExportRequest>>);
+
+    #[async_trait::async_trait]
+    impl lkt::TelemetryTransport for Collector {
+        async fn send(
+            &self,
+            request: lkt::ExportRequest,
+        ) -> Result<lkt::ExportResponse, lkt::ExportError> {
+            self.0.lock().push(request);
+            Ok(lkt::ExportResponse::accepted())
+        }
+    }
+
+    /// The text of attribute `key`.
+    fn text(attributes: &[KeyValue], key: &str) -> Option<String> {
+        match attributes.iter().find(|kv| kv.key == key)?.value.as_ref()?.value.as_ref()? {
+            Value::StringValue(text) => Some(text.clone()),
+            _ => None,
+        }
+    }
+
+    impl Collector {
+        /// The decompressed bodies of the uploads to the `logs` or the `traces` endpoint.
+        fn bodies(&self, signal: &str) -> Vec<Vec<u8>> {
+            let sent = self.0.lock();
+            let bodies =
+                sent.iter().filter(|request| request.url.contains(signal)).map(|request| {
+                    let mut body = Vec::new();
+                    GzDecoder::new(&request.body[..]).read_to_end(&mut body).expect("a gzip body");
+                    body
+                });
+            bodies.collect()
+        }
+
+        /// The track sid, the direction and the bytes of each stats record, sorted.
+        fn samples(&self) -> Vec<(String, String, i64)> {
+            let mut samples = Vec::new();
+            for body in self.bodies("/logs/") {
+                let logs = ExportLogsServiceRequest::decode(&body[..]).expect("OTLP logs");
+                let records = logs.resource_logs.into_iter().flat_map(|logs| logs.scope_logs);
+                for record in records.flat_map(|logs| logs.log_records) {
+                    if record.event_name != "lk.rtc.stats.sample" {
+                        continue;
+                    }
+                    let bytes = record.attributes.iter().find(|kv| kv.key == "lk.rtc.bytes");
+                    let Some(Value::IntValue(bytes)) =
+                        bytes.and_then(|kv| kv.value.as_ref()?.value.clone())
+                    else {
+                        panic!("a stats record without bytes: {record:?}");
+                    };
+                    let text = |key| text(&record.attributes, key).expect(key);
+                    samples.push((text("lk.track_id"), text("lk.track.direction"), bytes));
+                }
+            }
+            samples.sort();
+            samples
+        }
+
+        /// The outcome and the error type of each `lk.subscribe` span of track `sid`.
+        fn subscribes(&self, sid: &str) -> Vec<(String, Option<String>)> {
+            let mut ended = Vec::new();
+            for body in self.bodies("/traces/") {
+                let traces = ExportTraceServiceRequest::decode(&body[..]).expect("OTLP traces");
+                let spans = traces.resource_spans.into_iter().flat_map(|spans| spans.scope_spans);
+                for span in spans.flat_map(|spans| spans.spans) {
+                    let attributes = &span.attributes;
+                    if span.name == "lk.subscribe"
+                        && text(attributes, "lk.track_id").as_deref() == Some(sid)
+                    {
+                        let outcome = text(attributes, "lk.outcome").expect("an outcome");
+                        ended.push((outcome, text(attributes, "error.type")));
+                    }
+                }
+            }
+            ended
+        }
+    }
+
+    /// A pipeline that uploads to a [`Collector`], and its running exporter.
+    fn collected() -> (lkt::Telemetry, Arc<Collector>, JoinHandle<()>) {
+        let collector = Arc::new(Collector::default());
+        let (telemetry, exporter) = lkt::Telemetry::new(Default::default(), collector.clone());
+        (telemetry, collector, tokio::spawn(exporter.run()))
+    }
+
     /// A peer connection of a [`FakeRoom`] that counts its reads. A held one waits for a
     /// permit before each read completes.
     struct FakePeer {
         reads: AtomicUsize,
         permits: Semaphore,
-        report: String,
+        /// What the next read returns.
+        report: Mutex<String>,
+        /// The tracks that the peer connection carries now, by [`track_key`].
+        tracks: Mutex<HashMap<String, String>>,
     }
 
     impl FakePeer {
         fn new(report: &str, held: bool) -> Arc<Self> {
             let permits = Semaphore::new(if held { 0 } else { Semaphore::MAX_PERMITS });
-            Arc::new(Self { reads: AtomicUsize::new(0), permits, report: report.to_owned() })
+            Arc::new(Self {
+                reads: AtomicUsize::new(0),
+                permits,
+                report: Mutex::new(report.to_owned()),
+                tracks: Mutex::default(),
+            })
+        }
+
+        /// The peer connection now carries `tracks`: a [`track_key`] and a track sid each.
+        fn carry(&self, tracks: &[(String, &str)]) {
+            *self.tracks.lock() =
+                tracks.iter().map(|(key, sid)| (key.clone(), sid.to_string())).collect();
+        }
+
+        /// The reads from now on return `report`.
+        fn report(&self, report: &str) {
+            *self.report.lock() = report.to_owned();
         }
 
         fn reads(&self) -> usize {
@@ -865,27 +1046,25 @@ mod tests {
         }
     }
 
-    /// A room that stays connected. Counts the readings that reach the recording step.
+    /// A room that stays connected. Counts the reports that its poll parses.
     struct FakeRoom {
         peers: Vec<Arc<FakePeer>>,
-        tracks: HashMap<String, String>,
-        recorded: AtomicUsize,
-        /// A full reconnect replaced the peer connections that are read now.
-        replaced: AtomicBool,
+        parsed: AtomicUsize,
+        /// Runs once, while the next report is parsed.
+        while_parsing: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     }
 
     impl FakeRoom {
-        fn new(peers: &[&Arc<FakePeer>], tracks: &[(String, &str)]) -> Arc<Self> {
+        fn new(peers: &[&Arc<FakePeer>]) -> Arc<Self> {
             Arc::new(Self {
                 peers: peers.iter().map(|&peer| peer.clone()).collect(),
-                tracks: tracks.iter().map(|(key, sid)| (key.clone(), sid.to_string())).collect(),
-                recorded: AtomicUsize::new(0),
-                replaced: AtomicBool::new(false),
+                parsed: AtomicUsize::new(0),
+                while_parsing: Mutex::default(),
             })
         }
 
-        fn recorded(&self) -> usize {
-            self.recorded.load(SeqCst)
+        fn parsed(&self) -> usize {
+            self.parsed.load(SeqCst)
         }
     }
 
@@ -896,6 +1075,10 @@ mod tests {
             Some(self.peers.clone())
         }
 
+        fn tracks(&self, peer: &Arc<FakePeer>) -> HashMap<String, String> {
+            peer.tracks.lock().clone()
+        }
+
         fn read(
             peer: &Arc<FakePeer>,
         ) -> impl Future<Output = Result<String, libwebrtc::RtcError>> + Send {
@@ -903,19 +1086,29 @@ mod tests {
             async move {
                 peer.reads.fetch_add(1, SeqCst);
                 peer.permits.acquire().await.expect("open").forget();
-                Ok(peer.report.clone())
+                Ok(peer.report.lock().clone())
             }
         }
 
-        fn tracks(&self, _: &Arc<FakePeer>) -> Option<HashMap<String, String>> {
-            self.recorded.fetch_add(1, SeqCst);
-            (!self.replaced.load(SeqCst)).then(|| self.tracks.clone())
+        fn parse(&self, json: &str) -> Vec<lkt::RtcStat> {
+            self.parsed.fetch_add(1, SeqCst);
+            let run = self.while_parsing.lock().take();
+            if let Some(run) = run {
+                run();
+            }
+            parse_report(json)
         }
     }
 
     fn spawn_poll(room: &RoomTelemetry, fake: &Arc<FakeRoom>) -> JoinHandle<()> {
         let (scope, stats, fake) = (scope(room), room.stats.clone(), fake.clone());
         tokio::spawn(async move { poll_stats(&scope, &stats, &*fake).await })
+    }
+
+    /// Ends a task that would run on, and waits until it is gone.
+    async fn stop<T>(task: JoinHandle<T>) {
+        task.abort();
+        let _ = task.await;
     }
 
     /// Waits, in paused time, until `done` holds. Panics with `what` after a minute.
@@ -939,6 +1132,15 @@ mod tests {
         }
     }
 
+    /// The span of a publish that got the local track `sid`: the track waits for its first
+    /// reading.
+    fn published(room: &RoomTelemetry, sid: &str) -> OpSpan {
+        let publish = room.publish_span();
+        let track = lkt::SpanTrack { remote_identity: None, ..remote(sid) };
+        publish.span.as_ref().expect("a span").set_track(track);
+        publish
+    }
+
     fn sid(sid: &str) -> TrackSid {
         sid.to_owned().try_into().expect("a track sid")
     }
@@ -946,10 +1148,18 @@ mod tests {
     /// The poll interval while a track waits for its first reading.
     const FAST: u64 = 1000;
 
-    /// A received audio stream of WebRTC track `id` with media.
-    fn inbound(id: &str) -> String {
+    /// A received audio stream of WebRTC track `id`, with `bytes` received so far.
+    fn inbound(id: &str, bytes: i64) -> String {
         format!(
-            r#"{{"type":"inbound-rtp","id":"I-{id}","kind":"audio","trackIdentifier":"{id}","bytesReceived":100}}"#
+            r#"{{"type":"inbound-rtp","id":"I-{id}","kind":"audio","trackIdentifier":"{id}","bytesReceived":{bytes}}}"#
+        )
+    }
+
+    /// A sent audio stream of WebRTC track `id` and its source, with `bytes` sent so far.
+    fn outbound(id: &str, bytes: i64) -> String {
+        format!(
+            r#"{{"type":"media-source","id":"MS-{id}","trackIdentifier":"{id}"}},
+               {{"type":"outbound-rtp","id":"O-{id}","kind":"audio","mediaSourceId":"MS-{id}","bytesSent":{bytes}}}"#
         )
     }
 
@@ -962,14 +1172,14 @@ mod tests {
         let room = room_on(&telemetry);
         let interval = Duration::from_millis(scope(&room).stats_poll_interval_ms());
         let peer = FakePeer::new("", false);
-        let poll = spawn_poll(&room, &FakeRoom::new(&[&peer], &[]));
+        let poll = spawn_poll(&room, &FakeRoom::new(&[&peer]));
         tokio::time::sleep(interval * 2 + interval / 2).await;
         assert_eq!(peer.reads(), 2, "a live pipeline is read at every poll");
 
         let (next, _next_exporter) = pipeline();
         let next_room = room_on(&next);
         let next_peer = FakePeer::new("", false);
-        let next_poll = spawn_poll(&next_room, &FakeRoom::new(&[&next_peer], &[]));
+        let next_poll = spawn_poll(&next_room, &FakeRoom::new(&[&next_peer]));
         drop(exporter);
         tokio::time::timeout(interval / 2, poll)
             .await
@@ -979,17 +1189,17 @@ mod tests {
         assert_eq!(peer.reads(), 2, "nothing is read after the stop");
         assert_eq!(next_peer.reads(), 3, "the poll on the new pipeline reads on");
         assert!(!next_poll.is_finished());
-        next_poll.abort();
+        stop(next_poll).await;
     }
 
     /// A stop ends a reading in flight, and an opt-out keeps the reading that completes after
-    /// it from being parsed or recorded and the next peer connection from being read.
+    /// it from being parsed and the next peer connection from being read.
     #[tokio::test(start_paused = true)]
     async fn a_stop_or_an_opt_out_ends_the_reading_in_flight() {
         let (telemetry, exporter) = pipeline();
         let room = room_on(&telemetry);
-        let peer = FakePeer::new(&format!("[{}]", inbound("w")), true);
-        let fake = FakeRoom::new(&[&peer], &[]);
+        let peer = FakePeer::new(&format!("[{}]", inbound("w", 100)), true);
+        let fake = FakeRoom::new(&[&peer]);
         let poll = spawn_poll(&room, &fake);
         until("the first reading started", || peer.reads() == 1).await;
         drop(exporter);
@@ -997,13 +1207,13 @@ mod tests {
             .await
             .expect("the stop did not end the reading in flight")
             .expect("poll");
-        assert_eq!(fake.recorded(), 0);
+        assert_eq!(fake.parsed(), 0);
 
         // The exporter is held and never runs: an opt-out waits for it in vain.
         let (telemetry, _held_exporter) = pipeline();
         let room = room_on(&telemetry);
         let (first, second) = (FakePeer::new("[]", true), FakePeer::new("[]", false));
-        let fake = FakeRoom::new(&[&first, &second], &[]);
+        let fake = FakeRoom::new(&[&first, &second]);
         let poll = spawn_poll(&room, &fake);
         let scope = scope(&room);
         until("the first reading started", || first.reads() == 1).await;
@@ -1014,9 +1224,34 @@ mod tests {
             .await
             .expect("the opt-out did not end the poll")
             .expect("poll");
-        assert_eq!(fake.recorded(), 0, "the reading that completed after the opt-out");
+        assert_eq!(fake.parsed(), 0, "the reading that completed after the opt-out");
         assert_eq!(second.reads(), 0, "no peer connection is read after the opt-out");
-        purge.abort();
+        stop(purge).await;
+    }
+
+    /// An opt-out while the report of one peer connection is processed ends the poll before it
+    /// reads the next peer connection, also while the exporter of the pipeline still runs.
+    #[tokio::test(start_paused = true)]
+    async fn an_opt_out_while_a_report_is_processed_ends_the_poll() {
+        // The exporter is held and never runs, so the pipeline never reports that it stopped.
+        let (telemetry, _held_exporter) = pipeline();
+        let room = room_on(&telemetry);
+        let scope = scope(&room);
+        let interval = Duration::from_millis(scope.stats_poll_interval_ms());
+        let (first, second) = (FakePeer::new("[]", false), FakePeer::new("[]", false));
+        let fake = FakeRoom::new(&[&first, &second]);
+        *fake.while_parsing.lock() = Some(Box::new(move || {
+            // An opt-out revokes when it is first polled. The rest of it waits for the exporter.
+            let opt_out = std::pin::pin!(telemetry.purge());
+            let _ = opt_out.poll(&mut Context::from_waker(Waker::noop()));
+        }));
+        tokio::time::timeout(interval * 2, spawn_poll(&room, &fake))
+            .await
+            .expect("the opt-out did not end the poll")
+            .expect("poll");
+        assert!(!scope.is_live(), "the opt-out took effect");
+        assert_eq!((first.reads(), fake.parsed()), (1, 1), "the first report was processed");
+        assert_eq!(second.reads(), 0, "a peer connection was read after the opt-out");
     }
 
     /// A reading in flight while its track ends and is subscribed again cannot end the new
@@ -1026,83 +1261,136 @@ mod tests {
         let (telemetry, _exporter) = pipeline();
         let room = room_on(&telemetry);
         let scope = scope(&room);
-        room.subscription(remote("TR_remote"), false);
+        room.subscription(|| remote("TR_remote"), false);
         assert_eq!(scope.stats_poll_interval_ms(), FAST, "a subscribe waits for its first media");
-        let peer = FakePeer::new(&format!("[{}]", inbound("w")), true);
-        let fake = FakeRoom::new(&[&peer], &[(track_key(true, "w"), "TR_remote")]);
+        let peer = FakePeer::new(&format!("[{}]", inbound("w", 100)), true);
+        peer.carry(&[(track_key(true, "w"), "TR_remote")]);
+        let fake = FakeRoom::new(&[&peer]);
         let poll = spawn_poll(&room, &fake);
         until("the first reading started", || peer.reads() == 1).await;
         room.track_ended(&sid("TR_remote"));
-        room.subscription(remote("TR_remote"), false);
+        room.subscription(|| remote("TR_remote"), false);
         peer.permits.add_permits(1);
-        until("the reading was recorded", || fake.recorded() == 1).await;
+        until("the reading was processed", || fake.parsed() == 1).await;
         assert_eq!(scope.stats_poll_interval_ms(), FAST, "old media ended the new subscribe");
 
         peer.permits.add_permits(1);
-        until("the next reading was recorded", || fake.recorded() == 2).await;
+        until("the next reading was processed", || fake.parsed() == 2).await;
         assert!(scope.stats_poll_interval_ms() > FAST, "the next reading ends the subscribe");
-        poll.abort();
+        stop(poll).await;
     }
 
-    /// A reading of a peer connection that a full reconnect replaced while it was in flight is
-    /// dropped: its media cannot end a subscribe of the new session. The poll reads on, and a
-    /// reading of a current peer connection ends the subscribe.
+    /// A local track that is unpublished and published again while a reading is in flight has
+    /// a new sid for the same WebRTC id. The reading keeps the sid that the track had when it
+    /// began, which ended: the bytes sent before do not go out under the new sid.
+    #[tokio::test(start_paused = true)]
+    async fn a_reading_in_flight_keeps_the_sid_that_its_track_had() {
+        let (telemetry, _exporter) = pipeline();
+        let room = room_on(&telemetry);
+        let scope = scope(&room);
+        let peer = FakePeer::new(&format!("[{}]", outbound("w", 4000)), true);
+        peer.carry(&[(track_key(false, "w"), "TR_old")]);
+        let fake = FakeRoom::new(&[&peer]);
+        let poll = spawn_poll(&room, &fake);
+        until("the first reading started", || peer.reads() == 1).await;
+        room.track_ended(&sid("TR_old"));
+        peer.carry(&[(track_key(false, "w"), "TR_new")]);
+        let _publish = published(&room, "TR_new");
+        assert_eq!(scope.stats_poll_interval_ms(), FAST, "a publish waits for its first reading");
+        peer.permits.add_permits(1);
+        until("the reading was processed", || fake.parsed() == 1).await;
+        assert_eq!(scope.stats_poll_interval_ms(), FAST, "old media went out under the new sid");
+
+        peer.permits.add_permits(1);
+        until("the next reading was processed", || fake.parsed() == 2).await;
+        assert!(scope.stats_poll_interval_ms() > FAST, "the next reading is of the new sid");
+        stop(poll).await;
+    }
+
+    /// A reading in flight during a full reconnect is of a peer connection that the room no
+    /// longer has. It is dropped, also for a track that did not change: its media cannot end a
+    /// subscribe of the new session. The poll reads on, and the next reading ends the subscribe.
     #[tokio::test(start_paused = true)]
     async fn a_reading_of_a_replaced_peer_connection_is_dropped() {
         let (telemetry, _exporter) = pipeline();
         let room = room_on(&telemetry);
         let scope = scope(&room);
-        room.subscription(remote("TR_remote"), false);
-        let peer = FakePeer::new(&format!("[{}]", inbound("w")), true);
-        let fake = FakeRoom::new(&[&peer], &[(track_key(true, "w"), "TR_remote")]);
+        room.subscription(|| remote("TR_remote"), false);
+        let peer = FakePeer::new(&format!("[{}]", inbound("w", 100)), true);
+        peer.carry(&[(track_key(true, "w"), "TR_remote")]);
+        let fake = FakeRoom::new(&[&peer]);
         let poll = spawn_poll(&room, &fake);
         until("the first reading started", || peer.reads() == 1).await;
-        fake.replaced.store(true, SeqCst);
+        let mut replaced = false;
+        room.replace_peers(|| replaced = true);
+        assert!(replaced, "the engine replaces its session in the call");
         peer.permits.add_permits(1);
         until("the poll read on after the dropped reading", || peer.reads() == 2).await;
-        assert_eq!(fake.recorded(), 1);
-        assert_eq!(
-            scope.stats_poll_interval_ms(),
-            FAST,
-            "a replaced connection ended the subscribe"
-        );
+        assert_eq!(fake.parsed(), 1);
+        assert_eq!(scope.stats_poll_interval_ms(), FAST, "a replaced connection ended a subscribe");
 
-        fake.replaced.store(false, SeqCst);
         peer.permits.add_permits(1);
-        until("the next reading was recorded", || fake.recorded() == 2).await;
+        until("the next reading was processed", || fake.parsed() == 2).await;
         assert!(scope.stats_poll_interval_ms() > FAST, "the next reading ends the subscribe");
-        poll.abort();
+        stop(poll).await;
     }
 
-    /// A local and a remote track can have the same WebRTC id. Each keeps its own sid, also
-    /// on one peer connection that both sends and receives.
+    /// A local and a remote track can have the same WebRTC id. The collector gets the bytes
+    /// sent under the sid of the local track and the bytes received under the sid of the remote
+    /// one, from one peer connection that sends and receives and from two. The shutdown that
+    /// sends them also ends the poll of the room, which stays connected.
     #[tokio::test(start_paused = true)]
     async fn a_sent_and_a_received_track_with_one_webrtc_id_keep_their_sids() {
-        let (telemetry, _exporter) = pipeline();
-        let room = room_on(&telemetry);
-        let scope = scope(&room);
-        room.subscription(remote("TR_remote"), false);
-        let publish = room.publish_span();
-        publish
-            .span
-            .as_ref()
-            .expect("a span")
-            .set_track(lkt::SpanTrack { remote_identity: None, ..remote("TR_local") });
-        let report = format!(
-            r#"[{{"type":"media-source","id":"MS","trackIdentifier":"same"}},
-                {{"type":"outbound-rtp","id":"O","kind":"audio","mediaSourceId":"MS","bytesSent":10}},
-                {}]"#,
-            inbound("same")
-        );
-        let peer = FakePeer::new(&report, false);
-        let tracks =
-            [(track_key(false, "same"), "TR_local"), (track_key(true, "same"), "TR_remote")];
-        let fake = FakeRoom::new(&[&peer], &tracks);
-        let poll = spawn_poll(&room, &fake);
-        room.poll_stats_soon();
-        until("the reading was recorded", || fake.recorded() == 1).await;
-        assert!(scope.stats_poll_interval_ms() > FAST, "a track missed its first reading");
-        poll.abort();
+        let local = (track_key(false, "same"), "TR_local");
+        let remote_track = (track_key(true, "same"), "TR_remote");
+        for single in [true, false] {
+            // The report of each peer connection at a reading with these bytes so far.
+            let reports = |sent, received| {
+                let (sent, received) = (outbound("same", sent), inbound("same", received));
+                match single {
+                    true => vec![format!("[{sent},{received}]")],
+                    false => vec![format!("[{sent}]"), format!("[{received}]")],
+                }
+            };
+            let carried = match single {
+                true => vec![vec![local.clone(), remote_track.clone()]],
+                false => vec![vec![local.clone()], vec![remote_track.clone()]],
+            };
+            let peers: Vec<_> =
+                reports(4000, 100).iter().map(|report| FakePeer::new(report, false)).collect();
+            for (peer, tracks) in peers.iter().zip(&carried) {
+                peer.carry(tracks);
+            }
+
+            let (telemetry, collector, exporter) = collected();
+            let room = room_on(&telemetry);
+            let scope = scope(&room);
+            room.subscription(|| remote("TR_remote"), false);
+            let _publish = published(&room, "TR_local");
+            let fake = FakeRoom::new(&peers.iter().collect::<Vec<_>>());
+            let poll = spawn_poll(&room, &fake);
+            until("every report was processed", || fake.parsed() == peers.len()).await;
+            assert!(scope.stats_poll_interval_ms() > FAST, "a track missed its first reading");
+            // The bytes sent count from the first reading on, so the second one shows them.
+            for (peer, report) in peers.iter().zip(reports(9000, 700)) {
+                peer.report(&report);
+            }
+            until("every report was processed again", || fake.parsed() == peers.len() * 2).await;
+            telemetry.shutdown().await;
+            exporter.await.expect("exporter");
+            tokio::time::timeout(Duration::from_millis(10), poll)
+                .await
+                .expect("the shutdown did not end the poll")
+                .expect("poll");
+
+            let sample = |sid: &str, direction: &str, bytes| (sid.into(), direction.into(), bytes);
+            assert_eq!(
+                collector.samples(),
+                [sample("TR_local", "outbound", 5000), sample("TR_remote", "inbound", 700)],
+                "with {} peer connections",
+                peers.len()
+            );
+        }
     }
 
     #[test]
@@ -1114,8 +1402,9 @@ mod tests {
         changes.note("TR_ended", true);
         changes.note("TR_again", false);
         let sids = ["TR_before", "TR_ended_before", "TR_ended", "TR_again", "TR_quiet"];
-        let tracks = sids.iter().map(|sid| (format!("key-{sid}"), sid.to_string())).collect();
-        let mut admitted: Vec<_> = changes.admit(since, tracks).into_values().collect();
+        let tracks = || sids.iter().map(|sid| (format!("key-{sid}"), sid.to_string())).collect();
+        let admitted = changes.admit(since, tracks()).expect("the same peer connections");
+        let mut admitted: Vec<_> = admitted.into_values().collect();
         admitted.sort();
         assert_eq!(admitted, ["TR_before", "TR_quiet"]);
 
@@ -1123,24 +1412,34 @@ mod tests {
         let mut kept: Vec<_> = changes.by_sid.keys().cloned().collect();
         kept.sort();
         assert_eq!(kept, ["TR_again", "TR_ended"], "only what the next reading needs");
+
+        let before = changes.count;
+        changes.replace_peers();
+        assert!(changes.admit(before, tracks()).is_none(), "a reading from before a reconnect");
+        assert!(changes.admit(changes.count, tracks()).is_some(), "a reading after it");
     }
 
     /// A subscription withdrawn before its track arrived ends at once: the poll goes back to
     /// its idle cadence and stays there past the subscribe timeout. A later unsubscribe of the
-    /// same track changes nothing.
+    /// same track changes nothing. The collector gets one `cancelled` span for the track and no
+    /// timed out one, with the exporter running past the timeout.
     #[tokio::test(start_paused = true)]
     async fn a_withdrawn_subscription_ends_at_once() {
-        let (telemetry, _exporter) = pipeline();
+        let (telemetry, collector, exporter) = collected();
         let room = room_on(&telemetry);
         let scope = scope(&room);
         let idle = scope.stats_poll_interval_ms();
-        room.subscription(remote("TR_remote"), false);
+        room.subscription(|| remote("TR_remote"), false);
         assert_eq!(scope.stats_poll_interval_ms(), FAST);
         room.track_ended(&sid("TR_remote"));
         assert_eq!(scope.stats_poll_interval_ms(), idle);
         room.track_ended(&sid("TR_remote"));
         tokio::time::sleep(lkt::Scope::SUBSCRIBE_TIMEOUT * 2).await;
         assert_eq!(scope.stats_poll_interval_ms(), idle);
+
+        telemetry.shutdown().await;
+        exporter.await.expect("exporter");
+        assert_eq!(collector.subscribes("TR_remote"), [("cancelled".to_owned(), None)]);
     }
 
     /// A connected room holds its session only while the pipeline of that session runs: after
@@ -1168,7 +1467,7 @@ mod tests {
         tokio::task::yield_now().await;
         assert!(room.connect_span().span.is_none(), "no span after the opt-out");
         assert!(released(&room));
-        purge.abort();
+        stop(purge).await;
     }
 
     #[test]

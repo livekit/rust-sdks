@@ -180,6 +180,7 @@ jobs:
           cargo test --verbose --target ${{ matrix.target }} -p livekit --features telemetry --lib logging
           cargo test --verbose --target ${{ matrix.target }} -p livekit-telemetry --features context --lib context
           cargo test --verbose --target ${{ matrix.target }} -p livekit --features telemetry --doc telemetry
+          cargo test --verbose --target ${{ matrix.target }} -p livekit --features telemetry --test telemetry_collector_test
           # Needs the dev server: a room that reports must still release its session at close.
           cargo test --verbose --target ${{ matrix.target }} -p livekit --features telemetry,__lk-e2e-test --test telemetry_test
 
