@@ -1498,8 +1498,13 @@ mod tests {
             // `revoke`, held open while the refresh goes on.
             let revoking = telemetry.shared.admission.write().expect("lock");
             go.send(()).expect("resume");
-            // Long enough for the refresh to commit, unless it waits for the opt-out.
-            std::thread::sleep(Duration::from_millis(200));
+            // The refresh cannot commit while the opt-out holds its barrier, so it does not
+            // return in this window. One that does not wait returns at once, and fails here.
+            let window = std::time::Instant::now() + Duration::from_millis(200);
+            while std::time::Instant::now() < window {
+                assert!(!refresh.is_finished(), "the refresh did not wait for the opt-out");
+                std::thread::sleep(Duration::from_millis(5));
+            }
             telemetry.shared.revoked.store(true, std::sync::atomic::Ordering::SeqCst);
             drop(revoking);
             refresh.join().expect("refresh");
