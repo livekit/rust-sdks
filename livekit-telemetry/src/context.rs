@@ -398,8 +398,8 @@ mod tests {
         );
         // A task that a room spawns without `inherit`, a task of the application and a thread
         // that is no task have no session. Neither has a task that such a thread spawns.
-        let spawned = a.in_context(bounded(tokio::spawn(async { line("spawned") }))).await;
-        spawned.expect("task");
+        let spawned = async { bounded(tokio::spawn(async { line("spawned") })).await };
+        a.in_context(spawned).await.expect("task");
         bounded(tokio::spawn(inherit(async { line("application task") }))).await.expect("task");
         let runtime = tokio::runtime::Handle::current();
         let callback = std::thread::spawn(move || {
@@ -944,6 +944,8 @@ mod tests {
         go.send(()).expect("the task waits");
         bounded(task).await.expect("a line with no session left is dropped");
         connection.abort();
+        let stopped = bounded(connection).await.expect_err("the work never ends by itself");
+        assert!(stopped.is_cancelled(), "the work of the connection panicked: {stopped}");
     }
 
     /// A task that the work of a connection starts keeps the connection of that work. The
