@@ -514,12 +514,27 @@ impl LocalParticipant {
         track: LocalTrack,
         options: TrackPublishOptions,
     ) -> RoomResult<LocalTrackPublication> {
-        let telemetry = self.session().map(|session| session.telemetry.clone()).unwrap_or_default();
-        let span = telemetry.publish_span();
-        let published = self.publish_track_with_video_send_encodings(track, options, None).await;
-        span.published(&published);
-        telemetry.poll_stats_soon();
+        // Without the feature there is no span, and no session lookup for one.
+        let telemetry = cfg!(feature = "telemetry")
+            .then(|| self.session())
+            .flatten()
+            .map(|session| session.telemetry.clone());
+        let span = telemetry.as_ref().map(|telemetry| telemetry.publish_span());
+        let published = self.publish_track_untraced(track, options).await;
+        if let (Some(span), Some(telemetry)) = (span, telemetry) {
+            span.published(&published);
+            telemetry.poll_stats_soon();
+        }
         published
+    }
+
+    /// [`publish_track`](Self::publish_track) for a caller that reports the publish itself.
+    pub(in crate::room) async fn publish_track_untraced(
+        &self,
+        track: LocalTrack,
+        options: TrackPublishOptions,
+    ) -> RoomResult<LocalTrackPublication> {
+        self.publish_track_with_video_send_encodings(track, options, None).await
     }
 
     /// Publishes a track without providing video send encodings to WebRTC.
@@ -770,12 +785,14 @@ impl LocalParticipant {
         &self,
         sid: &TrackSid,
     ) -> Option<(LocalTrackPublication, LocalTrack)> {
-        if let Some(session) = self.session() {
-            session.telemetry.track_ended(sid);
-        }
         let TrackPublication::Local(publication) = self.remove_publication(sid)? else {
             return None;
         };
+        // Only a track that this participant published ends here, never one of another
+        // participant with the same sid.
+        if let Some(session) = self.session() {
+            session.telemetry.track_ended(sid);
+        }
         let track = publication.track()?;
         Some((publication, track))
     }

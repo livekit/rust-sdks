@@ -442,8 +442,18 @@ impl Debug for SignalClient {
 }
 
 impl SignalOptions {
+    /// Lets go of the `connect_span`, for options that serve later connects: only the connect
+    /// that the span was set for reports on it. Without the `telemetry` feature there is no
+    /// span, and this does nothing.
+    pub fn release_connect_span(&mut self) {
+        #[cfg(feature = "telemetry")]
+        {
+            self.connect_span = None;
+        }
+    }
+
     /// A WebSocket of the connect opened.
-    pub(crate) fn ws_opened(&self) {
+    fn ws_opened(&self) {
         #[cfg(feature = "telemetry")]
         if let Some(span) = &self.connect_span {
             span.0.step(livekit_telemetry::SpanStep::WsOpen);
@@ -451,7 +461,7 @@ impl SignalOptions {
     }
 
     /// The join response arrived, so signaling is up and the connect is over for this crate.
-    pub(crate) fn joined(&mut self) {
+    fn joined(&mut self) {
         #[cfg(feature = "telemetry")]
         if let Some(span) = self.connect_span.take() {
             span.0.step(livekit_telemetry::SpanStep::Signal);
@@ -1737,7 +1747,7 @@ mod tests {
         SignalStream::connect(
             url::Url::parse("wss://localhost:7880/rtc").unwrap(),
             "",
-            &SignalOptions::default(),
+            &one_second_handshake(),
         )
         .await
         .expect("the mock transport always connects")
@@ -2154,6 +2164,12 @@ mod tests {
         assert_eq!(inner.last_pong_timestamp.load(Ordering::Relaxed), 0);
     }
 
+    /// Options whose handshake gives up after one second, as the stream tests had it before
+    /// they took options.
+    fn one_second_handshake() -> SignalOptions {
+        SignalOptions { connect_timeout: Duration::from_secs(1), ..Default::default() }
+    }
+
     /// Polls `condition` until it holds, failing after five seconds.
     async fn eventually(mut condition: impl FnMut() -> bool, what: &str) {
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -2192,10 +2208,10 @@ mod tests {
         eventually(|| span.describe().contains("ws_open"), "the span got ws_open").await;
         assert!(!connect.is_finished(), "the server has not answered yet");
         cancel.cancel();
-        assert!(matches!(
-            connect.await.expect("connect task panicked"),
-            Err(SignalError::Cancelled)
-        ));
+        let ended = tokio::time::timeout(Duration::from_secs(5), connect)
+            .await
+            .expect("cancelled connect did not release its span");
+        assert!(matches!(ended.expect("connect task panicked"), Err(SignalError::Cancelled)));
         assert_eq!(Arc::strong_count(&span), 1, "a connect that ended keeps no span");
     }
 
@@ -3034,11 +3050,14 @@ mod tests {
         let (_stream, mut events) = SignalStream::connect(
             url::Url::parse("ws://mock/rtc").unwrap(),
             "tok",
-            &SignalOptions::default(),
+            &one_second_handshake(),
         )
         .await
         .unwrap();
-        let msg = events.recv().await.expect("expected a frame");
+        let msg = tokio::time::timeout(Duration::from_secs(5), events.recv())
+            .await
+            .expect("no frame within five seconds")
+            .expect("expected a frame");
         assert!(matches!(*msg, proto::signal_response::Message::PongResp(_)));
     }
 

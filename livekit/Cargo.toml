@@ -93,6 +93,9 @@ bmrng = "0.5.2"
 
 [dev-dependencies]
 livekit-token = { workspace = true }
+# The signal client's connect span, so a test can set one with and without `telemetry`.
+livekit-signaling = { workspace = true, features = ["telemetry"] }
+livekit-telemetry = { workspace = true }
 # Room service client, so an e2e test can delete the room it joined.
 livekit-api = { workspace = true, default-features = false, features = ["services"] }
 # Enable data-stream test constructors (e.g. TextStreamReader::new_for_test) for our test suites.
