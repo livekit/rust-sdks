@@ -15,11 +15,11 @@
 //! The session that a task works for.
 //!
 //! Rust has no ambient context, so a log line does not know its room. A room runs its work
-//! inside [`Scope::in_context`] and starts its tasks with [`inherit`], and [`log`] files each
+//! inside [`Scope::in_context`] and starts its tasks with [`inherit`], and [`fn@log`] files each
 //! line of that work under the session of the room. The session decides where the line goes:
 //! to the project of its room, or nowhere when that room reports nothing.
 //!
-//! A line outside a session has no owner, and [`log`] does not report it. It never goes to the
+//! A line outside a session has no owner, and [`fn@log`] does not report it. It never goes to the
 //! project of another room. Work with no session that runs inside the work of a room takes
 //! [`without_session`], so that it stays outside the session of that room.
 //!
@@ -140,11 +140,11 @@ thread_local! {
     static REPORTING: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Whether the current thread formats a [`log`] line for telemetry at this moment.
+/// Whether the current thread formats a [`fn@log`] line for telemetry at this moment.
 ///
 /// A value whose text must stay on the device, such as what a server answered, asks this when
 /// it is formatted, and writes a placeholder when the answer is `true`. The logger of the
-/// application formats the same line outside [`log`], and reads the text.
+/// application formats the same line outside [`fn@log`], and reads the text.
 ///
 /// ```
 /// use std::fmt;
@@ -183,7 +183,7 @@ impl Drop for Reporting {
 }
 
 impl Scope {
-    /// Runs `future` with this session as the context of its task: a [`log`] line from `future`
+    /// Runs `future` with this session as the context of its task: a [`fn@log`] line from `future`
     /// is filed under this session.
     ///
     /// The context does not keep the session alive. Hold this `Scope`, or a clone of it, for as
@@ -195,7 +195,7 @@ impl Scope {
     }
 
     /// Runs `future`, the work of the connection to `url` with `token`, like
-    /// [`in_context`](Self::in_context). A [`log`] line from `future` is filed under this
+    /// [`in_context`](Self::in_context). A [`fn@log`] line from `future` is filed under this
     /// session only while the session reports for that connection: while `url` and `token` are
     /// the pair that [`set_server`](Self::set_server) last received.
     ///
@@ -262,17 +262,17 @@ pub fn for_application<R>(hand_over: impl FnOnce() -> R) -> R {
     hand_over()
 }
 
-/// Whether [`log`] takes a line of `severity` from the current task at this moment.
+/// Whether [`fn@log`] takes a line of `severity` from the current task at this moment.
 ///
 /// A caller asks before it evaluates the arguments of a line, and skips them when nothing else
-/// takes the line either. [`log`] decides again when it runs, so a line that an opt-out
+/// takes the line either. [`fn@log`] decides again when it runs, so a line that an opt-out
 /// overtakes is not reported.
 ///
 /// The answer is `false` without a session, while the session does not report for the
 /// connection of the task ([`Scope::in_context_of`]), below the log level of the pipeline,
 /// after an opt-out, once the pipeline of the session stopped, and when the project of the
 /// session receives nothing. The last case counts the line as dropped, so a caller that got
-/// `false` does not call [`log`] for that line.
+/// `false` does not call [`fn@log`] for that line.
 pub fn admits(severity: Severity) -> bool {
     session().is_some_and(|session| session.admits_log(severity))
 }
@@ -548,7 +548,7 @@ mod tests {
         assert_eq!(formatted.get(), 1, "an opt-out ends it");
     }
 
-    /// [`admits`] answers for the session of the task what [`log`] then does. `log` decides
+    /// [`admits`] answers for the session of the task what [`fn@log`] then does. `log` decides
     /// again, so an opt-out between the two ends the line before it is formatted.
     #[tokio::test(start_paused = true)]
     async fn admits_answers_before_the_arguments_of_a_line_are_read() {
