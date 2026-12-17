@@ -41,17 +41,30 @@ pub(crate) struct RoomTelemetry {
     /// Shared by the clones: the first hook that finds the pipeline stopped lets the session go
     /// for all of them, and a new pipeline never revives it.
     #[cfg(feature = "telemetry")]
-    session: Arc<Mutex<Option<Session>>>,
+    session: Arc<SessionCell>,
 }
 
 /// The session of a room on a running pipeline.
 #[cfg(feature = "telemetry")]
 #[derive(Clone)]
-struct Session {
+pub(crate) struct Session {
     scope: lkt::Scope,
     /// The URL the room connected to, which decides where its records go.
     url: Arc<str>,
 }
+
+#[cfg(feature = "telemetry")]
+impl Session {
+    /// The session of a room that connected to `url`.
+    pub(crate) fn new(scope: lkt::Scope, url: &str) -> Self {
+        Self { scope, url: url.into() }
+    }
+}
+
+/// Where a room keeps its session. The room owns it, and the pipeline of the session empties
+/// it when it retires.
+#[cfg(feature = "telemetry")]
+pub(crate) type SessionCell = Mutex<Option<Session>>;
 
 impl RoomTelemetry {
     /// A session for a room that connects to `url` with `token`.
@@ -59,8 +72,7 @@ impl RoomTelemetry {
     pub fn new(url: &str, token: &str) -> Self {
         #[cfg(feature = "telemetry")]
         {
-            let session = crate::telemetry::scope().map(|scope| Session { scope, url: url.into() });
-            let telemetry = Self { session: Arc::new(Mutex::new(session)) };
+            let telemetry = Self { session: crate::telemetry::enroll(url) };
             telemetry.token_refreshed(token);
             telemetry
         }
@@ -83,6 +95,12 @@ impl RoomTelemetry {
     #[cfg(all(test, feature = "telemetry"))]
     pub(crate) fn enrolled(&self) -> bool {
         self.live().is_some()
+    }
+
+    /// Dies with the session of the room. Unlike a hook, taking it releases nothing.
+    #[cfg(all(test, feature = "telemetry"))]
+    pub(crate) fn session_probe(&self) -> Option<std::sync::Weak<str>> {
+        self.session.lock().as_ref().map(|session| Arc::downgrade(&session.url))
     }
 
     /// The room holds a new token: the pipeline authorizes its uploads with it.
@@ -187,10 +205,13 @@ pub(crate) struct OpSpan {
 impl OpSpan {
     /// The publisher connection exists before the join, as in single peer connection mode.
     pub fn early_pc_created(&self) {
+        // The name is allocated only for a span, so a room that reports nothing pays nothing.
         #[cfg(feature = "telemetry")]
-        self.steps([SpanStep::Custom {
-            name: proto::semconv::checkpoint::EARLY_PC_CREATED.to_owned(),
-        }]);
+        if let Some(span) = &self.span {
+            span.step(SpanStep::Custom {
+                name: proto::semconv::checkpoint::EARLY_PC_CREATED.to_owned(),
+            });
+        }
     }
 
     /// Gives the span to the signal client of `options`, which stamps `ws_open`, `signal` and

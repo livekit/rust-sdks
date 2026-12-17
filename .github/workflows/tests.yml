@@ -178,6 +178,7 @@ jobs:
         run: |
           cargo test --verbose --target ${{ matrix.target }} -p livekit --features telemetry --lib telemetry
           cargo test --verbose --target ${{ matrix.target }} -p livekit --features telemetry --doc telemetry
+          cargo test --verbose --target ${{ matrix.target }} -p livekit --features telemetry --test telemetry_collector_test
 
       # These live behind livekit-ffi's non-default `core-modules` feature, so a
       # workspace-wide `cargo test` does not reach them. Before the
