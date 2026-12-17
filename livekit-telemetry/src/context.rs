@@ -1100,6 +1100,37 @@ mod tests {
         assert_eq!(bodies_by_host(&transport), expected);
     }
 
+    /// A task that a dial starts keeps the token of the dial. Work with no session inside the
+    /// work of a connection stays without one, also for a dial of its own, and the connection
+    /// has its context again afterward.
+    #[tokio::test(start_paused = true)]
+    async fn a_dial_token_follows_its_tasks_and_not_work_with_no_session() {
+        const A: &str = "wss://a.livekit.cloud";
+
+        let transport = FakeTransport::scripted([]);
+        let telemetry = start_cloud(test_config(), transport.clone());
+        let (before, refreshed) = (granted(3600), granted(3601));
+        let session = telemetry.begin_scope();
+        // The owner of the session already has the refreshed token.
+        session.set_server(A, &refreshed);
+        let task = |body: &'static str| async move {
+            bounded(tokio::spawn(inherit(async move { line(body) }))).await.expect("task")
+        };
+        let work = async {
+            task("a task of the work, with the token of the work").await;
+            with_token(&refreshed, task("a: a task of the dial")).await;
+            let unowned = with_token(&refreshed, task("a task of a dial with no session"));
+            without_session(unowned).await;
+            with_token(&refreshed, async { line("a: the dial after it") }).await;
+        };
+        session.in_context_of(A, &before, work).await;
+
+        bounded(telemetry.flush()).await;
+        let of_a = ["a: a task of the dial", "a: the dial after it"].map(str::to_owned).to_vec();
+        let expected = BTreeMap::from([("a.livekit.cloud".to_owned(), of_a)]);
+        assert_eq!(bodies_by_host(&transport), expected);
+    }
+
     /// The pipeline warns about a full queue and about a flood while it queues a line of a
     /// connection. Both warnings reach the logger of the host once the session transition lock
     /// is released. This logger calls back into the session: it gives the session its server
