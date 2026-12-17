@@ -27,7 +27,8 @@
 //!
 //! - A line goes only to the project of its room. A line of a room on a self-hosted server, and
 //!   a line that belongs to no room, are not reported.
-//! - The reported text has the tokens masked. The mask covers the text of the line only.
+//! - The reported text has the tokens masked. The mask covers the text of the line only. A line
+//!   can quote what the server of its room answered, such as the reason of a refused join.
 //! - The arguments of a line are evaluated once, also when the logger of the application skips
 //!   the line. The line is formatted for telemetry only when its room reports.
 //!

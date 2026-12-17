@@ -47,9 +47,11 @@ use prost::Message;
 const PROJECT: &str = "collector-test.livekit.cloud";
 /// A server that is not LiveKit Cloud, so its room sends nothing.
 const SELF_HOSTED: &str = "collector-test.example.com";
-/// Text that only the answer of a server carries. It must never leave the device.
+/// Text that only the answer of a server carries. No span carries it. The warning that a room
+/// logs about its failed join quotes it, and goes only to the project of that room.
 const MARKER: &str = "PrivateMarker-7f3a";
 const TRACES: &str = "/observability/client/traces/otlp/v0";
+const LOGS: &str = "/observability/client/logs/otlp/v0";
 
 /// One request that reached the collector.
 struct Upload {
@@ -179,13 +181,21 @@ async fn a_failed_join_reaches_the_project_of_its_room_as_typed_spans() {
     // The destination: every upload goes to the project of the Cloud room, with its token.
     let uploads = std::mem::take(&mut *servers.uploads.lock().expect("lock"));
     assert!(!uploads.is_empty(), "the shutdown uploads what is pending");
+    let mut quoted_in_logs = 0;
     for upload in &uploads {
         assert!(upload.url.starts_with(&format!("https://{PROJECT}/")), "{}", upload.url);
         assert_eq!(upload.header("Authorization"), Some(format!("Bearer {token}").as_str()));
         let body = upload.decoded();
-        let marker = body.windows(MARKER.len()).any(|window| window == MARKER.as_bytes());
-        assert!(!marker, "the answer of a server left the device in {}", upload.url);
+        let quoted = body.windows(MARKER.len()).filter(|w| *w == MARKER.as_bytes()).count();
+        if upload.url == format!("https://{PROJECT}{LOGS}") {
+            quoted_in_logs += quoted;
+        } else {
+            assert_eq!(quoted, 0, "the answer of a server is in {}", upload.url);
+        }
     }
+    // Both rooms logged the same warning with the answer of their server. Only the room of the
+    // project reported it, once.
+    assert_eq!(quoted_in_logs, 1, "the warning of the Cloud room, and no other");
 
     // The encoded spans, as the collector decodes them.
     let spans: Vec<Span> = uploads
