@@ -573,6 +573,11 @@ impl RtcEngine {
         session.get_stats().await
     }
 
+    /// The telemetry session of the room of this engine.
+    pub(crate) fn telemetry(&self) -> &RoomTelemetry {
+        &self.inner.telemetry
+    }
+
     pub fn session(&self) -> Arc<RtcSession> {
         self.inner.running_handle.read().session.clone()
     }
@@ -1441,7 +1446,8 @@ impl EngineInner {
         // This has the drawback to not being able to use the new session on the SignalRestarted
         // event.
         let mut handle = self.running_handle.write();
-        handle.session = Arc::new(new_session);
+        // A stats reading of the old session is not recorded after this.
+        self.telemetry.replace_peers(|| handle.session = Arc::new(new_session));
         handle.full_reconnect = false;
         handle.replaced_signal_closes = 0;
 
