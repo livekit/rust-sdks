@@ -46,7 +46,9 @@ use crate::{
 };
 
 tokio::task_local! {
-    static SESSION: WeakScope;
+    /// `None` is the context of work with no session. It is installed like a session, so that
+    /// such work stays without one wherever it is polled.
+    static SESSION: Option<WeakScope>;
 }
 
 /// A [`Scope`] that keeps neither its session nor its pipeline alive.
@@ -132,21 +134,19 @@ impl Scope {
     ///
     /// A task that `future` spawns starts with no context: wrap it in [`inherit`].
     pub fn in_context<F: Future>(&self, future: F) -> impl Future<Output = F::Output> {
-        SESSION.scope(self.into(), future)
+        SESSION.scope(Some(self.into()), future)
     }
 }
 
 /// `future` with the session of the calling task, for a task that the caller spawns. The new
-/// task refers to the session and does not keep it alive, like [`Scope::in_context`]. Without a
-/// session in the caller, such as on a thread that runs no task, `future` runs without one.
+/// task refers to the session and does not keep it alive, like [`Scope::in_context`].
+///
+/// The context is the one of this call, not of the task that polls `future` later. Without a
+/// session in the caller, such as on a thread that runs no task, `future` runs without one,
+/// also when the work of a room polls it.
 pub fn inherit<F: Future>(future: F) -> impl Future<Output = F::Output> {
-    let session = SESSION.try_with(Clone::clone).ok();
-    async move {
-        match session {
-            Some(session) => SESSION.scope(session, future).await,
-            None => future.await,
-        }
-    }
+    let session = SESSION.try_with(Clone::clone).ok().flatten();
+    SESSION.scope(session, future)
 }
 
 /// A warning or an error that a LiveKit Rust crate logged, as a [`LogRecord::core`] record under
@@ -166,7 +166,8 @@ pub fn log(
     body: fmt::Arguments<'_>,
 ) {
     // Outside a task, or in a task with no session, there is nothing to do.
-    let Some(session) = SESSION.try_with(WeakScope::upgrade).ok().flatten() else { return };
+    let session = SESSION.try_with(|session| session.as_ref().and_then(WeakScope::upgrade));
+    let Some(session) = session.ok().flatten() else { return };
     if session.is_live() && session.telemetry.admits_log(severity, &session.state) {
         let record = {
             let _reporting = Reporting::begin();
@@ -307,6 +308,38 @@ mod tests {
                 (host.to_owned(), bodies.into_iter().map(str::to_owned).collect())
             })
             .collect();
+        assert_eq!(bodies_by_host(&transport), expected);
+    }
+
+    /// A future keeps the context of the call that made it, also when that is no session. The
+    /// work of a room that polls it later lends it no session.
+    #[tokio::test(start_paused = true)]
+    async fn a_future_keeps_the_context_of_its_maker_wherever_it_is_polled() {
+        let transport = FakeTransport::scripted([]);
+        let telemetry = start_cloud(test_config(), transport.clone());
+        let (a, b) = (telemetry.begin_scope(), telemetry.begin_scope());
+        a.set_server("wss://a.livekit.cloud", &granted(3600));
+        b.set_server("wss://b.livekit.cloud", &granted(3601));
+
+        // Made outside every room.
+        let unowned = inherit(async { line("made outside a room") });
+        let unowned_task = inherit(async { line("made outside a room, for a task") });
+        // Made by the work of `a`. In a tuple: the block returns the future and does not run it.
+        let (of_a,) = a.in_context(async { (inherit(async { line("made by a") }),) }).await;
+        // The work of `b` polls all three: on its own task, and on a task that it starts.
+        b.in_context(async move {
+            unowned.await;
+            of_a.await;
+            tokio::spawn(inherit(unowned_task)).await.expect("task");
+            line("b: its own");
+        })
+        .await;
+
+        bounded(telemetry.flush()).await;
+        let expected = BTreeMap::from([
+            ("a.livekit.cloud".to_owned(), vec!["made by a".to_owned()]),
+            ("b.livekit.cloud".to_owned(), vec!["b: its own".to_owned()]),
+        ]);
         assert_eq!(bodies_by_host(&transport), expected);
     }
 
