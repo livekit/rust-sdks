@@ -17,7 +17,8 @@ native = ["livekit-net/native"]
 
 
 # The signal client stamps its connect checkpoints on a telemetry span that the caller sets
-# in `SignalOptions::connect_span`.
+# in `SignalOptions::connect_span`. It reports its warnings and errors under the telemetry
+# session of the task that logs them.
 telemetry = ["dep:livekit-telemetry", "livekit-telemetry/context"]
 
 # TLS, forwarded to livekit-net (only meaningful with a native backend).

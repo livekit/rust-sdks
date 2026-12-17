@@ -21,10 +21,19 @@
 //! Records go to the LiveKit Cloud project of each room, authorized by the room's token. A room
 //! on a self-hosted server sends nothing.
 //!
-//! The warnings and errors that this crate and the signal client log are reported too, with
-//! tokens masked. They do not depend on the logger or the log level of the application. A line
-//! from the connect of a room or from a task of the room is reported with that room. Any other
-//! line, such as one from a call that the application makes later, is reported with the process.
+//! The warnings and errors that this crate and the signal client log during the connect of a
+//! room, or in a task of the room, are reported too, with that room. The application sees the
+//! same `log` records as without the feature, and the report does not depend on its logger or
+//! its log level:
+//!
+//! - A line goes only to the project of its room. A line of a room on a self-hosted server, and
+//!   a line that belongs to no room, are not reported.
+//! - A line from a call that the application makes after the connect, such as `close` or
+//!   `publish_track`, or from a WebRTC callback thread, runs outside the tasks of the room. It
+//!   is not reported.
+//! - The reported text has the tokens masked. The mask covers the text of the line only.
+//! - The arguments of a line are evaluated once, also when the logger of the application skips
+//!   the line. The line is formatted for telemetry only when its room reports.
 //!
 //! ```
 //! # #[tokio::main]

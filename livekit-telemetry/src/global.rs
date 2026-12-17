@@ -29,7 +29,7 @@ use std::{
 
 use crate::{
     telemetry::Shared, AttributeValue, BatchCache, DeviceEvent, DeviceState, FileCache, LogRecord,
-    Scope, Severity, Telemetry, TelemetryEvent, TelemetryStats,
+    Scope, Telemetry, TelemetryEvent, TelemetryStats,
 };
 
 /// A platform instrument — device signals, log capture — that feeds the pipeline while it runs.
@@ -388,27 +388,6 @@ pub fn log_with(record: impl FnOnce() -> Option<LogRecord>) {
             t.log(record);
         }
     }
-}
-
-/// A warning or an error that a LiveKit Rust crate logged, as a [`LogRecord::core`] record on the
-/// installed pipeline. While there is none, `body` is not formatted. The crates call this next to
-/// their `log` macro, so the record does not depend on the logger of the application.
-///
-/// With the `context` feature, a line from a task inside `Scope::in_context` is filed under
-/// that session and goes to its pipeline.
-pub fn log_core(
-    severity: Severity,
-    logger: &str,
-    file: Option<&str>,
-    line: Option<u32>,
-    body: std::fmt::Arguments<'_>,
-) {
-    let record = || LogRecord::core(severity, logger, file, line, body);
-    #[cfg(feature = "context")]
-    if crate::context::with_session(|session| session.log(record())).is_some() {
-        return;
-    }
-    log_with(|| Some(record()));
 }
 
 /// [`Telemetry::device_event`] on the installed pipeline.

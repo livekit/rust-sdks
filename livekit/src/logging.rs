@@ -14,8 +14,13 @@
 
 //! `warn!` and `error!` for this crate.
 //!
-//! Each one is the `log` macro of the same name. With the `telemetry` feature, the line also
-//! goes to the telemetry pipeline, whatever logger and level the application uses.
+//! Each one is the `log` macro of the same name, so the application keeps its logger and sees
+//! the same records. With the `telemetry` feature, the line is also reported to telemetry under
+//! the session of the room that the current task works for, whatever logger and level the
+//! application uses. A line from a task with no session is not reported.
+//!
+//! With the feature, the arguments of a line are evaluated once, also when `log` skips the line.
+//! The line is formatted once for each of the two that takes it.
 
 #[cfg(not(feature = "telemetry"))]
 macro_rules! log_and_report {
@@ -24,15 +29,15 @@ macro_rules! log_and_report {
     };
 }
 
-// The arguments are evaluated once. `log` and the pipeline each format the line only if they
-// take it.
+// `format_args!` evaluates the arguments, once. `log` and the session of the task each format
+// the line only if they take it.
 #[cfg(feature = "telemetry")]
 macro_rules! log_and_report {
     ($level:ident, $($arg:tt)+) => {
         match format_args!($($arg)+) {
             line => {
                 log::log!(log::Level::$level, "{}", line);
-                livekit_telemetry::global::log_core(
+                livekit_telemetry::context::log(
                     log::Level::$level.into(),
                     module_path!(),
                     Some(file!()),
@@ -98,24 +103,33 @@ mod tests {
     /// No test of this crate installs a logger. Only the session of the task can therefore
     /// format these lines.
     #[tokio::test]
-    async fn a_spawned_task_reports_under_the_session_of_its_caller() {
+    async fn a_line_is_reported_under_the_session_of_its_task() {
         let transport = NetTransport::from_registry().expect("the native HTTP client");
         let (telemetry, _exporter) =
             Telemetry::new(TelemetryConfig::default(), Arc::new(transport));
         let session = telemetry.begin_scope();
         let formatted = Arc::new(AtomicU32::new(0));
 
+        warn!("{}", Counted(formatted.clone()));
+        assert_eq!(formatted.load(Ordering::Relaxed), 0, "no session: the line is not built");
+
+        session.in_context(async { error!("{}", Counted(formatted.clone())) }).await;
+        assert_eq!(formatted.load(Ordering::Relaxed), 1, "the session took the line");
+
+        // A task of a task of the room keeps the session.
         let line = Counted(formatted.clone());
         session
             .in_context(async move {
-                let task = super::spawn(async move {
-                    // A task of a task keeps the session too.
-                    super::spawn(async move { warn!("{line}") }).await
-                });
+                let task =
+                    super::spawn(async move { super::spawn(async move { warn!("{line}") }).await });
                 task.await.expect("outer task").expect("inner task");
-                error!("in the caller");
             })
             .await;
-        assert_eq!(formatted.load(Ordering::Relaxed), 1, "the session took the line");
+        assert_eq!(formatted.load(Ordering::Relaxed), 2, "the session took the line of the task");
+
+        // A task that the application starts has no session to keep.
+        let line = Counted(formatted.clone());
+        super::spawn(async move { warn!("{line}") }).await.expect("task");
+        assert_eq!(formatted.load(Ordering::Relaxed), 2, "no session: the line is not built");
     }
 }

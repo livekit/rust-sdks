@@ -822,6 +822,21 @@ impl Telemetry {
             .record_batch_in(samples, session);
     }
 
+    /// Whether a log line of `severity` from `session` can still be queued. A caller asks before
+    /// it formats the line, and [`emit_in`](Self::emit_in) decides again when it queues the
+    /// record. A line that the project of `session` cannot receive counts as `disabled`.
+    #[cfg(feature = "context")]
+    pub(crate) fn admits_log(&self, severity: Severity, session: &ScopeState) -> bool {
+        if severity < self.log_severity() || self.shared.revoked() {
+            return false;
+        }
+        let collects = self.collects(session);
+        if !collects {
+            Counters::add(&self.shared.counters.disabled, 1);
+        }
+        collects
+    }
+
     /// Whether `session` still collects: not once its project is known to receive nothing
     /// (self-hosted server, no observability grant, disabled by the collector) — its records are
     /// dropped at the door, never written to the cache.
