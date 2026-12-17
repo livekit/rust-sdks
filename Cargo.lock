@@ -3779,6 +3779,7 @@ name = "livekit"
 version = "0.13.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "bmrng",
  "bytes",
  "chrono",
@@ -3793,6 +3794,7 @@ dependencies = [
  "livekit-common",
  "livekit-data-stream",
  "livekit-datatrack",
+ "livekit-net",
  "livekit-protocol",
  "livekit-rpc",
  "livekit-signaling",
