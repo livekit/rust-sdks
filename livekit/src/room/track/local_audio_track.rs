@@ -183,7 +183,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn terminal_remote_track_still_releases_transceiver_without_value_revision() {
+    fn an_ended_remote_track_still_releases_its_transceiver_and_signals_no_change() {
         let source = NativeAudioSource::new(AudioSourceOptions::default(), 48_000, 1, 100);
         let local = LocalAudioTrack::create_audio_track("audio", RtcAudioSource::Native(source));
         let remote = RemoteAudioTrack::new(
@@ -207,16 +207,19 @@ mod tests {
                 },
             )
             .unwrap();
-        let initial = track.observed_state();
+        use futures_util::FutureExt;
+        let mut changes = track.changes();
+        assert_eq!(changes.next().now_or_never(), Some(true));
         remote.set_transceiver(Some(transceiver));
         assert!(remote.transceiver().is_some());
-        assert_eq!(track.observed_state().revision, initial.revision);
+        assert_eq!(changes.next().now_or_never(), None, "a transceiver is not an observed value");
+        let values = track.values();
         track.finish_observation();
-        let terminal = track.observed_state();
+        assert_eq!(changes.next().now_or_never(), Some(true));
         remote.set_transceiver(None);
         assert!(remote.transceiver().is_none());
-        assert_eq!(track.observed_state().revision, terminal.revision);
-        assert_eq!(track.observed_state().value, terminal.value);
+        assert_eq!(changes.next().now_or_never(), Some(false));
+        assert_eq!(track.values(), values);
         pc.close();
     }
 

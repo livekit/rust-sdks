@@ -15,7 +15,7 @@
 use std::sync::Arc;
 
 use crate::{
-    observation::{Observed, StateRevision, StateSnapshot},
+    observation::{ChangeSignal, Changes, Observed},
     options::TrackPublishOptions,
 };
 use libwebrtc::enum_dispatch;
@@ -42,30 +42,6 @@ pub enum SubscriptionStatus {
 pub enum PermissionStatus {
     Allowed,
     NotAllowed,
-}
-
-impl SubscriptionStatus {
-    /// Shared rule for live getters and observations captured under a publication lock.
-    pub fn from_subscription(desired: bool, has_track: bool) -> Self {
-        if !desired {
-            Self::Unsubscribed
-        } else if !has_track {
-            Self::Desired
-        } else {
-            Self::Subscribed
-        }
-    }
-}
-
-impl PermissionStatus {
-    /// Converts the captured permission without a second mutable-state read.
-    pub fn from_allowed(allowed: bool) -> Self {
-        if allowed {
-            Self::Allowed
-        } else {
-            Self::NotAllowed
-        }
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -109,49 +85,46 @@ impl TrackPublication {
         }
     }
 
-    /// Owns publication values, but retains its track as an independently observed live child.
-    pub fn observed_state(&self) -> StateSnapshot<PublicationObservation> {
-        let inner = self.observation_inner();
-        let info = inner.info.read();
-        inner.revision.snapshot(PublicationObservation {
-            values: PublicationValues {
-                sid: info.sid.clone(),
-                name: info.name.clone(),
-                kind: info.kind,
-                source: info.source,
-                simulcasted: info.simulcasted,
-                width: info.dimension.0,
-                height: info.dimension.1,
-                mime_type: info.mime_type.clone(),
-                // Stored publication mute; effective local mute belongs to the live child track.
-                muted: info.muted,
-                encryption_type: info.encryption_type,
-                audio_features: info.audio_features.clone(),
-                frame_metadata_features: info.frame_metadata_features.clone(),
-                desired: info.desired,
-                allowed: info.allowed,
-                publish_options: info.publish_options.clone(),
-            },
-            track: info.track.clone(),
-        })
+    /// The values of this publication, read together. Its track is a separate object: read
+    /// it with [`Self::track`].
+    pub fn values(&self) -> PublicationValues {
+        let info = self.observation_inner().info.read();
+        PublicationValues {
+            sid: info.sid.clone(),
+            name: info.name.clone(),
+            kind: info.kind,
+            source: info.source,
+            simulcasted: info.simulcasted,
+            width: info.dimension.0,
+            height: info.dimension.1,
+            mime_type: info.mime_type.clone(),
+            // Stored publication mute; effective local mute belongs to the live child track.
+            muted: info.muted,
+            encryption_type: info.encryption_type,
+            audio_features: info.audio_features.clone(),
+            frame_metadata_features: info.frame_metadata_features.clone(),
+            desired: info.desired,
+            allowed: info.allowed,
+            publish_options: info.publish_options.clone(),
+        }
     }
 
-    /// Returns initial/latest state or EOF after the terminal revision was consumed.
-    pub async fn state_did_change(
-        &self,
-        since: Option<u64>,
-    ) -> Option<StateSnapshot<PublicationObservation>> {
-        if self.observation_inner().revision.wait(since).await {
-            Some(self.observed_state())
-        } else {
-            None
-        }
+    /// The changes of [`Self::values`] and [`Self::track`], for one reader. It ends when
+    /// the publication ended.
+    pub fn changes(&self) -> Changes {
+        self.observation_inner().signal.changes()
+    }
+
+    /// Whether this publication ended: it was unpublished or replaced, or its participant
+    /// left. An ended publication ignores commands.
+    pub fn is_ended(&self) -> bool {
+        self.observation_inner().signal.is_terminal()
     }
 
     pub(crate) fn finish_observation(&self) {
         let inner = self.observation_inner();
         let info = inner.info.read();
-        let changed = inner.revision.mark_finished();
+        let changed = inner.signal.mark_finished();
         drop(info);
         drop(changed);
     }
@@ -201,7 +174,7 @@ struct PublicationEvents {
 }
 
 pub(super) struct TrackPublicationInner {
-    revision: Arc<StateRevision>,
+    signal: Arc<ChangeSignal>,
     info: Observed<PublicationInfo>,
     events: Arc<PublicationEvents>,
 }
@@ -220,7 +193,7 @@ pub(super) fn new_inner(
     info: proto::TrackInfo,
     track: Option<Track>,
 ) -> Arc<TrackPublicationInner> {
-    let revision = Arc::new(StateRevision::default());
+    let signal = Arc::new(ChangeSignal::default());
     let info = PublicationInfo {
         desired: None,
         allowed: None,
@@ -249,8 +222,8 @@ pub(super) fn new_inner(
     };
 
     Arc::new(TrackPublicationInner {
-        info: Observed::new(info, &revision),
-        revision,
+        info: Observed::new(info, &signal),
+        signal,
         events: Default::default(),
     })
 }
@@ -261,7 +234,7 @@ pub(super) fn update_info(
     new_info: proto::TrackInfo,
 ) -> Option<bool> {
     let mut info = inner.info.write();
-    if inner.revision.is_terminal() {
+    if inner.signal.is_terminal() {
         return None;
     }
     // Remote mute transitions must use the value replaced by this same write.
@@ -294,7 +267,7 @@ pub(super) fn set_track(
     track: Option<Track>,
 ) {
     let mut info = inner.info.write();
-    if inner.revision.is_terminal() {
+    if inner.signal.is_terminal() {
         return;
     }
     let previous = info.track.clone();
@@ -336,7 +309,7 @@ pub(super) fn set_track(
     }
 }
 
-/// Immutable publication-owned values. Child mute/enabled values belong to track observation.
+/// The values that a publication owns. The mute and enabled values of its track belong to the track.
 #[derive(Clone, Debug)]
 pub struct PublicationValues {
     pub sid: TrackSid,
@@ -354,13 +327,6 @@ pub struct PublicationValues {
     pub desired: Option<bool>,
     pub allowed: Option<bool>,
     pub publish_options: Option<TrackPublishOptions>,
-}
-
-/// Values and live child membership; not deep-equatable.
-#[derive(Clone, Debug)]
-pub struct PublicationObservation {
-    pub values: PublicationValues,
-    pub track: Option<Track>,
 }
 
 #[cfg(test)]
@@ -382,8 +348,8 @@ mod observation_tests {
         remote.on_muted({
             let muted = muted.clone();
             move |publication| {
-                // Reentrant snapshot capture must be outside the publication write lock.
-                assert!(publication.observed_state().value.values.muted);
+                // A callback reads the values, so it must run outside the publication write lock.
+                assert!(publication.values().muted);
                 muted.fetch_add(1, Ordering::SeqCst);
             }
         });
@@ -428,7 +394,7 @@ mod observation_tests {
             ..Default::default()
         });
         assert!(local.is_muted());
-        assert!(TrackPublication::Local(local).observed_state().value.values.muted);
+        assert!(TrackPublication::Local(local).values().muted);
     }
 
     #[tokio::test]
@@ -443,11 +409,13 @@ mod observation_tests {
             true,
         );
         let publication = TrackPublication::Remote(remote.clone());
-        let initial = publication.observed_state();
+        let mut changes = publication.changes();
+        assert!(changes.next().await);
+        let initial = publication.values();
         remote.set_subscribed(false);
-        let desired = publication.state_did_change(Some(initial.revision)).await.unwrap();
-        assert_eq!(initial.value.values.desired, Some(true));
-        assert_eq!(desired.value.values.desired, Some(false));
+        assert!(changes.next().await);
+        assert_eq!(initial.desired, Some(true));
+        assert_eq!(publication.values().desired, Some(false));
         remote.update_info(proto::TrackInfo {
             sid: "TR_observed".into(),
             name: "after".into(),
@@ -459,20 +427,22 @@ mod observation_tests {
             r#type: proto::TrackType::Video as i32,
             ..Default::default()
         });
-        let changed = publication.state_did_change(Some(desired.revision)).await.unwrap();
-        assert_eq!(changed.value.values.name, "after");
-        assert_eq!((changed.value.values.width, changed.value.values.height), (640, 480));
-        assert_eq!(changed.value.values.source, TrackSource::Camera);
-        assert_eq!(changed.value.values.kind, TrackKind::Video);
-        assert_eq!(changed.value.values.mime_type, "video/VP8");
-        assert!(changed.value.values.muted);
-        assert_eq!(initial.value.values.name, "before");
+        assert!(changes.next().await);
+        let changed = publication.values();
+        assert_eq!(changed.name, "after");
+        assert_eq!((changed.width, changed.height), (640, 480));
+        assert_eq!(changed.source, TrackSource::Camera);
+        assert_eq!(changed.kind, TrackKind::Video);
+        assert_eq!(changed.mime_type, "video/VP8");
+        assert!(changed.muted);
+        assert_eq!(initial.name, "before");
+        assert!(!publication.is_ended());
         publication.finish_observation();
-        let terminal = publication.state_did_change(Some(changed.revision)).await.unwrap();
-        assert!(terminal.terminal);
+        assert!(changes.next().await);
+        assert!(publication.is_ended());
         remote.set_subscribed(true);
-        assert!(publication.state_did_change(Some(terminal.revision)).await.is_none());
-        assert_eq!(publication.observed_state().value.values.desired, Some(false));
+        assert!(!changes.next().await);
+        assert_eq!(publication.values().desired, Some(false));
     }
 
     /// A command reaches the room through these handlers. A publication that ended calls none.

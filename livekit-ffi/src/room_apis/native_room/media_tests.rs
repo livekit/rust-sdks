@@ -102,7 +102,7 @@ fn startup_tracks_are_published_with_the_join() {
         publisher.first.publications.iter().filter(|p| p.participant.is_local()).collect();
     assert_eq!(local.len(), 1);
     let sid = local[0].publication.sid();
-    let published = local[0].publication.observation().track.expect("published track");
+    let published = local[0].publication.current_track().expect("published track");
     assert!(published.same_instance(&startup.info().unwrap()));
     assert_eq!(local[0].publication.name(), "startup");
 
@@ -487,7 +487,7 @@ fn real_room_media_initial_publications_audio_video_and_teardown() {
 
         // A reader does not keep the room: `leave` checks that the room is released.
         receiver.leave();
-        assert!(remote_video.publication.observed_state().terminal);
+        assert!(remote_video.publication.is_ended());
         sender.leave();
         // A local track does not end with the room that published it.
         assert!(video.info().is_ok());

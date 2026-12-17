@@ -2,8 +2,8 @@
 
 This package depends only on the generated LiveKitFFI package. `connectRoom`
 returns the core room, its events and the state at the connection. Rust owns Room
-state; Swift stores historical snapshots only to test value ownership. Native
-handles keep their independent revisions. The cancellation helper owns one joined
+state; Swift stores read values only to test value ownership. Each core
+object has its own change readers. The cancellation helper owns one joined
 hop outside Swift's cancellation handler; it is not a Room state cache.
 
 Build the bundled macOS package from `livekit-ffi`:

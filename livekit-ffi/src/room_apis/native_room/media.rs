@@ -316,25 +316,23 @@ impl<S> Sink<S> {
     /// Resolves at the end of the reader, and the end stays: after `cancel`, and when the
     /// publication no longer holds this track (an unsubscribe or an unpublish, or the
     /// participant or the room is gone).
-    // ponytail: each wait starts with one publication snapshot. Keep the last revision in
-    // the sink if this shows in profiles.
+    // ponytail: each call starts a new reader of the publication, and its first result is
+    // the current state. Keep one reader in the sink if this shows in profiles.
     async fn ended(&self) {
-        let mut since = None;
+        let mut changes = self.publication.changes();
         loop {
-            let state = tokio::select! { biased;
+            let changed = tokio::select! { biased;
                 () = self.cancelled.cancelled() => return,
-                state = self.publication.state_did_change(since) => state,
+                changed = changes.next() => changed,
             };
-            let attached = state.as_ref().is_some_and(|state| {
-                !state.terminal
-                    && state.value.track.as_ref().is_some_and(|t| t.same_instance(&self.track))
-            });
+            let attached = changed
+                && !self.publication.is_ended()
+                && self.publication.track().is_some_and(|t| t.same_instance(&self.track));
             if !attached {
                 // WebRTC can deliver frames for a moment after the end. Do not return them.
                 self.cancelled.cancel();
                 return;
             }
-            since = state.map(|state| state.revision);
         }
     }
 }

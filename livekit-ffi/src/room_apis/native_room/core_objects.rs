@@ -12,55 +12,52 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Core handles preserve independent object identity and terminal state; traits adapt owned observations only.
+//! The core objects, exported under their own names. A trait here adapts only a return type
+//! that UniFFI cannot export. `core_objects.udl` exports the other getters from the core.
+use std::sync::Arc;
+
 pub use livekit::{participant::Participant, publication::TrackPublication, track::Track, Room};
 
+/// The core `changes()` of each object, as a foreign object.
+pub(crate) trait Observe {
+    fn observe(&self) -> Arc<super::FfiChanges>;
+}
+macro_rules! observe {
+    ($($object:ty),*) => {$(
+        impl Observe for $object {
+            fn observe(&self) -> Arc<super::FfiChanges> {
+                super::FfiChanges::new(self.changes())
+            }
+        }
+    )*};
+}
+observe!(Room, Participant, TrackPublication, Track);
+
 pub(crate) trait RoomView {
-    /// Room values and live membership at one room revision.
-    fn observation(&self) -> super::NativeRoomObservation;
     /// The local participant. It stays valid after the room closed.
-    fn local(&self) -> std::sync::Arc<Participant>;
+    fn local(&self) -> Arc<Participant>;
 }
 impl RoomView for Room {
-    fn observation(&self) -> super::NativeRoomObservation {
-        self.observed_state().into()
-    }
-    fn local(&self) -> std::sync::Arc<Participant> {
-        std::sync::Arc::new(Participant::Local(self.local_participant()))
+    fn local(&self) -> Arc<Participant> {
+        Arc::new(Participant::Local(self.local_participant()))
     }
 }
 
 pub(crate) trait ParticipantView {
-    /// A complete participant value and live children, each with its own observation clock.
-    fn observation(&self) -> super::NativeParticipantState;
-    /// Cheap variant discrimination without allocating a snapshot.
     fn is_local(&self) -> bool;
 }
 impl ParticipantView for Participant {
-    fn observation(&self) -> super::NativeParticipantState {
-        self.observed_state().into()
-    }
     fn is_local(&self) -> bool {
         matches!(self, Self::Local(_))
     }
 }
 
 pub(crate) trait PublicationView {
-    /// Captures publication values and child membership at one publication revision.
-    fn observation(&self) -> super::NativePublicationState;
+    /// The subscribed track of a remote publication, or the track of a local one.
+    fn current_track(&self) -> Option<Arc<Track>>;
 }
 impl PublicationView for TrackPublication {
-    fn observation(&self) -> super::NativePublicationState {
-        self.observed_state().into()
-    }
-}
-
-pub(crate) trait TrackView {
-    /// Captures track-owned values without implying coherence of native WebRTC queries.
-    fn observation(&self) -> super::NativeTrackState;
-}
-impl TrackView for Track {
-    fn observation(&self) -> super::NativeTrackState {
-        self.observed_state().into()
+    fn current_track(&self) -> Option<Arc<Track>> {
+        self.track().map(Arc::new)
     }
 }

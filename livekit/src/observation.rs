@@ -12,97 +12,101 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Per-object observation. Values are copied under the object's authoritative
-//! locks; child handles and native WebRTC queries are not deep snapshots.
-//! Each core write is a commit. Multi-step operations may publish multiple
-//! revisions, including equal value content; revisions are not equality keys.
+//! The change signal of one object.
+//!
+//! The values stay under the locks of the object. A write of an observed value bumps one
+//! signal for the object, and the end of the object raises one flag. A reader waits on the
+//! signal with [`Changes`] and then reads the object. There is no copy of the state, no
+//! observer registry, no task and no queue.
 use parking_lot::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::{
     ops::{Deref, DerefMut},
     sync::Arc,
 };
+use tokio::sync::watch;
 
-/// An owned observation of one object's core-owned state.
-#[derive(Clone, Debug)]
-pub struct StateSnapshot<T> {
-    /// Opaque revision belonging only to this object instance.
-    pub revision: u64,
-    /// Removal is final; reconnect and unpublishing a reusable local track are not.
-    pub terminal: bool,
-    /// Owned values; any child handles within this value remain live.
-    pub value: T,
-}
+/// The changes of one object, for one reader.
+///
+/// It carries no value: after [`Changes::next`] returns `true`, read the object. Each reader
+/// has its own position, so readers are independent.
+#[derive(Debug)]
+pub struct Changes(watch::Receiver<bool>);
 
-#[derive(Default, Clone, Copy)]
-pub(crate) struct Stamp {
-    revision: u64,
-    terminal: bool,
-}
+impl Changes {
+    /// Waits for a change that this reader did not see, and returns `true`. Returns `false`
+    /// when the object ended and this reader saw its last change.
+    ///
+    /// The first call returns at once, so a loop also reads the start values. The end is a
+    /// change, so a loop also reads the last values. Changes between two calls are one
+    /// result. The call starts no task, and a caller can drop it.
+    pub async fn next(&mut self) -> bool {
+        if *self.0.borrow() && !self.0.has_changed().unwrap_or(false) {
+            return false;
+        }
+        // The sender lives in the object: a dropped object is an ended one.
+        self.0.changed().await.is_ok()
+    }
 
-/// Shared only by the authoritative locks of a single object.
-pub(crate) struct StateRevision {
-    stamp: tokio::sync::watch::Sender<Stamp>,
-}
-
-impl Default for StateRevision {
-    fn default() -> Self {
-        Self { stamp: tokio::sync::watch::Sender::new(Stamp::default()) }
+    #[cfg(test)]
+    pub(crate) fn is_ended(&self) -> bool {
+        *self.0.borrow()
     }
 }
 
-/// A stamp that is written and not announced yet. The drop wakes the waits, so the caller
+/// One for each object, shared by its authoritative locks. A change is a new version of
+/// the watch channel, and the value of the channel says whether the object ended.
+pub(crate) struct ChangeSignal {
+    ended: watch::Sender<bool>,
+}
+
+impl Default for ChangeSignal {
+    fn default() -> Self {
+        Self { ended: watch::Sender::new(false) }
+    }
+}
+
+/// An end that is written and not announced yet. The drop wakes the readers, so the caller
 /// drops it after it released the authoritative locks.
 pub(crate) struct Wake<'a> {
-    stamp: &'a tokio::sync::watch::Sender<Stamp>,
+    signal: &'a ChangeSignal,
     changed: bool,
 }
 
 impl Drop for Wake<'_> {
     fn drop(&mut self) {
-        // The watch releases its own lock before it wakes, so a waker can read the source.
-        self.stamp.send_if_modified(|_| self.changed);
+        if self.changed {
+            self.signal.announce();
+        }
     }
 }
 
-impl StateRevision {
-    /// Caller holds every authoritative read lock represented by `value`, until
-    /// this returns. Writers advance the revision before releasing their lock.
-    pub(crate) fn snapshot<T>(&self, value: T) -> StateSnapshot<T> {
-        let stamp = *self.stamp.borrow();
-        StateSnapshot { revision: stamp.revision, terminal: stamp.terminal, value }
+impl ChangeSignal {
+    pub(crate) fn changes(&self) -> Changes {
+        let mut changes = self.ended.subscribe();
+        changes.mark_changed();
+        Changes(changes)
     }
 
-    /// Writes the stamp and wakes nobody. A `false` from the closure keeps the watch silent.
-    fn write(&self, write: impl FnOnce(&mut Stamp) -> bool) -> Wake<'_> {
-        let mut changed = false;
-        self.stamp.send_if_modified(|stamp| {
-            changed = write(stamp);
+    /// Wakes the readers. The caller released the authoritative locks: a wake can run a
+    /// reader inline, and that reader takes those locks. The watch releases its own lock
+    /// before it wakes.
+    fn announce(&self) {
+        self.ended.send_if_modified(|_| true);
+    }
+
+    /// Writes the end and wakes nobody. Call it under the authoritative locks, and hold the
+    /// returned wake until those locks are released.
+    pub(crate) fn mark_finished(&self) -> Wake<'_> {
+        let mut first = false;
+        self.ended.send_if_modified(|ended| {
+            first = !std::mem::replace(ended, true);
             false
         });
-        Wake { stamp: &self.stamp, changed }
-    }
-
-    fn advance(&self) -> Wake<'_> {
-        self.write(|stamp| {
-            stamp.revision = stamp.revision.checked_add(1).expect("state revision exhausted");
-            true
-        })
-    }
-
-    /// Hold the returned wake until authoritative locks are released.
-    pub(crate) fn mark_finished(&self) -> Wake<'_> {
-        self.write(|stamp| {
-            let first = !stamp.terminal;
-            if first {
-                stamp.revision = stamp.revision.checked_add(1).expect("state revision exhausted");
-                stamp.terminal = true;
-            }
-            first
-        })
+        Wake { signal: self, changed: first }
     }
 
     pub(crate) fn is_terminal(&self) -> bool {
-        self.stamp.borrow().terminal
+        *self.ended.borrow()
     }
 
     #[cfg(test)]
@@ -110,44 +114,33 @@ impl StateRevision {
         drop(self.mark_finished());
     }
 
-    /// Returns after the terminal revision. A caller can drop it and wait again.
+    /// Returns after the end. A caller can drop it and wait again.
     pub(crate) async fn finished(&self) {
-        let _ = self.stamp.subscribe().wait_for(|stamp| stamp.terminal).await;
-    }
-
-    pub(crate) async fn wait(&self, since: Option<u64>) -> bool {
-        // A receiver for each wait: observers are independent and keep no cursor here.
-        let mut stamps = self.stamp.subscribe();
-        let stamp = *stamps
-            .wait_for(|stamp| since != Some(stamp.revision) || stamp.terminal)
-            .await
-            .expect("the sender lives in self");
-        since != Some(stamp.revision)
+        let _ = self.ended.subscribe().wait_for(|ended| *ended).await;
     }
 }
 
-/// A core lock whose writes cannot omit revision publication. There is no
-/// mirrored domain state, observer registry, background task or subscriber queue.
-// Getters keep shared parking_lot reads. Only a write takes the revision stamp.
+/// A core lock whose writes cannot omit the change signal.
+// Getters keep shared parking_lot reads. Only a write that changed the value signals.
 pub(crate) struct Observed<T> {
     value: RwLock<T>,
-    revision: Arc<StateRevision>,
+    signal: Arc<ChangeSignal>,
 }
 impl<T> Observed<T> {
-    pub(crate) fn new(value: T, revision: &Arc<StateRevision>) -> Self {
-        Self { value: RwLock::new(value), revision: revision.clone() }
+    pub(crate) fn new(value: T, signal: &Arc<ChangeSignal>) -> Self {
+        Self { value: RwLock::new(value), signal: signal.clone() }
     }
     pub(crate) fn read(&self) -> RwLockReadGuard<'_, T> {
         self.value.read()
     }
     pub(crate) fn write(&self) -> Write<'_, T> {
-        Write { guard: Some(self.value.write()), revision: &self.revision, dirty: false }
+        Write { guard: Some(self.value.write()), signal: &self.signal, dirty: false }
     }
 }
 pub(crate) struct Write<'a, T> {
     dirty: bool,
     guard: Option<RwLockWriteGuard<'a, T>>,
-    revision: &'a StateRevision,
+    signal: &'a ChangeSignal,
 }
 impl<T> Deref for Write<'_, T> {
     type Target = T;
@@ -163,11 +156,11 @@ impl<T> DerefMut for Write<'_, T> {
 }
 impl<T> Drop for Write<'_, T> {
     fn drop(&mut self) {
-        // Acquire the commit guard while the domain lock still protects the values.
-        // Release the domain lock first, then announce the stamp and wake outside both.
-        let publication = self.dirty.then(|| self.revision.advance());
+        // The lock goes first. A reader that wakes then finds the new value.
         drop(self.guard.take());
-        drop(publication);
+        if self.dirty {
+            self.signal.announce();
+        }
     }
 }
 
@@ -189,48 +182,57 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn independent_observers_register_before_change_and_coalesce() {
-        let a = Arc::new(StateRevision::default());
-        let b = Arc::new(StateRevision::default());
-        let value = Observed::new(vec![0], &a);
-        let historical = {
-            let value = value.read();
-            a.snapshot(value.clone())
-        };
-        let mut first = pin!(a.wait(Some(0)));
-        let mut second = pin!(a.wait(Some(0)));
-        let mut other = pin!(b.wait(Some(0)));
-        let wakes: [Arc<Wakes>; 3] = std::array::from_fn(|_| Arc::default());
-        for (mut wait, wakes) in
-            [first.as_mut(), second.as_mut(), other.as_mut()].into_iter().zip(&wakes)
-        {
-            assert!(wait
-                .as_mut()
-                .poll(&mut Context::from_waker(&Waker::from(wakes.clone())))
-                .is_pending());
-        }
-        value.write().push(1);
-        value.write().push(2);
-        assert!(wakes[0].0.load(Ordering::SeqCst) > 0);
-        assert!(wakes[1].0.load(Ordering::SeqCst) > 0);
-        assert_eq!(wakes[2].0.load(Ordering::SeqCst), 0);
-        assert!(first.await && second.await);
-        assert_eq!(historical.value, vec![0]);
-        let latest = {
-            let value = value.read();
-            a.snapshot(value.clone())
-        };
-        assert_eq!(latest.value, vec![0, 1, 2]);
-        assert_eq!(latest.revision, 2);
-        b.finish();
-        assert!(other.await);
-        assert!(!b.wait(Some(1)).await);
-        assert!(b.wait(None).await);
+    /// One poll of `next`. A pending poll consumes nothing, so a later poll sees the change.
+    fn poll(changes: &mut Changes) -> Poll<bool> {
+        pin!(changes.next()).poll(&mut Context::from_waker(&Waker::from(Arc::<Wakes>::default())))
     }
 
     #[test]
-    fn publication_wakes_after_unlock_and_dropped_wait_does_not_cancel_siblings() {
+    fn readers_are_independent_and_coalesce() {
+        let a = Arc::new(ChangeSignal::default());
+        let b = Arc::new(ChangeSignal::default());
+        let value = Observed::new(vec![0], &a);
+        let (mut first, mut second, mut other) = (a.changes(), a.changes(), b.changes());
+        // The first call is the start value.
+        for changes in [&mut first, &mut second, &mut other] {
+            assert_eq!(poll(changes), Poll::Ready(true));
+            assert!(poll(changes).is_pending());
+        }
+        let wakes: [Arc<Wakes>; 2] = std::array::from_fn(|_| Arc::default());
+        {
+            let mut parked = pin!(first.next());
+            let mut unrelated = pin!(other.next());
+            for (wait, wakes) in [parked.as_mut(), unrelated.as_mut()].into_iter().zip(&wakes) {
+                assert!(wait
+                    .poll(&mut Context::from_waker(&Waker::from(wakes.clone())))
+                    .is_pending());
+            }
+            value.write().push(1);
+            value.write().push(2);
+            assert!(wakes[0].0.load(Ordering::SeqCst) > 0);
+            assert_eq!(wakes[1].0.load(Ordering::SeqCst), 0);
+        }
+        // Two writes are one result, and each reader gets it.
+        for changes in [&mut first, &mut second] {
+            assert_eq!(poll(changes), Poll::Ready(true));
+            assert!(poll(changes).is_pending());
+        }
+        assert_eq!(*value.read(), vec![0, 1, 2]);
+        // A reader that starts late gets the current value as its start.
+        assert_eq!(poll(&mut a.changes()), Poll::Ready(true));
+        b.finish();
+        // The end is one last change, then nothing.
+        let mut late = b.changes();
+        for changes in [&mut other, &mut late] {
+            assert_eq!(poll(changes), Poll::Ready(true));
+            assert_eq!(poll(changes), Poll::Ready(false));
+            assert_eq!(poll(changes), Poll::Ready(false), "the end stays");
+        }
+        assert!(poll(&mut first).is_pending(), "another object ended");
+    }
+
+    #[test]
+    fn the_wake_comes_after_the_unlock_and_a_dropped_wait_keeps_its_siblings() {
         struct ReadOnWake {
             value: Arc<Observed<u64>>,
             seen: AtomicUsize,
@@ -238,112 +240,101 @@ mod tests {
         impl Wake for ReadOnWake {
             fn wake(self: Arc<Self>) {
                 let value = self.value.value.try_read().expect("domain lock held during wake");
-                let snapshot = self.value.revision.snapshot(*value);
-                assert_eq!(snapshot.revision, snapshot.value + u64::from(snapshot.terminal));
+                assert_eq!(*value, 1, "the wake came before the value");
                 self.seen.fetch_add(1, Ordering::SeqCst);
             }
         }
-        let revision = Arc::new(StateRevision::default());
-        let value = Arc::new(Observed::new(0, &revision));
+        let signal = Arc::new(ChangeSignal::default());
+        let value = Arc::new(Observed::new(0, &signal));
         let wake = Arc::new(ReadOnWake { value: value.clone(), seen: AtomicUsize::new(0) });
         let waker = Waker::from(wake.clone());
         let mut cx = Context::from_waker(&waker);
-        let mut abandoned = Box::pin(revision.wait(Some(0)));
-        let mut sibling = Box::pin(revision.wait(Some(0)));
-        assert!(abandoned.as_mut().poll(&mut cx).is_pending());
-        assert!(sibling.as_mut().poll(&mut cx).is_pending());
-        drop(abandoned);
-        *value.write() = 1;
-        assert!(wake.seen.load(Ordering::SeqCst) > 0);
-        assert_eq!(sibling.as_mut().poll(&mut cx), Poll::Ready(true));
-        let mut terminal = Box::pin(revision.wait(Some(1)));
-        assert!(terminal.as_mut().poll(&mut cx).is_pending());
-        let domain = value.read();
-        let publication = revision.mark_finished();
-        drop(domain);
-        drop(publication);
-        assert_eq!(terminal.as_mut().poll(&mut cx), Poll::Ready(true));
-        let wakes = wake.seen.load(Ordering::SeqCst);
-        revision.finish();
-        assert_eq!(wake.seen.load(Ordering::SeqCst), wakes);
-        let mut eof = Box::pin(revision.wait(Some(2)));
-        assert_eq!(eof.as_mut().poll(&mut cx), Poll::Ready(false));
-    }
-
-    #[test]
-    fn multiple_authoritative_locks_and_revision_are_coherent() {
-        let revision = Arc::new(StateRevision::default());
-        let left = Observed::new(0u64, &revision);
-        let right = Observed::new(0u64, &revision);
-        std::thread::scope(|scope| {
-            scope.spawn(|| {
-                for _ in 0..2000 {
-                    *left.write() += 1;
-                }
-            });
-            scope.spawn(|| {
-                for _ in 0..2000 {
-                    *right.write() += 1;
-                }
-            });
-            for _ in 0..2000 {
-                let left = left.read();
-                let right = right.read();
-                let snapshot = revision.snapshot((*left, *right));
-                assert_eq!(snapshot.revision, snapshot.value.0 + snapshot.value.1);
-            }
-        });
-    }
-
-    #[test]
-    fn unwinding_writer_still_publishes_and_read_only_guard_does_not() {
-        let revision = Arc::new(StateRevision::default());
-        let value = Observed::new(0, &revision);
-        drop(value.write());
-        assert_eq!(revision.snapshot(()).revision, 0);
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let (mut left, mut right) = (signal.changes(), signal.changes());
+        assert_eq!((poll(&mut left), poll(&mut right)), (Poll::Ready(true), Poll::Ready(true)));
+        {
+            let mut abandoned = Box::pin(left.next());
+            let mut sibling = Box::pin(right.next());
+            assert!(abandoned.as_mut().poll(&mut cx).is_pending());
+            assert!(sibling.as_mut().poll(&mut cx).is_pending());
+            drop(abandoned);
             *value.write() = 1;
+            assert!(wake.seen.load(Ordering::SeqCst) > 0);
+            assert_eq!(sibling.as_mut().poll(&mut cx), Poll::Ready(true));
+        }
+        let mut end = Box::pin(right.next());
+        assert!(end.as_mut().poll(&mut cx).is_pending());
+        let domain = value.read();
+        let finished = signal.mark_finished();
+        assert!(signal.is_terminal(), "the end is visible under the lock");
+        let wakes = wake.seen.load(Ordering::SeqCst);
+        drop(domain);
+        assert_eq!(wake.seen.load(Ordering::SeqCst), wakes, "the end woke under the lock");
+        drop(finished);
+        assert!(wake.seen.load(Ordering::SeqCst) > wakes);
+        assert_eq!(end.as_mut().poll(&mut cx), Poll::Ready(true));
+        drop(end);
+        assert_eq!(poll(&mut right), Poll::Ready(false));
+        // A second end changes nothing and wakes nobody.
+        let wakes = wake.seen.load(Ordering::SeqCst);
+        signal.finish();
+        assert_eq!(wake.seen.load(Ordering::SeqCst), wakes);
+        // The reader that was dropped mid-wait lost nothing: it sees the end too.
+        assert_eq!(poll(&mut left), Poll::Ready(true));
+        assert_eq!(poll(&mut left), Poll::Ready(false));
+    }
+
+    #[test]
+    fn an_unwinding_writer_still_signals_and_a_read_only_guard_does_not() {
+        let signal = Arc::new(ChangeSignal::default());
+        let value = Observed::new(0, &signal);
+        let mut changes = signal.changes();
+        assert_eq!(poll(&mut changes), Poll::Ready(true));
+        drop(value.write());
+        assert!(poll(&mut changes).is_pending());
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let mut guard = value.write();
             *guard = 2;
             panic!("mutation interrupted");
         }));
         assert!(result.is_err());
-        let value = value.read();
-        assert_eq!(revision.snapshot(*value).revision, 2);
+        assert_eq!(poll(&mut changes), Poll::Ready(true));
+        assert_eq!(*value.read(), 2);
     }
+
     /// A lost wake leaves a follower pending for ever, so the time limit fails the test.
+    /// A follower that reads after its last wake must find the last value.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn followers_reach_the_end_while_a_writer_races_their_registration() {
-        let revision = Arc::new(StateRevision::default());
-        let value = Arc::new(Observed::new(0u64, &revision));
+        let signal = Arc::new(ChangeSignal::default());
+        let value = Arc::new(Observed::new(0u64, &signal));
         let followers: Vec<_> = (0..8)
             .map(|_| {
-                let (revision, value) = (revision.clone(), value.clone());
+                let (signal, value) = (signal.clone(), value.clone());
                 tokio::spawn(async move {
-                    let mut since = None;
-                    while revision.wait(since).await {
-                        let snapshot = revision.snapshot(*value.read());
-                        if snapshot.terminal {
-                            return snapshot.revision;
-                        }
-                        since = Some(snapshot.revision);
+                    let mut changes = signal.changes();
+                    // No read after the loop: the last change of the loop is the end.
+                    let mut seen = 0;
+                    while changes.next().await {
+                        let now = *value.read();
+                        assert!(now >= seen, "a value went back");
+                        seen = now;
                     }
-                    unreachable!("a follower stops at the terminal state");
+                    seen
                 })
             })
             .collect();
         let writer = std::thread::spawn({
-            let (revision, value) = (revision.clone(), value.clone());
+            let (signal, value) = (signal.clone(), value.clone());
             move || {
                 for _ in 0..50_000 {
                     *value.write() += 1;
                 }
-                revision.finish();
+                signal.finish();
             }
         });
         for follower in followers {
             let end = tokio::time::timeout(std::time::Duration::from_secs(20), follower).await;
-            assert_eq!(end.expect("a follower lost a wake").unwrap(), 50_001);
+            assert_eq!(end.expect("a follower lost a wake").unwrap(), 50_000);
         }
         writer.join().unwrap();
     }

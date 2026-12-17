@@ -32,7 +32,7 @@ pub(super) fn remote(
 }
 
 pub(super) fn published(publication: &TrackPublication) -> Result<&TrackPublication, FfiRoomError> {
-    match publication.observed_state().terminal {
+    match publication.is_ended() {
         true => Err(FfiRoomError::Closed),
         false => Ok(publication),
     }

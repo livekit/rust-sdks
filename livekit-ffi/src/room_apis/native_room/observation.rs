@@ -12,17 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The state of one core object, as UniFFI records.
+//! The changes of one core object, for a foreign reader.
 //!
-//! State is pulled, not queued: `observation` copies the current values of one object, and a
-//! [`NativeStateWait`] waits for a revision that the caller did not see. A record holds values
-//! only. Membership comes in order through [`FfiRoomEvents`](super::FfiRoomEvents).
+//! State is pulled, not queued. A getter of a core object returns its current values as a
+//! core record. An [`FfiChanges`] waits for a change that its reader did not see, and carries
+//! no value. Membership comes in order through [`FfiRoomEvents`](super::FfiRoomEvents).
 use super::*;
-use livekit::{
-    observation::StateSnapshot,
-    participant::ParticipantInfo,
-    publication::{PublicationObservation, PublicationValues},
-    track::TrackValues,
+use livekit::observation::Changes;
+// The generated code of `core_objects.udl` names these three records.
+pub use livekit::{
+    participant::ParticipantInfo, publication::PublicationValues, track::TrackValues,
 };
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
@@ -69,151 +68,80 @@ pub struct PublicationValues {
     pub publish_options: Option<livekit::options::TrackPublishOptions>,
 }
 
-// UniFFI has no generic records, so each object kind has its own `StateSnapshot`.
-
-/// The values of the room at one revision. `terminal` is true after the room closed.
-#[derive(Clone, uniffi::Record)]
-pub struct NativeRoomObservation {
-    pub revision: u64,
-    pub terminal: bool,
-    pub values: RoomInfo,
+/// The changes of one core object, for one reader. It holds no value and no queue.
+///
+/// ```text
+/// changes = participant.observe()
+/// while await changes.next() { apply(participant.info()) }
+/// ```
+///
+/// Use one for each reader: each has its own position. A local track stays usable after its
+/// room closed, so its reader ends with [`FfiChanges::cancel`].
+#[derive(uniffi::Object)]
+pub struct FfiChanges {
+    // A reader calls `next` in sequence. The lock makes a second parallel call wait.
+    changes: tokio::sync::Mutex<Changes>,
+    cancel: CancellationToken,
 }
-impl From<StateSnapshot<RoomInfo>> for NativeRoomObservation {
-    fn from(s: StateSnapshot<RoomInfo>) -> Self {
-        Self { revision: s.revision, terminal: s.terminal, values: s.value }
+
+impl FfiChanges {
+    pub(super) fn new(changes: Changes) -> Arc<Self> {
+        Arc::new(Self { changes: changes.into(), cancel: CancellationToken::new() })
     }
 }
 
-/// The values of one participant at one revision. `terminal` is true after it left.
-#[derive(Clone, uniffi::Record)]
-pub struct NativeParticipantState {
-    pub revision: u64,
-    pub terminal: bool,
-    pub values: ParticipantInfo,
-}
-impl From<StateSnapshot<ParticipantInfo>> for NativeParticipantState {
-    fn from(s: StateSnapshot<ParticipantInfo>) -> Self {
-        Self { revision: s.revision, terminal: s.terminal, values: s.value }
-    }
-}
-
-/// The values of one publication and its track at one revision.
-#[derive(Clone, uniffi::Record)]
-pub struct NativePublicationState {
-    pub revision: u64,
-    pub terminal: bool,
-    pub values: PublicationValues,
-    /// The subscribed track of a remote publication, or the track of a local one.
-    pub track: Option<Arc<Track>>,
-    /// Remote publications only. It comes from `desired` and the presence of `track`.
-    pub subscription_status: Option<SubscriptionStatus>,
-    /// Remote publications only.
-    pub permission_status: Option<PermissionStatus>,
-}
-impl From<StateSnapshot<PublicationObservation>> for NativePublicationState {
-    fn from(s: StateSnapshot<PublicationObservation>) -> Self {
-        let PublicationObservation { values, track } = s.value;
-        Self {
-            subscription_status: values
-                .desired
-                .map(|desired| SubscriptionStatus::from_subscription(desired, track.is_some())),
-            permission_status: values.allowed.map(PermissionStatus::from_allowed),
-            revision: s.revision,
-            terminal: s.terminal,
-            values,
-            track: track.map(Arc::new),
+#[uniffi::export]
+impl FfiChanges {
+    /// Waits for a change that this reader did not see, and returns `true`: read the object
+    /// now. Returns `false` when the object ended and the reader saw its last change, and
+    /// after a cancel.
+    ///
+    /// The first call returns at once, and the end is one last change, so a loop reads the
+    /// start values and the last values. Changes between two calls are one result.
+    pub async fn next(&self) -> bool {
+        // Each poll tests the cancel first, so a cancel wins over a change that is ready.
+        tokio::select! {
+            biased;
+            () = self.cancel.cancelled() => false,
+            changed = async { self.changes.lock().await.next().await } => changed,
         }
     }
-}
 
-/// The values of one track at one revision.
-#[derive(Clone, uniffi::Record)]
-pub struct NativeTrackState {
-    pub revision: u64,
-    pub terminal: bool,
-    pub values: TrackValues,
-}
-impl From<StateSnapshot<TrackValues>> for NativeTrackState {
-    fn from(s: StateSnapshot<TrackValues>) -> Self {
-        Self { revision: s.revision, terminal: s.terminal, values: s.value }
+    /// Ends this reader: a pending `next` and each later one return `false`. Safe to call
+    /// more than once.
+    ///
+    /// UniFFI 0.31 does not forward the cancellation of a foreign task, so a pending `next`
+    /// needs this explicit wake. Do not call it from a Swift `onCancel` handler: the call
+    /// wakes a pending future, and that can deadlock in the handler.
+    pub fn cancel(&self) {
+        self.cancel.cancel();
     }
 }
 
-/// The cancellation of one state wait. It holds no source, state or queue.
-///
-/// UniFFI 0.31 does not forward the cancellation of a foreign task, so a
-/// pending wait needs this explicit wake. Use one for each observer: a cancel
-/// ends every wait that uses it, and no other wait.
-///
-/// Each wait returns the state when its revision is not `since`, so `None`
-/// returns the current state at once and a wait can skip intermediate states.
-/// It returns `None` after the terminal state, and after a cancel.
+/// The cancellation of one [`connect_room`]. The same `onCancel` rule as
+/// [`FfiChanges::cancel`] applies.
 #[derive(uniffi::Object, Default)]
-/// Local tracks remain reusable after Room close, so their waits must be cancelled by the caller.
-pub struct NativeStateWait(CancellationToken);
+pub struct FfiCancellation(CancellationToken);
 
-impl NativeStateWait {
-    /// Runs one wait. Each poll tests the cancel first, so a cancel wins over
-    /// a state that became ready before that poll.
-    pub(super) async fn until_cancelled<T>(
-        &self,
-        wait: impl Future<Output = Option<T>>,
-    ) -> Option<T> {
+impl FfiCancellation {
+    /// `None` after a cancel. Each poll tests the cancel first.
+    pub(super) async fn until_cancelled<T>(&self, wait: impl Future<Output = T>) -> Option<T> {
         tokio::select! {
             biased;
             () = self.0.cancelled() => None,
-            state = wait => state,
+            value = wait => Some(value),
         }
     }
 }
 
 #[uniffi::export]
-impl NativeStateWait {
+impl FfiCancellation {
     #[uniffi::constructor]
     pub fn new() -> Arc<Self> {
         Arc::default()
     }
 
-    /// Waits for room values that differ from `since`.
-    pub async fn room_did_change(
-        &self,
-        room: Arc<Room>,
-        since: Option<u64>,
-    ) -> Option<NativeRoomObservation> {
-        self.until_cancelled(room.state_did_change(since)).await.map(Into::into)
-    }
-
-    /// Waits for participant values that differ from `since`.
-    pub async fn participant_did_change(
-        &self,
-        participant: Arc<Participant>,
-        since: Option<u64>,
-    ) -> Option<NativeParticipantState> {
-        self.until_cancelled(participant.state_did_change(since)).await.map(Into::into)
-    }
-
-    /// Waits for publication values or a track that differ from `since`.
-    pub async fn publication_did_change(
-        &self,
-        publication: Arc<TrackPublication>,
-        since: Option<u64>,
-    ) -> Option<NativePublicationState> {
-        self.until_cancelled(publication.state_did_change(since)).await.map(Into::into)
-    }
-
-    /// Waits for track values that differ from `since`.
-    pub async fn track_did_change(
-        &self,
-        track: Arc<Track>,
-        since: Option<u64>,
-    ) -> Option<NativeTrackState> {
-        self.until_cancelled(track.state_did_change(since)).await.map(Into::into)
-    }
-
-    /// Ends the waits that use this object. Safe to call more than once.
-    ///
-    /// With UniFFI 0.31, do not call this from a Swift `onCancel` handler.
-    /// The call wakes a pending future, and that can deadlock in the handler.
+    /// Safe to call more than once.
     pub fn cancel(&self) {
         self.0.cancel();
     }

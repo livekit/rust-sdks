@@ -42,7 +42,6 @@ pub use livekit::{
         ConnectionQuality, DisconnectReason, ParticipantKind, ParticipantKindDetail,
         ParticipantState,
     },
-    publication::{PermissionStatus, SubscriptionStatus},
     track::{StreamState, TrackKind, TrackSource},
     DataPacketKind,
 };
@@ -109,21 +108,6 @@ pub enum ParticipantState {
     Joined,
     Active,
     Disconnected,
-}
-
-/// Shares core subscription policy between live controls and captured publication observations.
-#[uniffi::remote(Enum)]
-pub enum SubscriptionStatus {
-    Desired,
-    Subscribed,
-    Unsubscribed,
-}
-
-/// Reports subscription permission separately from desire and current track presence.
-#[uniffi::remote(Enum)]
-pub enum PermissionStatus {
-    Allowed,
-    NotAllowed,
 }
 
 /// Retains reliable versus lossy channel semantics for data events and flow control.

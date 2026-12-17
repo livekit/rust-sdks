@@ -19,7 +19,7 @@ use livekit_protocol as proto;
 use parking_lot::{Mutex, RwLock};
 
 use crate::{
-    observation::{Observed, StateRevision, StateSnapshot},
+    observation::{ChangeSignal, Changes, Observed},
     prelude::*,
     rtc_engine::RtcEngine,
 };
@@ -131,7 +131,7 @@ impl Participant {
     fn contains_publication(&self, publication: &TrackPublication) -> bool {
         let inner = self.observation_inner();
         let tracks = inner.track_publications.read();
-        !inner.revision.is_terminal()
+        !inner.signal.is_terminal()
             && tracks
                 .get(&publication.sid())
                 .is_some_and(|current| current.same_instance(publication))
@@ -144,25 +144,15 @@ impl Participant {
         }
     }
 
-    /// The values of this participant at one revision. Publications are not part of it:
+    /// The values of this participant, read together. Publications are not part of it:
     /// read them with [`Self::track_publications`] and follow them through the room events.
-    pub fn observed_state(&self) -> StateSnapshot<ParticipantInfo> {
-        let inner = self.observation_inner();
-        let info = inner.info.read();
-        inner.revision.snapshot(info.clone())
+    pub fn info(&self) -> ParticipantInfo {
+        self.observation_inner().info.read().clone()
     }
 
-    /// Returns the state when its revision is not `since`, and `None` after the participant
-    /// left. A wait can skip intermediate states.
-    pub async fn state_did_change(
-        &self,
-        since: Option<u64>,
-    ) -> Option<StateSnapshot<ParticipantInfo>> {
-        if self.observation_inner().revision.wait(since).await {
-            Some(self.observed_state())
-        } else {
-            None
-        }
+    /// The changes of [`Self::info`], for one reader. It ends when the participant left.
+    pub fn changes(&self) -> Changes {
+        self.observation_inner().signal.changes()
     }
 
     pub(crate) fn finish_observation(&self) {
@@ -170,7 +160,7 @@ impl Participant {
         // Both locks are held, so no write and no membership change crosses the end.
         let tracks = inner.track_publications.write();
         let info = inner.info.read();
-        let changed = inner.revision.mark_finished();
+        let changed = inner.signal.mark_finished();
         drop(info);
         drop(tracks);
         drop(changed);
@@ -229,7 +219,7 @@ struct ParticipantEvents {
 pub(super) struct ParticipantInner {
     rtc_engine: Arc<RtcEngine>,
     /// Counts the writes of `info`. Lock order: `track_publications`, then `info`.
-    revision: Arc<StateRevision>,
+    signal: Arc<ChangeSignal>,
     info: Observed<ParticipantInfo>,
     track_publications: RwLock<HashMap<TrackSid, TrackPublication>>,
     events: Arc<ParticipantEvents>,
@@ -258,7 +248,7 @@ pub(super) fn new_inner(
     client_protocol: i32,
     capabilities: Vec<ClientCapability>,
 ) -> Arc<ParticipantInner> {
-    let revision = Arc::new(StateRevision::default());
+    let signal = Arc::new(ChangeSignal::default());
     Arc::new(ParticipantInner {
         rtc_engine,
         info: Observed::new(
@@ -281,9 +271,9 @@ pub(super) fn new_inner(
                 client_protocol,
                 capabilities,
             },
-            &revision,
+            &signal,
         ),
-        revision,
+        signal,
         track_publications: Default::default(),
         events: Default::default(),
         is_data_encrypted: RwLock::new(None),
@@ -296,7 +286,7 @@ pub(super) fn update_info(
     new_info: proto::ParticipantInfo,
 ) {
     let mut info = inner.info.write();
-    if inner.revision.is_terminal() {
+    if inner.signal.is_terminal() {
         return;
     }
     info.state = new_info.state().into();
@@ -345,7 +335,7 @@ pub(super) fn set_speaking(
     speaking: bool,
 ) {
     let mut info = inner.info.write();
-    if !inner.revision.is_terminal() {
+    if !inner.signal.is_terminal() {
         info.speaking = speaking;
     }
 }
@@ -356,7 +346,7 @@ pub(super) fn set_audio_level(
     audio_level: f32,
 ) {
     let mut info = inner.info.write();
-    if !inner.revision.is_terminal() {
+    if !inner.signal.is_terminal() {
         info.audio_level = audio_level;
     }
 }
@@ -367,7 +357,7 @@ pub(super) fn set_connection_quality(
     quality: ConnectionQuality,
 ) {
     let mut info = inner.info.write();
-    if !inner.revision.is_terminal() {
+    if !inner.signal.is_terminal() {
         info.connection_quality = quality;
     }
 }
@@ -438,7 +428,7 @@ pub(super) fn update_encryption_status(inner: &Arc<ParticipantInner>, participan
     };
 
     let mut info = inner.info.write();
-    if !inner.revision.is_terminal() && info.is_encrypted != is_encrypted {
+    if !inner.signal.is_terminal() && info.is_encrypted != is_encrypted {
         info.is_encrypted = is_encrypted;
         drop(track_publications);
         drop(data_encryption_status);
@@ -501,7 +491,7 @@ pub(super) fn remove_publication_if(
     expected: Option<&TrackPublication>,
 ) -> Option<TrackPublication> {
     let mut tracks = inner.track_publications.write();
-    if inner.revision.is_terminal() {
+    if inner.signal.is_terminal() {
         return None;
     }
     if expected.is_some_and(|expected| {
@@ -532,7 +522,7 @@ pub(super) fn add_publication(
     publication: TrackPublication,
 ) {
     let mut tracks = inner.track_publications.write();
-    if inner.revision.is_terminal() {
+    if inner.signal.is_terminal() {
         return;
     }
     let replaced = tracks.insert(publication.sid(), publication.clone());
@@ -638,11 +628,11 @@ mod observation_tests {
         // The insert goes through `add_publication`, which ends the publication it replaces.
         add_publication(&original.inner, &participant, replacement.clone());
         assert!(!participant.contains_publication(&publication));
-        assert!(publication.observed_state().terminal);
-        assert!(!replacement.observed_state().terminal);
+        assert!(publication.is_ended());
+        assert!(!replacement.is_ended());
         // The same instance again replaces nothing, so it does not end.
         add_publication(&original.inner, &participant, replacement.clone());
-        assert!(!replacement.observed_state().terminal);
+        assert!(!replacement.is_ended());
         assert!(remove_publication_if(
             &original.inner,
             &participant,
@@ -702,8 +692,8 @@ mod observation_tests {
         let (_, options) = local.take_track_for_republish(&published.sid()).unwrap();
         assert_eq!(options.source, published.publish_options().source);
         assert!(published.was_unpublished_for_republish());
-        assert!(TrackPublication::Local(published).observed_state().terminal);
-        assert!(!Track::from(track.clone()).observed_state().terminal);
+        assert!(TrackPublication::Local(published).is_ended());
+        assert!(!Track::from(track.clone()).changes().is_ended());
         // Removal of a trackless publication must also deliver its final observation.
         let trackless = LocalTrackPublication::new(
             proto::TrackInfo { sid: "TR_trackless".into(), ..Default::default() },
@@ -716,7 +706,7 @@ mod observation_tests {
             .write()
             .insert(trackless.sid(), TrackPublication::Local(trackless.clone()));
         assert!(local.unpublish_publication(&trackless).await.is_err());
-        assert!(TrackPublication::Local(trackless).observed_state().terminal);
+        assert!(TrackPublication::Local(trackless).is_ended());
         room.close().await.unwrap();
         assert!(!next.contains_publication(&next_publication));
         assert!(reentered.load(Ordering::SeqCst), "callback unlink held participant state");
@@ -737,17 +727,19 @@ mod observation_tests {
         let url = std::env::var("LK_TEST_URL").unwrap_or_else(|_| "ws://127.0.0.1:7880".into());
         let (room, _events) = crate::Room::connect(&url, &token, Default::default()).await.unwrap();
         let participant = Participant::Local(room.local_participant());
-        let initial = participant.observed_state();
+        let mut changes = participant.changes();
+        assert!(changes.next().await);
+        let initial = participant.info();
         let (sent, received) = std::sync::mpsc::channel();
         if let Participant::Local(local) = &participant {
             local.on_name_changed(move |p, _, _| {
-                // A callback may read a complete observation. It must not run under info.write().
-                sent.send(p.observed_state().value).unwrap();
+                // A callback can read the values. It must not run under info.write().
+                sent.send(p.info()).unwrap();
             });
         }
         participant.update_info(proto::ParticipantInfo {
-            sid: initial.value.sid.to_string(),
-            identity: initial.value.identity.to_string(),
+            sid: initial.sid.to_string(),
+            identity: initial.identity.to_string(),
             name: "changed name".into(),
             metadata: "changed metadata".into(),
             attributes: HashMap::from([("key".into(), "value".into())]),
@@ -769,11 +761,9 @@ mod observation_tests {
         participant.set_audio_level(0.75);
         participant.set_speaking(true);
         participant.set_connection_quality(ConnectionQuality::Poor);
-        let changed = participant.state_did_change(Some(initial.revision)).await.unwrap();
-        // Every write of an observed value counts: the update and the three setters. The
-        // server can add a write of its own, such as a connection quality.
-        assert!(changed.revision >= initial.revision + 4);
-        let info = changed.value;
+        // The update and the three setters are one result for this reader.
+        assert!(changes.next().await);
+        let info = participant.info();
         assert_eq!(info.name, "changed name");
         assert_eq!(info.state, ParticipantState::Active);
         assert_eq!(info.kind, ParticipantKind::Agent);
@@ -784,9 +774,11 @@ mod observation_tests {
         assert!(info.speaking);
         assert_eq!(info.audio_level, 0.75);
         assert_eq!(info.connection_quality, ConnectionQuality::Poor);
-        assert_ne!(initial.value.name, info.name);
+        assert_ne!(initial.name, info.name);
 
-        let before = room.observed_state();
+        let mut room_changes = room.changes();
+        assert!(room_changes.next().await);
+        let before = room.info();
         room.inner.handle_room_update(proto::Room {
             name: "updated room".into(),
             metadata: "room metadata".into(),
@@ -803,9 +795,8 @@ mod observation_tests {
             crate::DataPacketKind::Reliable,
             1234,
         );
-        let changed = room.state_did_change(Some(before.revision)).await.unwrap();
-        assert!(changed.revision >= before.revision + 2);
-        let info = changed.value;
+        assert!(room_changes.next().await);
+        let info = room.info();
         assert_eq!(
             (info.empty_timeout, info.departure_timeout, info.max_participants),
             (12, 13, 14)
@@ -815,12 +806,12 @@ mod observation_tests {
         assert_eq!(info.metadata, "room metadata");
         assert!(info.active_recording);
         assert_eq!(info.reliable_dc_options.buffered_amount_low_threshold, 1234);
-        assert_ne!(before.value.name, info.name);
+        assert_ne!(before.name, info.name);
         room.inner.update_connection_state(crate::ConnectionState::Reconnecting);
-        let reconnecting = room.observed_state();
-        assert!(!reconnecting.terminal);
+        assert!(room_changes.next().await);
+        assert!(!room.inner.signal.is_terminal());
         room.inner.update_connection_state(crate::ConnectionState::Connected);
-        assert!(room.observed_state().revision > reconnecting.revision);
+        assert!(room_changes.next().await);
         // Real writer paths contend with readers of the room values and of the membership.
         // Callbacks and child teardown must run after releasing the room locks.
         std::thread::scope(|scope| {
@@ -849,7 +840,7 @@ mod observation_tests {
                 }
             });
             for _ in 0..200 {
-                let _ = (room.observed_state(), room.remote_participants());
+                let _ = (room.info(), room.remote_participants());
             }
         });
         // A data-encryption commit may synchronously wake a reader of both objects.
@@ -875,36 +866,37 @@ mod observation_tests {
                 // A write attempt fails on any guard of the map, also one of this thread.
                 let limit = std::time::Duration::from_secs(2);
                 assert!(room.remote_participants.try_write_for(limit).is_some());
-                assert!(!room.revision.snapshot(room.info.read().clone()).terminal);
+                drop(room.info.read());
+                assert!(!room.signal.is_terminal());
             }
         }
         let waker =
             std::task::Waker::from(Arc::new(SnapshotRoomOnWake(Arc::downgrade(&room.inner))));
         let mut cx = std::task::Context::from_waker(&waker);
-        let mut wait = Box::pin(remote.state_did_change(Some(remote.observed_state().revision)));
+        let mut remote_changes = remote.changes();
+        assert!(remote_changes.next().await);
+        let mut wait = Box::pin(remote_changes.next());
         assert!(std::future::Future::poll(wait.as_mut(), &mut cx).is_pending());
         room.inner.handle_data_stream_header(
             proto::data_stream::Header::default(),
             "encrypted".into(),
             proto::encryption::Type::None,
         );
-        let changed = wait.await.unwrap();
-        assert!(!changed.value.is_encrypted);
+        assert!(wait.await);
+        assert!(!remote.info().is_encrypted);
         room.inner.release_remote_participants();
-        assert!(remote.observed_state().terminal);
-        let drained = room.observed_state();
+        assert!(remote.observation_inner().signal.is_terminal());
         assert!(room.remote_participants().is_empty());
-        assert!(!drained.terminal);
+        assert!(!room.inner.signal.is_terminal());
         room.inner.handle_participant_update(vec![proto::ParticipantInfo {
             sid: "PA_after_drain".into(),
             identity: "after-drain".into(),
             ..Default::default()
         }]);
-        assert_eq!(room.observed_state().revision, drained.revision);
         assert!(room.remote_participants().is_empty());
 
         room.close().await.unwrap();
-        let final_room = room.observed_state();
+        let final_room = room.info();
         room.inner
             .handle_room_update(proto::Room { name: "too late".into(), ..Default::default() });
         room.inner.handle_data_channel_buffered_low_threshold_change(
@@ -913,17 +905,19 @@ mod observation_tests {
         );
         room.inner.handle_speakers_changed(Vec::new());
         assert!(!room.inner.update_connection_state(crate::ConnectionState::Connected));
-        assert_eq!(room.observed_state().revision, final_room.revision);
-        assert_eq!(room.observed_state().value, final_room.value);
-        assert!(room.state_did_change(Some(final_room.revision)).await.is_none());
-        assert!(room.observed_state().terminal);
-        assert!(participant.observed_state().terminal);
-        let terminal = participant.observed_state();
+        assert_eq!(room.info(), final_room);
+        // The end is the last change of each reader, and a late write adds none.
+        assert!(room_changes.next().await);
+        assert!(!room_changes.next().await);
+        assert!(changes.next().await);
+        assert!(!changes.next().await);
+        let terminal = participant.info();
         participant.update_data_encryption_status(false);
         participant.set_speaking(false);
         participant
             .update_info(proto::ParticipantInfo { name: "too late".into(), ..Default::default() });
-        assert_eq!(participant.observed_state().value, terminal.value);
+        assert_eq!(participant.info(), terminal);
+        assert!(!changes.next().await);
         let late = RemoteTrackPublication::new(
             proto::TrackInfo { sid: "TR_late".into(), ..Default::default() },
             None,
@@ -934,7 +928,6 @@ mod observation_tests {
             &participant,
             TrackPublication::Remote(late),
         );
-        assert_eq!(participant.observed_state().revision, terminal.revision);
         assert!(participant.track_publications().is_empty());
     }
 }
