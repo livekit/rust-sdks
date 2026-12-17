@@ -807,10 +807,13 @@ impl RtcSession {
         };
 
         // Start session tasks
-        let signal_task = tokio::spawn(inner.clone().signal_task(signal_events, close_rx.clone()));
-        let rtc_task = tokio::spawn(inner.clone().rtc_session_task(rtc_events, close_rx.clone()));
-        let dc_task = tokio::spawn(inner.clone().data_channel_task(dc_events, close_rx.clone()));
-        let dt_sender_task = tokio::spawn(dt_sender.run());
+        let signal_task =
+            crate::logging::spawn(inner.clone().signal_task(signal_events, close_rx.clone()));
+        let rtc_task =
+            crate::logging::spawn(inner.clone().rtc_session_task(rtc_events, close_rx.clone()));
+        let dc_task =
+            crate::logging::spawn(inner.clone().data_channel_task(dc_events, close_rx.clone()));
+        let dt_sender_task = crate::logging::spawn(dt_sender.run());
 
         let handle = Mutex::new(Some(SessionHandle {
             close_tx,
@@ -1307,7 +1310,7 @@ impl SessionInner {
                     let debug = format!("{:?}", event);
                     let inner = self.clone();
                     let (tx, rx) = oneshot::channel();
-                    let task = tokio::spawn(async move {
+                    let task = crate::logging::spawn(async move {
                         if let Err(err) = inner.on_rtc_event(event).await {
                             error!("failed to handle rtc event: {:?}", err);
                         }
@@ -1348,7 +1351,7 @@ impl SessionInner {
                             let debug = format!("{:?}", signal);
                             let inner = self.clone();
                             let (tx, rx) = oneshot::channel();
-                            let task = tokio::spawn(async move {
+                            let task = crate::logging::spawn(async move {
                                 if let Err(err) = inner.on_signal_event(*signal).await {
                                     error!("failed to handle signal: {:?}", err);
                                 }
@@ -2855,7 +2858,7 @@ impl SessionInner {
 
                 let session = self.clone();
                 let mut close_rx = self.close_rx.clone();
-                *task = Some(tokio::spawn(async move {
+                *task = Some(crate::logging::spawn(async move {
                     let completed =
                         cancel_on_close(&mut close_rx, session.execute_negotiation_with_retry())
                             .await
@@ -3252,7 +3255,7 @@ mod tests {
         let owner = Arc::new(());
         let owner_dropped = Arc::downgrade(&owner);
         let (started_tx, started_rx) = oneshot::channel();
-        let task = tokio::spawn(async move {
+        let task = crate::logging::spawn(async move {
             let pending = async move {
                 let _owner = owner;
                 started_tx.send(()).unwrap();

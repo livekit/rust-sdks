@@ -312,6 +312,16 @@ fn log_records(uploads: &[Upload], project: &str) -> Vec<LogRecord> {
         .collect()
 }
 
+/// The log lines of `records` that read `line`.
+#[cfg(feature = "__lk-e2e-test")]
+fn lines<'a>(records: &'a [LogRecord], line: &str) -> Vec<&'a LogRecord> {
+    let reads = |record: &&LogRecord| {
+        let body = record.body.as_ref().and_then(|body| body.value.as_ref());
+        matches!(body, Some(Value::StringValue(body)) if body == line)
+    };
+    records.iter().filter(reads).collect()
+}
+
 fn named<'a>(spans: &'a [Span], name: &str) -> Vec<&'a Span> {
     spans.iter().filter(|span| span.name == name).collect()
 }
@@ -592,4 +602,83 @@ async fn a_live_room_reports_its_operations_in_order() {
     };
     assert_eq!(text(&left.attributes, "lk.disconnect_reason"), Some("CLIENT_INITIATED"));
     assert!(left.time_unix_nano >= full.end_time_unix_nano);
+
+    // Each reconnect ran in a task of the room, and logged its first attempt there. The line
+    // arrives with the room: in its project, once, and in the trace of its join.
+    for line in ["resuming connection... attempt: 1", "restarting connection... attempt: 1"] {
+        let [record] = lines(&records, line)[..] else { panic!("one `{line}` on {LIVE}") };
+        assert_eq!(record.trace_id, connect.trace_id, "{line}");
+    }
+}
+
+/// Two rooms of one Cloud project are connected at the same time. One reconnects in the quick
+/// mode and the other in the full mode, each in a task of its own room.
+#[cfg(feature = "__lk-e2e-test")]
+#[tokio::test(flavor = "multi_thread")]
+async fn two_rooms_of_one_project_keep_their_lines_apart() {
+    let _pipeline = PIPELINE.lock().await;
+    servers();
+    let env = common::TestEnvironment::from_env_or_defaults();
+    let run = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).expect("clock");
+    let token_of = |name: &str| {
+        let room = format!("collector-{name}-{}", run.as_nanos());
+        token(&env.api_key, &env.api_secret, &room, &format!("{name}-participant"))
+    };
+    let (first, second) = (token_of("first"), token_of("second"));
+    let telemetry = telemetry::start(TelemetryOptions::default()).expect("start");
+
+    let url = format!("wss://{LIVE}");
+    let (resumed, mut resumed_events) =
+        bounded("the first join", join(&url, &first, 0)).await.expect("join");
+    let (restarted, mut restarted_events) =
+        bounded("the second join", join(&url, &second, 0)).await.expect("join");
+    recover(&resumed, &mut resumed_events, SimulateScenario::SignalReconnect).await;
+    recover(&restarted, &mut restarted_events, SimulateScenario::FullReconnect).await;
+    bounded("the first close", resumed.close()).await.expect("close");
+    bounded("the second close", restarted.close()).await.expect("close");
+
+    // Every upload went to the one project, authorized by a token of one of its two rooms.
+    let uploads = collected(telemetry).await;
+    for upload in &uploads {
+        let known = [TRACES, LOGS].iter().any(|path| upload.url == format!("https://{LIVE}{path}"));
+        assert!(known, "an upload left for {}", upload.url);
+        let authorization = upload.header("Authorization").expect("a token");
+        let of_a_room = [&first, &second].iter().any(|t| authorization == format!("Bearer {t}"));
+        assert!(of_a_room, "a token of neither room authorized {}", upload.url);
+    }
+    let spans = spans(&uploads, LIVE);
+    let records = log_records(&uploads, LIVE);
+
+    // Two joins, each with a trace of its own.
+    let [one, other] = named(&spans, "lk.connect")[..] else { panic!("two joins on {LIVE}") };
+    assert_ne!(one.trace_id, other.trace_id, "two rooms, two traces");
+    let joined = [&one.trace_id, &other.trace_id];
+
+    // Each room reconnected once, in its own mode, and logged its first attempt in a task of
+    // the room. Each line arrives once, in the trace of the room that reconnected that way.
+    let reconnects = named(&spans, "lk.reconnect");
+    assert_eq!(reconnects.len(), 2, "one reconnect per room");
+    let mut reconnected = Vec::new();
+    for (mode, line) in [
+        ("quick", "resuming connection... attempt: 1"),
+        ("full", "restarting connection... attempt: 1"),
+    ] {
+        let in_mode = |span: &&&Span| text(&span.attributes, "lk.reconnect.mode") == Some(mode);
+        let [reconnect] = reconnects.iter().filter(in_mode).collect::<Vec<_>>()[..] else {
+            panic!("one {mode} reconnect on {LIVE}")
+        };
+        assert!(joined.contains(&&reconnect.trace_id), "the {mode} reconnect is of a room");
+        let [record] = lines(&records, line)[..] else { panic!("one `{line}` on {LIVE}") };
+        assert_eq!(record.trace_id, reconnect.trace_id, "{line}");
+        reconnected.push(&reconnect.trace_id);
+    }
+    assert_ne!(reconnected[0], reconnected[1], "each room reconnected in its own trace");
+
+    // Each room left once, on purpose.
+    let left = records.iter().filter(|record| record.event_name == "lk.room.disconnected");
+    let mut left: Vec<_> = left.map(|record| &record.trace_id).collect();
+    left.sort();
+    let mut joined = joined.to_vec();
+    joined.sort();
+    assert_eq!(left, joined, "one disconnect per room, in its trace");
 }

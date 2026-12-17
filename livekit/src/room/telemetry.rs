@@ -198,13 +198,38 @@ impl RoomTelemetry {
     }
 
     /// Runs `future` as work of this room: the warnings and errors that it logs are reported
-    /// under the session of the room. A task that `future` spawns is outside that context.
+    /// under the session of the room. Its tasks keep that context if they start with
+    /// [`spawn`](crate::logging::spawn).
+    ///
+    /// The work of a room with no session runs with no session, also when the caller works for
+    /// another room: its lines, and the lines of its tasks, are not filed under that room.
     pub async fn in_context<F: Future>(self, future: F) -> F::Output {
         #[cfg(feature = "telemetry")]
-        if let Some(Session { scope, .. }) = self.live() {
-            return scope.in_context(future).await;
-        }
+        return match self.live() {
+            Some(Session { scope, .. }) => scope.in_context(future).await,
+            None => lkt::context::without_session(future).await,
+        };
+        #[cfg(not(feature = "telemetry"))]
         future.await
+    }
+
+    /// [`tokio::spawn`] for work of this room that a call from outside its tasks starts, such
+    /// as a setter of a publication. The task runs in the context of this room, whatever the
+    /// context of its caller: with [`spawn`](crate::logging::spawn), a caller that works for
+    /// another room would file the lines of the task under that room. The task of a room with
+    /// no session has no context. The task does not keep the session alive.
+    #[track_caller]
+    pub fn spawn<F>(&self, future: F) -> JoinHandle<F::Output>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        #[cfg(feature = "telemetry")]
+        if let Some(Session { scope, .. }) = self.live() {
+            return tokio::spawn(scope.in_context(future));
+        }
+        // A new task starts with no context.
+        tokio::spawn(future)
     }
 
     /// Dies with the session of the room. Unlike a hook, taking it releases nothing.
@@ -380,7 +405,7 @@ impl RoomTelemetry {
         if let Some(Session { scope, .. }) = self.live() {
             let mut close_rx = close_rx;
             let stats = self.stats.clone();
-            return Some(tokio::spawn(async move {
+            return Some(crate::logging::spawn(async move {
                 tokio::select! {
                     _ = close_rx.recv() => {}
                     _ = poll_stats(&scope, &stats, &room) => {}
@@ -930,8 +955,12 @@ mod tests {
         "eyJhbGciOiJIUzI1NiJ9.eyJleHAiOjQxMDI0NDQ4MDAsIm9ic2VydmFiaWxpdHkiOnsid3JpdGUiOnRydWV9fQ.sig";
 
     fn room_on(telemetry: &lkt::Telemetry) -> RoomTelemetry {
-        let session =
-            Session { scope: telemetry.begin_scope(), url: "wss://a.livekit.cloud".into() };
+        room_at(telemetry, "wss://a.livekit.cloud")
+    }
+
+    /// A room that connected to `url`.
+    fn room_at(telemetry: &lkt::Telemetry, url: &str) -> RoomTelemetry {
+        let session = Session { scope: telemetry.begin_scope(), url: url.into() };
         let room =
             RoomTelemetry { session: Arc::new(Mutex::new(Some(session))), stats: Arc::default() };
         // The project of the room takes its records.
@@ -982,6 +1011,31 @@ mod tests {
                     body
                 });
             bodies.collect()
+        }
+
+        /// The host, the trace id and the text of each log line of a crate, sorted.
+        fn lines(&self) -> Vec<(String, String, String)> {
+            let mut lines = Vec::new();
+            for request in self.0.lock().iter().filter(|request| request.url.contains("/logs/")) {
+                let host = request.url.split('/').nth(2).expect("an absolute URL");
+                let mut body = Vec::new();
+                GzDecoder::new(&request.body[..]).read_to_end(&mut body).expect("a gzip body");
+                let logs = ExportLogsServiceRequest::decode(&body[..]).expect("OTLP logs");
+                let records = logs.resource_logs.into_iter().flat_map(|logs| logs.scope_logs);
+                for record in records.flat_map(|logs| logs.log_records) {
+                    let Some(Value::StringValue(text)) = record.body.and_then(|body| body.value)
+                    else {
+                        continue;
+                    };
+                    if record.event_name.is_empty() {
+                        let trace: String =
+                            record.trace_id.iter().map(|byte| format!("{byte:02x}")).collect();
+                        lines.push((host.to_owned(), trace, text));
+                    }
+                }
+            }
+            lines.sort();
+            lines
         }
 
         /// The track sid, the direction and the bytes of each stats record, sorted.
@@ -1150,6 +1204,11 @@ mod tests {
         if let Err(err) = joined {
             assert!(err.is_cancelled(), "the task panicked: {err}");
         }
+    }
+
+    /// The result of `task`. Fails if the task panicked or does not end.
+    async fn joined<T>(task: JoinHandle<T>) -> T {
+        tokio::time::timeout(STOPS_WITHIN, task).await.expect("the task ran on").expect("task")
     }
 
     /// Sends what is pending and stops the pipeline, then waits for `tasks`: its exporter, and
@@ -1648,6 +1707,118 @@ mod tests {
         assert!(room.connect_span().span.is_none(), "no span after the opt-out");
         assert!(released(&room));
         stop(purge).await;
+    }
+
+    /// A setter of a publication calls back in the context of its caller, which can be the
+    /// work of another room. The request that the callback starts is work of the room of the
+    /// publication. Its lines go to the project of that room, in the trace of that room, or
+    /// nowhere when that room reports nothing. They never go to the room of the caller.
+    #[tokio::test]
+    async fn a_request_of_a_publication_is_filed_under_its_own_room() {
+        let (telemetry, collector, exporter) = collected();
+        let a = room_at(&telemetry, "wss://a.livekit.cloud");
+        let other = room_at(&telemetry, "wss://b.livekit.cloud");
+        let same = room_at(&telemetry, "wss://a.livekit.cloud");
+        let hosted = room_at(&telemetry, "wss://sfu.example.com");
+        let off = RoomTelemetry::default();
+        let trace = |room: &RoomTelemetry| scope(room).trace_id();
+        let (trace_a, trace_other, trace_same) = (trace(&a), trace(&other), trace(&same));
+        assert_ne!(trace_a, trace_same, "two rooms of one project, two traces");
+
+        // Each publication requests its subscription as `RemoteParticipant` does: in a task
+        // that its room starts. The task logs, as a request that fails does.
+        let rooms = [("other project", &other), ("same project", &same), ("self-hosted", &hosted)];
+        let rooms = rooms.into_iter().chain([("no session", &off)]);
+        let tasks = Arc::new(Mutex::new(Vec::new()));
+        let publications: Vec<_> = rooms
+            .map(|(name, room)| {
+                let info = proto::TrackInfo { sid: "TR_remote".into(), ..Default::default() };
+                let publication = RemoteTrackPublication::new(info, None, true);
+                let (room, tasks) = (room.clone(), tasks.clone());
+                publication.on_subscription_update_needed(move |_, subscribed| {
+                    let line = format!("{name}: subscribed {subscribed}");
+                    tasks.lock().push(room.spawn(async move { warn!("{line}") }));
+                });
+                publication
+            })
+            .collect();
+
+        // The work of `a` calls each setter. Then a task of the application does, with no
+        // context, as in production.
+        let called = publications.clone();
+        let work_of_a = a.clone().in_context(async move {
+            warn!("a: its own");
+            called.iter().for_each(|publication| publication.set_subscribed(false));
+        });
+        work_of_a.await;
+        publications.iter().for_each(|publication| publication.set_subscribed(true));
+        let tasks = std::mem::take(&mut *tasks.lock());
+        assert_eq!(tasks.len(), 8, "each setter started one request");
+        for task in tasks {
+            joined(task).await;
+        }
+
+        // A request that is still under way keeps no session. The pipeline stops, the room
+        // lets its session go, and the late line goes nowhere.
+        let (go, wait) = tokio::sync::oneshot::channel::<()>();
+        let late = other.spawn(async move {
+            let _ = wait.await;
+            warn!("other project: late");
+        });
+        let session = other.session_probe().expect("the room has a session");
+        drain(&telemetry, [exporter]).await;
+        assert!(!other.enrolled() && !late.is_finished());
+        assert!(session.upgrade().is_none(), "the pending request kept the session");
+        go.send(()).expect("the request waits");
+        joined(late).await;
+
+        let line = |host: &str, trace: &String, text: &str| {
+            (host.to_owned(), trace.clone(), text.to_owned())
+        };
+        let mut expected = [
+            line("a.livekit.cloud", &trace_a, "a: its own"),
+            line("a.livekit.cloud", &trace_same, "same project: subscribed false"),
+            line("a.livekit.cloud", &trace_same, "same project: subscribed true"),
+            line("b.livekit.cloud", &trace_other, "other project: subscribed false"),
+            line("b.livekit.cloud", &trace_other, "other project: subscribed true"),
+        ];
+        expected.sort();
+        assert_eq!(collector.lines(), expected);
+    }
+
+    /// A room with no session starts inside the work of room `a`: one that never enrolled, and
+    /// one whose pipeline stopped. Its startup and the tasks that it starts are not work of
+    /// `a`. No line of them is reported, and `a` reports again afterward.
+    #[tokio::test]
+    async fn a_room_with_no_session_does_not_work_for_its_caller() {
+        let (telemetry, collector, exporter) = collected();
+        let a = room_at(&telemetry, "wss://a.livekit.cloud");
+        let trace_a = scope(&a).trace_id();
+        let (stopped, stopped_exporter) = pipeline();
+        let retired = room_on(&stopped);
+        drop(stopped_exporter);
+
+        for (name, room) in [("never enrolled", RoomTelemetry::default()), ("retired", retired)] {
+            let startup = room.clone().in_context(async move {
+                warn!("{name}: inline");
+                let task = crate::logging::spawn(async move {
+                    warn!("{name}: task");
+                    joined(crate::logging::spawn(async move { warn!("{name}: task of a task") }))
+                        .await;
+                });
+                joined(task).await;
+            });
+            let work_of_a = a.clone().in_context(async move {
+                startup.await;
+                warn!("a: after {name}");
+            });
+            work_of_a.await;
+            assert!(!room.enrolled(), "{name}: the room has no session");
+        }
+        drain(&telemetry, [exporter]).await;
+
+        let of_a = |text: &str| ("a.livekit.cloud".to_owned(), trace_a.clone(), text.to_owned());
+        assert_eq!(collector.lines(), [of_a("a: after never enrolled"), of_a("a: after retired")]);
     }
 
     #[test]

@@ -309,7 +309,7 @@ mod tests {
 
         let q_send = q.clone();
         let f_sent = f.clone();
-        tokio::spawn(async move {
+        crate::logging::spawn(async move {
             q_send.send(f_sent);
         });
 
