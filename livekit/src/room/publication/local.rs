@@ -82,7 +82,7 @@ impl LocalTrackPublication {
 
     pub(crate) fn update_publish_options(&self, opts: TrackPublishOptions) {
         let mut info = self.inner.info.write();
-        if !self.inner.revision.is_terminal() {
+        if !self.inner.signal.is_terminal() {
             info.publish_options = Some(opts);
         }
     }
@@ -92,7 +92,7 @@ impl LocalTrackPublication {
     }
 
     pub fn mute(&self) {
-        if self.inner.revision.is_terminal() {
+        if self.inner.signal.is_terminal() {
             return;
         }
         if let Some(track) = self.track() {
@@ -105,7 +105,7 @@ impl LocalTrackPublication {
     }
 
     pub fn unmute(&self) {
-        if self.inner.revision.is_terminal() {
+        if self.inner.signal.is_terminal() {
             return;
         }
         if let Some(track) = self.track() {

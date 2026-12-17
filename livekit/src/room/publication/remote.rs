@@ -267,7 +267,7 @@ impl RemoteTrackPublication {
 
         {
             let mut info = self.inner.info.write();
-            if self.inner.revision.is_terminal() {
+            if self.inner.signal.is_terminal() {
                 return;
             }
             info.desired = Some(subscribed);
@@ -300,7 +300,7 @@ impl RemoteTrackPublication {
     /// optimize for uninterrupted video.
     ///
     pub fn set_video_quality(&self, quality: VideoQuality) {
-        if self.inner.revision.is_terminal() {
+        if self.inner.signal.is_terminal() {
             return;
         }
         if !self.simulcasted() {
@@ -322,7 +322,7 @@ impl RemoteTrackPublication {
     /// The setting is kept across resubscriptions and changes without renegotiation.
     /// [`FecProtection::DISABLED`], the default, stops the repairs.
     pub fn set_fec_protection(&self, protection: FecProtection) {
-        if self.inner.revision.is_terminal() {
+        if self.inner.signal.is_terminal() {
             return;
         }
         if self.kind() != TrackKind::Video {
@@ -350,7 +350,7 @@ impl RemoteTrackPublication {
     }
 
     pub fn set_enabled(&self, enabled: bool) {
-        if self.inner.revision.is_terminal() {
+        if self.inner.signal.is_terminal() {
             return;
         }
         // Capture once: unsubscribe can remove the track between separate presence/read queries.
@@ -376,7 +376,7 @@ impl RemoteTrackPublication {
     }
 
     pub fn update_video_dimensions(&self, dimension: TrackDimension) {
-        if self.inner.revision.is_terminal() {
+        if self.inner.signal.is_terminal() {
             return;
         }
         if self.is_subscribed() {
@@ -399,11 +399,21 @@ impl RemoteTrackPublication {
 
     pub fn subscription_status(&self) -> SubscriptionStatus {
         let info = self.inner.info.read();
-        SubscriptionStatus::from_subscription(info.desired.unwrap_or(false), info.track.is_some())
+        if !info.desired.unwrap_or(false) {
+            SubscriptionStatus::Unsubscribed
+        } else if info.track.is_none() {
+            SubscriptionStatus::Desired
+        } else {
+            SubscriptionStatus::Subscribed
+        }
     }
 
     pub fn permission_status(&self) -> PermissionStatus {
-        PermissionStatus::from_allowed(self.is_allowed())
+        if self.is_allowed() {
+            PermissionStatus::Allowed
+        } else {
+            PermissionStatus::NotAllowed
+        }
     }
 
     pub fn is_subscribed(&self) -> bool {

@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use crate::e2ee::EncryptionType;
-use crate::observation::{Observed, StateRevision, StateSnapshot};
+use crate::observation::{ChangeSignal, Changes, Observed};
 
 pub use crate::utils::take_cell::TakeCell;
 use bmrng::unbounded::UnboundedRequestReceiver;
@@ -556,7 +556,7 @@ pub(crate) struct RoomSession {
     rtc_engine: Arc<RtcEngine>,
     sid_promise: Promise<RoomSid>,
     /// Counts the writes of `info`.
-    revision: Arc<StateRevision>,
+    signal: Arc<ChangeSignal>,
     info: Observed<RoomInfo>,
     dispatcher: Dispatcher<RoomEvent>,
     options: RoomOptions,
@@ -866,7 +866,7 @@ impl Room {
         let (outgoing_stream_manager, packet_rx) = ds::outgoing::Manager::new();
 
         let room_info = join_response.room.unwrap();
-        let revision = Arc::new(StateRevision::default());
+        let signal = Arc::new(ChangeSignal::default());
         let inner = Arc::new(RoomSession {
             sid_promise: Promise::new(),
             info: Observed::new(
@@ -885,9 +885,9 @@ impl Room {
                     lossy_dc_options: Default::default(),
                     reliable_dc_options: Default::default(),
                 },
-                &revision,
+                &signal,
             ),
-            revision,
+            signal,
             remote_participants: Default::default(),
             active_speakers: Default::default(),
             options: options.clone(),
@@ -1097,7 +1097,7 @@ impl Room {
     /// Returns when the room ended: after a close, or after the server disconnected it.
     /// This wait starts no close. A caller can drop it and wait again.
     pub async fn closed(&self) {
-        self.inner.revision.finished().await
+        self.inner.signal.finished().await
     }
 
     pub async fn simulate_scenario(&self, scenario: SimulateScenario) -> EngineResult<()> {
@@ -1167,21 +1167,10 @@ impl Room {
         sid.unwrap()
     }
 
-    /// The values of the room at one revision. Participants are not part of it: read them with
-    /// [`Self::remote_participants`] and follow them through the room events.
-    pub fn observed_state(&self) -> StateSnapshot<RoomInfo> {
-        let info = self.inner.info.read();
-        self.inner.revision.snapshot(info.clone())
-    }
-
-    /// Returns the state when its revision is not `since`, and `None` after the room ended.
-    /// A wait can skip intermediate states. It starts no task and keeps no queue.
-    pub async fn state_did_change(&self, since: Option<u64>) -> Option<StateSnapshot<RoomInfo>> {
-        if self.inner.revision.wait(since).await {
-            Some(self.observed_state())
-        } else {
-            None
-        }
+    /// The changes of [`Self::info`], for one reader. It ends when the room ended.
+    /// Participants are not part of it: follow them through the room events.
+    pub fn changes(&self) -> Changes {
+        self.inner.signal.changes()
     }
 
     /// Returns a coherent snapshot of the current room information.
@@ -1496,7 +1485,7 @@ impl RoomSession {
         Participant::Local(self.local_participant.clone()).finish_observation();
         // The `info` lock is held, so no write crosses the end. The wake comes after the unlock.
         let info = self.info.read();
-        let ended = self.revision.mark_finished();
+        let ended = self.signal.mark_finished();
         drop(info);
         drop(ended);
         self.dispatcher.clear();
@@ -1935,7 +1924,7 @@ impl RoomSession {
 
     fn handle_room_update(self: &Arc<Self>, room: proto::Room) {
         let mut info = self.info.write();
-        if self.revision.is_terminal() {
+        if self.signal.is_terminal() {
             return;
         }
         let old_metadata = std::mem::replace(&mut info.metadata, room.metadata.clone());
@@ -2355,7 +2344,7 @@ impl RoomSession {
         threshold: u64,
     ) {
         let mut info = self.info.write();
-        if self.revision.is_terminal() {
+        if self.signal.is_terminal() {
             return;
         }
         match kind {
@@ -2918,7 +2907,7 @@ mod ordered_state_tests {
         task::{Context, Wake, Waker},
     };
 
-    // Pause at the wake of the revision, after the state unlock. In the broken implementation
+    // Pause at the wake of the change signal, after the state unlock. In the broken implementation
     // the plain channel enqueue has not happened yet, making the race deterministic.
     struct PauseWake {
         entered: sync_mpsc::SyncSender<()>,
@@ -2977,7 +2966,7 @@ mod ordered_state_tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore = "requires a local LiveKit server"]
-    async fn observation_connection_event_precedes_revision_wake_and_disconnect() {
+    async fn connection_event_precedes_the_change_wake_and_the_disconnect() {
         let token = AccessToken::with_api_key("devkey", "secret")
             .with_identity("ordered-state")
             .with_grants(VideoGrants {
@@ -2991,14 +2980,15 @@ mod ordered_state_tests {
         let (room, _) = Room::connect(&url, &token, Default::default()).await.unwrap();
         room.inner.update_connection_state(ConnectionState::Reconnecting);
         let mut events = room.subscribe();
-        let revision = room.observed_state().revision;
+        let mut changes = room.changes();
+        assert!(changes.next().await);
         let (entered_tx, entered_rx) = sync_mpsc::sync_channel(1);
         let (resume_tx, resume_rx) = sync_mpsc::sync_channel(1);
         let waker = Waker::from(Arc::new(PauseWake {
             entered: entered_tx,
             resume: std::sync::Mutex::new(resume_rx),
         }));
-        let mut wait = std::pin::pin!(room.state_did_change(Some(revision)));
+        let mut wait = std::pin::pin!(changes.next());
         assert!(wait.as_mut().poll(&mut Context::from_waker(&waker)).is_pending());
         let inner = room.inner.clone();
         let connected =

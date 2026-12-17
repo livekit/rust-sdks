@@ -19,11 +19,11 @@
 //! membership and teardown:
 //! - [`Room`] is the core room. Its commands are the core commands, run on the FFI runtime.
 //! - [`FfiRoomEvents`] pulls the core events in core order.
-//! - State is pulled, not queued: `observation` returns the latest values of one object, and
-//!   [`NativeStateWait`] waits for a newer revision. Intermediate values can be skipped.
+//! - State is pulled, not queued: a getter returns the latest values of one object, and an
+//!   [`FfiChanges`] waits for the next change. Intermediate values can be skipped.
 //! - Teardown is [`Room::close`]. The core closes a room that is dropped without it.
 //!
-//! Native WebRTC properties stay Rust-mediated live queries outside revisions.
+//! Native WebRTC properties stay live queries. They signal no change.
 
 use std::{collections::HashMap, future::Future, sync::Arc};
 
@@ -95,7 +95,7 @@ pub async fn connect_room(
     url: String,
     token: String,
     options: FfiRoomOptions,
-    cancel: Arc<NativeStateWait>,
+    cancel: Arc<FfiCancellation>,
 ) -> Result<FfiRoomConnection, FfiRoomError> {
     let options: RoomOptions = options.try_into()?;
     // Not aborted on cancel. The core bounds the attempt, and its result closes when dropped.
@@ -103,7 +103,7 @@ pub async fn connect_room(
         .async_runtime
         .spawn(async move { Room::connect(&url, &token, options).await });
     let (room, mut events) = cancel
-        .until_cancelled(async { Some(connecting.await.expect("connect panicked")) })
+        .until_cancelled(async { connecting.await.expect("connect panicked") })
         .await
         .ok_or(FfiRoomError::Cancelled)??;
 

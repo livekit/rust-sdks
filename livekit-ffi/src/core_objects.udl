@@ -1,17 +1,28 @@
 namespace livekit_ffi {};
 
-// Core handles retain identity and terminal observations without a second object model.
+// The core objects themselves. `info`, `values` and `is_ended` are the core getters.
+// `observe` returns the core `changes()` as a foreign object: wait on it, then read.
 [Remote]
 interface Participant {
-    NativeParticipantState observation();
+    /// The values of this participant, read together.
+    ParticipantInfo info();
+    /// The changes of `info`, for one reader. It ends when the participant left.
+    FfiChanges observe();
     ParticipantIdentity identity();
     float audio_level();
     boolean is_local();
 };
-// Effective mute samples the live local child; observation retains stored publication mute.
+// `is_muted` reads the track of a local publication. `values().muted` is the stored value.
 [Remote]
 interface TrackPublication {
-    NativePublicationState observation();
+    /// The values of this publication, read together.
+    PublicationValues values();
+    /// The subscribed track of a remote publication, or the track of a local one.
+    Track? current_track();
+    /// The changes of `values` and `current_track`, for one reader.
+    FfiChanges observe();
+    /// Whether this publication ended. An ended publication rejects each command.
+    boolean is_ended();
     TrackSid sid();
     boolean is_muted();
     boolean is_remote();
@@ -26,10 +37,13 @@ interface TrackPublication {
     [Async, Self=ByArc, Throws=FfiRoomError]
     void set_video_dimensions(u32 width, u32 height);
 };
-// Enabled/codec are native live queries, outside state revisions.
+// `is_enabled` and the codec are live WebRTC queries. They signal no change.
 [Remote]
 interface Track {
-    NativeTrackState observation();
+    /// The values that the core owns for this track, read together.
+    TrackValues values();
+    /// The changes of `values`, for one reader. A local track does not end with its room.
+    FfiChanges observe();
     boolean is_enabled();
     boolean is_remote();
     u32? codec_clock_rate();
@@ -39,8 +53,10 @@ interface Track {
 // Each async command runs on the FFI runtime and fails with `Closed` after the room ended.
 [Remote]
 interface Room {
-    /// Room values at one room revision. Membership comes through the events.
-    NativeRoomObservation observation();
+    /// The values of the room, read together. Membership comes through the events.
+    RoomInfo info();
+    /// The changes of `info`, for one reader. It ends when the room ended.
+    FfiChanges observe();
     /// The local participant. It stays valid after the room closed.
     Participant local();
 
@@ -99,7 +115,11 @@ interface Room {
     void unregister_rpc_method(string method);
 };
 
-[External="livekit_ffi"] typedef record NativeRoomObservation;
+[External="livekit"] typedef record RoomInfo;
+[External="livekit"] typedef record TrackValues;
+[External="livekit_ffi"] typedef record ParticipantInfo;
+[External="livekit_ffi"] typedef record PublicationValues;
+[External="livekit_ffi"] typedef interface FfiChanges;
 [External="livekit_ffi"] typedef record NativeDataPublishOptions;
 [External="livekit_ffi"] typedef record ParticipantTrackPermission;
 [External="livekit_ffi"] typedef record NativeEncryptionStatus;
@@ -137,9 +157,3 @@ interface Room {
 [External="livekit"] typedef enum AudioTrackFeature;
 [External="livekit_ffi"] typedef enum PacketTrailerFeature;
 [External="livekit"] typedef enum StreamState;
-[External="livekit_ffi"] typedef enum SubscriptionStatus;
-[External="livekit_ffi"] typedef enum PermissionStatus;
-
-[External="livekit_ffi"] typedef record NativeParticipantState;
-[External="livekit_ffi"] typedef record NativePublicationState;
-[External="livekit_ffi"] typedef record NativeTrackState;

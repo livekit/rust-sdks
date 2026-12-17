@@ -14,7 +14,7 @@
 
 use std::{fmt::Debug, sync::Arc};
 
-use crate::observation::{Observed, StateRevision, StateSnapshot};
+use crate::observation::{ChangeSignal, Changes, Observed};
 use libwebrtc::enum_dispatch;
 use libwebrtc::{prelude::*, stats::RtcStats};
 use livekit_protocol::{self as proto};
@@ -139,11 +139,11 @@ impl Track {
         }
     }
 
-    /// Core-owned values only. Enabled/codec parameters remain Rust-mediated live native queries.
-    pub fn observed_state(&self) -> StateSnapshot<TrackValues> {
-        let inner = self.observation_inner();
-        let info = inner.info.read();
-        inner.revision.snapshot(TrackValues {
+    /// The values that the core owns for this track, read together. Enabled and codec
+    /// parameters are live WebRTC queries and are not part of it.
+    pub fn values(&self) -> TrackValues {
+        let info = self.observation_inner().info.read();
+        TrackValues {
             sid: info.sid.clone(),
             name: info.name.clone(),
             kind: info.kind,
@@ -151,16 +151,12 @@ impl Track {
             stream_state: info.stream_state,
             muted: info.muted,
             audio_features: info.audio_features.clone(),
-        })
+        }
     }
 
-    /// Waits independently for core-owned state; reconnect does not reset its revision.
-    pub async fn state_did_change(&self, since: Option<u64>) -> Option<StateSnapshot<TrackValues>> {
-        if self.observation_inner().revision.wait(since).await {
-            Some(self.observed_state())
-        } else {
-            None
-        }
+    /// The changes of [`Self::values`], for one reader. A reconnect does not end it.
+    pub fn changes(&self) -> Changes {
+        self.observation_inner().signal.changes()
     }
 
     pub(crate) fn same_instance(&self, other: &Self) -> bool {
@@ -168,11 +164,11 @@ impl Track {
     }
 
     pub(crate) fn finish_observation(&self) {
-        // Local tracks can be republished in another room and retain their lifetime/revision.
+        // Local tracks can be republished in another room and keep their lifetime and their readers.
         if self.is_remote() {
             let inner = self.observation_inner();
             let info = inner.info.read();
-            let changed = inner.revision.mark_finished();
+            let changed = inner.signal.mark_finished();
             drop(info);
             drop(changed);
         }
@@ -233,10 +229,10 @@ struct TrackInfo {
 }
 
 pub(super) struct TrackInner {
-    revision: Arc<StateRevision>,
+    signal: Arc<ChangeSignal>,
     info: Observed<TrackInfo>,
     rtc_track: MediaStreamTrack,
-    // Native resource ownership is independent of value revisions and terminal state.
+    // Native resource ownership is independent of the change signal and of the end.
     transceiver: RwLock<Option<RtpTransceiver>>,
     events: Mutex<TrackEvents>,
 }
@@ -247,7 +243,7 @@ pub(super) fn new_inner(
     kind: TrackKind,
     rtc_track: MediaStreamTrack,
 ) -> TrackInner {
-    let revision = Arc::new(StateRevision::default());
+    let signal = Arc::new(ChangeSignal::default());
     TrackInner {
         info: Observed::new(
             TrackInfo {
@@ -259,9 +255,9 @@ pub(super) fn new_inner(
                 muted: false,
                 audio_features: Vec::new(),
             },
-            &revision,
+            &signal,
         ),
-        revision,
+        signal,
         rtc_track,
         transceiver: RwLock::new(None),
         events: Default::default(),
@@ -284,7 +280,7 @@ pub(super) fn set_muted(inner: &Arc<TrackInner>, track: &Track, muted: bool) {
 
     {
         let mut info = inner.info.write();
-        if inner.revision.is_terminal() {
+        if inner.signal.is_terminal() {
             return;
         }
         info.muted = muted;
@@ -301,7 +297,7 @@ pub(super) fn set_muted(inner: &Arc<TrackInner>, track: &Track, muted: bool) {
 
 pub(super) fn update_info(inner: &Arc<TrackInner>, _track: &Track, new_info: proto::TrackInfo) {
     let mut info = inner.info.write();
-    if inner.revision.is_terminal() {
+    if inner.signal.is_terminal() {
         return;
     }
     info.kind = TrackKind::try_from(new_info.r#type()).unwrap();

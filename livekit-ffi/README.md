@@ -224,16 +224,27 @@ Lifecycle is the lifecycle of the core room:
 
 `FfiRoomEvents` is the core event receiver. `next()` returns the next event, or `None` at
 the end. `cancel()` is synchronous and ends the stream. The queue is not bounded, as in the
-core. Events carry no revision: the consumer starts from the state of `connect_room` and
-applies each event. Values are read from the core on demand and can be newer than an event.
+core. The consumer starts from the state of `connect_room` and applies each event. Values are read from the core on demand and can be newer than an event.
 
 State has two reads. Membership (participants, publications, active speakers) comes through
-the events, in order. The values of one object come through `observation()`, which returns
-the core values with a revision and a `terminal` flag. A `NativeStateWait` waits for a
-revision that the caller did not see. A record holds values only, so no record repeats the
-membership.
+the events, in order. The values of one object come through a getter that returns a core
+record: `info()` on the room and on a participant, `values()` on a publication and on a
+track. A record holds values only, so no record repeats the membership.
 
-The readers (`next()` of events, `closed()`, the state waits) are polled in
+`observe()` returns an `FfiChanges`, the wait for the changes of one object. It holds no
+value and no queue:
+
+```text
+changes = participant.observe()
+while await changes.next() { apply(participant.info()) }
+```
+
+`next()` returns `true` when the object changed after the last call of this reader. The
+first call returns at once. Changes between two calls are one result. The end of the object
+is one last change, and then `next()` returns `false`. `cancel()` is synchronous and ends
+the reader.
+
+The readers (`next()` of events, `closed()`, `next()` of changes) are polled in
 place, on the thread of the caller. No task holds a value that a dropped call could lose.
 The core sends an event only after it released its state lock, so a waker can read the room.
 Each command still runs on the FFI runtime, because WebRTC can block during an ordinary poll
