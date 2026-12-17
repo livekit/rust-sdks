@@ -19,9 +19,9 @@
 //! pipeline stopped. A pipeline that another caller installed through `livekit-telemetry` gets
 //! no room. Call sites therefore need no `cfg`.
 
-use std::sync::Weak;
 #[cfg(feature = "telemetry")]
-use std::{collections::HashMap, future::Future, sync::Arc, time::Duration};
+use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{future::Future, sync::Weak};
 
 use livekit_protocol as proto;
 use livekit_signaling::SignalOptions;
@@ -195,6 +195,16 @@ impl RoomTelemetry {
     #[cfg(all(test, feature = "telemetry"))]
     pub(crate) fn enrolled(&self) -> bool {
         self.live().is_some()
+    }
+
+    /// Runs `future` as work of this room: the warnings and errors that it logs are reported
+    /// under the session of the room. A task that `future` spawns is outside that context.
+    pub async fn in_context<F: Future>(self, future: F) -> F::Output {
+        #[cfg(feature = "telemetry")]
+        if let Some(Session { scope, .. }) = self.live() {
+            return scope.in_context(future).await;
+        }
+        future.await
     }
 
     /// Dies with the session of the room. Unlike a hook, taking it releases nothing.

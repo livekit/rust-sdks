@@ -65,6 +65,9 @@ const SILENT: &str = "collector-silent.livekit.cloud";
 /// A LiveKit Cloud project that the LiveKit server of the end-to-end tests stands in for.
 #[cfg(feature = "__lk-e2e-test")]
 const LIVE: &str = "collector-live.livekit.cloud";
+/// A LiveKit Cloud project whose signal server refuses every upgrade, and whose region endpoint
+/// answers with [`MARKER`] where the region list belongs.
+const MALFORMED: &str = "collector-malformed.livekit.cloud";
 /// A server that is not LiveKit Cloud and refuses every join. Its room sends nothing.
 const SELF_HOSTED: &str = "collector-test.example.com";
 /// Text that only the answer of a server carries. It must never leave the device.
@@ -104,7 +107,8 @@ impl Upload {
 
 /// Every server of the tests. The collector keeps each upload, and every other HTTP request,
 /// such as the validation of a failed join, is refused with [`MARKER`] in the answer. The
-/// signal server of a project answers as the constant of that project says.
+/// signal server of a project answers as the constant of that project says. [`MALFORMED`]
+/// answers its HTTP requests as its constant says.
 #[derive(Default)]
 struct Servers {
     uploads: Mutex<Vec<Upload>>,
@@ -125,6 +129,12 @@ impl HttpClient for Servers {
             let upload = Upload { url, headers, body: body.unwrap_or_default() };
             self.uploads.lock().expect("lock").push(upload);
             return Ok(HttpResponse { status: 200, headers: Vec::new(), body: Vec::new() });
+        }
+        if url.starts_with(&format!("https://{MALFORMED}/")) {
+            // The validation of the failed join says nothing, so the region list is fetched.
+            let regions = url.contains("/settings/regions");
+            let body = if regions { format!(r#"{{"regions":"{MARKER}"}}"#) } else { String::new() };
+            return Ok(HttpResponse { status: 200, headers: Vec::new(), body: body.into_bytes() });
         }
         let refusal = format!("no permissions to access the room ({MARKER})");
         Ok(HttpResponse { status: 401, headers: Vec::new(), body: refusal.into_bytes() })
@@ -179,6 +189,33 @@ fn servers() -> &'static Arc<Servers> {
         livekit_net::set_ws_client(servers.clone());
         servers
     })
+}
+
+/// The logger of the application: it keeps each warning and error that the SDK logs.
+struct AppLog(Mutex<Vec<String>>);
+
+impl log::Log for AppLog {
+    fn enabled(&self, metadata: &log::Metadata) -> bool {
+        metadata.level() <= log::Level::Warn
+    }
+
+    fn log(&self, record: &log::Record) {
+        if self.enabled(record.metadata()) && record.target().starts_with("livekit") {
+            self.0.lock().expect("lock").push(record.args().to_string());
+        }
+    }
+
+    fn flush(&self) {}
+}
+
+/// The lines that the application logged so far, with its logger installed on first use.
+fn app_log() -> Vec<String> {
+    static LOG: OnceLock<AppLog> = OnceLock::new();
+    let log = LOG.get_or_init(|| AppLog(Mutex::new(Vec::new())));
+    if log::set_logger(log).is_ok() {
+        log::set_max_level(log::LevelFilter::Warn);
+    }
+    log.0.lock().expect("lock").clone()
 }
 
 /// Held by the running test: the pipeline is one per process.
@@ -315,16 +352,18 @@ fn assert_cancelled(span: &Span) {
 }
 
 /// A Cloud room whose join stays pending keeps its project an active destination. A room on a
-/// self-hosted server and a room of another project fail their joins meanwhile, each with a
-/// token of its own.
+/// self-hosted server and the rooms of two other projects fail their joins meanwhile, each
+/// with a token of its own.
 #[tokio::test(flavor = "multi_thread")]
 async fn joins_that_fail_or_are_dropped_reach_only_the_project_of_their_room() {
     let _pipeline = PIPELINE.lock().await;
     let servers = servers();
+    let logged_before = app_log().len();
     let telemetry = telemetry::start(TelemetryOptions::default()).expect("start");
     let silent = token("key", "secret", "room", "silent");
     let refusing = token("key", "secret", "room", "refusing");
     let self_hosted = token("key", "secret", "room", "self-hosted");
+    let malformed = token("key", "secret", "room", "malformed");
 
     let silent_url = format!("wss://{SILENT}");
     let mut pending = Box::pin(join(&silent_url, &silent, 1));
@@ -336,6 +375,7 @@ async fn joins_that_fail_or_are_dropped_reach_only_the_project_of_their_room() {
         assert!(error.to_string().contains(MARKER), "{error}");
         let error = refused_join(&format!("wss://{REFUSING}"), &refusing, 2).await;
         assert!(error.to_string().contains(MARKER), "{error}");
+        refused_join(&format!("wss://{MALFORMED}"), &malformed, 0).await;
     };
     tokio::select! {
         joined = &mut pending => panic!("the silent server answered: {:?}", joined.err()),
@@ -345,7 +385,8 @@ async fn joins_that_fail_or_are_dropped_reach_only_the_project_of_their_room() {
     drop(pending);
 
     let uploads = collected(telemetry).await;
-    assert_destinations(&uploads, &[(SILENT, &silent), (REFUSING, &refusing)], &[MARKER]);
+    let rooms = [(SILENT, &*silent), (REFUSING, &*refusing), (MALFORMED, &*malformed)];
+    assert_destinations(&uploads, &rooms, &[MARKER]);
 
     // The dropped join ended `cancelled`, and so did its publish. The publisher connection
     // exists before the join, and no checkpoint follows: the server never answered.
@@ -377,13 +418,61 @@ async fn joins_that_fail_or_are_dropped_reach_only_the_project_of_their_room() {
         assert_eq!(publish.trace_id, connect.trace_id, "one room, one trace");
     }
 
-    // Three rooms joined and two reported: the room on the self-hosted server sent nothing.
+    // The room on the self-hosted server sent nothing, so its spans are in no upload. These
+    // two projects have the spans of their own rooms.
     assert_eq!(dropped.len() + refused.len(), 5, "one span per join and per publish");
+    assert_eq!(spans(&uploads, MALFORMED).len(), 1, "a join with no track");
     // No room was ever connected, so none reports a disconnect.
-    for project in [SILENT, REFUSING] {
+    for project in [SILENT, REFUSING, MALFORMED] {
         let records = log_records(&uploads, project);
         assert!(records.iter().all(|record| record.event_name != "lk.room.disconnected"));
     }
+
+    // The warnings of a refused join. The application reads both in its own log, for the room
+    // on the self-hosted server and for the room of the project, with what the server answered.
+    let upgrade = "signal connection failed on v1 path: Handshake { status: 401 }";
+    let rejected = "authentication rejected during connect (signal failure: client error: 401 \
+                    Unauthorized - ";
+    let local = app_log().split_off(logged_before);
+    let logged = |start: &str| local.iter().filter(|line| line.starts_with(start)).count();
+    assert_eq!((logged(upgrade), logged(rejected)), (3, 2), "per refused join, per rejection");
+    let answered = local.iter().filter(|line| line.contains(MARKER)).count();
+    assert_eq!(answered, 3, "the application reads the answer: {local:?}");
+    // Only the room of the project reports them, each once, to its own project. The line with
+    // no answer of a server arrives as the application reads it. The other line keeps the
+    // status of the answer, and `assert_destinations` found no text of the answer.
+    let reported = |project: &str| -> Vec<String> {
+        let records = log_records(&uploads, project);
+        let lines = records.iter().filter(|record| record.event_name.is_empty());
+        let bodies = lines.filter_map(|record| match record.body.as_ref()?.value.as_ref()? {
+            Value::StringValue(body) => Some(body.clone()),
+            _ => None,
+        });
+        bodies.collect()
+    };
+    assert_eq!(
+        reported(REFUSING),
+        [upgrade.to_owned(), format!("{rejected}<redacted>); not retrying")]
+    );
+    assert_eq!(reported(SILENT), [] as [&str; 0], "the silent server refused nothing");
+
+    // The region endpoint of the third project answered with no region list, and the parser
+    // quotes that answer. The application reads the detail of the parser in its warning. The
+    // project of the room reads the kind of the fault and its position.
+    let fault = "failed to fetch region urls: failed to retrieve region info: malformed region \
+                 response (data error at line 1 column 31)";
+    let detail = format!(
+        r#"{fault}: invalid type: string "{MARKER}", expected a sequence at line 1 column 31; "#
+    );
+    assert_eq!(logged(&detail), 1, "the application reads the detail: {local:?}");
+    assert_eq!(
+        reported(MALFORMED),
+        [
+            upgrade.to_owned(),
+            "unexpected signal error: handshake error: 401 Unauthorized".to_owned(),
+            format!("{fault}; surfacing original connection error"),
+        ]
+    );
 }
 
 /// Publishes one more track of `room`, after its join.

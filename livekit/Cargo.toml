@@ -34,6 +34,7 @@ __rustls-tls = ["livekit-signaling/__rustls-tls"]
 # is collected until the application calls `livekit::telemetry::start`.
 telemetry = [
     "dep:livekit-telemetry",
+    "livekit-telemetry/context",
     "dep:os_info",
     "dep:device-info",
     "livekit-signaling/telemetry",

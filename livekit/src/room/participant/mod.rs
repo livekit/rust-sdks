@@ -427,7 +427,7 @@ pub(super) fn remove_publication(
         publication.on_unmuted(|_| {});
     } else {
         // shouldn't happen (internal)
-        log::warn!("could not find publication to remove: {:?}", sid);
+        warn!("could not find publication to remove: {:?}", sid);
     }
     drop(tracks);
 
@@ -462,7 +462,7 @@ pub(super) fn add_publication(
                             })
                             .await;
                         if let Err(e) = engine_request {
-                            log::error!("could not mute track: {e:?}");
+                            error!("could not mute track: {e:?}");
                         }
                     });
                 }
@@ -488,7 +488,7 @@ pub(super) fn add_publication(
                             })
                             .await;
                         if let Err(e) = engine_request {
-                            log::error!("could not unmute track: {e:?}");
+                            error!("could not unmute track: {e:?}");
                         }
                     });
                 }
