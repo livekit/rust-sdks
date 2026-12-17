@@ -608,6 +608,9 @@ impl RtcSession {
         let mut signal_options = options.signal_options.clone();
         signal_options.cancellation_token = Default::default();
         connect_span.report_signaling(&mut signal_options);
+        // The copy above reports the join. The session keeps `options` for as long as it
+        // lives, and must not hold a connect span of the caller that long.
+        options.signal_options.release_connect_span();
         let connected = SignalClient::connect(
             url,
             token,

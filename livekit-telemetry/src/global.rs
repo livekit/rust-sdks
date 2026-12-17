@@ -214,43 +214,6 @@ fn install_locked(
     previous.map(|p| p.telemetry).filter(|p| !Arc::ptr_eq(&p.shared, &shared))
 }
 
-/// Why [`install_if_vacant`] did not install a pipeline. Each case hands the pipeline back.
-pub enum Refused {
-    /// [`disable`] opted the process out: the pipeline is revoked, purged and cancelled, as
-    /// [`install`] refuses it.
-    Disabled(Telemetry),
-    /// Another pipeline is installed. Nothing changed: the pipeline is not registered, and its
-    /// exporter has not been told to stop.
-    Occupied(Telemetry),
-}
-
-impl std::fmt::Debug for Refused {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::Disabled(_) => "Disabled",
-            Self::Occupied(_) => "Occupied",
-        })
-    }
-}
-
-/// [`install`] only while no pipeline is installed, checked and installed as one step: a
-/// concurrent install or opt-out cannot slip between. Never replaces a pipeline, so it never
-/// returns one to shut down.
-pub fn install_if_vacant(
-    telemetry: Telemetry,
-    instruments: Vec<Arc<dyn TelemetryInstrument>>,
-) -> Result<(), Refused> {
-    let lifecycle = lifecycle();
-    if !is_disabled() && current().is_some() {
-        return Err(Refused::Occupied(telemetry));
-    }
-    // Vacant, so a pipeline that comes back is this one, refused by the opt-out.
-    match install_locked(lifecycle, telemetry, instruments) {
-        None => Ok(()),
-        Some(refused) => Err(Refused::Disabled(refused)),
-    }
-}
-
 /// Why [`install_new_if_vacant`] built no pipeline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NotInstalled {
@@ -260,10 +223,11 @@ pub enum NotInstalled {
     Occupied,
 }
 
-/// [`install_if_vacant`] for a pipeline that does not exist yet. `build` runs only once the slot
-/// is vacant and the process is not opted out, under the lifecycle lock. A configuration that
-/// loses the slot to a concurrent [`install`] therefore never opens its storage directory, and
-/// one that wins it is registered for later opt-outs in the same step.
+/// Builds and installs a pipeline only while no pipeline is installed. Unlike [`install`], it
+/// never replaces a pipeline. `build` runs only once the slot is vacant and the process is not
+/// opted out, under the lifecycle lock. A configuration that loses the slot to a concurrent
+/// [`install`] therefore never opens its storage directory, and one that wins it is registered
+/// for later opt-outs in the same step.
 ///
 /// Every lifecycle operation waits for `build`: keep it short, and call none of them from it.
 pub fn install_new_if_vacant(
@@ -528,7 +492,7 @@ pub async fn shutdown() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::telemetry::tests::{test_config, FakeTransport};
+    use crate::telemetry::tests::{bounded, test_config, FakeTransport};
     use std::{fs, future::Future};
 
     #[tokio::test(start_paused = true)]
@@ -939,7 +903,7 @@ mod tests {
         assert!(!refuse_configuration(Some(&dir.to_string_lossy())), "not opted out");
         // The opt-out would wait for an exporter that is held but never runs.
         drop(owner_exporter);
-        let erased = disable().await;
+        let erased = bounded(disable()).await;
         let left = kept.exists();
         reset_for_test();
         fs::remove_dir_all(&dir).unwrap();
@@ -969,35 +933,6 @@ mod tests {
         drop(disable());
         let disabled = install_new_if_vacant(unbuilt, Vec::new()).map(drop);
         assert_eq!(disabled, Err(NotInstalled::Disabled));
-        assert!(!is_installed());
-        reset_for_test();
-    }
-
-    #[tokio::test]
-    async fn install_if_vacant_never_replaces_and_hands_back_a_refusal() {
-        let _global = TEST_LOCK.lock().await;
-        reset_for_test();
-        assert!(!is_installed());
-        let (first, _first_exporter) = Telemetry::new(test_config(), FakeTransport::scripted([]));
-        install_if_vacant(first.clone(), Vec::new()).expect("vacant");
-        assert!(is_installed());
-
-        let (second, _second_exporter) = Telemetry::new(test_config(), FakeTransport::scripted([]));
-        let Err(Refused::Occupied(back)) = install_if_vacant(second.clone(), Vec::new()) else {
-            panic!("an installed pipeline is not replaced");
-        };
-        assert!(Arc::ptr_eq(&back.shared, &second.shared));
-        assert!(!second.shared.revoked(), "an occupied refusal leaves the pipeline alone");
-        let installed = current().expect("still installed");
-        assert!(Arc::ptr_eq(&installed.shared, &first.shared));
-
-        drop(disable());
-        let (third, _third_exporter) = Telemetry::new(test_config(), FakeTransport::scripted([]));
-        let Err(Refused::Disabled(back)) = install_if_vacant(third.clone(), Vec::new()) else {
-            panic!("the opt-out refuses");
-        };
-        assert!(Arc::ptr_eq(&back.shared, &third.shared));
-        assert!(third.shared.revoked(), "a disabled refusal revokes the pipeline");
         assert!(!is_installed());
         reset_for_test();
     }

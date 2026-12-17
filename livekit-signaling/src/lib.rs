@@ -2238,7 +2238,14 @@ mod tests {
 
         let refused =
             SignalClient::connect("wss://unauthorized-span.test", "t", options.clone(), None);
-        assert!(refused.await.is_err());
+        let refused = tokio::time::timeout(Duration::from_secs(5), refused)
+            .await
+            .expect("the refused connect did not end");
+        assert!(
+            matches!(refused, Err(SignalError::Client(StatusCode::UNAUTHORIZED, _))),
+            "expected the 401 of the mock, got {:?}",
+            refused.err()
+        );
         assert!(!span.describe().contains("ws_open"), "a refused upgrade opens nothing");
 
         let cancel = options.cancellation_token.clone();

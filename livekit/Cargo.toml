@@ -115,4 +115,4 @@ rand = { workspace = true }
 livekit-net = { workspace = true }
 async-trait = "0.1"
 flate2 = "1"
-opentelemetry-proto = { version = "0.32", default-features = false, features = ["logs", "trace", "gen-tonic-messages"] }
+opentelemetry-proto = { version = "0.32", default-features = false, features = ["trace", "logs", "gen-tonic-messages"] }
