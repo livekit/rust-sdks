@@ -63,6 +63,9 @@ pub static HTTP_REQUESTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// Every URL the mock's WebSocket client dialed. Shared like [`HTTP_REQUESTS`].
 pub static WS_CONNECTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
+/// Every URL in [`WS_CONNECTS`] with the `Authorization` header of its dial.
+pub static WS_DIALS: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+
 // ---------------------------------------------------------------------------
 // MockConn: yields one canned Pong frame then None
 // ---------------------------------------------------------------------------
@@ -167,10 +170,15 @@ impl WsClient for MockTransport {
     async fn connect(
         &self,
         url: String,
-        _headers: Vec<Header>,
+        headers: Vec<Header>,
         _timeout_ms: u64,
     ) -> Result<WsConnectResult, TransportError> {
         WS_CONNECTS.lock().unwrap().push(url.clone());
+        let credential = headers.into_iter().find(|h| h.name == "Authorization");
+        WS_DIALS
+            .lock()
+            .unwrap()
+            .push((url.clone(), credential.map(|h| h.value).unwrap_or_default()));
         if url.contains("silent") {
             return Ok(WsConnectResult { connection: Arc::new(SilentConn::new(url)) });
         }

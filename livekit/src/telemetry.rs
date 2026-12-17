@@ -31,8 +31,9 @@
 //! - What a server answered to a refused request stays on the device. The application reads it
 //!   in the error and in its own log. The reported line keeps the status and has `<redacted>`
 //!   in place of the answer, as in `client error: 401 Unauthorized - <redacted>`.
-//! - The arguments of a line are evaluated once, also when the logger of the application skips
-//!   the line. The line is formatted for telemetry only when its room reports.
+//! - The arguments of a line are evaluated once when the logger of the application or the
+//!   session of its room takes the line, and not at all when both refuse it. The line is
+//!   formatted for telemetry only when its room reports.
 //!
 //! ```
 //! # #[tokio::main]
