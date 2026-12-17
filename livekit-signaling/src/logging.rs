@@ -33,6 +33,9 @@ pub(crate) const REDACTED: &str = "<redacted>";
 /// What a server answered, as an error carries it. The application reads the text, in the
 /// error and in the line that its logger receives. The copy of a line that telemetry formats
 /// has [`REDACTED`] in its place.
+///
+/// A line must format the error itself, as in `warn!("refused: {err}")`. Text that is built
+/// before the line, such as with `to_string`, is built for the application and has the answer.
 pub(crate) struct ServerText<'a>(pub &'a str);
 
 impl ServerText<'_> {

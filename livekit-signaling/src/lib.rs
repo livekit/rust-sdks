@@ -573,7 +573,7 @@ impl SignalClient {
             Err(err) => {
                 // fallback to region urls
                 if matches!(&err, SignalError::Handshake { status } if status.as_u16() != 403) {
-                    error!("unexpected signal error: {}", err.to_string());
+                    error!("unexpected signal error: {err}");
                 }
 
                 // Fetching region URLs is best-effort. `fetch_region_urls`
