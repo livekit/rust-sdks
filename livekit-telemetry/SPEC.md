@@ -457,7 +457,14 @@ the token that the session last received in `set_server` are the server and the 
 the connection. A session of another server, another project or another room reports nothing of
 the connection, also from the moment its owner moves it, and a server change of a session waits
 for a line that is being queued. So a platform calls `set_server` before the connect and again
-with every refreshed token. The log forwarder (`log_forward_bootstrap`) feeds only the console
+with every refreshed token. Three cases follow from the same rule. A URL with no host names no
+server: the session keeps the project that it had, and reports nothing of the connection to that
+URL. A resume reports under the token that it dials with (`context::with_token`), also when the
+server refreshed the token after the resume began. After `disconnected`, a later `set_server`,
+such as a late token refresh, reports nothing until the session starts its next `lk.connect`
+span. The warnings that the pipeline raises while it queues a line, about a full queue or a
+flood, reach the logger of the host after the session lock is released, so that logger can call
+back into the session. The log forwarder (`log_forward_bootstrap`) feeds only the console
 of the platform: a forwarded entry does not say which room logged it, and its target is the choice of
 its caller, so the forwarder copies nothing to telemetry. For the same reason, platforms must
 not feed forwarded Rust log entries (what `log_forward_receive` returns) to `telemetry_log`,

@@ -191,7 +191,8 @@ mod tests {
                     .into_iter()
                     .flat_map(|resource| resource.scope_logs)
                     .flat_map(|scope| scope.log_records);
-                for record in records {
+                // An event with a name, such as the disconnect of a room, is no log line.
+                for record in records.filter(|record| record.event_name.is_empty()) {
                     let text = |value: Option<Value>| match value {
                         Some(Value::StringValue(text)) => text,
                         other => panic!("not text: {other:?}"),
@@ -262,8 +263,9 @@ mod tests {
     /// that connection: the same server and the same token. Then it arrives once, in the trace
     /// of that session, at the project of that server, with a token of that project. A session
     /// of another server, another project or another room reports nothing of the connection,
-    /// and neither does a session that its owner moved away before a resume, or that does not
-    /// have the token that the server refreshed. No line of the
+    /// and neither does a session that its owner moved away before a resume, that does not
+    /// have the token that the server refreshed, that got a late token after its room ended,
+    /// or that got a URL with no host after it reported to a project. No line of the
     /// self-hosted server, of a connection with no session or of a caller that names a target
     /// of the core leaves the device, and neither does the answer of a server or a token. The
     /// console gets every line in full.
@@ -341,6 +343,7 @@ mod tests {
             let token_a_no_session = token("dave", "room-1");
             let token_a_resumed = token("erin", "room-3");
             let token_a_refreshed = token("erin-refreshed", "room-3");
+            let token_a_moved = token("grace", "room-4");
             let token_b = token("bob", "room-1");
             let token_b_other = token("frank", "room-1");
             let token_hosted = token("heidi", "room-1");
@@ -421,6 +424,21 @@ mod tests {
             resumed.set_server(format!("wss://{A}"), token_a_refreshed.clone());
             resume(proto::signal_response::Message::StreamStateUpdate(Default::default())).await;
 
+            // The room of the session ends, and a token refresh arrives after that. The
+            // session has the server and the token of the connection again, and it is still
+            // out of its call: the line of the next resume goes to no project.
+            resumed.disconnected(livekit_telemetry::DisconnectReason::ClientInitiated);
+            resumed.set_server(format!("wss://{A}"), token_a_refreshed.clone());
+            resume(proto::signal_response::Message::Update(Default::default())).await;
+
+            // A session that reports to project A receives a URL with no host, and its owner
+            // connects to that URL with it. The URL names no server, so the session keeps the
+            // route of project A. The line of this connect goes to no project.
+            let moved = room(A, &token_a_moved);
+            moved.set_server("wss://".to_owned(), token_a_moved.clone());
+            let no_host = refused("", &token_a_moved, Some(&moved)).await;
+            assert!(matches!(no_host, SignalError::InvalidInput { .. }), "{no_host:?}");
+
             // The release of a signal session releases its telemetry session.
             drop(connected);
             for session in [&a, &b, &hosted, &resumed] {
@@ -462,7 +480,7 @@ mod tests {
             expected.push(line(A, &resumed, format!("{dropped}SpeakersChanged")));
             expected.push(line(A, &resumed, format!("{dropped}StreamStateUpdate")));
             expected.sort();
-            let tokens_of_a = [&*token_a, &*token_a_resumed, &*token_a_refreshed];
+            let tokens_of_a = [&*token_a, &*token_a_resumed, &*token_a_refreshed, &*token_a_moved];
             let received = collector.lines(&[(A, &tokens_of_a), (B, &[&*token_b])]);
             assert_eq!(received, expected);
             assert_ne!(a.trace_id(), resumed.trace_id(), "two rooms of a project, two traces");
@@ -482,10 +500,13 @@ mod tests {
                 "SpeakersChanged",
                 "ConnectionQuality",
                 "StreamStateUpdate",
+                "Update",
             ];
             for early in early {
                 assert_eq!(count(&format!("{dropped}{early}")), 1, "the resume of {early}");
             }
+            let no_host = "failed to fetch region urls: failed to parse the url: empty host";
+            assert_eq!(count(no_host), 1, "the connect to the URL with no host");
             assert_eq!(count(APP_TEXT), 2);
 
             let text = collector.text();
@@ -499,6 +520,7 @@ mod tests {
                 &token_a_no_session,
                 &token_a_resumed,
                 &token_a_refreshed,
+                &token_a_moved,
                 &token_b,
                 &token_b_other,
                 &token_hosted,
