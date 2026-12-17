@@ -50,8 +50,8 @@ core-modules = [
   "dep:async-trait",
   "dep:once_cell",
   "livekit-net/uniffi",
-  # The signal client reports its warnings and errors under `SignalOptions::telemetry`, and
-  # runs in the context of that session.
+  # The signal client reports its warnings and errors under the session that
+  # `connect_signal_session_reporting` receives, and runs in the context of that session.
   "livekit-signaling/telemetry",
   "livekit-telemetry/context",
   "livekit-telemetry/net",

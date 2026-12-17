@@ -450,9 +450,15 @@ masked for credentials the same way. Only log bodies are masked: event bodies an
 (`emit`, `emit_custom`, `set_attribute`, span attributes) are exported as given.
 
 On the `core-modules` surface of `livekit-ffi`, the signal client runs its connect and its
-resumes in the session that the platform passes as `SignalOptions.telemetry`, and reports
-nothing without one. The log forwarder (`log_forward_bootstrap`) feeds only the console of the
-platform: a forwarded entry does not say which room logged it, and its target is the choice of
+resumes in the session that the platform passes to `connect_signal_session_reporting`, and
+reports nothing after a plain `connect_signal_session`. The core does not trust that session to
+belong to the connection (`Scope::in_context_of`): a line is reported only while the server and
+the token that the session last received in `set_server` are the server and the current token of
+the connection. A session of another server, another project or another room reports nothing of
+the connection, also from the moment its owner moves it, and a server change of a session waits
+for a line that is being queued. So a platform calls `set_server` before the connect and again
+with every refreshed token. The log forwarder (`log_forward_bootstrap`) feeds only the console
+of the platform: a forwarded entry does not say which room logged it, and its target is the choice of
 its caller, so the forwarder copies nothing to telemetry. For the same reason, platforms must
 not feed forwarded Rust log entries (what `log_forward_receive` returns) to `telemetry_log`,
 which reports to the newest project of the process. `telemetry_log` is for the platform's own
