@@ -178,7 +178,10 @@ jobs:
         run: |
           cargo test --verbose --target ${{ matrix.target }} -p livekit --features telemetry --lib telemetry
           cargo test --verbose --target ${{ matrix.target }} -p livekit --features telemetry --doc telemetry
-          cargo test --verbose --target ${{ matrix.target }} -p livekit --features telemetry --test telemetry_collector_test
+          # Its live test joins the dev server that this job started.
+          cargo test --verbose --target ${{ matrix.target }} -p livekit --features telemetry,__lk-e2e-test --test telemetry_collector_test
+          # The workspace-wide run above covers this test without the feature.
+          cargo test --verbose --target ${{ matrix.target }} -p livekit --features telemetry,__lk-e2e-test --test engine_lifecycle_test test_caller_connect_span
           # Needs the dev server: a room that reports must still release its session at close.
           cargo test --verbose --target ${{ matrix.target }} -p livekit --features telemetry,__lk-e2e-test --test telemetry_test
 
