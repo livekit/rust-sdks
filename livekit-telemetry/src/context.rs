@@ -59,7 +59,8 @@ pub fn inherit<F: Future>(future: F) -> impl Future<Output = F::Output> {
 ///
 /// Without a session, the line is not reported. `body` is formatted only when the session
 /// takes the line: not when the line is below the log level of the pipeline, after an opt-out,
-/// or when the project of the session receives nothing.
+/// once the pipeline of the session stopped, or when the project of the session receives
+/// nothing.
 pub fn log(
     severity: Severity,
     logger: &str,
@@ -69,7 +70,7 @@ pub fn log(
 ) {
     // Outside a task, or in a task with no session, there is nothing to do.
     let _ = SESSION.try_with(|session| {
-        if session.telemetry.admits_log(severity, &session.state) {
+        if session.is_live() && session.telemetry.admits_log(severity, &session.state) {
             session.log(LogRecord::core(severity, logger, file, line, body));
         }
     });
@@ -85,7 +86,7 @@ mod tests {
     use crate::{
         destination::tests::granted,
         telemetry::tests::{bounded, records, start_cloud, test_config, FakeTransport},
-        LogSource,
+        LogSource, Telemetry,
     };
 
     fn line(body: &str) {
@@ -242,6 +243,13 @@ mod tests {
 
         cloud.in_context(async { report(Severity::Warn) }).await;
         assert_eq!(formatted.get(), 1, "the session took the line");
+
+        let (stopped, exporter) = Telemetry::new(test_config(), FakeTransport::scripted([]));
+        let late = stopped.begin_scope();
+        late.set_server("wss://a.livekit.cloud", &granted(3602));
+        drop(exporter);
+        late.in_context(async { report(Severity::Error) }).await;
+        assert_eq!(formatted.get(), 1, "a stopped pipeline takes no line");
 
         telemetry.shared.revoke();
         cloud.in_context(async { report(Severity::Error) }).await;

@@ -426,6 +426,10 @@ impl RemoteParticipant {
             let rtc_engine = self.inner.rtc_engine.clone();
             let psid = self.sid();
             move |publication, subscribed| {
+                if !subscribed {
+                    // A withdrawal before the track arrived has no unsubscribe to end its span.
+                    rtc_engine.telemetry().track_ended(&publication.sid());
+                }
                 let rtc_engine = rtc_engine.clone();
                 let psid = psid.clone();
                 crate::logging::spawn(async move {
