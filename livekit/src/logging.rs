@@ -14,8 +14,13 @@
 
 //! `warn!` and `error!` for this crate.
 //!
-//! Each one is the `log` macro of the same name. With the `telemetry` feature, the line also
-//! goes to the telemetry pipeline, whatever logger and level the application uses.
+//! Each one is the `log` macro of the same name, so the application keeps its logger and sees
+//! the same records. With the `telemetry` feature, the line is also reported to telemetry under
+//! the session of the room that the current task works for, whatever logger and level the
+//! application uses. A line from a task with no session is not reported.
+//!
+//! With the feature, the arguments of a line are evaluated once, also when `log` skips the line.
+//! The line is formatted once for each of the two that takes it.
 
 #[cfg(not(feature = "telemetry"))]
 macro_rules! log_and_report {
@@ -24,15 +29,15 @@ macro_rules! log_and_report {
     };
 }
 
-// The arguments are evaluated once. `log` and the pipeline each format the line only if they
-// take it.
+// `format_args!` evaluates the arguments, once. `log` and the session of the task each format
+// the line only if they take it.
 #[cfg(feature = "telemetry")]
 macro_rules! log_and_report {
     ($level:ident, $($arg:tt)+) => {
         match format_args!($($arg)+) {
             line => {
                 log::log!(log::Level::$level, "{}", line);
-                livekit_telemetry::global::log_core(
+                livekit_telemetry::context::log(
                     log::Level::$level.into(),
                     module_path!(),
                     Some(file!()),
@@ -56,4 +61,45 @@ macro_rules! error {
     ($($arg:tt)+) => {
         log_and_report!(Error, $($arg)+)
     };
+}
+
+#[cfg(all(test, feature = "telemetry"))]
+mod tests {
+    use std::{
+        fmt,
+        sync::{
+            atomic::{AtomicU32, Ordering},
+            Arc,
+        },
+    };
+
+    use livekit_telemetry::{NetTransport, Telemetry, TelemetryConfig};
+
+    /// Counts how often it is formatted.
+    struct Counted(Arc<AtomicU32>);
+
+    impl fmt::Display for Counted {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            f.write_str("boom")
+        }
+    }
+
+    /// The pipeline of the session is not installed for the process and its exporter never runs.
+    /// No test of this crate installs a logger. Only the session of the task can therefore
+    /// format these lines.
+    #[tokio::test]
+    async fn a_line_is_reported_under_the_session_of_its_task() {
+        let transport = NetTransport::from_registry().expect("the native HTTP client");
+        let (telemetry, _exporter) =
+            Telemetry::new(TelemetryConfig::default(), Arc::new(transport));
+        let session = telemetry.begin_scope();
+        let formatted = Arc::new(AtomicU32::new(0));
+
+        warn!("{}", Counted(formatted.clone()));
+        assert_eq!(formatted.load(Ordering::Relaxed), 0, "no session: the line is not built");
+
+        session.in_context(async { error!("{}", Counted(formatted.clone())) }).await;
+        assert_eq!(formatted.load(Ordering::Relaxed), 1, "the session took the line");
+    }
 }

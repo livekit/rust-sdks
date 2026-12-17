@@ -55,6 +55,9 @@ mod transport;
 /// Where batches go: server URL + token → ingest URL, grant, expiry, per-project routing.
 mod destination;
 
+/// The session that a task works for, for log lines.
+#[cfg(feature = "context")]
+pub mod context;
 /// The process pipeline: [`global::install`] once, then reach it anywhere.
 pub mod global;
 /// Credential masking for log lines.

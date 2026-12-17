@@ -659,7 +659,18 @@ impl Room {
     pub async fn connect(
         url: &str,
         token: &str,
+        options: RoomOptions,
+    ) -> RoomResult<(Self, mpsc::UnboundedReceiver<RoomEvent>)> {
+        let telemetry = RoomTelemetry::new(url, token);
+        telemetry.clone().in_context(Self::connect_reporting(url, token, options, telemetry)).await
+    }
+
+    /// [`Room::connect`], inside the telemetry context of the room.
+    async fn connect_reporting(
+        url: &str,
+        token: &str,
         mut options: RoomOptions,
+        telemetry: RoomTelemetry,
     ) -> RoomResult<(Self, mpsc::UnboundedReceiver<RoomEvent>)> {
         // TODO(theomonnom): move connection logic to the RoomSession
 
@@ -697,7 +708,6 @@ impl Room {
             EncryptionType::None => &publish_tracks,
             _ => &[],
         };
-        let telemetry = RoomTelemetry::new(url, token);
         let connect_span = telemetry.connect_span();
         let (rtc_engine, join_response, engine_events, pre_publish_receivers) =
             RtcEngine::connect_with_telemetry(

@@ -16,9 +16,12 @@
 
 /// `body` with credentials replaced: the value after `Bearer`, or after a `token` key (`token=`,
 /// `access_token=`, `"token": "…"`, quoted or not, any spacing), becomes `<redacted>`, and every
-/// compact JWT — three base64url segments whose header and payload decode to JSON objects,
-/// whatever their formatting or the punctuation around them — becomes `<jwt>`. A participant
-/// token quoted in an error must not leave the device.
+/// compact JWT becomes `<jwt>`, whatever the punctuation around it. A participant token quoted
+/// in an error must not leave the device.
+///
+/// A compact JWT here is three base64url segments whose header and payload each decode to bytes
+/// that start with `{`, after optional whitespace. The check reads only that prefix and does not
+/// parse the JSON. Text that is no JWT but has this shape is therefore masked too.
 pub fn mask_credentials(body: &str) -> String {
     let body = mask_credential_values(body);
     let jwt_char = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.');

@@ -14,8 +14,13 @@
 
 //! `warn!` and `error!` for this crate.
 //!
-//! Each one is the `log` macro of the same name. With the `telemetry` feature, the line also
-//! goes to the telemetry pipeline, whatever logger and level the application uses.
+//! Each one is the `log` macro of the same name, so the application keeps its logger and sees
+//! the same records. With the `telemetry` feature, the line is also reported to telemetry under
+//! the session of the room that the current task works for, whatever logger and level the
+//! application uses. A line from a task with no session is not reported.
+//!
+//! With the feature, the arguments of a line are evaluated once, also when `log` skips the line.
+//! The line is formatted once for each of the two that takes it.
 
 #[cfg(not(feature = "telemetry"))]
 macro_rules! log_and_report {
@@ -24,15 +29,15 @@ macro_rules! log_and_report {
     };
 }
 
-// The arguments are evaluated once. `log` and the pipeline each format the line only if they
-// take it.
+// `format_args!` evaluates the arguments, once. `log` and the session of the task each format
+// the line only if they take it.
 #[cfg(feature = "telemetry")]
 macro_rules! log_and_report {
     ($level:ident, $($arg:tt)+) => {
         match format_args!($($arg)+) {
             line => {
                 log::log!(log::Level::$level, "{}", line);
-                livekit_telemetry::global::log_core(
+                livekit_telemetry::context::log(
                     log::Level::$level.into(),
                     module_path!(),
                     Some(file!()),
@@ -60,11 +65,14 @@ macro_rules! error {
 
 #[cfg(all(test, feature = "telemetry"))]
 mod tests {
-    use std::{cell::Cell, fmt, sync::Arc};
+    use std::{
+        cell::Cell,
+        fmt,
+        sync::{Arc, Mutex},
+    };
 
     use livekit_telemetry::{
-        global, ExportError, ExportRequest, ExportResponse, Telemetry, TelemetryConfig,
-        TelemetryTransport,
+        ExportError, ExportRequest, ExportResponse, Telemetry, TelemetryConfig, TelemetryTransport,
     };
 
     /// Counts how often it is formatted.
@@ -87,24 +95,70 @@ mod tests {
         }
     }
 
-    /// No test of this crate installs a logger, so only the pipeline can format a line here.
-    #[test]
-    fn a_line_goes_to_the_pipeline_only_while_one_is_installed() {
-        let (formatted, mut evaluated) = (Cell::new(0), 0);
-        error!("{}", Counted(&formatted));
-        assert_eq!(formatted.get(), 0, "no pipeline: the line is not built");
+    /// The level, file, line and text of each record that the logger of the application
+    /// received from this module.
+    static RECEIVED: Mutex<Vec<(log::Level, &'static str, u32, String)>> = Mutex::new(Vec::new());
 
+    /// Stands for the logger of the application.
+    struct AppLogger;
+
+    impl log::Log for AppLogger {
+        fn enabled(&self, _metadata: &log::Metadata) -> bool {
+            true
+        }
+
+        fn log(&self, record: &log::Record) {
+            if record.target() == module_path!() {
+                let (file, line) = (record.file_static().unwrap_or(""), record.line().unwrap_or(0));
+                let received = (record.level(), file, line, record.args().to_string());
+                RECEIVED.lock().expect("lock").push(received);
+            }
+        }
+
+        fn flush(&self) {}
+    }
+
+    /// This is the only test of this crate that installs a logger or changes the log level, so
+    /// only that logger and the session can format a line here.
+    #[tokio::test]
+    async fn a_line_goes_to_the_application_and_to_the_session_of_its_task() {
+        log::set_logger(&AppLogger).expect("no other logger");
+        let received = || RECEIVED.lock().expect("lock").clone();
         let (telemetry, _exporter) = Telemetry::new(TelemetryConfig::default(), Arc::new(Never));
-        assert!(global::install(telemetry, Vec::new()).is_none());
+        let session = telemetry.begin_scope();
+        let (formatted, mut evaluated) = (Cell::new(0), 0);
+
+        // The application skips the line and the task has no session.
+        log::set_max_level(log::LevelFilter::Off);
         error!("{} {}", Counted(&formatted), {
             evaluated += 1;
             evaluated
         });
-        warn!("{}", Counted(&formatted));
-        drop(global::uninstall());
-        assert_eq!((formatted.get(), evaluated), (2, 1), "one copy a line, arguments read once");
+        assert_eq!((formatted.get(), evaluated), (0, 1), "arguments read once, line not built");
 
+        // The application takes the line, as the record of the call site.
+        log::set_max_level(log::LevelFilter::Warn);
+        let line = line!() + 1;
         warn!("{}", Counted(&formatted));
-        assert_eq!(formatted.get(), 2, "uninstalled: the line is not built");
+        assert_eq!(received(), [(log::Level::Warn, file!(), line, "boom".to_owned())]);
+        assert_eq!(formatted.get(), 1, "no session: only the application built the line");
+
+        // The session takes the line, also when the application skips it.
+        log::set_max_level(log::LevelFilter::Off);
+        session
+            .in_context(async {
+                error!("{} {}", Counted(&formatted), {
+                    evaluated += 1;
+                    evaluated
+                });
+            })
+            .await;
+        assert_eq!((formatted.get(), evaluated), (2, 2), "one copy for the session");
+
+        // Both take the line: one copy for each, and the application still gets its record.
+        log::set_max_level(log::LevelFilter::Warn);
+        session.in_context(async { error!("{}", Counted(&formatted)) }).await;
+        assert_eq!((formatted.get(), received().len()), (4, 2));
+        assert_eq!(received()[1].0, log::Level::Error);
     }
 }
