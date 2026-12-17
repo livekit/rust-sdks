@@ -3061,6 +3061,11 @@ impl serde::Serialize for agent_db::wire::ClientMessage {
                 agent_db::wire::client_message::Message::Ping(v) => {
                     struct_ser.serialize_field("ping", v)?;
                 }
+                agent_db::wire::client_message::Message::Zstd(v) => {
+                    #[allow(clippy::needless_borrow)]
+                    #[allow(clippy::needless_borrows_for_generic_args)]
+                    struct_ser.serialize_field("zstd", pbjson::private::base64::encode(&v).as_str())?;
+                }
             }
         }
         struct_ser.end()
@@ -3085,6 +3090,7 @@ impl<'de> serde::Deserialize<'de> for agent_db::wire::ClientMessage {
             "cancel",
             "credit",
             "ping",
+            "zstd",
         ];
 
         #[allow(clippy::enum_variant_names)]
@@ -3100,6 +3106,7 @@ impl<'de> serde::Deserialize<'de> for agent_db::wire::ClientMessage {
             Cancel,
             Credit,
             Ping,
+            Zstd,
             __SkipField__,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
@@ -3133,6 +3140,7 @@ impl<'de> serde::Deserialize<'de> for agent_db::wire::ClientMessage {
                             "cancel" => Ok(GeneratedField::Cancel),
                             "credit" => Ok(GeneratedField::Credit),
                             "ping" => Ok(GeneratedField::Ping),
+                            "zstd" => Ok(GeneratedField::Zstd),
                             _ => Ok(GeneratedField::__SkipField__),
                         }
                     }
@@ -3233,6 +3241,12 @@ impl<'de> serde::Deserialize<'de> for agent_db::wire::ClientMessage {
                             }
                             message__ = map_.next_value::<::std::option::Option<_>>()?.map(agent_db::wire::client_message::Message::Ping)
 ;
+                        }
+                        GeneratedField::Zstd => {
+                            if message__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("zstd"));
+                            }
+                            message__ = map_.next_value::<::std::option::Option<::pbjson::private::BytesDeserialize<_>>>()?.map(|x| agent_db::wire::client_message::Message::Zstd(x.0));
                         }
                         GeneratedField::__SkipField__ => {
                             let _ = map_.next_value::<serde::de::IgnoredAny>()?;
@@ -3790,6 +3804,228 @@ impl<'de> serde::Deserialize<'de> for agent_db::wire::Commit {
             }
         }
         deserializer.deserialize_struct("livekit.AgentDB.Wire.Commit", FIELDS, GeneratedVisitor)
+    }
+}
+impl serde::Serialize for agent_db::wire::CompressedAnswer {
+    #[allow(deprecated)]
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+        let mut len = 0;
+        if self.column_batch.is_some() {
+            len += 1;
+        }
+        let mut struct_ser = serializer.serialize_struct("livekit.AgentDB.Wire.CompressedAnswer", len)?;
+        if let Some(v) = self.column_batch.as_ref() {
+            struct_ser.serialize_field("columnBatch", v)?;
+        }
+        struct_ser.end()
+    }
+}
+impl<'de> serde::Deserialize<'de> for agent_db::wire::CompressedAnswer {
+    #[allow(deprecated)]
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        const FIELDS: &[&str] = &[
+            "column_batch",
+            "columnBatch",
+        ];
+
+        #[allow(clippy::enum_variant_names)]
+        enum GeneratedField {
+            ColumnBatch,
+            __SkipField__,
+        }
+        impl<'de> serde::Deserialize<'de> for GeneratedField {
+            fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                struct GeneratedVisitor;
+
+                impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+                    type Value = GeneratedField;
+
+                    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        write!(formatter, "expected one of: {:?}", &FIELDS)
+                    }
+
+                    #[allow(unused_variables)]
+                    fn visit_str<E>(self, value: &str) -> std::result::Result<GeneratedField, E>
+                    where
+                        E: serde::de::Error,
+                    {
+                        match value {
+                            "columnBatch" | "column_batch" => Ok(GeneratedField::ColumnBatch),
+                            _ => Ok(GeneratedField::__SkipField__),
+                        }
+                    }
+                }
+                deserializer.deserialize_identifier(GeneratedVisitor)
+            }
+        }
+        struct GeneratedVisitor;
+        impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+            type Value = agent_db::wire::CompressedAnswer;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("struct livekit.AgentDB.Wire.CompressedAnswer")
+            }
+
+            fn visit_map<V>(self, mut map_: V) -> std::result::Result<agent_db::wire::CompressedAnswer, V::Error>
+                where
+                    V: serde::de::MapAccess<'de>,
+            {
+                let mut column_batch__ = None;
+                while let Some(k) = map_.next_key()? {
+                    match k {
+                        GeneratedField::ColumnBatch => {
+                            if column_batch__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("columnBatch"));
+                            }
+                            column_batch__ = map_.next_value()?;
+                        }
+                        GeneratedField::__SkipField__ => {
+                            let _ = map_.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(agent_db::wire::CompressedAnswer {
+                    column_batch: column_batch__,
+                })
+            }
+        }
+        deserializer.deserialize_struct("livekit.AgentDB.Wire.CompressedAnswer", FIELDS, GeneratedVisitor)
+    }
+}
+impl serde::Serialize for agent_db::wire::CompressedRequest {
+    #[allow(deprecated)]
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+        let mut len = 0;
+        if self.message.is_some() {
+            len += 1;
+        }
+        let mut struct_ser = serializer.serialize_struct("livekit.AgentDB.Wire.CompressedRequest", len)?;
+        if let Some(v) = self.message.as_ref() {
+            match v {
+                agent_db::wire::compressed_request::Message::Exec(v) => {
+                    struct_ser.serialize_field("exec", v)?;
+                }
+                agent_db::wire::compressed_request::Message::Query(v) => {
+                    struct_ser.serialize_field("query", v)?;
+                }
+                agent_db::wire::compressed_request::Message::Batch(v) => {
+                    struct_ser.serialize_field("batch", v)?;
+                }
+            }
+        }
+        struct_ser.end()
+    }
+}
+impl<'de> serde::Deserialize<'de> for agent_db::wire::CompressedRequest {
+    #[allow(deprecated)]
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        const FIELDS: &[&str] = &[
+            "exec",
+            "query",
+            "batch",
+        ];
+
+        #[allow(clippy::enum_variant_names)]
+        enum GeneratedField {
+            Exec,
+            Query,
+            Batch,
+            __SkipField__,
+        }
+        impl<'de> serde::Deserialize<'de> for GeneratedField {
+            fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                struct GeneratedVisitor;
+
+                impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+                    type Value = GeneratedField;
+
+                    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        write!(formatter, "expected one of: {:?}", &FIELDS)
+                    }
+
+                    #[allow(unused_variables)]
+                    fn visit_str<E>(self, value: &str) -> std::result::Result<GeneratedField, E>
+                    where
+                        E: serde::de::Error,
+                    {
+                        match value {
+                            "exec" => Ok(GeneratedField::Exec),
+                            "query" => Ok(GeneratedField::Query),
+                            "batch" => Ok(GeneratedField::Batch),
+                            _ => Ok(GeneratedField::__SkipField__),
+                        }
+                    }
+                }
+                deserializer.deserialize_identifier(GeneratedVisitor)
+            }
+        }
+        struct GeneratedVisitor;
+        impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+            type Value = agent_db::wire::CompressedRequest;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("struct livekit.AgentDB.Wire.CompressedRequest")
+            }
+
+            fn visit_map<V>(self, mut map_: V) -> std::result::Result<agent_db::wire::CompressedRequest, V::Error>
+                where
+                    V: serde::de::MapAccess<'de>,
+            {
+                let mut message__ = None;
+                while let Some(k) = map_.next_key()? {
+                    match k {
+                        GeneratedField::Exec => {
+                            if message__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("exec"));
+                            }
+                            message__ = map_.next_value::<::std::option::Option<_>>()?.map(agent_db::wire::compressed_request::Message::Exec)
+;
+                        }
+                        GeneratedField::Query => {
+                            if message__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("query"));
+                            }
+                            message__ = map_.next_value::<::std::option::Option<_>>()?.map(agent_db::wire::compressed_request::Message::Query)
+;
+                        }
+                        GeneratedField::Batch => {
+                            if message__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("batch"));
+                            }
+                            message__ = map_.next_value::<::std::option::Option<_>>()?.map(agent_db::wire::compressed_request::Message::Batch)
+;
+                        }
+                        GeneratedField::__SkipField__ => {
+                            let _ = map_.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(agent_db::wire::CompressedRequest {
+                    message: message__,
+                })
+            }
+        }
+        deserializer.deserialize_struct("livekit.AgentDB.Wire.CompressedRequest", FIELDS, GeneratedVisitor)
     }
 }
 impl serde::Serialize for agent_db::wire::Credit {
@@ -4976,6 +5212,11 @@ impl serde::Serialize for agent_db::wire::ServerMessage {
                 agent_db::wire::server_message::Message::Pong(v) => {
                     struct_ser.serialize_field("pong", v)?;
                 }
+                agent_db::wire::server_message::Message::Zstd(v) => {
+                    #[allow(clippy::needless_borrow)]
+                    #[allow(clippy::needless_borrows_for_generic_args)]
+                    struct_ser.serialize_field("zstd", pbjson::private::base64::encode(&v).as_str())?;
+                }
             }
         }
         struct_ser.end()
@@ -5000,6 +5241,7 @@ impl<'de> serde::Deserialize<'de> for agent_db::wire::ServerMessage {
             "done",
             "error",
             "pong",
+            "zstd",
         ];
 
         #[allow(clippy::enum_variant_names)]
@@ -5012,6 +5254,7 @@ impl<'de> serde::Deserialize<'de> for agent_db::wire::ServerMessage {
             Done,
             Error,
             Pong,
+            Zstd,
             __SkipField__,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
@@ -5042,6 +5285,7 @@ impl<'de> serde::Deserialize<'de> for agent_db::wire::ServerMessage {
                             "done" => Ok(GeneratedField::Done),
                             "error" => Ok(GeneratedField::Error),
                             "pong" => Ok(GeneratedField::Pong),
+                            "zstd" => Ok(GeneratedField::Zstd),
                             _ => Ok(GeneratedField::__SkipField__),
                         }
                     }
@@ -5121,6 +5365,12 @@ impl<'de> serde::Deserialize<'de> for agent_db::wire::ServerMessage {
                             }
                             message__ = map_.next_value::<::std::option::Option<_>>()?.map(agent_db::wire::server_message::Message::Pong)
 ;
+                        }
+                        GeneratedField::Zstd => {
+                            if message__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("zstd"));
+                            }
+                            message__ = map_.next_value::<::std::option::Option<::pbjson::private::BytesDeserialize<_>>>()?.map(|x| agent_db::wire::server_message::Message::Zstd(x.0));
                         }
                         GeneratedField::__SkipField__ => {
                             let _ = map_.next_value::<serde::de::IgnoredAny>()?;
@@ -5958,6 +6208,9 @@ impl serde::Serialize for AgentDispatch {
         if !self.thread_id.is_empty() {
             len += 1;
         }
+        if self.thread_session_channel != 0 {
+            len += 1;
+        }
         let mut struct_ser = serializer.serialize_struct("livekit.AgentDispatch", len)?;
         if !self.id.is_empty() {
             struct_ser.serialize_field("id", &self.id)?;
@@ -5988,6 +6241,11 @@ impl serde::Serialize for AgentDispatch {
         if !self.thread_id.is_empty() {
             struct_ser.serialize_field("threadId", &self.thread_id)?;
         }
+        if self.thread_session_channel != 0 {
+            let v = ThreadSessionChannel::try_from(self.thread_session_channel)
+                .map_err(|_| serde::ser::Error::custom(format!("Invalid variant {}", self.thread_session_channel)))?;
+            struct_ser.serialize_field("threadSessionChannel", &v)?;
+        }
         struct_ser.end()
     }
 }
@@ -6010,6 +6268,8 @@ impl<'de> serde::Deserialize<'de> for AgentDispatch {
             "attributes",
             "thread_id",
             "threadId",
+            "thread_session_channel",
+            "threadSessionChannel",
         ];
 
         #[allow(clippy::enum_variant_names)]
@@ -6023,6 +6283,7 @@ impl<'de> serde::Deserialize<'de> for AgentDispatch {
             Deployment,
             Attributes,
             ThreadId,
+            ThreadSessionChannel,
             __SkipField__,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
@@ -6054,6 +6315,7 @@ impl<'de> serde::Deserialize<'de> for AgentDispatch {
                             "deployment" => Ok(GeneratedField::Deployment),
                             "attributes" => Ok(GeneratedField::Attributes),
                             "threadId" | "thread_id" => Ok(GeneratedField::ThreadId),
+                            "threadSessionChannel" | "thread_session_channel" => Ok(GeneratedField::ThreadSessionChannel),
                             _ => Ok(GeneratedField::__SkipField__),
                         }
                     }
@@ -6082,6 +6344,7 @@ impl<'de> serde::Deserialize<'de> for AgentDispatch {
                 let mut deployment__ = None;
                 let mut attributes__ = None;
                 let mut thread_id__ = None;
+                let mut thread_session_channel__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
                         GeneratedField::Id => {
@@ -6140,6 +6403,12 @@ impl<'de> serde::Deserialize<'de> for AgentDispatch {
                             }
                             thread_id__ = Some(map_.next_value()?);
                         }
+                        GeneratedField::ThreadSessionChannel => {
+                            if thread_session_channel__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("threadSessionChannel"));
+                            }
+                            thread_session_channel__ = Some(map_.next_value::<ThreadSessionChannel>()? as i32);
+                        }
                         GeneratedField::__SkipField__ => {
                             let _ = map_.next_value::<serde::de::IgnoredAny>()?;
                         }
@@ -6155,6 +6424,7 @@ impl<'de> serde::Deserialize<'de> for AgentDispatch {
                     deployment: deployment__.unwrap_or_default(),
                     attributes: attributes__.unwrap_or_default(),
                     thread_id: thread_id__.unwrap_or_default(),
+                    thread_session_channel: thread_session_channel__.unwrap_or_default(),
                 })
             }
         }
@@ -15020,6 +15290,9 @@ impl serde::Serialize for CreateAgentDispatchRequest {
         if !self.thread_id.is_empty() {
             len += 1;
         }
+        if self.thread_session_channel != 0 {
+            len += 1;
+        }
         let mut struct_ser = serializer.serialize_struct("livekit.CreateAgentDispatchRequest", len)?;
         if !self.agent_name.is_empty() {
             struct_ser.serialize_field("agentName", &self.agent_name)?;
@@ -15044,6 +15317,11 @@ impl serde::Serialize for CreateAgentDispatchRequest {
         if !self.thread_id.is_empty() {
             struct_ser.serialize_field("threadId", &self.thread_id)?;
         }
+        if self.thread_session_channel != 0 {
+            let v = ThreadSessionChannel::try_from(self.thread_session_channel)
+                .map_err(|_| serde::ser::Error::custom(format!("Invalid variant {}", self.thread_session_channel)))?;
+            struct_ser.serialize_field("threadSessionChannel", &v)?;
+        }
         struct_ser.end()
     }
 }
@@ -15064,6 +15342,8 @@ impl<'de> serde::Deserialize<'de> for CreateAgentDispatchRequest {
             "attributes",
             "thread_id",
             "threadId",
+            "thread_session_channel",
+            "threadSessionChannel",
         ];
 
         #[allow(clippy::enum_variant_names)]
@@ -15075,6 +15355,7 @@ impl<'de> serde::Deserialize<'de> for CreateAgentDispatchRequest {
             Deployment,
             Attributes,
             ThreadId,
+            ThreadSessionChannel,
             __SkipField__,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
@@ -15104,6 +15385,7 @@ impl<'de> serde::Deserialize<'de> for CreateAgentDispatchRequest {
                             "deployment" => Ok(GeneratedField::Deployment),
                             "attributes" => Ok(GeneratedField::Attributes),
                             "threadId" | "thread_id" => Ok(GeneratedField::ThreadId),
+                            "threadSessionChannel" | "thread_session_channel" => Ok(GeneratedField::ThreadSessionChannel),
                             _ => Ok(GeneratedField::__SkipField__),
                         }
                     }
@@ -15130,6 +15412,7 @@ impl<'de> serde::Deserialize<'de> for CreateAgentDispatchRequest {
                 let mut deployment__ = None;
                 let mut attributes__ = None;
                 let mut thread_id__ = None;
+                let mut thread_session_channel__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
                         GeneratedField::AgentName => {
@@ -15176,6 +15459,12 @@ impl<'de> serde::Deserialize<'de> for CreateAgentDispatchRequest {
                             }
                             thread_id__ = Some(map_.next_value()?);
                         }
+                        GeneratedField::ThreadSessionChannel => {
+                            if thread_session_channel__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("threadSessionChannel"));
+                            }
+                            thread_session_channel__ = Some(map_.next_value::<ThreadSessionChannel>()? as i32);
+                        }
                         GeneratedField::__SkipField__ => {
                             let _ = map_.next_value::<serde::de::IgnoredAny>()?;
                         }
@@ -15189,6 +15478,7 @@ impl<'de> serde::Deserialize<'de> for CreateAgentDispatchRequest {
                     deployment: deployment__.unwrap_or_default(),
                     attributes: attributes__.unwrap_or_default(),
                     thread_id: thread_id__.unwrap_or_default(),
+                    thread_session_channel: thread_session_channel__.unwrap_or_default(),
                 })
             }
         }
@@ -19075,6 +19365,12 @@ impl serde::Serialize for DataPacket {
         if !self.metadata.is_empty() {
             len += 1;
         }
+        if !self.data_stream_on_behalf_of_identity.is_empty() {
+            len += 1;
+        }
+        if !self.data_stream_actual_sender_identity.is_empty() {
+            len += 1;
+        }
         if self.value.is_some() {
             len += 1;
         }
@@ -19100,6 +19396,12 @@ impl serde::Serialize for DataPacket {
             let v: std::collections::HashMap<_, _> = self.metadata.iter()
                 .map(|(k, v)| (k, pbjson::private::base64::encode(v))).collect();
             struct_ser.serialize_field("metadata", &v)?;
+        }
+        if !self.data_stream_on_behalf_of_identity.is_empty() {
+            struct_ser.serialize_field("dataStreamOnBehalfOfIdentity", &self.data_stream_on_behalf_of_identity)?;
+        }
+        if !self.data_stream_actual_sender_identity.is_empty() {
+            struct_ser.serialize_field("dataStreamActualSenderIdentity", &self.data_stream_actual_sender_identity)?;
         }
         if let Some(v) = self.value.as_ref() {
             match v {
@@ -19163,6 +19465,10 @@ impl<'de> serde::Deserialize<'de> for DataPacket {
             "participant_sid",
             "participantSid",
             "metadata",
+            "data_stream_on_behalf_of_identity",
+            "dataStreamOnBehalfOfIdentity",
+            "data_stream_actual_sender_identity",
+            "dataStreamActualSenderIdentity",
             "user",
             "speaker",
             "sip_dtmf",
@@ -19195,6 +19501,8 @@ impl<'de> serde::Deserialize<'de> for DataPacket {
             Sequence,
             ParticipantSid,
             Metadata,
+            DataStreamOnBehalfOfIdentity,
+            DataStreamActualSenderIdentity,
             User,
             Speaker,
             SipDtmf,
@@ -19236,6 +19544,8 @@ impl<'de> serde::Deserialize<'de> for DataPacket {
                             "sequence" => Ok(GeneratedField::Sequence),
                             "participantSid" | "participant_sid" => Ok(GeneratedField::ParticipantSid),
                             "metadata" => Ok(GeneratedField::Metadata),
+                            "dataStreamOnBehalfOfIdentity" | "data_stream_on_behalf_of_identity" => Ok(GeneratedField::DataStreamOnBehalfOfIdentity),
+                            "dataStreamActualSenderIdentity" | "data_stream_actual_sender_identity" => Ok(GeneratedField::DataStreamActualSenderIdentity),
                             "user" => Ok(GeneratedField::User),
                             "speaker" => Ok(GeneratedField::Speaker),
                             "sipDtmf" | "sip_dtmf" => Ok(GeneratedField::SipDtmf),
@@ -19274,6 +19584,8 @@ impl<'de> serde::Deserialize<'de> for DataPacket {
                 let mut sequence__ = None;
                 let mut participant_sid__ = None;
                 let mut metadata__ = None;
+                let mut data_stream_on_behalf_of_identity__ = None;
+                let mut data_stream_actual_sender_identity__ = None;
                 let mut value__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
@@ -19317,6 +19629,18 @@ impl<'de> serde::Deserialize<'de> for DataPacket {
                                 map_.next_value::<std::collections::HashMap<_, ::pbjson::private::BytesDeserialize<_>>>()?
                                     .into_iter().map(|(k,v)| (k, v.0)).collect()
                             );
+                        }
+                        GeneratedField::DataStreamOnBehalfOfIdentity => {
+                            if data_stream_on_behalf_of_identity__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("dataStreamOnBehalfOfIdentity"));
+                            }
+                            data_stream_on_behalf_of_identity__ = Some(map_.next_value()?);
+                        }
+                        GeneratedField::DataStreamActualSenderIdentity => {
+                            if data_stream_actual_sender_identity__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("dataStreamActualSenderIdentity"));
+                            }
+                            data_stream_actual_sender_identity__ = Some(map_.next_value()?);
                         }
                         GeneratedField::User => {
                             if value__.is_some() {
@@ -19421,6 +19745,8 @@ impl<'de> serde::Deserialize<'de> for DataPacket {
                     sequence: sequence__.unwrap_or_default(),
                     participant_sid: participant_sid__.unwrap_or_default(),
                     metadata: metadata__.unwrap_or_default(),
+                    data_stream_on_behalf_of_identity: data_stream_on_behalf_of_identity__.unwrap_or_default(),
+                    data_stream_actual_sender_identity: data_stream_actual_sender_identity__.unwrap_or_default(),
                     value: value__,
                 })
             }
@@ -33272,6 +33598,9 @@ impl serde::Serialize for Job {
         if !self.thread_id.is_empty() {
             len += 1;
         }
+        if self.thread_session_channel != 0 {
+            len += 1;
+        }
         let mut struct_ser = serializer.serialize_struct("livekit.Job", len)?;
         if !self.id.is_empty() {
             struct_ser.serialize_field("id", &self.id)?;
@@ -33322,6 +33651,11 @@ impl serde::Serialize for Job {
         if !self.thread_id.is_empty() {
             struct_ser.serialize_field("threadId", &self.thread_id)?;
         }
+        if self.thread_session_channel != 0 {
+            let v = ThreadSessionChannel::try_from(self.thread_session_channel)
+                .map_err(|_| serde::ser::Error::custom(format!("Invalid variant {}", self.thread_session_channel)))?;
+            struct_ser.serialize_field("threadSessionChannel", &v)?;
+        }
         struct_ser.end()
     }
 }
@@ -33353,6 +33687,8 @@ impl<'de> serde::Deserialize<'de> for Job {
             "createdAt",
             "thread_id",
             "threadId",
+            "thread_session_channel",
+            "threadSessionChannel",
         ];
 
         #[allow(clippy::enum_variant_names)]
@@ -33372,6 +33708,7 @@ impl<'de> serde::Deserialize<'de> for Job {
             EnableRedaction,
             CreatedAt,
             ThreadId,
+            ThreadSessionChannel,
             __SkipField__,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
@@ -33409,6 +33746,7 @@ impl<'de> serde::Deserialize<'de> for Job {
                             "enableRedaction" | "enable_redaction" => Ok(GeneratedField::EnableRedaction),
                             "createdAt" | "created_at" => Ok(GeneratedField::CreatedAt),
                             "threadId" | "thread_id" => Ok(GeneratedField::ThreadId),
+                            "threadSessionChannel" | "thread_session_channel" => Ok(GeneratedField::ThreadSessionChannel),
                             _ => Ok(GeneratedField::__SkipField__),
                         }
                     }
@@ -33443,6 +33781,7 @@ impl<'de> serde::Deserialize<'de> for Job {
                 let mut enable_redaction__ = None;
                 let mut created_at__ = None;
                 let mut thread_id__ = None;
+                let mut thread_session_channel__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
                         GeneratedField::Id => {
@@ -33539,6 +33878,12 @@ impl<'de> serde::Deserialize<'de> for Job {
                             }
                             thread_id__ = Some(map_.next_value()?);
                         }
+                        GeneratedField::ThreadSessionChannel => {
+                            if thread_session_channel__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("threadSessionChannel"));
+                            }
+                            thread_session_channel__ = Some(map_.next_value::<ThreadSessionChannel>()? as i32);
+                        }
                         GeneratedField::__SkipField__ => {
                             let _ = map_.next_value::<serde::de::IgnoredAny>()?;
                         }
@@ -33560,6 +33905,7 @@ impl<'de> serde::Deserialize<'de> for Job {
                     enable_redaction: enable_redaction__.unwrap_or_default(),
                     created_at: created_at__.unwrap_or_default(),
                     thread_id: thread_id__.unwrap_or_default(),
+                    thread_session_channel: thread_session_channel__.unwrap_or_default(),
                 })
             }
         }
@@ -53487,6 +53833,9 @@ impl serde::Serialize for RoomAgentDispatch {
         if !self.thread_id.is_empty() {
             len += 1;
         }
+        if self.thread_session_channel != 0 {
+            len += 1;
+        }
         let mut struct_ser = serializer.serialize_struct("livekit.RoomAgentDispatch", len)?;
         if !self.agent_name.is_empty() {
             struct_ser.serialize_field("agentName", &self.agent_name)?;
@@ -53508,6 +53857,11 @@ impl serde::Serialize for RoomAgentDispatch {
         if !self.thread_id.is_empty() {
             struct_ser.serialize_field("threadId", &self.thread_id)?;
         }
+        if self.thread_session_channel != 0 {
+            let v = ThreadSessionChannel::try_from(self.thread_session_channel)
+                .map_err(|_| serde::ser::Error::custom(format!("Invalid variant {}", self.thread_session_channel)))?;
+            struct_ser.serialize_field("threadSessionChannel", &v)?;
+        }
         struct_ser.end()
     }
 }
@@ -53527,6 +53881,8 @@ impl<'de> serde::Deserialize<'de> for RoomAgentDispatch {
             "attributes",
             "thread_id",
             "threadId",
+            "thread_session_channel",
+            "threadSessionChannel",
         ];
 
         #[allow(clippy::enum_variant_names)]
@@ -53537,6 +53893,7 @@ impl<'de> serde::Deserialize<'de> for RoomAgentDispatch {
             Deployment,
             Attributes,
             ThreadId,
+            ThreadSessionChannel,
             __SkipField__,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
@@ -53565,6 +53922,7 @@ impl<'de> serde::Deserialize<'de> for RoomAgentDispatch {
                             "deployment" => Ok(GeneratedField::Deployment),
                             "attributes" => Ok(GeneratedField::Attributes),
                             "threadId" | "thread_id" => Ok(GeneratedField::ThreadId),
+                            "threadSessionChannel" | "thread_session_channel" => Ok(GeneratedField::ThreadSessionChannel),
                             _ => Ok(GeneratedField::__SkipField__),
                         }
                     }
@@ -53590,6 +53948,7 @@ impl<'de> serde::Deserialize<'de> for RoomAgentDispatch {
                 let mut deployment__ = None;
                 let mut attributes__ = None;
                 let mut thread_id__ = None;
+                let mut thread_session_channel__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
                         GeneratedField::AgentName => {
@@ -53630,6 +53989,12 @@ impl<'de> serde::Deserialize<'de> for RoomAgentDispatch {
                             }
                             thread_id__ = Some(map_.next_value()?);
                         }
+                        GeneratedField::ThreadSessionChannel => {
+                            if thread_session_channel__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("threadSessionChannel"));
+                            }
+                            thread_session_channel__ = Some(map_.next_value::<ThreadSessionChannel>()? as i32);
+                        }
                         GeneratedField::__SkipField__ => {
                             let _ = map_.next_value::<serde::de::IgnoredAny>()?;
                         }
@@ -53642,6 +54007,7 @@ impl<'de> serde::Deserialize<'de> for RoomAgentDispatch {
                     deployment: deployment__.unwrap_or_default(),
                     attributes: attributes__.unwrap_or_default(),
                     thread_id: thread_id__.unwrap_or_default(),
+                    thread_session_channel: thread_session_channel__.unwrap_or_default(),
                 })
             }
         }
@@ -78683,6 +79049,92 @@ impl<'de> serde::Deserialize<'de> for TemplateSource {
             }
         }
         deserializer.deserialize_struct("livekit.TemplateSource", FIELDS, GeneratedVisitor)
+    }
+}
+impl serde::Serialize for ThreadSessionChannel {
+    #[allow(deprecated)]
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        let variant = match self {
+            Self::TscUnspecified => "TSC_UNSPECIFIED",
+            Self::TscVoice => "TSC_VOICE",
+            Self::TscChat => "TSC_CHAT",
+            Self::TscPhone => "TSC_PHONE",
+            Self::TscSms => "TSC_SMS",
+            Self::TscEmail => "TSC_EMAIL",
+            Self::TscA2a => "TSC_A2A",
+        };
+        serializer.serialize_str(variant)
+    }
+}
+impl<'de> serde::Deserialize<'de> for ThreadSessionChannel {
+    #[allow(deprecated)]
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        const FIELDS: &[&str] = &[
+            "TSC_UNSPECIFIED",
+            "TSC_VOICE",
+            "TSC_CHAT",
+            "TSC_PHONE",
+            "TSC_SMS",
+            "TSC_EMAIL",
+            "TSC_A2A",
+        ];
+
+        struct GeneratedVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+            type Value = ThreadSessionChannel;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(formatter, "expected one of: {:?}", &FIELDS)
+            }
+
+            fn visit_i64<E>(self, v: i64) -> std::result::Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                i32::try_from(v)
+                    .ok()
+                    .and_then(|x| x.try_into().ok())
+                    .ok_or_else(|| {
+                        serde::de::Error::invalid_value(serde::de::Unexpected::Signed(v), &self)
+                    })
+            }
+
+            fn visit_u64<E>(self, v: u64) -> std::result::Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                i32::try_from(v)
+                    .ok()
+                    .and_then(|x| x.try_into().ok())
+                    .ok_or_else(|| {
+                        serde::de::Error::invalid_value(serde::de::Unexpected::Unsigned(v), &self)
+                    })
+            }
+
+            fn visit_str<E>(self, value: &str) -> std::result::Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                match value {
+                    "TSC_UNSPECIFIED" => Ok(ThreadSessionChannel::TscUnspecified),
+                    "TSC_VOICE" => Ok(ThreadSessionChannel::TscVoice),
+                    "TSC_CHAT" => Ok(ThreadSessionChannel::TscChat),
+                    "TSC_PHONE" => Ok(ThreadSessionChannel::TscPhone),
+                    "TSC_SMS" => Ok(ThreadSessionChannel::TscSms),
+                    "TSC_EMAIL" => Ok(ThreadSessionChannel::TscEmail),
+                    "TSC_A2A" => Ok(ThreadSessionChannel::TscA2a),
+                    _ => Err(serde::de::Error::unknown_variant(value, FIELDS)),
+                }
+            }
+        }
+        deserializer.deserialize_any(GeneratedVisitor)
     }
 }
 impl serde::Serialize for TimeRange {
