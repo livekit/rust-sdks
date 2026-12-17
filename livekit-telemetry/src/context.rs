@@ -21,28 +21,74 @@
 //!
 //! A line outside a session has no owner, and [`log`] does not report it. It never goes to the
 //! project of another room.
+//!
+//! A context does not own its session. The room holds the [`Scope`], and a task of the room
+//! only refers to it. However long a task runs, it keeps neither the session nor its pipeline
+//! alive. A line is reported only while the session still exists.
 
-use std::{fmt, future::Future};
+use std::{
+    fmt,
+    future::Future,
+    sync::{Arc, Weak},
+};
 
-use crate::{LogRecord, Scope, Severity};
+use tokio::sync::mpsc::WeakUnboundedSender;
+
+use crate::{
+    exporter::Command,
+    scope::ScopeState,
+    telemetry::{Shared, Telemetry},
+    LogRecord, Scope, Severity,
+};
 
 tokio::task_local! {
-    static SESSION: Scope;
+    static SESSION: WeakScope;
+}
+
+/// A [`Scope`] that keeps neither its session nor its pipeline alive.
+#[derive(Clone)]
+struct WeakScope {
+    shared: Weak<Shared>,
+    commands: WeakUnboundedSender<Command>,
+    state: Weak<ScopeState>,
+}
+
+impl From<&Scope> for WeakScope {
+    fn from(scope: &Scope) -> Self {
+        Self {
+            shared: Arc::downgrade(&scope.telemetry.shared),
+            commands: scope.telemetry.commands.downgrade(),
+            state: Arc::downgrade(&scope.state),
+        }
+    }
+}
+
+impl WeakScope {
+    /// The session, while it exists.
+    fn upgrade(&self) -> Option<Scope> {
+        let state = self.state.upgrade()?;
+        let telemetry =
+            Telemetry { shared: self.shared.upgrade()?, commands: self.commands.upgrade()? };
+        Some(Scope { telemetry, state })
+    }
 }
 
 impl Scope {
     /// Runs `future` with this session as the context of its task: a [`log`] line from `future`
     /// is filed under this session.
     ///
+    /// The context does not keep the session alive. Hold this `Scope`, or a clone of it, for as
+    /// long as the lines of `future` must be reported.
+    ///
     /// A task that `future` spawns starts with no context: wrap it in [`inherit`].
     pub fn in_context<F: Future>(&self, future: F) -> impl Future<Output = F::Output> {
-        SESSION.scope(self.clone(), future)
+        SESSION.scope(self.into(), future)
     }
 }
 
 /// `future` with the session of the calling task, for a task that the caller spawns. The new
-/// task holds the session until it ends. Without a session in the caller, such as on a thread
-/// that runs no task, `future` runs without one.
+/// task refers to the session and does not keep it alive, like [`Scope::in_context`]. Without a
+/// session in the caller, such as on a thread that runs no task, `future` runs without one.
 pub fn inherit<F: Future>(future: F) -> impl Future<Output = F::Output> {
     let session = SESSION.try_with(Clone::clone).ok();
     async move {
@@ -57,10 +103,10 @@ pub fn inherit<F: Future>(future: F) -> impl Future<Output = F::Output> {
 /// the session of the current task. The crates call this next to their `log` macro, so the
 /// record does not depend on the logger of the application.
 ///
-/// Without a session, the line is not reported. `body` is formatted only when the session
-/// takes the line: not when the line is below the log level of the pipeline, after an opt-out,
-/// once the pipeline of the session stopped, or when the project of the session receives
-/// nothing.
+/// Without a session, or once the session is gone, the line is not reported.
+/// `body` is formatted only when the session takes the line: not when the line is below the log
+/// level of the pipeline, after an opt-out, once the pipeline of the session stopped, or when
+/// the project of the session receives nothing.
 pub fn log(
     severity: Severity,
     logger: &str,
@@ -69,11 +115,10 @@ pub fn log(
     body: fmt::Arguments<'_>,
 ) {
     // Outside a task, or in a task with no session, there is nothing to do.
-    let _ = SESSION.try_with(|session| {
-        if session.is_live() && session.telemetry.admits_log(severity, &session.state) {
-            session.log(LogRecord::core(severity, logger, file, line, body));
-        }
-    });
+    let Some(session) = SESSION.try_with(WeakScope::upgrade).ok().flatten() else { return };
+    if session.is_live() && session.telemetry.admits_log(severity, &session.state) {
+        session.log(LogRecord::core(severity, logger, file, line, body));
+    }
 }
 
 #[cfg(test)]
@@ -256,28 +301,36 @@ mod tests {
         assert_eq!(formatted.get(), 1, "an opt-out ends it");
     }
 
-    /// A session lives no longer than the work that runs in its context.
+    /// A task of a room can run for the whole call. It keeps neither the session nor the
+    /// pipeline alive once the room let the session go and the pipeline stopped.
     #[tokio::test]
-    async fn the_context_releases_its_session_with_its_future() {
-        let telemetry = start_cloud(test_config(), FakeTransport::scripted([]));
+    async fn a_context_keeps_neither_its_session_nor_its_pipeline_alive() {
+        let (telemetry, exporter) = Telemetry::new(test_config(), FakeTransport::scripted([]));
         let session = telemetry.begin_scope();
-        let state = std::sync::Arc::downgrade(&session.state);
+        session.set_server("wss://a.livekit.cloud", &granted(3600));
+        let state = Arc::downgrade(&session.state);
+        let pipeline = Arc::downgrade(&telemetry.shared);
 
-        // The work of the room starts a task that never ends by itself.
+        // The work of the room logs a line, and starts a task that logs once the test lets it.
+        let (go, wait) = tokio::sync::oneshot::channel::<()>();
         let (started, task) = tokio::sync::oneshot::channel();
-        let work = tokio::spawn(session.in_context(async move {
-            let _ = started.send(tokio::spawn(inherit(std::future::pending::<()>())));
-            std::future::pending::<()>().await
-        }));
-        drop(session);
+        let work = session.in_context(async move {
+            line("during the call");
+            let _ = started.send(tokio::spawn(inherit(async move {
+                let _ = wait.await;
+                line("after the session");
+            })));
+        });
+        bounded(work).await;
         let task = bounded(task).await.expect("the work started its task");
-        assert!(state.upgrade().is_some(), "the work and its task hold the session");
+        assert!(state.upgrade().is_some(), "the room holds its session");
 
-        work.abort();
-        assert!(bounded(work).await.expect_err("cancelled").is_cancelled());
-        assert!(state.upgrade().is_some(), "the task still holds the session");
-        task.abort();
-        assert!(bounded(task).await.expect_err("cancelled").is_cancelled());
-        assert!(state.upgrade().is_none(), "the cancelled work and task released it");
+        drop((session, telemetry, exporter));
+        assert!(!task.is_finished(), "the task of the room still runs");
+        assert!(state.upgrade().is_none(), "the task kept the session");
+        assert!(pipeline.upgrade().is_none(), "the task kept the stopped pipeline");
+
+        go.send(()).expect("the task waits");
+        bounded(task).await.expect("a line with no session left is dropped");
     }
 }

@@ -63,8 +63,9 @@ macro_rules! error {
     };
 }
 
-/// [`tokio::spawn`] for a task of this crate. With the `telemetry` feature, the task keeps the
-/// telemetry session of its caller, so its `warn!` and `error!` lines stay with that room.
+/// [`tokio::spawn`] for a task of this crate. With the `telemetry` feature, the task runs in the
+/// telemetry context of its caller, so its `warn!` and `error!` lines stay with that room. The
+/// task does not keep the session of the room alive.
 #[track_caller]
 pub(crate) fn spawn<F>(future: F) -> tokio::task::JoinHandle<F::Output>
 where
