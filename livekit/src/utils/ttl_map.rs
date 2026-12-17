@@ -82,7 +82,7 @@ where
     pub fn set(&mut self, k: &K, v: Option<V>) {
         let now = SystemTime::now();
         let Ok(elapsed) = now.duration_since(self.last_cleanup) else {
-            log::error!("System clock anomaly detected");
+            error!("System clock anomaly detected");
             return;
         };
         let half_ttl = self.ttl.div_f64(2.0);

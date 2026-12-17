@@ -21,6 +21,20 @@
 //! Records go to the LiveKit Cloud project of each room, authorized by the room's token. A room
 //! on a self-hosted server sends nothing.
 //!
+//! The warnings and errors that this crate and the signal client log during the connect of a
+//! room are reported too, with that room. The application sees the same `log` records as
+//! without the feature, and the report does not depend on its logger or its log level:
+//!
+//! - A line goes only to the project of its room. A line of a room on a self-hosted server, and
+//!   a line that belongs to no room, are not reported.
+//! - The reported text has the tokens masked. The mask covers the text of the line only.
+//! - What a server answered to a refused request stays on the device. The application reads it
+//!   in the error and in its own log. The reported line keeps the status and has `<redacted>`
+//!   in place of the answer, as in `client error: 401 Unauthorized - <redacted>`.
+//! - The arguments of a line are evaluated once when the logger of the application or the
+//!   session of its room takes the line, and not at all when both refuse it. The line is
+//!   formatted for telemetry only when its room reports.
+//!
 //! ```
 //! # #[tokio::main]
 //! # async fn main() -> Result<(), livekit::telemetry::StartError> {

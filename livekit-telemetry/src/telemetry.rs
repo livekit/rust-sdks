@@ -643,7 +643,7 @@ impl Telemetry {
                     || session.set_route(host.clone()),
                 );
             }
-            session.remember_server(url, token);
+            session.remember_server(url, token, host.is_some());
             Some(host.is_some())
         });
         let Some(routed) = routed else { return };
@@ -754,10 +754,15 @@ impl Telemetry {
         let guard = if event.name.is_empty() { &self.shared.log_guard } else { &self.shared.guard };
         let admission = guard.lock().unwrap_or_else(|e| e.into_inner()).admit();
         if let Admission::Dropped { first } = admission {
-            // Logged after the guard: a log line may call into the host.
+            // Logged after the guard, and after any outer lock the caller holds (a line of a
+            // connection is queued under the session's transition): a log line may call into
+            // the host.
             if first {
                 let max = self.shared.config.max_events_per_10min;
-                log::warn!("flood: {max} records in 10 min; dropping until the window moves");
+                crate::cache::diagnostic(
+                    log::Level::Warn,
+                    format!("flood: {max} records in 10 min; dropping until the window moves"),
+                );
             }
             Counters::add(&self.shared.counters.rate_limited, 1);
             return;
@@ -827,6 +832,21 @@ impl Telemetry {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .record_batch_in(samples, session);
+    }
+
+    /// Whether a log line of `severity` from `session` can still be queued. A caller asks before
+    /// it formats the line, and [`emit_in`](Self::emit_in) decides again when it queues the
+    /// record. A line that the project of `session` cannot receive counts as `disabled`.
+    #[cfg(feature = "context")]
+    pub(crate) fn admits_log(&self, severity: Severity, session: &ScopeState) -> bool {
+        if severity < self.log_severity() || self.shared.revoked() {
+            return false;
+        }
+        let collects = self.collects(session);
+        if !collects {
+            Counters::add(&self.shared.counters.disabled, 1);
+        }
+        collects
     }
 
     /// Whether `session` still collects: not once its project is known to receive nothing

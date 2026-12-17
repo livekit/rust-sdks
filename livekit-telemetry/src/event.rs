@@ -205,6 +205,32 @@ pub struct LogRecord {
     pub span_id: Option<u64>,
 }
 
+impl LogRecord {
+    /// A line that a LiveKit Rust crate logged at `file`:`line`, with the credentials in `body`
+    /// masked ([`mask_credentials`](crate::mask_credentials)). `logger` is the module path of
+    /// the caller, and the source is [`LogSource::Ffi`], on every platform.
+    pub fn core(
+        severity: Severity,
+        logger: &str,
+        file: Option<&str>,
+        line: Option<u32>,
+        body: std::fmt::Arguments<'_>,
+    ) -> Self {
+        Self {
+            severity,
+            source: LogSource::Ffi,
+            body: crate::mask_credentials(&body.to_string()),
+            logger: Some(logger.to_owned()),
+            // `log` knows no function name; the module path is already the logger.
+            function: None,
+            file: file.map(str::to_owned),
+            line,
+            timestamp_ns: None,
+            span_id: None,
+        }
+    }
+}
+
 impl From<LogRecord> for TelemetryEvent {
     fn from(record: LogRecord) -> Self {
         let mut event = TelemetryEvent::default()

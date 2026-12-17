@@ -148,7 +148,7 @@ pub(crate) fn configure_sender(
     let degradation_pref = options::get_default_degradation_preference(options, resolution.height);
     let mut params = sender.parameters();
     if params.encodings.len() > 1 && options.fec.mode != options::FecProtectionMode::Disabled {
-        log::warn!(
+        warn!(
             "FEC protection {:?} has no effect on a simulcast track; publish with simulcast disabled to send FlexFEC",
             options.fec
         );
@@ -156,7 +156,7 @@ pub(crate) fn configure_sender(
     params.set_degradation_preference(degradation_pref);
     params.set_fec_protection(Some(options.fec.into()));
     if let Err(e) = sender.set_parameters(params) {
-        log::warn!("Failed to set video sender parameters: {:?}", e);
+        warn!("Failed to set video sender parameters: {:?}", e);
     } else {
         log::debug!(
             "Set degradation preference to {:?} and FEC protection to {:?} for video track (height={})",
@@ -210,7 +210,7 @@ pub(crate) fn negotiable_video_codec(
         )));
     };
     if codec != requested {
-        log::warn!(
+        warn!(
             "no video encoder on this host can produce {}; publishing {} instead",
             requested.as_str(),
             codec.as_str()

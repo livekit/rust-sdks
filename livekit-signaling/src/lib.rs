@@ -42,6 +42,8 @@ use tokio_util::sync::CancellationToken;
 use crate::signal_stream::SignalStream;
 use livekit_net::HttpClientExt;
 
+#[macro_use]
+mod logging;
 mod region_url_provider;
 mod signal_stream;
 
@@ -82,16 +84,23 @@ pub use livekit_common::{
 /// clients should assume this client supports.
 const CLIENT_PROTOCOL_VERSION: i32 = CLIENT_PROTOCOL_DATA_STREAM_V2;
 
-#[derive(Error, Debug)]
+/// An error of the signal client.
+///
+/// [`Client`](Self::Client) and [`Server`](Self::Server) carry what the server answered. That
+/// text is for the application: it is in the fields, in `Display` and in `Debug`. With the
+/// `telemetry` feature, the copy of a log line that telemetry takes has `<redacted>` in its
+/// place, and keeps the status. That copy also leaves out what the parser quotes of a malformed
+/// region response ([`RegionError`](Self::RegionError)).
+#[derive(Error)]
 #[non_exhaustive]
 pub enum SignalError {
     #[error("failed to parse the url: {0}")]
     UrlParse(String),
     #[error("access token has invalid characters")]
     TokenFormat,
-    #[error("client error: {0} - {1}")]
+    #[error("client error: {0} - {answer}", answer = logging::ServerText(.1))]
     Client(StatusCode, String),
-    #[error("server error: {0} - {1}")]
+    #[error("server error: {0} - {answer}", answer = logging::ServerText(.1))]
     Server(StatusCode, String),
     /// HTTP status from a WebSocket upgrade, kept separate from the authoritative
     /// `rtc/validate` result in [`Client`](Self::Client)/[`Server`](Self::Server).
@@ -143,7 +152,11 @@ pub enum SignalError {
     /// - **Network connectivity issues**: The container cannot reach LiveKit Cloud endpoints.
     ///
     /// - **Invalid or expired access token**: The token used for authentication is not valid.
-    #[error("failed to retrieve region info: {0}")]
+    ///
+    /// After a response that is no region list, the message has the detail of the parser, which
+    /// can quote the response. With the `telemetry` feature, the copy of a log line that
+    /// telemetry takes has the kind of the fault and its position, and not that detail.
+    #[error("failed to retrieve region info: {text}", text = logging::RegionText(.0))]
     RegionError(String),
     #[error("server sent leave during reconnect: reason={reason:?}, action={action:?}")]
     LeaveRequest { reason: proto::DisconnectReason, action: proto::leave_request::Action },
@@ -151,6 +164,42 @@ pub enum SignalError {
     /// resumed.
     #[error("signal session cancelled")]
     Cancelled,
+}
+
+// What `derive(Debug)` writes, except that the answer of a server is a `ServerText`.
+impl Debug for SignalError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use logging::ServerText;
+        match self {
+            Self::UrlParse(text) => f.debug_tuple("UrlParse").field(text).finish(),
+            Self::TokenFormat => f.write_str("TokenFormat"),
+            Self::Client(status, answer) => {
+                f.debug_tuple("Client").field(status).field(&ServerText(answer)).finish()
+            }
+            Self::Server(status, answer) => {
+                f.debug_tuple("Server").field(status).field(&ServerText(answer)).finish()
+            }
+            Self::Handshake { status } => {
+                f.debug_struct("Handshake").field("status", status).finish()
+            }
+            Self::ProtoParse(error) => f.debug_tuple("ProtoParse").field(error).finish(),
+            Self::Timeout(text) => f.debug_tuple("Timeout").field(text).finish(),
+            Self::SendError => f.write_str("SendError"),
+            Self::Connection(text) => f.debug_tuple("Connection").field(text).finish(),
+            Self::Closed => f.write_str("Closed"),
+            Self::InvalidState(text) => f.debug_tuple("InvalidState").field(text).finish(),
+            Self::TransportNotConfigured => f.write_str("TransportNotConfigured"),
+            Self::RegionError(text) => {
+                f.debug_tuple("RegionError").field(&logging::RegionText(text)).finish()
+            }
+            Self::LeaveRequest { reason, action } => f
+                .debug_struct("LeaveRequest")
+                .field("reason", reason)
+                .field("action", action)
+                .finish(),
+            Self::Cancelled => f.write_str("Cancelled"),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -531,7 +580,7 @@ impl SignalClient {
             Err(err) => {
                 // fallback to region urls
                 if matches!(&err, SignalError::Handshake { status } if status.as_u16() != 403) {
-                    log::error!("unexpected signal error: {}", err.to_string());
+                    error!("unexpected signal error: {err}");
                 }
 
                 // Fetching region URLs is best-effort. `fetch_region_urls`
@@ -573,7 +622,7 @@ impl SignalClient {
                         return Err(region_err)
                     }
                     Err(region_err) => {
-                        log::warn!(
+                        warn!(
                             "failed to fetch region urls: {region_err}; surfacing original connection error"
                         );
                         return Err(err);
@@ -816,7 +865,7 @@ impl SignalInner {
                 Ok((new_stream, stream_events, use_v1_path))
             }
             Err(err) => {
-                log::warn!(
+                warn!(
                     "signal connection failed on {} path: {:?}",
                     if use_v1_path { "v1" } else { "v0" },
                     err
@@ -834,11 +883,11 @@ impl SignalInner {
 
                 if use_v1_path && is_not_found {
                     let lk_url_v0 = get_livekit_url(url, options, false, None, None)?;
-                    log::warn!("v1 path not found (404), falling back to v0 path");
+                    warn!("v1 path not found (404), falling back to v0 path");
                     match SignalStream::connect(lk_url_v0.clone(), token, options).await {
                         Ok((new_stream, stream_events)) => Ok((new_stream, stream_events, false)),
                         Err(err) => {
-                            log::error!("v0 fallback also failed: {:?}", err);
+                            error!("v0 fallback also failed: {:?}", err);
                             if let SignalError::TokenFormat = err {
                                 return Err(err);
                             }
@@ -938,16 +987,17 @@ impl SignalInner {
             last_pong_timestamp: self.last_pong_timestamp.load(Ordering::Relaxed),
         };
         let token = self.token.lock().clone();
-        let lk_url = get_livekit_url(
-            &self.url,
-            &self.options,
-            self.single_pc_mode_active,
-            Some(&resume),
-            None,
-        )
-        .unwrap();
 
         let attempt = async {
+            // Inside the attempt, because the URL of a single peer connection warns about an
+            // unknown SDK name, and that line belongs to the dial too.
+            let lk_url = get_livekit_url(
+                &self.url,
+                &self.options,
+                self.single_pc_mode_active,
+                Some(&resume),
+                None,
+            )?;
             let (new_stream, mut events) = cancel
                 .run_until_cancelled(SignalStream::connect(lk_url, &token, &self.options))
                 .await
@@ -956,6 +1006,10 @@ impl SignalInner {
                 close_on_err(new_stream, get_reconnect_response(&mut events), cancel).await?;
             SignalResult::Ok((new_stream, reconnect_response, events))
         };
+        // The server can refresh the token after the caller of the resume read it. The lines
+        // of this attempt belong to the session of the token that the dial sends.
+        #[cfg(feature = "telemetry")]
+        let attempt = livekit_telemetry::context::with_token(&token, attempt);
         match attempt.await {
             Ok((new_stream, reconnect_response, events)) => {
                 state
@@ -1054,7 +1108,7 @@ impl SignalInner {
 
     async fn hold_or_drop(&self, signal: proto::signal_request::Message, why: &str) {
         if is_pass_through(&signal) {
-            log::warn!("dropping pass-through signal: {why}");
+            warn!("dropping pass-through signal: {why}");
         } else {
             self.queue.lock().await.push(signal);
         }
@@ -1066,7 +1120,7 @@ impl SignalInner {
         let mut queue = self.queue.lock().await;
         for signal in queue.drain(..) {
             if let Err(err) = stream.send(signal).await {
-                log::error!("failed to send queued signal: {}", err); // Lost message
+                error!("failed to send queued signal: {}", err); // Lost message
             }
         }
     }
@@ -1223,7 +1277,7 @@ fn client_info_sdk_for_name(sdk: &str) -> proto::client_info::Sdk {
         "esp32" => proto::client_info::Sdk::Esp32,
         "dotnet" => proto::client_info::Sdk::Dotnet,
         _ => {
-            log::warn!("unknown SDK name in signal options: {}", sdk);
+            warn!("unknown SDK name in signal options: {}", sdk);
             proto::client_info::Sdk::Unknown
         }
     }
@@ -1565,7 +1619,7 @@ async fn get_reconnect_response(
                     // ReconnectResponse. Client-side reordering would risk applying
                     // stale state; log and drop, and rely on a server-side ordering
                     // fix for correctness.
-                    log::warn!(
+                    warn!(
                         "signal message arrived before ReconnectResponse, dropping: {}",
                         signal_message_variant_name(&other)
                     );
@@ -2218,6 +2272,118 @@ mod tests {
             .expect("cancelled connect did not release its span");
         assert!(matches!(ended.expect("connect task panicked"), Err(SignalError::Cancelled)));
         assert_eq!(Arc::strong_count(&span), 1, "a connect that ended keeps no span");
+    }
+
+    /// A resume dials with the token that the client holds when it dials. The server can
+    /// refresh that token after the caller of the resume read it, so the caller can name an
+    /// older token than the dial sends. The lines of the attempt are reported under the
+    /// session that has the token of the dial, and not under a session that has the older
+    /// token.
+    ///
+    /// The mock answers a resume with a message that is no `ReconnectResponse` and then ends
+    /// the stream. The client warns about that message inside the dial. With a single peer
+    /// connection and an SDK name that the protocol does not know, the client also warns when
+    /// it builds the URL of the dial.
+    #[cfg(feature = "telemetry")]
+    #[tokio::test]
+    async fn a_resume_reports_under_the_session_of_the_token_that_it_dials_with() {
+        use livekit_telemetry::{
+            ExportError, ExportRequest, ExportResponse, Telemetry, TelemetryConfig,
+            TelemetryTransport,
+        };
+
+        const UNKNOWN_SDK: &str = "unknown SDK name in signal options: not-an-sdk";
+
+        /// Keeps the URL and the credential of every upload, and how many times its body
+        /// has [`UNKNOWN_SDK`].
+        #[derive(Default)]
+        struct Uploads(std::sync::Mutex<Vec<(String, String, usize)>>);
+
+        #[async_trait::async_trait]
+        impl TelemetryTransport for Uploads {
+            async fn send(&self, request: ExportRequest) -> Result<ExportResponse, ExportError> {
+                let credential = request.headers.get("Authorization").cloned().unwrap_or_default();
+                let mut body = Vec::new();
+                std::io::Read::read_to_end(
+                    &mut flate2::read::GzDecoder::new(request.body.as_slice()),
+                    &mut body,
+                )
+                .expect("a gzip body");
+                let warnings =
+                    body.windows(UNKNOWN_SDK.len()).filter(|w| *w == UNKNOWN_SDK.as_bytes());
+                self.0.lock().expect("lock").push((request.url, credential, warnings.count()));
+                Ok(ExportResponse::accepted())
+            }
+        }
+
+        /// A token of `identity` that grants the upload of client telemetry.
+        fn token(identity: &str) -> String {
+            use livekit_token::{AccessToken, ObservabilityGrants, VideoGrants};
+            let join = VideoGrants { room_join: true, room: "room".into(), ..Default::default() };
+            AccessToken::with_api_key("key", "secret")
+                .with_identity(identity)
+                .with_grants(join)
+                .with_observability_grants(ObservabilityGrants::default().with_write())
+                .to_jwt()
+                .expect("token")
+        }
+
+        crate::test_transport::install_mock_transport();
+        let (before, refreshed) = (token("before"), token("refreshed"));
+        // The host, the peer connection mode, the SDK name, and the warnings about that name.
+        for (host, single_pc, sdk, sdk_warnings) in [
+            ("resume-token.livekit.cloud", false, "rust", 0),
+            ("resume-token-v1.livekit.cloud", true, "not-an-sdk", 1),
+        ] {
+            let url = format!("wss://{host}");
+            let uploads = Arc::new(Uploads::default());
+            let (telemetry, exporter) = Telemetry::new(TelemetryConfig::default(), uploads.clone());
+            let exporting = tokio::spawn(exporter.run());
+
+            // The owner of `current` passed the refreshed token on. The owner of `stale` did
+            // not.
+            let (current, stale) = (telemetry.begin_scope(), telemetry.begin_scope());
+            current.set_server(&url, &refreshed);
+            stale.set_server(&url, &before);
+            for session in [&current, &stale] {
+                let mut inner = make_stub_inner_with(resumable_join());
+                let stub = Arc::get_mut(&mut inner).expect("no other owner yet");
+                stub.url = url.clone();
+                stub.single_pc_mode_active = single_pc;
+                stub.options.sdk_options.sdk = sdk.into();
+                // The client holds the refreshed token, and the caller of the resume read the
+                // token before it.
+                *stub.token.lock() = refreshed.clone();
+                let resume = inner.restart(proto::ReconnectReason::RrUnknown);
+                let resume = session.in_context_of(&url, &before, resume);
+                let ended = tokio::time::timeout(Duration::from_secs(5), resume)
+                    .await
+                    .expect("the resume did not end");
+                assert!(matches!(ended, Err(SignalError::Closed)), "the mock ends the stream");
+            }
+
+            tokio::time::timeout(Duration::from_secs(10), telemetry.flush())
+                .await
+                .expect("the flush did not end");
+            exporting.abort();
+            let _ = exporting.await;
+
+            let path = if single_pc { "/rtc/v1?" } else { "/rtc?" };
+            let dials = crate::test_transport::WS_DIALS.lock().unwrap().clone();
+            let dials: Vec<_> = dials.iter().filter(|(url, _)| url.contains(host)).collect();
+            assert_eq!(dials.len(), 2, "one dial for each session: {dials:?}");
+            for (dialed, credential) in dials {
+                assert!(dialed.contains(path), "{dialed} is not a dial to {path}");
+                assert_eq!(*credential, format!("Bearer {refreshed}"), "the token of the dial");
+            }
+
+            let logs = format!("https://{host}/observability/client/logs/otlp/v0");
+            assert_eq!(
+                *uploads.0.lock().expect("lock"),
+                [(logs, format!("Bearer {refreshed}"), sdk_warnings)],
+                "one upload, of the session that has the token of the dial ({host})"
+            );
+        }
     }
 
     /// The join response stamps `signal` and `join_recv`, and the options then let the span

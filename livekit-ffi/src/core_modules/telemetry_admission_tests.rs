@@ -124,10 +124,12 @@ fn admission_survives_actual_aborted_future_destruction_and_slot_restart() {
     let joined = runtime().block_on(task);
     let after = admitted(&slot);
     drop((second, third));
-    let tasks_left = tasks.metrics().num_alive_tasks();
+    // The join handle resolves before the runtime releases the task, so the count can lag.
+    let tasks_released = eventually(|| tasks.metrics().num_alive_tasks() == 0);
     assert!(dropping && still_full && retained);
     assert!(joined.is_err() && weak.upgrade().is_none());
-    assert_eq!((after, admitted(&slot), tasks_left), (2, 0, 0));
+    assert_eq!((after, admitted(&slot)), (2, 0));
+    assert!(tasks_released, "{} tasks left", tasks.metrics().num_alive_tasks());
 }
 
 /// Failed command delivery and lost acknowledgements are errors, not consent refusal.
@@ -181,7 +183,8 @@ fn admission_failed_delivery_and_ack_release_owned_resources() {
         assert!(!applied.load(Ordering::SeqCst));
         assert_eq!(admitted(&slot), 0);
         assert!(weak.upgrade().is_none());
-        assert_eq!(tasks.metrics().num_alive_tasks(), 0);
+        // As above: the count can lag the join.
+        assert!(eventually(|| tasks.metrics().num_alive_tasks() == 0), "ack loss={ack_loss}");
     }
 }
 

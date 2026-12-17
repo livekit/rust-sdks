@@ -189,11 +189,9 @@ impl PeerTransport {
         for ic in inner.pending_candidates.drain(..) {
             let candidate = ic.to_string();
             if let Err(err) = self.peer_connection.add_ice_candidate(ic).await {
-                log::warn!(
+                warn!(
                     "{:?}: failed to add pending ice candidate {}: {:?}",
-                    self.signal_target,
-                    candidate,
-                    err
+                    self.signal_target, candidate, err
                 );
             }
         }
@@ -398,7 +396,7 @@ impl PeerTransport {
     /// Parses munged SDP, logging and returning `None` if libwebrtc rejects it.
     fn parse_munged(munged: &str, sdp_type: SdpType) -> Option<SessionDescription> {
         SessionDescription::parse(munged, sdp_type)
-            .inspect_err(|e| log::warn!("Failed to parse munged SDP, using original: {e}"))
+            .inspect_err(|e| warn!("Failed to parse munged SDP, using original: {e}"))
             .ok()
     }
 
@@ -625,9 +623,9 @@ impl PeerTransport {
                             offer = parsed;
                             has_start_bitrate = true;
                         }
-                        Err(e) => log::warn!(
-                            "Failed to parse munged SDP, falling back to original offer: {e}"
-                        ),
+                        Err(e) => {
+                            warn!("Failed to parse munged SDP, falling back to original offer: {e}")
+                        }
                     }
                 } else {
                     log::debug!("SDP munging produced no changes");
@@ -662,7 +660,7 @@ impl PeerTransport {
                 return Ok(());
             }
         } else if self.peer_connection.signaling_state() == SignalingState::Closed {
-            log::warn!("peer connection is closed, cannot create offer");
+            warn!("peer connection is closed, cannot create offer");
             return Ok(());
         }
 

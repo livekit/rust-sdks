@@ -628,7 +628,7 @@ impl Drop for CloseOnDrop {
     fn drop(&mut self) {
         let Some((inner, restore)) = self.0.take() else { return };
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-            log::error!("connect cancelled outside a tokio runtime, cannot close the room");
+            error!("connect cancelled outside a tokio runtime, cannot close the room");
             return;
         };
         runtime.spawn(async move {
@@ -665,7 +665,7 @@ impl Room {
     /// Best effort: a failure is logged, and the next connect starts at `url` as usual.
     pub async fn prepare_connection(url: &str, token: &str) {
         if let Err(err) = RegionUrlProvider::prepare(url, token).await {
-            log::warn!("could not prepare the connection to {url}: {err}");
+            warn!("could not prepare the connection to {url}: {err}");
         }
     }
 
@@ -682,7 +682,18 @@ impl Room {
     pub async fn connect(
         url: &str,
         token: &str,
+        options: RoomOptions,
+    ) -> RoomResult<(Self, mpsc::UnboundedReceiver<RoomEvent>)> {
+        let telemetry = RoomTelemetry::new(url, token);
+        telemetry.clone().in_context(Self::connect_reporting(url, token, options, telemetry)).await
+    }
+
+    /// [`Room::connect`], inside the telemetry context of the room.
+    async fn connect_reporting(
+        url: &str,
+        token: &str,
         mut options: RoomOptions,
+        telemetry: RoomTelemetry,
     ) -> RoomResult<(Self, mpsc::UnboundedReceiver<RoomEvent>)> {
         // TODO(theomonnom): move connection logic to the RoomSession
 
@@ -697,7 +708,6 @@ impl Room {
         signal_options.single_peer_connection = options.single_peer_connection;
         signal_options.connect_timeout = options.connect_timeout;
 
-        let telemetry = RoomTelemetry::new(url, token);
         let connect_span = telemetry.connect_span();
         let encryption_type = e2ee_manager.encryption_type();
         let mut publish_tracks = std::mem::take(&mut options.publish_tracks);
@@ -1047,7 +1057,7 @@ impl Room {
                 closed
             });
             if let Ok(Err(close_err)) = closed.await {
-                log::warn!("failed to close the room after a failed join: {close_err}");
+                warn!("failed to close the room after a failed join: {close_err}");
             }
             connect_span.fail(&err);
             return Err(err);
@@ -1094,7 +1104,7 @@ impl Room {
                 (Ok(true), Some(publication)) => Ok(publication),
                 (Ok(_), _) => local_participant.publish_track_untraced(track, options).await,
                 (Err(err), _) => {
-                    log::error!("failed to publish track {} with join: {}", track.name(), err);
+                    error!("failed to publish track {} with join: {}", track.name(), err);
                     Err(err.into())
                 }
             };
@@ -1306,7 +1316,7 @@ impl RoomSession {
                     let (tx, rx) = oneshot::channel();
                     let task = tokio::spawn(async move {
                         if let Err(err) = inner.on_engine_event(event).await {
-                            log::error!("failed to handle engine event: {:?}", err);
+                            error!("failed to handle engine event: {:?}", err);
                         }
                         let _ = tx.send(());
                     });
@@ -1315,7 +1325,7 @@ impl RoomSession {
                     tokio::select! {
                         _ = rx => {},
                         _ = tokio::time::sleep(Duration::from_secs(10)) => {
-                            log::error!("engine_event is taking too much time: {}", debug);
+                            error!("engine_event is taking too much time: {}", debug);
                         }
                     }
 
@@ -1387,7 +1397,7 @@ impl RoomSession {
                 version,
             } => {
                 if caller_identity.is_none() {
-                    log::warn!("Received RPC request with null caller identity");
+                    warn!("Received RPC request with null caller identity");
                     return Ok(());
                 }
                 let session = self.clone();
@@ -1449,7 +1459,7 @@ impl RoomSession {
                     for publication in self.local_participant.track_publications().values() {
                         let Some(LocalTrack::Video(track)) = publication.track() else { continue };
                         if let Err(e) = track.refresh_publishing_layers() {
-                            log::warn!("dynacast: failed to refresh publishing layers: {}", e);
+                            warn!("dynacast: failed to refresh publishing layers: {}", e);
                         }
                     }
                 }
@@ -1695,10 +1705,9 @@ impl RoomSession {
                     );
                     track_id = resolved_track_id.into();
                 } else {
-                    log::warn!(
+                    warn!(
                         "could not resolve track_id for mid={}, using track.id()={}",
-                        mid,
-                        track_id
+                        mid, track_id
                     );
                 }
             }
@@ -1708,10 +1717,9 @@ impl RoomSession {
         }
 
         if !track_id.starts_with("TR") {
-            log::warn!(
+            warn!(
                 "track_id does not start with TR after resolution: track_id={}, stream_id={}",
-                track_id,
-                stream_id
+                track_id, stream_id
             );
         }
 
@@ -1719,7 +1727,7 @@ impl RoomSession {
         let track_id: TrackSid = match track_id.to_owned().try_into() {
             Ok(track_id) => track_id,
             Err(err) => {
-                log::error!(
+                error!(
                     "dropping remote track due to invalid TrackSid: track_id={}, stream_id={}, err={:?}",
                     track_id,
                     stream_id,
@@ -1743,7 +1751,7 @@ impl RoomSession {
         } else {
             // The server should send participant updates before sending a new offer, this should
             // happen
-            log::error!("received track from an unknown participant: {:?}", participant_sid);
+            error!("received track from an unknown participant: {:?}", participant_sid);
         }
     }
 
@@ -1852,7 +1860,7 @@ impl RoomSession {
         let (offer, answer) = if single_pc_mode {
             let pub_pc = session.publisher().peer_connection();
             let Some(local_desc) = pub_pc.current_local_description() else {
-                log::warn!("skipping sendSyncState, no publisher offer");
+                warn!("skipping sendSyncState, no publisher offer");
                 return;
             };
             let remote_desc = pub_pc.current_remote_description();
@@ -1860,16 +1868,16 @@ impl RoomSession {
             (local_desc, remote_desc)
         } else {
             let Some(sub_pc) = session.subscriber() else {
-                log::warn!("skipping sendSyncState, no subscriber");
+                warn!("skipping sendSyncState, no subscriber");
                 return;
             };
             let sub_pc = sub_pc.peer_connection();
             let Some(local_desc) = sub_pc.current_local_description() else {
-                log::warn!("skipping sendSyncState, no subscriber answer");
+                warn!("skipping sendSyncState, no subscriber answer");
                 return;
             };
             let Some(remote_desc) = sub_pc.current_remote_description() else {
-                log::warn!("skipping sendSyncState, no subscriber offer");
+                warn!("skipping sendSyncState, no subscriber offer");
                 return;
             };
             // In dual PC mode: answer is local, offer is remote
@@ -2140,7 +2148,7 @@ impl RoomSession {
                                 );
                             }
                             Err(err) => {
-                                log::error!(
+                                error!(
                                     "failed to republish track {} after rtc_engine restarted: {}",
                                     track.name(),
                                     err
@@ -2277,7 +2285,7 @@ impl RoomSession {
     ) {
         let participant = self.get_local_or_remote_participant(&participant_identity);
         let Ok(track_sid) = TrackSid::try_from(track_sid) else {
-            log::warn!("dropping transcription with an invalid track sid");
+            warn!("dropping transcription with an invalid track sid");
             return;
         };
         let track_publication: Option<TrackPublication> = match &participant {
@@ -2390,7 +2398,7 @@ impl RoomSession {
         let track_sid = match sid.try_into() {
             Ok(sid) => sid,
             Err(_) => {
-                log::warn!("Invalid track sid in mute request: {}", sid_for_log);
+                warn!("Invalid track sid in mute request: {}", sid_for_log);
                 return;
             }
         };
@@ -2404,7 +2412,7 @@ impl RoomSession {
             return;
         }
 
-        log::warn!("Track not found in mute request: {}", sid_for_log);
+        warn!("Track not found in mute request: {}", sid_for_log);
     }
 
     #[allow(deprecated)]
@@ -2416,7 +2424,7 @@ impl RoomSession {
         let track_sid: TrackSid = match update.track_sid.clone().try_into() {
             Ok(sid) => sid,
             Err(_) => {
-                log::warn!(
+                warn!(
                     "dynacast: invalid track sid in subscribed quality update: {}",
                     update.track_sid
                 );
@@ -2427,7 +2435,7 @@ impl RoomSession {
         let publication = match self.local_participant.get_track_publication(&track_sid) {
             Some(pub_) => pub_,
             None => {
-                log::warn!("dynacast: local track publication not found for sid {}", track_sid);
+                warn!("dynacast: local track publication not found for sid {}", track_sid);
                 return;
             }
         };
@@ -2468,7 +2476,7 @@ impl RoomSession {
                 .find(|sc| sc.codec.to_lowercase() == codec)
                 .map(|sc| sc.qualities.clone())
                 .unwrap_or_else(|| {
-                    log::warn!("dynacast: codec '{}' not found in subscribed_codecs, falling back to first", codec);
+                    warn!("dynacast: codec '{}' not found in subscribed_codecs, falling back to first", codec);
                     update
                         .subscribed_codecs
                         .first()
@@ -2496,7 +2504,7 @@ impl RoomSession {
         };
 
         if let Err(e) = video_track.set_publishing_layers(&qualities) {
-            log::error!("dynacast: failed to set publishing layers for {}: {}", track_sid, e);
+            error!("dynacast: failed to set publishing layers for {}: {}", track_sid, e);
         }
     }
 
