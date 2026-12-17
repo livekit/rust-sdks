@@ -760,7 +760,7 @@ fn error_type(error: &impl ErrorType) -> String {
 
 #[cfg(all(test, feature = "telemetry"))]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 
     use livekit_signaling::SignalError;
     use tokio::sync::Semaphore;
@@ -860,6 +860,8 @@ mod tests {
         peers: Vec<Arc<FakePeer>>,
         tracks: HashMap<String, String>,
         recorded: AtomicUsize,
+        /// A full reconnect replaced the peer connections that are read now.
+        replaced: AtomicBool,
     }
 
     impl FakeRoom {
@@ -868,6 +870,7 @@ mod tests {
                 peers: peers.iter().map(|&peer| peer.clone()).collect(),
                 tracks: tracks.iter().map(|(key, sid)| (key.clone(), sid.to_string())).collect(),
                 recorded: AtomicUsize::new(0),
+                replaced: AtomicBool::new(false),
             })
         }
 
@@ -896,7 +899,7 @@ mod tests {
 
         fn tracks(&self, _: &Arc<FakePeer>) -> Option<HashMap<String, String>> {
             self.recorded.fetch_add(1, SeqCst);
-            Some(self.tracks.clone())
+            (!self.replaced.load(SeqCst)).then(|| self.tracks.clone())
         }
     }
 
@@ -1025,6 +1028,36 @@ mod tests {
         until("the reading was recorded", || fake.recorded() == 1).await;
         assert_eq!(scope.stats_poll_interval_ms(), FAST, "old media ended the new subscribe");
 
+        peer.permits.add_permits(1);
+        until("the next reading was recorded", || fake.recorded() == 2).await;
+        assert!(scope.stats_poll_interval_ms() > FAST, "the next reading ends the subscribe");
+        poll.abort();
+    }
+
+    /// A reading of a peer connection that a full reconnect replaced while it was in flight is
+    /// dropped: its media cannot end a subscribe of the new session. The poll reads on, and a
+    /// reading of a current peer connection ends the subscribe.
+    #[tokio::test(start_paused = true)]
+    async fn a_reading_of_a_replaced_peer_connection_is_dropped() {
+        let (telemetry, _exporter) = pipeline();
+        let room = room_on(&telemetry);
+        let scope = scope(&room);
+        room.subscription(remote("TR_remote"), false);
+        let peer = FakePeer::new(&format!("[{}]", inbound("w")), true);
+        let fake = FakeRoom::new(&[&peer], &[(track_key(true, "w"), "TR_remote")]);
+        let poll = spawn_poll(&room, &fake);
+        until("the first reading started", || peer.reads() == 1).await;
+        fake.replaced.store(true, SeqCst);
+        peer.permits.add_permits(1);
+        until("the poll read on after the dropped reading", || peer.reads() == 2).await;
+        assert_eq!(fake.recorded(), 1);
+        assert_eq!(
+            scope.stats_poll_interval_ms(),
+            FAST,
+            "a replaced connection ended the subscribe"
+        );
+
+        fake.replaced.store(false, SeqCst);
         peer.permits.add_permits(1);
         until("the next reading was recorded", || fake.recorded() == 2).await;
         assert!(scope.stats_poll_interval_ms() > FAST, "the next reading ends the subscribe");
