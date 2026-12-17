@@ -682,9 +682,13 @@ impl SignalClient {
     ) -> SignalResult<proto::ReconnectResponse> {
         self.close().await;
 
-        let (reconnect_response, stream_events) = self.inner.restart(reason).await?;
-        let signal_task =
-            logging::spawn(signal_task(self.inner.clone(), self.emitter.clone(), stream_events));
+        let (reconnect_response, stream_events, token) = self.inner.restart(reason).await?;
+        // The task is of the connection that the resume dialed, so it gets the token of that
+        // dial, and not the token that the caller of the resume began with.
+        let signal_task = logging::spawn_with_token(
+            &token,
+            signal_task(self.inner.clone(), self.emitter.clone(), stream_events),
+        );
 
         *self.handle.lock() = Some(signal_task);
         // Cancelled after the transport came up: the signal task owns it now and closes it.
@@ -960,12 +964,16 @@ impl SignalInner {
     ///
     /// The write lock is held for the entire close + connect, so concurrent senders wait on
     /// the read side and land on the new transport instead of in a transport-less gap.
+    ///
+    /// Returns the answer of the server, the events of the new transport, and the token that
+    /// the dial sent.
     pub async fn restart(
         self: &Arc<Self>,
         reason: proto::ReconnectReason,
     ) -> SignalResult<(
         proto::ReconnectResponse,
         mpsc::UnboundedReceiver<Box<proto::signal_response::Message>>,
+        String,
     )> {
         let mut state = self.state.write().await;
         // Checked under the write lock, which a resume holds for its whole attempt: a cancel
@@ -1015,7 +1023,7 @@ impl SignalInner {
                 state
                     .transition(SignalInput::ReconnectComplete(new_stream))
                     .expect("the write lock is held, so the state is still Reconnecting");
-                Ok((reconnect_response, events))
+                Ok((reconnect_response, events, token))
             }
             Err(err) => {
                 let _ = state.transition(SignalInput::ReconnectFailed);
@@ -2384,6 +2392,117 @@ mod tests {
                 "one upload, of the session that has the token of the dial ({host})"
             );
         }
+    }
+
+    /// A resume that succeeds starts a new signal task. That task is of the connection that
+    /// the resume dialed, so its lines are reported under the session that has the token of
+    /// that dial, and not under a session that has the token that the caller of the resume
+    /// began with.
+    ///
+    /// The mock answers the resume and then refuses every send. The new task holds its first
+    /// ping, because the resume is not confirmed yet. Its second ping fails after
+    /// `set_reconnected` and waits in the queue. Its third ping finds the second one there, and
+    /// the task reports that it could not send it.
+    #[cfg(feature = "telemetry")]
+    #[tokio::test(start_paused = true)]
+    async fn the_signal_task_of_a_resume_reports_under_the_session_of_the_token_that_it_dialed_with(
+    ) {
+        use livekit_telemetry::{
+            ExportError, ExportRequest, ExportResponse, Telemetry, TelemetryConfig,
+            TelemetryTransport,
+        };
+
+        const UNSENT: &str = "failed to send queued signal";
+        const HOST: &str = "resumeok-task.livekit.cloud";
+
+        /// Keeps the URL and the credential of every upload, and how many times its body
+        /// has [`UNSENT`].
+        #[derive(Default)]
+        struct Uploads(std::sync::Mutex<Vec<(String, String, usize)>>);
+
+        #[async_trait::async_trait]
+        impl TelemetryTransport for Uploads {
+            async fn send(&self, request: ExportRequest) -> Result<ExportResponse, ExportError> {
+                let credential = request.headers.get("Authorization").cloned().unwrap_or_default();
+                let mut body = Vec::new();
+                std::io::Read::read_to_end(
+                    &mut flate2::read::GzDecoder::new(request.body.as_slice()),
+                    &mut body,
+                )
+                .expect("a gzip body");
+                let lines = body.windows(UNSENT.len()).filter(|w| *w == UNSENT.as_bytes());
+                self.0.lock().expect("lock").push((request.url, credential, lines.count()));
+                Ok(ExportResponse::accepted())
+            }
+        }
+
+        /// A token of `identity` that grants the upload of client telemetry.
+        fn token(identity: &str) -> String {
+            use livekit_token::{AccessToken, ObservabilityGrants, VideoGrants};
+            let join = VideoGrants { room_join: true, room: "room".into(), ..Default::default() };
+            AccessToken::with_api_key("key", "secret")
+                .with_identity(identity)
+                .with_grants(join)
+                .with_observability_grants(ObservabilityGrants::default().with_write())
+                .to_jwt()
+                .expect("token")
+        }
+
+        crate::test_transport::install_mock_transport();
+        let (before, refreshed) = (token("before"), token("refreshed"));
+        let url = format!("wss://{HOST}");
+        let uploads = Arc::new(Uploads::default());
+        let (telemetry, exporter) = Telemetry::new(TelemetryConfig::default(), uploads.clone());
+        let exporting = tokio::spawn(exporter.run());
+
+        // The owner of `current` passed the refreshed token on. The owner of `stale` did not.
+        let (current, stale) = (telemetry.begin_scope(), telemetry.begin_scope());
+        current.set_server(&url, &refreshed);
+        stale.set_server(&url, &before);
+        for session in [&current, &stale] {
+            // A ping every 10 s, and no ping timeout within this test.
+            let join = proto::JoinResponse { ping_timeout: 3600, ..resumable_join() };
+            let ping = Duration::from_secs(join.ping_interval as u64);
+            let mut inner = make_stub_inner_with(join);
+            let stub = Arc::get_mut(&mut inner).expect("no other owner yet");
+            stub.url = url.clone();
+            // The client holds the refreshed token, and the caller of the resume read the
+            // token before it.
+            *stub.token.lock() = refreshed.clone();
+            let (emitter, _events) = mpsc::unbounded_channel();
+            let client = SignalClient { inner, emitter, handle: Mutex::new(None) };
+
+            let resume = client.restart(proto::ReconnectReason::RrUnknown);
+            session.in_context_of(&url, &before, resume).await.expect("the mock answers");
+            let held = || client.inner.queue.try_lock().is_ok_and(|queue| queue.len() == 1);
+            eventually(held, "the new signal task held its first ping").await;
+
+            // The rest runs with no session, so only the new signal task can report a line.
+            client.set_reconnected().await;
+            assert!(client.inner.queue.lock().await.is_empty(), "the first ping left the queue");
+            sleep(ping * 2 + ping / 2).await;
+            client.close().await;
+        }
+
+        tokio::time::timeout(Duration::from_secs(10), telemetry.flush())
+            .await
+            .expect("the flush did not end");
+        exporting.abort();
+        let _ = exporting.await;
+
+        let dials = crate::test_transport::WS_DIALS.lock().unwrap().clone();
+        let dials: Vec<_> = dials.iter().filter(|(url, _)| url.contains(HOST)).collect();
+        assert_eq!(dials.len(), 2, "one dial for each session: {dials:?}");
+        for (_, credential) in dials {
+            assert_eq!(*credential, format!("Bearer {refreshed}"), "the token of the dial");
+        }
+
+        let logs = format!("https://{HOST}/observability/client/logs/otlp/v0");
+        assert_eq!(
+            *uploads.0.lock().expect("lock"),
+            [(logs, format!("Bearer {refreshed}"), 1)],
+            "one line, of the session that has the token of the dial"
+        );
     }
 
     /// The join response stamps `signal` and `join_recv`, and the options then let the span

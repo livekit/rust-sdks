@@ -25,6 +25,8 @@
 //! which stays open and never sends a frame. A URL containing `unauthorized` fails the
 //! WebSocket upgrade with a 401, and one containing `regions401` fails it with a 503. A URL
 //! containing `stalledclose` yields a connection that ends at once and never finishes closing.
+//! A URL containing `resumeok` yields a connection that answers a resume with a
+//! `ReconnectResponse`, stays open, and refuses every send.
 //!
 //! MockTransport::request dispatches deterministically on the request inputs:
 //!
@@ -159,6 +161,28 @@ impl WsConnection for SilentConn {
     async fn close(&self) {}
 }
 
+/// Answers a resume with a `ReconnectResponse`, then stays open and refuses every send.
+struct ResumedConn {
+    answer: Mutex<Option<Vec<u8>>>,
+}
+
+#[async_trait::async_trait]
+impl WsConnection for ResumedConn {
+    async fn send(&self, _frame: Vec<u8>) -> Result<(), TransportError> {
+        Err(TransportError::Connection("the mock refuses every send".into()))
+    }
+
+    async fn recv(&self) -> Result<Option<Vec<u8>>, TransportError> {
+        let answer = self.answer.lock().unwrap().take();
+        match answer {
+            Some(answer) => Ok(Some(answer)),
+            None => std::future::pending().await,
+        }
+    }
+
+    async fn close(&self) {}
+}
+
 // ---------------------------------------------------------------------------
 // MockTransport: creates a MockConn pre-loaded with one Pong frame
 // ---------------------------------------------------------------------------
@@ -184,6 +208,13 @@ impl WsClient for MockTransport {
         }
         if url.contains("stalledclose") {
             return Ok(WsConnectResult { connection: Arc::new(StalledCloseConn { url }) });
+        }
+        if url.contains("resumeok") {
+            let answer = proto::SignalResponse {
+                message: Some(proto::signal_response::Message::Reconnect(Default::default())),
+            };
+            let answer = Mutex::new(Some(answer.encode_to_vec()));
+            return Ok(WsConnectResult { connection: Arc::new(ResumedConn { answer }) });
         }
         if url.contains("unauthorized") {
             return Err(TransportError::Http { status: 401 });
