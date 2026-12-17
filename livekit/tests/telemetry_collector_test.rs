@@ -181,6 +181,33 @@ fn servers() -> &'static Arc<Servers> {
     })
 }
 
+/// The logger of the application: it keeps each warning and error that the SDK logs.
+struct AppLog(Mutex<Vec<String>>);
+
+impl log::Log for AppLog {
+    fn enabled(&self, metadata: &log::Metadata) -> bool {
+        metadata.level() <= log::Level::Warn
+    }
+
+    fn log(&self, record: &log::Record) {
+        if self.enabled(record.metadata()) && record.target().starts_with("livekit") {
+            self.0.lock().expect("lock").push(record.args().to_string());
+        }
+    }
+
+    fn flush(&self) {}
+}
+
+/// The lines that the application logged so far, with its logger installed on first use.
+fn app_log() -> Vec<String> {
+    static LOG: OnceLock<AppLog> = OnceLock::new();
+    let log = LOG.get_or_init(|| AppLog(Mutex::new(Vec::new())));
+    if log::set_logger(log).is_ok() {
+        log::set_max_level(log::LevelFilter::Warn);
+    }
+    log.0.lock().expect("lock").clone()
+}
+
 /// Held by the running test: the pipeline is one per process.
 static PIPELINE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
@@ -321,6 +348,7 @@ fn assert_cancelled(span: &Span) {
 async fn joins_that_fail_or_are_dropped_reach_only_the_project_of_their_room() {
     let _pipeline = PIPELINE.lock().await;
     let servers = servers();
+    let logged_before = app_log().len();
     let telemetry = telemetry::start(TelemetryOptions::default()).expect("start");
     let silent = token("key", "secret", "room", "silent");
     let refusing = token("key", "secret", "room", "refusing");
@@ -384,6 +412,34 @@ async fn joins_that_fail_or_are_dropped_reach_only_the_project_of_their_room() {
         let records = log_records(&uploads, project);
         assert!(records.iter().all(|record| record.event_name != "lk.room.disconnected"));
     }
+
+    // The warnings of a refused join. The application reads both in its own log, for the room
+    // on the self-hosted server and for the room of the project, with what the server answered.
+    let upgrade = "signal connection failed on v1 path: Handshake { status: 401 }";
+    let rejected = "authentication rejected during connect (signal failure: client error: 401 \
+                    Unauthorized - ";
+    let local = app_log().split_off(logged_before);
+    let logged = |start: &str| local.iter().filter(|line| line.starts_with(start)).count();
+    assert_eq!((logged(upgrade), logged(rejected)), (2, 2), "one of each per refused join");
+    let answered = local.iter().filter(|line| line.contains(MARKER)).count();
+    assert_eq!(answered, 2, "the application reads the answer: {local:?}");
+    // Only the room of the project reports them, each once, to its own project. The line with
+    // no answer of a server arrives as the application reads it. The other line keeps the
+    // status of the answer, and `assert_destinations` found no text of the answer.
+    let reported = |project: &str| -> Vec<String> {
+        let records = log_records(&uploads, project);
+        let lines = records.iter().filter(|record| record.event_name.is_empty());
+        let bodies = lines.filter_map(|record| match record.body.as_ref()?.value.as_ref()? {
+            Value::StringValue(body) => Some(body.clone()),
+            _ => None,
+        });
+        bodies.collect()
+    };
+    assert_eq!(
+        reported(REFUSING),
+        [upgrade.to_owned(), format!("{rejected}<redacted>); not retrying")]
+    );
+    assert_eq!(reported(SILENT), [] as [&str; 0], "the silent server refused nothing");
 }
 
 /// Publishes one more track of `room`, after its join.
