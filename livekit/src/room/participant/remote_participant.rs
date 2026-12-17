@@ -422,6 +422,8 @@ impl RemoteParticipant {
             panic!("expected remote publication");
         };
 
+        // A setter of the publication runs each callback below in the context of its caller.
+        // A request to the server is work of this room, so the room starts its task.
         publication.on_subscription_update_needed({
             let rtc_engine = self.inner.rtc_engine.clone();
             let psid = self.sid();
@@ -430,9 +432,10 @@ impl RemoteParticipant {
                     // A withdrawal before the track arrived has no unsubscribe to end its span.
                     rtc_engine.telemetry().track_ended(&publication.sid());
                 }
+                let room = rtc_engine.telemetry().clone();
                 let rtc_engine = rtc_engine.clone();
                 let psid = psid.clone();
-                tokio::spawn(async move {
+                room.spawn(async move {
                     let tsid: String = publication.sid().into();
                     let update_subscription = proto::UpdateSubscription {
                         track_sids: vec![tsid.clone()],
@@ -475,8 +478,9 @@ impl RemoteParticipant {
         publication.on_enabled_status_changed({
             let rtc_engine = self.inner.rtc_engine.clone();
             move |publication, enabled| {
+                let room = rtc_engine.telemetry().clone();
                 let rtc_engine = rtc_engine.clone();
-                tokio::spawn(async move {
+                room.spawn(async move {
                     let tsid: String = publication.sid().into();
                     let TrackDimension(width, height) = publication.dimension();
                     let update_track_settings = proto::UpdateTrackSettings {
@@ -499,8 +503,9 @@ impl RemoteParticipant {
         publication.on_video_dimensions_changed({
             let rtc_engine = self.inner.rtc_engine.clone();
             move |publication, dimension| {
+                let room = rtc_engine.telemetry().clone();
                 let rtc_engine = rtc_engine.clone();
-                tokio::spawn(async move {
+                room.spawn(async move {
                     let tsid: String = publication.sid().into();
                     let TrackDimension(width, height) = dimension;
                     let enabled = publication.is_enabled();
@@ -524,8 +529,9 @@ impl RemoteParticipant {
         publication.on_video_quality_changed({
             let rtc_engine = self.inner.rtc_engine.clone();
             move |publication, quality| {
+                let room = rtc_engine.telemetry().clone();
                 let rtc_engine = rtc_engine.clone();
-                tokio::spawn(async move {
+                room.spawn(async move {
                     let tsid: String = publication.sid().into();
                     let quality: i32 = proto::VideoQuality::from(quality).into();
                     let update_track_settings = proto::UpdateTrackSettings {
@@ -551,8 +557,9 @@ impl RemoteParticipant {
         publication.on_fec_protection_changed({
             let rtc_engine = self.inner.rtc_engine.clone();
             move |publication, protection| {
+                let room = rtc_engine.telemetry().clone();
                 let rtc_engine = rtc_engine.clone();
-                tokio::spawn(async move {
+                room.spawn(async move {
                     // The SFU replaces every setting but FEC on each update, so
                     // repeat the current state alongside the new protection: the
                     // requested quality if the app set one, else the dimensions.

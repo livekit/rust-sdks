@@ -173,6 +173,39 @@ macro_rules! error {
     };
 }
 
+/// [`tokio::spawn`] for a task of this crate. With the `telemetry` feature, the task runs in the
+/// telemetry context of its caller, so its `warn!` and `error!` lines stay with that room. The
+/// task does not keep the session of the room alive.
+#[track_caller]
+pub(crate) fn spawn<F>(future: F) -> tokio::task::JoinHandle<F::Output>
+where
+    F: std::future::Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    #[cfg(feature = "telemetry")]
+    return tokio::spawn(livekit_telemetry::context::inherit(future));
+    #[cfg(not(feature = "telemetry"))]
+    tokio::spawn(future)
+}
+
+/// [`spawn`] for a task of a connection that just dialed with `token`. With the `telemetry`
+/// feature, the lines of the task are filed like the lines of that dial: under the session that
+/// has `token`, and not under the token that the caller began with.
+#[track_caller]
+pub(crate) fn spawn_with_token<F>(token: &str, future: F) -> tokio::task::JoinHandle<F::Output>
+where
+    F: std::future::Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    #[cfg(feature = "telemetry")]
+    return spawn(livekit_telemetry::context::with_token(token, future));
+    #[cfg(not(feature = "telemetry"))]
+    {
+        let _ = token;
+        spawn(future)
+    }
+}
+
 /// The application reads an error as `derive(Debug)` and the `error` attributes write it.
 #[cfg(test)]
 mod server_text {

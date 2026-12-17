@@ -230,7 +230,7 @@ impl TelemetryConfig {
 #[derive(Clone)]
 pub struct Telemetry {
     pub(crate) shared: Arc<Shared>,
-    commands: mpsc::UnboundedSender<Command>,
+    pub(crate) commands: mpsc::UnboundedSender<Command>,
 }
 
 /// How much longer than `export_timeout_ms` [`Telemetry::shutdown`] and the opt-out

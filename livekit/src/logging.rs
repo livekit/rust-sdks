@@ -83,6 +83,25 @@ macro_rules! error {
     };
 }
 
+/// [`tokio::spawn`] for a task of this crate. With the `telemetry` feature, the task runs in the
+/// telemetry context of its caller, so its `warn!` and `error!` lines stay with that room. The
+/// task does not keep the session of the room alive.
+///
+/// The caller must be work of the room of the task. Work that a call from outside the tasks of
+/// a room starts for that room, such as a callback of a publication, takes
+/// [`RoomTelemetry::spawn`](crate::room::telemetry::RoomTelemetry::spawn) instead.
+#[track_caller]
+pub(crate) fn spawn<F>(future: F) -> tokio::task::JoinHandle<F::Output>
+where
+    F: std::future::Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    #[cfg(feature = "telemetry")]
+    return tokio::spawn(livekit_telemetry::context::inherit(future));
+    #[cfg(not(feature = "telemetry"))]
+    tokio::spawn(future)
+}
+
 #[cfg(all(test, feature = "telemetry"))]
 mod tests {
     use std::{
@@ -94,6 +113,12 @@ mod tests {
     };
 
     use livekit_telemetry::{NetTransport, Telemetry, TelemetryConfig};
+
+    /// The result of `task`. Fails if the task panicked or does not end.
+    async fn joined<T>(task: tokio::task::JoinHandle<T>) -> T {
+        let within = std::time::Duration::from_secs(60);
+        tokio::time::timeout(within, task).await.expect("the task ran on").expect("task")
+    }
 
     /// Counts how often it is formatted.
     struct Counted(Arc<AtomicU32>);
@@ -140,5 +165,22 @@ mod tests {
             (1, 1),
             "the session took the line: arguments read once, one copy"
         );
+
+        // A task of a task of the room keeps the session.
+        let line = Counted(formatted.clone());
+        session
+            .in_context(async move {
+                let task = super::spawn(async move {
+                    joined(super::spawn(async move { warn!("{line}") })).await;
+                });
+                joined(task).await;
+            })
+            .await;
+        assert_eq!(formatted.load(Ordering::Relaxed), 2, "the session took the line of the task");
+
+        // A task that the application starts has no session to keep.
+        let line = Counted(formatted.clone());
+        joined(super::spawn(async move { warn!("{line}") })).await;
+        assert_eq!(formatted.load(Ordering::Relaxed), 2, "no session: the line is not built");
     }
 }

@@ -547,7 +547,7 @@ impl RtcEngine {
 
     pub fn publisher_negotiation_needed(&self) {
         let inner = self.inner.clone();
-        tokio::spawn(async move {
+        crate::logging::spawn(async move {
             if let Ok((handle, _)) = inner.wait_reconnection().await {
                 handle.session.publisher_negotiation_needed()
             }
@@ -718,7 +718,7 @@ impl EngineInner {
 
                     // Start initial tasks
                     let (close_tx, close_rx) = oneshot::channel();
-                    let session_task = tokio::spawn(Self::engine_task(
+                    let session_task = crate::logging::spawn(Self::engine_task(
                         Arc::downgrade(&inner),
                         session_events,
                         close_rx,
@@ -782,7 +782,7 @@ impl EngineInner {
                     };
                     let debug = format!("{:?}", event);
                     let (tx, rx) = oneshot::channel();
-                    let task = tokio::spawn(async move {
+                    let task = crate::logging::spawn(async move {
                         if let Err(err) = inner.on_session_event(event).await {
                             error!("failed to handle session event: {:?}", err);
                         }
@@ -925,7 +925,7 @@ impl EngineInner {
 
                         // Spawning a new task because the close function wait for the engine_task to
                         // finish. (So it doesn't make sense to await it here)
-                        tokio::spawn({
+                        crate::logging::spawn({
                             let inner = self.clone();
                             async move {
                                 inner.close(reason).await;
@@ -1171,7 +1171,7 @@ impl EngineInner {
         running_handle.reconnect_reason = reason;
         running_handle.reported_reconnect_reason = reported_reconnect_reason;
 
-        tokio::spawn({
+        crate::logging::spawn({
             let inner = self.clone();
             async move {
                 // Hold the reconnection lock for the whole reconnection time
@@ -1446,7 +1446,11 @@ impl EngineInner {
         handle.replaced_signal_closes = 0;
 
         let (close_tx, close_rx) = oneshot::channel();
-        let task = tokio::spawn(Self::engine_task(Arc::downgrade(self), session_events, close_rx));
+        let task = crate::logging::spawn(Self::engine_task(
+            Arc::downgrade(self),
+            session_events,
+            close_rx,
+        ));
         handle.engine_task = Some((task, close_tx));
 
         Ok(())
