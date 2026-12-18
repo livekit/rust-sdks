@@ -182,6 +182,26 @@ pub struct InitialPublish {
     pub add_track_requests: Vec<proto::AddTrackRequest>,
 }
 
+/// The telemetry span of the connect that a [`SignalClient`] serves, for
+/// [`SignalOptions::connect_span`].
+#[cfg(feature = "telemetry")]
+#[derive(Clone)]
+pub struct ConnectSpan(Arc<livekit_telemetry::Span>);
+
+#[cfg(feature = "telemetry")]
+impl From<Arc<livekit_telemetry::Span>> for ConnectSpan {
+    fn from(span: Arc<livekit_telemetry::Span>) -> Self {
+        Self(span)
+    }
+}
+
+#[cfg(feature = "telemetry")]
+impl Debug for ConnectSpan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0.describe())
+    }
+}
+
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct SignalOptions {
@@ -234,6 +254,15 @@ pub struct SignalOptions {
     /// The default token is never cancelled. A [`SignalClient`] runs on a child of this
     /// token, which it cancels when dropped.
     pub cancellation_token: CancellationToken,
+    /// The span that [`SignalClient::connect`] reports its checkpoints on, usually the
+    /// `lk.connect` span of the caller. The client stamps `ws_open` each time a WebSocket
+    /// opens, once per path or region that the connect tries, and `signal` and `join_recv`
+    /// when the join response arrives. The client releases the span when the connect ends,
+    /// so a later restart or resume stamps nothing.
+    ///
+    /// Defaults to `None`.
+    #[cfg(feature = "telemetry")]
+    pub connect_span: Option<ConnectSpan>,
 }
 
 impl Default for SignalOptions {
@@ -250,6 +279,8 @@ impl Default for SignalOptions {
             client_capabilities: CLIENT_CAPABILITIES.to_vec(),
             client_protocol: CLIENT_PROTOCOL_VERSION,
             cancellation_token: CancellationToken::new(),
+            #[cfg(feature = "telemetry")]
+            connect_span: None,
         }
     }
 }
@@ -405,6 +436,35 @@ impl Debug for SignalClient {
             .field("join_response", &self.join_response())
             .field("options", &self.options())
             .finish()
+    }
+}
+
+impl SignalOptions {
+    /// Lets go of the `connect_span`, for options that serve later connects: only the connect
+    /// that the span was set for reports on it. Without the `telemetry` feature there is no
+    /// span, and this does nothing.
+    pub fn release_connect_span(&mut self) {
+        #[cfg(feature = "telemetry")]
+        {
+            self.connect_span = None;
+        }
+    }
+
+    /// A WebSocket of the connect opened.
+    fn ws_opened(&self) {
+        #[cfg(feature = "telemetry")]
+        if let Some(span) = &self.connect_span {
+            span.0.step(livekit_telemetry::SpanStep::WsOpen);
+        }
+    }
+
+    /// The join response arrived, so signaling is up and the connect is over for this crate.
+    fn joined(&mut self) {
+        #[cfg(feature = "telemetry")]
+        if let Some(span) = self.connect_span.take() {
+            span.0.step(livekit_telemetry::SpanStep::Signal);
+            span.0.step(livekit_telemetry::SpanStep::JoinRecv);
+        }
     }
 }
 
@@ -675,7 +735,7 @@ impl SignalInner {
         url: &str,
         project_url: &str,
         token: &str,
-        options: SignalOptions,
+        mut options: SignalOptions,
         initial_publish: Option<InitialPublish>,
     ) -> SignalResult<(
         Arc<Self>,
@@ -711,6 +771,7 @@ impl SignalInner {
         state
             .transition(SignalInput::ConnectComplete(stream))
             .expect("a fresh machine is Connecting and accepts its transport");
+        options.joined();
 
         let inner = Arc::new(SignalInner {
             state: AsyncRwLock::new(state),
@@ -745,7 +806,7 @@ impl SignalInner {
         let use_v1_path = options.single_peer_connection;
         // A new join, so no resume.
         let lk_url = get_livekit_url(url, options, use_v1_path, None, initial_publish)?;
-        match SignalStream::connect(lk_url.clone(), token, options.connect_timeout).await {
+        match SignalStream::connect(lk_url.clone(), token, options).await {
             Ok((new_stream, stream_events)) => {
                 log::debug!(
                     "signal connection successful: path={}, single_pc_mode={}",
@@ -774,9 +835,7 @@ impl SignalInner {
                 if use_v1_path && is_not_found {
                     let lk_url_v0 = get_livekit_url(url, options, false, None, None)?;
                     log::warn!("v1 path not found (404), falling back to v0 path");
-                    match SignalStream::connect(lk_url_v0.clone(), token, options.connect_timeout)
-                        .await
-                    {
+                    match SignalStream::connect(lk_url_v0.clone(), token, options).await {
                         Ok((new_stream, stream_events)) => Ok((new_stream, stream_events, false)),
                         Err(err) => {
                             log::error!("v0 fallback also failed: {:?}", err);
@@ -890,11 +949,7 @@ impl SignalInner {
 
         let attempt = async {
             let (new_stream, mut events) = cancel
-                .run_until_cancelled(SignalStream::connect(
-                    lk_url,
-                    &token,
-                    self.options.connect_timeout,
-                ))
+                .run_until_cancelled(SignalStream::connect(lk_url, &token, &self.options))
                 .await
                 .ok_or(SignalError::Cancelled)??;
             let (new_stream, reconnect_response) =
@@ -1690,7 +1745,7 @@ mod tests {
         SignalStream::connect(
             url::Url::parse("wss://localhost:7880/rtc").unwrap(),
             "",
-            Duration::from_secs(1),
+            &one_second_handshake(),
         )
         .await
         .expect("the mock transport always connects")
@@ -2107,6 +2162,12 @@ mod tests {
         assert_eq!(inner.last_pong_timestamp.load(Ordering::Relaxed), 0);
     }
 
+    /// Options whose handshake gives up after one second, as the stream tests had it before
+    /// they took options.
+    fn one_second_handshake() -> SignalOptions {
+        SignalOptions { connect_timeout: Duration::from_secs(1), ..Default::default() }
+    }
+
     /// Polls `condition` until it holds, failing after five seconds.
     async fn eventually(mut condition: impl FnMut() -> bool, what: &str) {
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -2114,6 +2175,72 @@ mod tests {
             assert!(Instant::now() < deadline, "timed out waiting: {what}");
             sleep(Duration::from_millis(5)).await;
         }
+    }
+
+    /// The client stamps `ws_open` while the connect still waits for the join response, and
+    /// stamps nothing when the upgrade is refused.
+    #[cfg(feature = "telemetry")]
+    #[tokio::test]
+    async fn the_connect_span_gets_ws_open_before_the_server_answers() {
+        use livekit_telemetry::{Span, SpanName};
+
+        use crate::test_transport::install_mock_transport;
+        install_mock_transport();
+
+        let span = Span::detached(SpanName::Connect);
+        let options = SignalOptions {
+            region_failover: false,
+            connect_span: Some(span.clone().into()),
+            ..Default::default()
+        };
+
+        let refused =
+            SignalClient::connect("wss://unauthorized-span.test", "t", options.clone(), None);
+        let refused = tokio::time::timeout(Duration::from_secs(5), refused)
+            .await
+            .expect("the refused connect did not end");
+        assert!(
+            matches!(refused, Err(SignalError::Client(StatusCode::UNAUTHORIZED, _))),
+            "expected the 401 of the mock, got {:?}",
+            refused.err()
+        );
+        assert!(!span.describe().contains("ws_open"), "a refused upgrade opens nothing");
+
+        let cancel = options.cancellation_token.clone();
+        let connect = tokio::spawn(async move {
+            SignalClient::connect("wss://silent-span.test", "t", options, None).await
+        });
+        eventually(|| span.describe().contains("ws_open"), "the span got ws_open").await;
+        assert!(!connect.is_finished(), "the server has not answered yet");
+        cancel.cancel();
+        let ended = tokio::time::timeout(Duration::from_secs(5), connect)
+            .await
+            .expect("cancelled connect did not release its span");
+        assert!(matches!(ended.expect("connect task panicked"), Err(SignalError::Cancelled)));
+        assert_eq!(Arc::strong_count(&span), 1, "a connect that ended keeps no span");
+    }
+
+    /// The join response stamps `signal` and `join_recv`, and the options then let the span
+    /// go: the client stores them for as long as it lives.
+    #[cfg(feature = "telemetry")]
+    #[test]
+    fn the_join_stamps_its_steps_and_releases_the_span() {
+        use livekit_telemetry::{Span, SpanName};
+
+        let span = Span::detached(SpanName::Connect);
+        let mut options =
+            SignalOptions { connect_span: Some(span.clone().into()), ..Default::default() };
+
+        options.ws_opened();
+        options.joined();
+        let line = span.describe();
+        let at = |step: &str| line.find(step).unwrap_or_else(|| panic!("{step} missing: {line}"));
+        assert!(at("ws_open") < at("signal") && at("signal") < at("join_recv"), "{line}");
+        assert_eq!(Arc::strong_count(&span), 1);
+
+        // A restart or a resume runs on the stored options.
+        options.ws_opened();
+        assert_eq!(span.describe(), line);
     }
 
     /// A cancel stops a connect or resume that is waiting on the server, and closes the
@@ -2928,11 +3055,14 @@ mod tests {
         let (_stream, mut events) = SignalStream::connect(
             url::Url::parse("ws://mock/rtc").unwrap(),
             "tok",
-            Duration::from_secs(1),
+            &one_second_handshake(),
         )
         .await
         .unwrap();
-        let msg = events.recv().await.expect("expected a frame");
+        let msg = tokio::time::timeout(Duration::from_secs(5), events.recv())
+            .await
+            .expect("no frame within five seconds")
+            .expect("expected a frame");
         assert!(matches!(*msg, proto::signal_response::Message::PongResp(_)));
     }
 
