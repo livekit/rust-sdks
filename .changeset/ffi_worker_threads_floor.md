@@ -2,7 +2,7 @@
 livekit-ffi: patch
 ---
 
-Give the FFI's general-purpose runtime a floor of four worker threads, and a
+Give the FFI's general-purpose runtime a floor of eight worker threads, and a
 `LIVEKIT_FFI_WORKER_THREADS` override that reports a value it cannot use instead of
 silently falling back. `send_event` calls the client's callback inline, so sizing the
 runtime from `available_parallelism()` alone left a CPU-quota container with one worker,

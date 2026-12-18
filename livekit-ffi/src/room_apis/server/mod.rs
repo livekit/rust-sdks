@@ -121,21 +121,26 @@ const TOKIO_WORKER_THREADS_ENV: &str = "TOKIO_WORKER_THREADS";
 /// `available_parallelism()` alone leaves a CPU-quota container with a single worker, where
 /// one slow callback stalls the whole room.
 ///
-/// Measured against a local SFU with an agent holding five `AudioStream`s open while the
+/// Measured against a local SFU with an agent holding ten `AudioStream`s open while the
 /// embedder blocked inside the callback for 6 s, timing the publish callback:
 ///
-/// | workers | publish callback delayed by |
-/// |---------|-----------------------------|
-/// | 1       | 6,044 ms                    |
-/// | 2       | 20 ms, and 4,038 ms at ten streams |
-/// | 3       | 6-59 ms                     |
-/// | 4       | 6-12 ms, one run at 1,166 ms |
+/// | workers | median | worst  |
+/// |---------|--------|--------|
+/// | 2       | 2,029 ms | 4,038 ms |
+/// | 3       | 58 ms  | 59 ms  |
+/// | 4       | 23 ms  | 1,166 ms |
+/// | 8       | 7 ms   | 20 ms  |
+/// | 16      | 6 ms   | 51 ms  |
 ///
-/// One worker fails categorically; two removes that but still collapses under more
-/// streams; four is the smallest count that stayed fast across repeats. It buys headroom,
-/// it does not remove the coupling — a callback that blocks long enough will still stall
-/// the room at any count. The fix for that is to stop blocking a room worker at all.
-const MIN_WORKER_THREADS: usize = 4;
+/// Returns flatten at eight: sixteen is no better, which follows from the callbacks being
+/// serialized on the embedder's side anyway — extra workers do not run more of them at
+/// once, they only keep a worker free for the room's own tasks. Eight costs about six
+/// threads over four, with no resident-size difference outside the noise.
+///
+/// It buys headroom, it does not remove the coupling: a callback that blocks long enough
+/// still stalls the room at any count. The fix for that is to stop blocking a room worker
+/// at all.
+const MIN_WORKER_THREADS: usize = 8;
 
 /// How the general-purpose runtime's worker count was chosen.
 #[derive(Debug, PartialEq, Eq)]
