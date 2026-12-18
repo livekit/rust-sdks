@@ -670,6 +670,12 @@ export declare class FfiRequest extends Message<FfiRequest> {
      */
     value: SetRemoteTrackPublicationFecProtectionRequest;
     case: "setRemoteTrackPublicationFecProtection";
+  } | {
+    /**
+     * @generated from field: livekit.proto.SetWebRtcFieldTrialsRequest set_webrtc_field_trials = 95;
+     */
+    value: SetWebRtcFieldTrialsRequest;
+    case: "setWebrtcFieldTrials";
   } | { case: undefined; value?: undefined };
 
   constructor(data?: PartialMessage<FfiRequest>);
@@ -1290,6 +1296,12 @@ export declare class FfiResponse extends Message<FfiResponse> {
      */
     value: SetRemoteTrackPublicationFecProtectionResponse;
     case: "setRemoteTrackPublicationFecProtection";
+  } | {
+    /**
+     * @generated from field: livekit.proto.SetWebRtcFieldTrialsResponse set_webrtc_field_trials = 95;
+     */
+    value: SetWebRtcFieldTrialsResponse;
+    case: "setWebrtcFieldTrials";
   } | { case: undefined; value?: undefined };
 
   constructor(data?: PartialMessage<FfiResponse>);
@@ -1687,6 +1699,60 @@ export declare class DisposeResponse extends Message<DisposeResponse> {
   static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): DisposeResponse;
 
   static equals(a: DisposeResponse | PlainMessage<DisposeResponse> | undefined, b: DisposeResponse | PlainMessage<DisposeResponse> | undefined): boolean;
+}
+
+/**
+ * Sets libwebrtc field trials ("Key1/Value1/Key2/Value2/") for the shared
+ * WebRTC runtime. Keys set here take precedence over the SDK's own trials; an
+ * empty string clears them. Send this before creating tracks or connecting a
+ * room: it fails while a runtime is active with different field trials, or if
+ * the string is malformed. Field trials are not a stable API.
+ *
+ * @generated from message livekit.proto.SetWebRtcFieldTrialsRequest
+ */
+export declare class SetWebRtcFieldTrialsRequest extends Message<SetWebRtcFieldTrialsRequest> {
+  /**
+   * @generated from field: required string field_trials = 1;
+   */
+  fieldTrials?: string;
+
+  constructor(data?: PartialMessage<SetWebRtcFieldTrialsRequest>);
+
+  static readonly runtime: typeof proto2;
+  static readonly typeName = "livekit.proto.SetWebRtcFieldTrialsRequest";
+  static readonly fields: FieldList;
+
+  static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): SetWebRtcFieldTrialsRequest;
+
+  static fromJson(jsonValue: JsonValue, options?: Partial<JsonReadOptions>): SetWebRtcFieldTrialsRequest;
+
+  static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): SetWebRtcFieldTrialsRequest;
+
+  static equals(a: SetWebRtcFieldTrialsRequest | PlainMessage<SetWebRtcFieldTrialsRequest> | undefined, b: SetWebRtcFieldTrialsRequest | PlainMessage<SetWebRtcFieldTrialsRequest> | undefined): boolean;
+}
+
+/**
+ * @generated from message livekit.proto.SetWebRtcFieldTrialsResponse
+ */
+export declare class SetWebRtcFieldTrialsResponse extends Message<SetWebRtcFieldTrialsResponse> {
+  /**
+   * @generated from field: optional string error = 1;
+   */
+  error?: string;
+
+  constructor(data?: PartialMessage<SetWebRtcFieldTrialsResponse>);
+
+  static readonly runtime: typeof proto2;
+  static readonly typeName = "livekit.proto.SetWebRtcFieldTrialsResponse";
+  static readonly fields: FieldList;
+
+  static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): SetWebRtcFieldTrialsResponse;
+
+  static fromJson(jsonValue: JsonValue, options?: Partial<JsonReadOptions>): SetWebRtcFieldTrialsResponse;
+
+  static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): SetWebRtcFieldTrialsResponse;
+
+  static equals(a: SetWebRtcFieldTrialsResponse | PlainMessage<SetWebRtcFieldTrialsResponse> | undefined, b: SetWebRtcFieldTrialsResponse | PlainMessage<SetWebRtcFieldTrialsResponse> | undefined): boolean;
 }
 
 /**

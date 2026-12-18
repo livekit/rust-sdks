@@ -283,6 +283,17 @@ fn on_set_remote_track_publication_fec_protection(
     Ok(proto::SetRemoteTrackPublicationFecProtectionResponse {})
 }
 
+fn on_set_webrtc_field_trials(
+    request: proto::SetWebRtcFieldTrialsRequest,
+) -> proto::SetWebRtcFieldTrialsResponse {
+    let result = request
+        .field_trials
+        .parse::<livekit::webrtc::peer_connection_factory::FieldTrials>()
+        .map_err(|e| e.to_string())
+        .and_then(|trials| livekit::webrtc::set_field_trials(&trials).map_err(|e| e.to_string()));
+    proto::SetWebRtcFieldTrialsResponse { error: result.err() }
+}
+
 fn on_set_local_metadata(
     server: &'static FfiServer,
     set_local_metadata: proto::SetLocalMetadataRequest,
@@ -1533,6 +1544,7 @@ pub fn handle_request(
         Request::SetRemoteTrackPublicationFecProtection(req) => {
             on_set_remote_track_publication_fec_protection(server, req)?.into()
         }
+        Request::SetWebrtcFieldTrials(req) => on_set_webrtc_field_trials(req).into(),
         Request::SendStreamHeader(req) => on_send_stream_header(server, req)?.into(),
         Request::SendStreamChunk(req) => on_send_stream_chunk(server, req)?.into(),
         Request::SendStreamTrailer(req) => on_send_stream_trailer(server, req)?.into(),
@@ -1614,4 +1626,22 @@ pub fn handle_request(
     });
 
     Ok(res)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A malformed string is reported in the response and changes nothing.
+    /// (Well-formed strings set process-wide state shared with other tests, so
+    /// that path is covered in the `livekit` crate.)
+    #[test]
+    fn set_webrtc_field_trials_reports_malformed_strings() {
+        for malformed in ["WebRTC-Foo", "WebRTC-Foo/Enabled", "A/1/A/2/"] {
+            let response = on_set_webrtc_field_trials(proto::SetWebRtcFieldTrialsRequest {
+                field_trials: malformed.to_owned(),
+            });
+            assert!(response.error.is_some(), "{malformed:?} should be rejected");
+        }
+    }
 }

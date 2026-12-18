@@ -16,6 +16,8 @@
 
 #pragma once
 
+#include <string>
+
 #include "api/environment/environment_factory.h"
 #include "api/peer_connection_interface.h"
 #include "api/scoped_refptr.h"
@@ -51,6 +53,13 @@ class PeerConnectionFactory {
   PeerConnectionFactory(std::shared_ptr<RtcRuntime> rtc_runtime,
                         bool zero_playout_delay,
                         bool enable_warp);
+  // `field_trials` is a libwebrtc field trial string ("Key1/Value1/Key2/
+  // Value2/"). Its keys take precedence over the SDK's built-in trials. An
+  // empty string behaves exactly like the constructor above.
+  PeerConnectionFactory(std::shared_ptr<RtcRuntime> rtc_runtime,
+                        bool zero_playout_delay,
+                        bool enable_warp,
+                        std::string field_trials);
   ~PeerConnectionFactory();
 
   std::shared_ptr<PeerConnection> create_peer_connection(
@@ -82,6 +91,9 @@ class PeerConnectionFactory {
   std::shared_ptr<RtcRuntime> rtc_runtime() const { return rtc_runtime_; }
   std::shared_ptr<AudioDeviceController> audio_device() const;
   bool zero_playout_delay_enabled() const;
+  // Value of `key` in the field trials this factory's environment uses, or an
+  // empty string if the key is not set.
+  rust::String field_trial(rust::Str key) const;
 
  private:
   // Declaration order matters: rtc_runtime_ must be declared before
@@ -104,4 +116,23 @@ create_peer_connection_factory_with_zero_playout_delay();
 std::shared_ptr<PeerConnectionFactory>
 create_peer_connection_factory_with_options(bool zero_playout_delay,
                                             bool enable_warp);
+std::shared_ptr<PeerConnectionFactory>
+create_peer_connection_factory_with_field_trials(bool zero_playout_delay,
+                                                 bool enable_warp,
+                                                 rust::Str field_trials);
+
+// True if `field_trials` is a well-formed libwebrtc field trial string: an
+// empty string, or "Key/Value/" pairs with non-empty keys and values, a
+// trailing '/', and no key repeated with a different value. These are the
+// rules libwebrtc applies to its own field trial strings.
+bool field_trials_are_valid(rust::Str field_trials);
+
+#ifdef LIVEKIT_TEST
+// Builds the field trials a factory created with these options would use and
+// returns the value of `key`, or an empty string if it is not set.
+rust::String field_trial_lookup_for_test(bool zero_playout_delay,
+                                         bool enable_warp,
+                                         rust::Str field_trials,
+                                         rust::Str key);
+#endif
 }  // namespace livekit_ffi

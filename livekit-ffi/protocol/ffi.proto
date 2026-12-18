@@ -200,7 +200,9 @@ message FfiRequest {
 
     SetRemoteTrackPublicationFecProtectionRequest set_remote_track_publication_fec_protection = 94;
 
-    // NEXT_ID: 95
+    SetWebRtcFieldTrialsRequest set_webrtc_field_trials = 95;
+
+    // NEXT_ID: 96
   }
 }
 
@@ -344,7 +346,9 @@ message FfiResponse {
 
     SetRemoteTrackPublicationFecProtectionResponse set_remote_track_publication_fec_protection = 94;
 
-    // NEXT_ID: 95
+    SetWebRtcFieldTrialsResponse set_webrtc_field_trials = 95;
+
+    // NEXT_ID: 96
   }
 }
 
@@ -432,6 +436,18 @@ message DisposeRequest {
 }
 message DisposeResponse {
   optional uint64 async_id = 1; // None if sync
+}
+
+// Sets libwebrtc field trials ("Key1/Value1/Key2/Value2/") for the shared
+// WebRTC runtime. Keys set here take precedence over the SDK's own trials; an
+// empty string clears them. Send this before creating tracks or connecting a
+// room: it fails while a runtime is active with different field trials, or if
+// the string is malformed. Field trials are not a stable API.
+message SetWebRtcFieldTrialsRequest {
+  required string field_trials = 1;
+}
+message SetWebRtcFieldTrialsResponse {
+  optional string error = 1;
 }
 
 message DisposeCallback {

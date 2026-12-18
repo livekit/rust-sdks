@@ -13,6 +13,11 @@
 // limitations under the License.
 
 use std::fmt::Debug;
+#[cfg(not(target_arch = "wasm32"))]
+use std::{fmt, str::FromStr};
+
+#[cfg(not(target_arch = "wasm32"))]
+use thiserror::Error;
 
 use crate::{
     imp::peer_connection_factory as imp_pcf, peer_connection::PeerConnection,
@@ -73,6 +78,76 @@ impl Default for RtcConfiguration {
     }
 }
 
+/// A libwebrtc field trial string: `Key/Value/` pairs such as
+/// `"WebRTC-CongestionWindow/QueueSize:350,MinBitrate:30000/"`.
+///
+/// Field trials tune libwebrtc internals. They are not a stable API: names,
+/// values and defaults can change between libwebrtc releases. The empty value
+/// (the [`Default`]) sets no trials.
+///
+/// ```
+/// use libwebrtc::peer_connection_factory::FieldTrials;
+///
+/// let trials: FieldTrials = "WebRTC-CongestionWindow/QueueSize:350,MinBitrate:30000/"
+///     .parse()
+///     .expect("well-formed field trials");
+/// assert_eq!(trials.as_str(), "WebRTC-CongestionWindow/QueueSize:350,MinBitrate:30000/");
+/// assert!("missing-trailing-slash/1".parse::<FieldTrials>().is_err());
+/// ```
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct FieldTrials(String);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl FieldTrials {
+    /// The field trial string.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Whether no field trials are set.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl fmt::Display for FieldTrials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl FromStr for FieldTrials {
+    type Err = InvalidFieldTrialsError;
+
+    /// Parses a field trial string with the rules libwebrtc applies to its own:
+    /// an empty string, or `Key/Value/` pairs with non-empty keys and values, a
+    /// trailing `/`, and no key repeated with a different value.
+    fn from_str(field_trials: &str) -> Result<Self, Self::Err> {
+        if !imp_pcf::field_trials_are_valid(field_trials) {
+            return Err(InvalidFieldTrialsError);
+        }
+        Ok(Self(field_trials.to_owned()))
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl TryFrom<&str> for FieldTrials {
+    type Error = InvalidFieldTrialsError;
+
+    fn try_from(field_trials: &str) -> Result<Self, Self::Error> {
+        field_trials.parse()
+    }
+}
+
+/// Returned when a string is not a well-formed libwebrtc field trial string.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
+#[error("malformed field trial string, expected \"Key1/Value1/Key2/Value2/\"")]
+pub struct InvalidFieldTrialsError;
+
 #[derive(Clone, Default)]
 pub struct PeerConnectionFactory {
     pub(crate) handle: imp_pcf::PeerConnectionFactory,
@@ -98,6 +173,30 @@ impl PeerConnectionFactory {
     pub fn with_options(zero_playout_delay: bool, enable_warp: bool) -> Self {
         Self {
             handle: imp_pcf::PeerConnectionFactory::with_options(zero_playout_delay, enable_warp),
+        }
+    }
+
+    /// Creates a native peer connection factory like [`Self::with_options`], with
+    /// application [`FieldTrials`] layered over the SDK's own.
+    ///
+    /// A key set in `field_trials` takes precedence over the value the SDK sets
+    /// for it. Empty `field_trials` give exactly the factory
+    /// [`Self::with_options`] creates.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn with_field_trials(
+        zero_playout_delay: bool,
+        enable_warp: bool,
+        field_trials: &FieldTrials,
+    ) -> Self {
+        if field_trials.is_empty() {
+            return Self::with_options(zero_playout_delay, enable_warp);
+        }
+        Self {
+            handle: imp_pcf::PeerConnectionFactory::with_field_trials(
+                zero_playout_delay,
+                enable_warp,
+                field_trials.as_str(),
+            ),
         }
     }
 
@@ -151,7 +250,7 @@ impl PeerConnectionFactory {
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
-    use super::{PeerConnectionFactory, VideoCodec};
+    use super::{FieldTrials, InvalidFieldTrialsError, PeerConnectionFactory, VideoCodec};
     use crate::rtp_sender::VideoEncoderBackend;
 
     #[test]
@@ -211,6 +310,31 @@ mod tests {
 
         let low_latency_factory = PeerConnectionFactory::with_zero_playout_delay();
         assert!(low_latency_factory.handle.zero_playout_delay_enabled());
+    }
+
+    #[test]
+    fn field_trials_reach_the_factory_environment() {
+        let trials: FieldTrials =
+            "WebRTC-CongestionWindow/QueueSize:350,MinBitrate:30000/".parse().unwrap();
+        let factory = PeerConnectionFactory::with_field_trials(true, true, &trials);
+        assert_eq!(
+            factory.handle.field_trial("WebRTC-CongestionWindow"),
+            "QueueSize:350,MinBitrate:30000"
+        );
+        assert!(factory.handle.zero_playout_delay_enabled());
+        assert_eq!(factory.handle.field_trial("WebRTC-FlexFEC-03"), "Enabled");
+        drop(factory);
+
+        let default_factory =
+            PeerConnectionFactory::with_field_trials(false, true, &FieldTrials::default());
+        assert_eq!(default_factory.handle.field_trial("WebRTC-CongestionWindow"), "");
+    }
+
+    #[test]
+    fn field_trials_parse_rejects_malformed_strings() {
+        assert_eq!("A/1".parse::<FieldTrials>(), Err(InvalidFieldTrialsError));
+        assert_eq!("A/1/A/2/".parse::<FieldTrials>(), Err(InvalidFieldTrialsError));
+        assert!("".parse::<FieldTrials>().unwrap().is_empty());
     }
 }
 

@@ -16,7 +16,11 @@
 
 #include "livekit/peer_connection_factory.h"
 
+#include <functional>
+#include <map>
 #include <memory>
+#include <optional>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -133,11 +137,72 @@ class CompositeFieldTrials final : public webrtc::FieldTrialsView {
   std::vector<std::unique_ptr<webrtc::FieldTrialsView>> views_;
 };
 
-// FlexFEC, zero_playout_delay, and enable_warp are independent and may all be
-// enabled; compose their views into one.
+using FieldTrialMap = std::map<std::string, std::string, std::less<>>;
+
+// Parses a libwebrtc field trial string ("Key1/Value1/Key2/Value2/") with the
+// rules libwebrtc applies to its own: an empty string is valid; otherwise
+// every key and value is non-empty, the string ends with '/', and a key may
+// repeat only with the same value. Returns std::nullopt if malformed.
+std::optional<FieldTrialMap> ParseFieldTrials(absl::string_view trials) {
+  FieldTrialMap result;
+  size_t next = 0;
+  while (next < trials.size()) {
+    const size_t key_end = trials.find('/', next);
+    if (key_end == absl::string_view::npos || key_end == next) {
+      return std::nullopt;
+    }
+    const size_t value_end = trials.find('/', key_end + 1);
+    if (value_end == absl::string_view::npos || value_end == key_end + 1) {
+      return std::nullopt;
+    }
+    absl::string_view key = trials.substr(next, key_end - next);
+    absl::string_view value =
+        trials.substr(key_end + 1, value_end - key_end - 1);
+    auto [it, inserted] = result.emplace(std::string(key), std::string(value));
+    if (!inserted && it->second != value) {
+      return std::nullopt;
+    }
+    next = value_end + 1;
+  }
+  return result;
+}
+
+// Field trials supplied by the application.
+class UserFieldTrials final : public webrtc::FieldTrialsView {
+ public:
+  explicit UserFieldTrials(FieldTrialMap trials) : trials_(std::move(trials)) {}
+
+  std::string Lookup(absl::string_view key) const override {
+    auto it = trials_.find(key);
+    return it == trials_.end() ? "" : it->second;
+  }
+
+  std::unique_ptr<webrtc::FieldTrialsView> CreateCopy() const override {
+    return std::make_unique<UserFieldTrials>(trials_);
+  }
+
+ private:
+  FieldTrialMap trials_;
+};
+
+// FlexFEC, zero_playout_delay, enable_warp and application field trials are
+// independent and may all be set; compose their views into one.
+//
+// Application trials come first, so CompositeFieldTrials returns their value
+// for any key they set: an application that names a trial explicitly gets
+// that value, even where the SDK would set a different one. With an empty
+// `field_trials` the views are exactly the SDK defaults.
 webrtc::Environment CreateEnvironment(bool zero_playout_delay,
-                                      bool enable_warp) {
+                                      bool enable_warp,
+                                      absl::string_view field_trials = {}) {
   std::vector<std::unique_ptr<webrtc::FieldTrialsView>> views;
+  if (!field_trials.empty()) {
+    if (auto parsed = ParseFieldTrials(field_trials)) {
+      views.push_back(std::make_unique<UserFieldTrials>(*std::move(parsed)));
+    } else {
+      RTC_LOG(LS_ERROR) << "Ignoring malformed field trials: " << field_trials;
+    }
+  }
   // Always advertise and accept FlexFEC repair streams. How much protection a
   // sender generates is set per track through RtpParameters::fec_protection.
   views.push_back(std::make_unique<EnableFlexFecFieldTrials>());
@@ -169,8 +234,18 @@ PeerConnectionFactory::PeerConnectionFactory(
     std::shared_ptr<RtcRuntime> rtc_runtime,
     bool zero_playout_delay,
     bool enable_warp)
+    : PeerConnectionFactory(std::move(rtc_runtime),
+                            zero_playout_delay,
+                            enable_warp,
+                            std::string()) {}
+
+PeerConnectionFactory::PeerConnectionFactory(
+    std::shared_ptr<RtcRuntime> rtc_runtime,
+    bool zero_playout_delay,
+    bool enable_warp,
+    std::string field_trials)
     : rtc_runtime_(rtc_runtime),
-      env_(CreateEnvironment(zero_playout_delay, enable_warp)) {
+      env_(CreateEnvironment(zero_playout_delay, enable_warp, field_trials)) {
   webrtc::PeerConnectionFactoryDependencies dependencies;
   dependencies.network_thread = rtc_runtime_->network_thread();
   dependencies.worker_thread = rtc_runtime_->worker_thread();
@@ -182,6 +257,10 @@ PeerConnectionFactory::PeerConnectionFactory(
   if (zero_playout_delay) {
     RTC_LOG(LS_INFO) << "WebRTC zero playout delay enabled with field trial: "
                      << kForcePlayoutDelayFieldTrial;
+  }
+
+  if (!field_trials.empty()) {
+    RTC_LOG(LS_INFO) << "WebRTC application field trials: " << field_trials;
   }
 
   if (enable_warp) {
@@ -313,6 +392,11 @@ bool PeerConnectionFactory::zero_playout_delay_enabled() const {
          kForcePlayoutDelayValue;
 }
 
+rust::String PeerConnectionFactory::field_trial(rust::Str key) const {
+  return rust::String(
+      env_.field_trials().Lookup(absl::string_view(key.data(), key.size())));
+}
+
 std::shared_ptr<PeerConnectionFactory> create_peer_connection_factory() {
   return std::make_shared<PeerConnectionFactory>(RtcRuntime::create());
 }
@@ -329,5 +413,33 @@ create_peer_connection_factory_with_options(bool zero_playout_delay,
                                                  zero_playout_delay,
                                                  enable_warp);
 }
+
+std::shared_ptr<PeerConnectionFactory>
+create_peer_connection_factory_with_field_trials(bool zero_playout_delay,
+                                                 bool enable_warp,
+                                                 rust::Str field_trials) {
+  return std::make_shared<PeerConnectionFactory>(
+      RtcRuntime::create(), zero_playout_delay, enable_warp,
+      std::string(field_trials));
+}
+
+bool field_trials_are_valid(rust::Str field_trials) {
+  return ParseFieldTrials(
+             absl::string_view(field_trials.data(), field_trials.size()))
+      .has_value();
+}
+
+#ifdef LIVEKIT_TEST
+rust::String field_trial_lookup_for_test(bool zero_playout_delay,
+                                         bool enable_warp,
+                                         rust::Str field_trials,
+                                         rust::Str key) {
+  webrtc::Environment env = CreateEnvironment(
+      zero_playout_delay, enable_warp,
+      absl::string_view(field_trials.data(), field_trials.size()));
+  return rust::String(
+      env.field_trials().Lookup(absl::string_view(key.data(), key.size())));
+}
+#endif
 
 }  // namespace livekit_ffi

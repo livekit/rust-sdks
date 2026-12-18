@@ -149,6 +149,7 @@ const FfiRequest = /*@__PURE__*/ proto2.makeMessageType(
     { no: 92, name: "join_capture", kind: "message", T: JoinCaptureRequest, oneof: "message" },
     { no: 93, name: "prepare_connection", kind: "message", T: PrepareConnectionRequest, oneof: "message" },
     { no: 94, name: "set_remote_track_publication_fec_protection", kind: "message", T: SetRemoteTrackPublicationFecProtectionRequest, oneof: "message" },
+    { no: 95, name: "set_webrtc_field_trials", kind: "message", T: SetWebRtcFieldTrialsRequest, oneof: "message" },
   ],
 );
 
@@ -253,6 +254,7 @@ const FfiResponse = /*@__PURE__*/ proto2.makeMessageType(
     { no: 92, name: "join_capture", kind: "message", T: JoinCaptureResponse, oneof: "message" },
     { no: 93, name: "prepare_connection", kind: "message", T: PrepareConnectionResponse, oneof: "message" },
     { no: 94, name: "set_remote_track_publication_fec_protection", kind: "message", T: SetRemoteTrackPublicationFecProtectionResponse, oneof: "message" },
+    { no: 95, name: "set_webrtc_field_trials", kind: "message", T: SetWebRtcFieldTrialsResponse, oneof: "message" },
   ],
 );
 
@@ -342,6 +344,32 @@ const DisposeResponse = /*@__PURE__*/ proto2.makeMessageType(
 );
 
 /**
+ * Sets libwebrtc field trials ("Key1/Value1/Key2/Value2/") for the shared
+ * WebRTC runtime. Keys set here take precedence over the SDK's own trials; an
+ * empty string clears them. Send this before creating tracks or connecting a
+ * room: it fails while a runtime is active with different field trials, or if
+ * the string is malformed. Field trials are not a stable API.
+ *
+ * @generated from message livekit.proto.SetWebRtcFieldTrialsRequest
+ */
+const SetWebRtcFieldTrialsRequest = /*@__PURE__*/ proto2.makeMessageType(
+  "livekit.proto.SetWebRtcFieldTrialsRequest",
+  () => [
+    { no: 1, name: "field_trials", kind: "scalar", T: 9 /* ScalarType.STRING */, req: true },
+  ],
+);
+
+/**
+ * @generated from message livekit.proto.SetWebRtcFieldTrialsResponse
+ */
+const SetWebRtcFieldTrialsResponse = /*@__PURE__*/ proto2.makeMessageType(
+  "livekit.proto.SetWebRtcFieldTrialsResponse",
+  () => [
+    { no: 1, name: "error", kind: "scalar", T: 9 /* ScalarType.STRING */, opt: true },
+  ],
+);
+
+/**
  * @generated from message livekit.proto.DisposeCallback
  */
 const DisposeCallback = /*@__PURE__*/ proto2.makeMessageType(
@@ -393,6 +421,8 @@ exports.FfiResponse = FfiResponse;
 exports.FfiEvent = FfiEvent;
 exports.DisposeRequest = DisposeRequest;
 exports.DisposeResponse = DisposeResponse;
+exports.SetWebRtcFieldTrialsRequest = SetWebRtcFieldTrialsRequest;
+exports.SetWebRtcFieldTrialsResponse = SetWebRtcFieldTrialsResponse;
 exports.DisposeCallback = DisposeCallback;
 exports.LogRecord = LogRecord;
 exports.LogBatch = LogBatch;
