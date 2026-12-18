@@ -451,3 +451,64 @@ fn dispose_cleans_up_resources() {
     assert!(FFI_SERVER.ffi_handles.is_empty());
     assert!(!FFI_SERVER.is_setup());
 }
+
+mod worker_threads {
+    use crate::server::{resolve_worker_threads, MIN_WORKER_THREADS, WORKER_THREADS_ENV};
+
+    /// A host with plenty of cores keeps them; a constrained one is raised to the floor,
+    /// so a CPU-quota container never ends up with the single worker that stalls a room.
+    #[test]
+    fn the_floor_only_applies_below_it() {
+        let roomy = resolve_worker_threads(None, None, 16);
+        assert_eq!((roomy.count, roomy.warning), (Some(16), None));
+        assert_eq!(roomy.source, "available_parallelism");
+
+        let constrained = resolve_worker_threads(None, None, 1);
+        assert_eq!(constrained.count, Some(MIN_WORKER_THREADS));
+        assert_eq!(constrained.source, "available_parallelism, raised to the floor");
+    }
+
+    /// The explicit override wins over everything, including the floor: an embedder asking
+    /// for fewer workers than the floor is making a choice, not a mistake.
+    #[test]
+    fn the_livekit_override_wins() {
+        let over = resolve_worker_threads(Some("32"), Some("8"), 4);
+        assert_eq!((over.count, over.source, over.warning), (Some(32), WORKER_THREADS_ENV, None));
+        assert_eq!(resolve_worker_threads(Some("2"), None, 16).count, Some(2));
+        // Padding from a templated environment variable must not change the answer.
+        assert_eq!(resolve_worker_threads(Some(" 6 "), None, 16).count, Some(6));
+    }
+
+    /// A value that is not a positive integer is reported and ignored. It must never turn
+    /// into one worker, which is the configuration this floor exists to prevent.
+    #[test]
+    fn an_unusable_override_warns_and_falls_back() {
+        for raw in ["0", "-1", "many", "4.5"] {
+            let bad = resolve_worker_threads(Some(raw), None, 1);
+            assert_eq!(bad.count, Some(MIN_WORKER_THREADS), "{raw:?} must not be honoured");
+            let warning = bad.warning.expect("an ignored value is reported");
+            assert!(warning.contains(WORKER_THREADS_ENV) && warning.contains(raw), "{warning}");
+        }
+        // An empty or unset value is the normal case, not a misconfiguration.
+        for raw in [Some(""), Some("  "), None] {
+            assert_eq!(resolve_worker_threads(raw, None, 8).warning, None);
+        }
+    }
+
+    /// `TOKIO_WORKER_THREADS` is left to tokio: the builder keeps its count unset so the
+    /// value a deployment already relies on still applies, floor included.
+    #[test]
+    fn tokios_own_override_is_deferred_to() {
+        let deferred = resolve_worker_threads(None, Some("16"), 1);
+        assert_eq!(deferred.count, None, "setting a count here would override tokio");
+        assert_eq!(deferred.source, "TOKIO_WORKER_THREADS");
+
+        // Even a value tokio will reject stays tokio's to reject, so its behaviour is
+        // unchanged for anyone setting it.
+        assert_eq!(resolve_worker_threads(None, Some("nonsense"), 8).count, None);
+        // ...but an unusable LiveKit override is still reported before deferring.
+        let both = resolve_worker_threads(Some("0"), Some("16"), 8);
+        assert_eq!(both.count, None);
+        assert!(both.warning.is_some(), "the ignored override is still reported");
+    }
+}
