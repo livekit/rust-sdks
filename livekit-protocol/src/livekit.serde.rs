@@ -56934,6 +56934,9 @@ impl serde::Serialize for SipCallInfo {
         if !self.sip_call_id.is_empty() {
             len += 1;
         }
+        if !self.thread_id.is_empty() {
+            len += 1;
+        }
         let mut struct_ser = serializer.serialize_struct("livekit.SIPCallInfo", len)?;
         if !self.call_id.is_empty() {
             struct_ser.serialize_field("callId", &self.call_id)?;
@@ -57041,6 +57044,9 @@ impl serde::Serialize for SipCallInfo {
         if !self.sip_call_id.is_empty() {
             struct_ser.serialize_field("sipCallId", &self.sip_call_id)?;
         }
+        if !self.thread_id.is_empty() {
+            struct_ser.serialize_field("threadId", &self.thread_id)?;
+        }
         struct_ser.end()
     }
 }
@@ -57105,6 +57111,8 @@ impl<'de> serde::Deserialize<'de> for SipCallInfo {
             "providerInfo",
             "sip_call_id",
             "sipCallId",
+            "thread_id",
+            "threadId",
         ];
 
         #[allow(clippy::enum_variant_names)]
@@ -57137,6 +57145,7 @@ impl<'de> serde::Deserialize<'de> for SipCallInfo {
             CallContext,
             ProviderInfo,
             SipCallId,
+            ThreadId,
             __SkipField__,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
@@ -57187,6 +57196,7 @@ impl<'de> serde::Deserialize<'de> for SipCallInfo {
                             "callContext" | "call_context" => Ok(GeneratedField::CallContext),
                             "providerInfo" | "provider_info" => Ok(GeneratedField::ProviderInfo),
                             "sipCallId" | "sip_call_id" => Ok(GeneratedField::SipCallId),
+                            "threadId" | "thread_id" => Ok(GeneratedField::ThreadId),
                             _ => Ok(GeneratedField::__SkipField__),
                         }
                     }
@@ -57234,6 +57244,7 @@ impl<'de> serde::Deserialize<'de> for SipCallInfo {
                 let mut call_context__ = None;
                 let mut provider_info__ = None;
                 let mut sip_call_id__ = None;
+                let mut thread_id__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
                         GeneratedField::CallId => {
@@ -57418,6 +57429,12 @@ impl<'de> serde::Deserialize<'de> for SipCallInfo {
                             }
                             sip_call_id__ = Some(map_.next_value()?);
                         }
+                        GeneratedField::ThreadId => {
+                            if thread_id__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("threadId"));
+                            }
+                            thread_id__ = Some(map_.next_value()?);
+                        }
                         GeneratedField::__SkipField__ => {
                             let _ = map_.next_value::<serde::de::IgnoredAny>()?;
                         }
@@ -57452,6 +57469,7 @@ impl<'de> serde::Deserialize<'de> for SipCallInfo {
                     call_context: call_context__.unwrap_or_default(),
                     provider_info: provider_info__,
                     sip_call_id: sip_call_id__.unwrap_or_default(),
+                    thread_id: thread_id__.unwrap_or_default(),
                 })
             }
         }

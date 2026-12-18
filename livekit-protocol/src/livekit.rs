@@ -7763,6 +7763,10 @@ pub struct SipCallInfo {
     pub provider_info: ::core::option::Option<ProviderInfo>,
     #[prost(string, tag = "28")]
     pub sip_call_id: ::prost::alloc::string::String,
+    /// ID of the agent thread that the call belongs to. The room server reports it
+    /// while the call is active, so it can be empty or change during the call.
+    #[prost(string, tag = "29")]
+    pub thread_id: ::prost::alloc::string::String,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct SipTransferInfo {
