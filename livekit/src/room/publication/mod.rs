@@ -14,9 +14,13 @@
 
 use std::sync::Arc;
 
+use crate::{
+    observation::{Changes, Observed},
+    options::TrackPublishOptions,
+};
 use libwebrtc::enum_dispatch;
 use livekit_protocol::{self as proto, AudioTrackFeature, PacketTrailerFeature};
-use parking_lot::{Mutex, RwLock};
+use parking_lot::Mutex;
 
 use super::track::TrackDimension;
 use crate::{e2ee::EncryptionType, prelude::*, track::Track};
@@ -68,6 +72,58 @@ impl TrackPublication {
         pub(crate) fn update_info(self: &Self, info: proto::TrackInfo) -> ();
     );
 
+    pub(crate) fn same_instance(&self, other: &Self) -> bool {
+        std::mem::discriminant(self) == std::mem::discriminant(other)
+            && std::ptr::eq(self.observation_inner(), other.observation_inner())
+    }
+
+    fn observation_inner(&self) -> &TrackPublicationInner {
+        match self {
+            Self::Local(p) => &p.inner,
+            Self::Remote(p) => &p.inner,
+        }
+    }
+
+    /// The values of this publication, read together. Its track is a separate object: read
+    /// it with [`Self::track`].
+    pub fn values(&self) -> PublicationValues {
+        let info = self.observation_inner().info.read();
+        PublicationValues {
+            sid: info.sid.clone(),
+            name: info.name.clone(),
+            kind: info.kind,
+            source: info.source,
+            simulcasted: info.simulcasted,
+            width: info.dimension.0,
+            height: info.dimension.1,
+            mime_type: info.mime_type.clone(),
+            // Stored publication mute; effective local mute belongs to the live child track.
+            muted: info.muted,
+            encryption_type: info.encryption_type,
+            audio_features: info.audio_features.clone(),
+            frame_metadata_features: info.frame_metadata_features.clone(),
+            desired: info.desired,
+            allowed: info.allowed,
+            publish_options: info.publish_options.clone(),
+        }
+    }
+
+    /// The changes of [`Self::values`] and [`Self::track`], for one reader. It ends when
+    /// the publication ended.
+    pub fn changes(&self) -> Changes {
+        self.observation_inner().info.changes()
+    }
+
+    /// Whether this publication ended: it was unpublished or replaced, or its participant
+    /// left. An ended publication ignores commands.
+    pub fn is_ended(&self) -> bool {
+        self.observation_inner().info.is_terminal()
+    }
+
+    pub(crate) fn finish_observation(&self) {
+        self.observation_inner().info.finish(());
+    }
+
     #[allow(dead_code)]
     pub(crate) fn set_track(&self, track: Option<Track>) {
         match self {
@@ -85,6 +141,9 @@ impl TrackPublication {
 }
 
 struct PublicationInfo {
+    desired: Option<bool>,
+    allowed: Option<bool>,
+    publish_options: Option<TrackPublishOptions>,
     pub track: Option<Track>,
     pub name: String,
     pub sid: TrackSid,
@@ -110,7 +169,7 @@ struct PublicationEvents {
 }
 
 pub(super) struct TrackPublicationInner {
-    info: RwLock<PublicationInfo>,
+    info: Observed<PublicationInfo>,
     events: Arc<PublicationEvents>,
 }
 
@@ -129,6 +188,9 @@ pub(super) fn new_inner(
     track: Option<Track>,
 ) -> Arc<TrackPublicationInner> {
     let info = PublicationInfo {
+        desired: None,
+        allowed: None,
+        publish_options: None,
         track,
         simulcasted: is_simulcasted(&info),
         proto_info: info.clone(),
@@ -152,15 +214,24 @@ pub(super) fn new_inner(
             .collect(),
     };
 
-    Arc::new(TrackPublicationInner { info: RwLock::new(info), events: Default::default() })
+    Arc::new(TrackPublicationInner { info: Observed::new(info), events: Default::default() })
 }
 
 pub(super) fn update_info(
     inner: &TrackPublicationInner,
-    _publication: &TrackPublication,
+    publication: &TrackPublication,
     new_info: proto::TrackInfo,
-) {
+) -> Option<bool> {
     let mut info = inner.info.write();
+    if inner.info.is_terminal() {
+        return None;
+    }
+    // Remote mute transitions must use the value replaced by this same write.
+    // Local mute is owned by the local track, with the original publication fallback.
+    let previous_muted = info.muted;
+    if publication.is_remote() {
+        info.muted = new_info.muted;
+    }
     info.kind = TrackKind::try_from(new_info.r#type()).unwrap();
     info.source = TrackSource::from(new_info.source());
     info.encryption_type = new_info.encryption().into();
@@ -176,6 +247,7 @@ pub(super) fn update_info(
         .iter()
         .filter_map(|v| PacketTrailerFeature::try_from(*v).ok())
         .collect();
+    Some(previous_muted)
 }
 
 pub(super) fn set_track(
@@ -184,7 +256,11 @@ pub(super) fn set_track(
     track: Option<Track>,
 ) {
     let mut info = inner.info.write();
-    if let Some(prev_track) = info.track.as_ref() {
+    if inner.info.is_terminal() {
+        return;
+    }
+    let previous = info.track.clone();
+    if let Some(prev_track) = previous.as_ref() {
         prev_track.on_muted(|_| {});
         prev_track.on_unmuted(|_| {});
     }
@@ -213,5 +289,210 @@ pub(super) fn set_track(
                 }
             }
         });
+    }
+    drop(info);
+    if let Some(previous) = previous {
+        if !track.as_ref().is_some_and(|next| previous.same_instance(next)) {
+            previous.finish_observation();
+        }
+    }
+}
+
+/// The values that a publication owns. The mute and enabled values of its track belong to the track.
+#[derive(Clone, Debug)]
+pub struct PublicationValues {
+    pub sid: TrackSid,
+    pub name: String,
+    pub kind: TrackKind,
+    pub source: TrackSource,
+    pub simulcasted: bool,
+    pub width: u32,
+    pub height: u32,
+    pub mime_type: String,
+    pub muted: bool,
+    pub encryption_type: EncryptionType,
+    pub audio_features: Vec<AudioTrackFeature>,
+    pub frame_metadata_features: Vec<PacketTrailerFeature>,
+    pub desired: Option<bool>,
+    pub allowed: Option<bool>,
+    pub publish_options: Option<TrackPublishOptions>,
+}
+
+#[cfg(test)]
+mod observation_tests {
+    use super::*;
+
+    #[test]
+    fn remote_mute_commit_is_atomic_and_local_fallback_is_preserved() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Barrier,
+        };
+        let remote = RemoteTrackPublication::new(
+            proto::TrackInfo { sid: "TR_atomic".into(), ..Default::default() },
+            None,
+            true,
+        );
+        let muted = Arc::new(AtomicUsize::new(0));
+        remote.on_muted({
+            let muted = muted.clone();
+            move |publication| {
+                // A callback reads the values, so it must run outside the publication write lock.
+                assert!(publication.values().muted);
+                muted.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        let barrier = Barrier::new(3);
+        std::thread::scope(|scope| {
+            for _ in 0..2 {
+                let remote = remote.clone();
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    for _ in 0..100 {
+                        barrier.wait();
+                        remote.update_info(proto::TrackInfo {
+                            sid: "TR_atomic".into(),
+                            muted: true,
+                            ..Default::default()
+                        });
+                        barrier.wait();
+                    }
+                });
+            }
+            for _ in 0..100 {
+                remote.update_info(proto::TrackInfo {
+                    sid: "TR_atomic".into(),
+                    muted: false,
+                    ..Default::default()
+                });
+                barrier.wait();
+                barrier.wait();
+            }
+        });
+        assert_eq!(muted.load(Ordering::SeqCst), 100);
+        let local = LocalTrackPublication {
+            unpublished_for_republish: Default::default(),
+            inner: new_inner(
+                proto::TrackInfo { sid: "TR_local".into(), muted: true, ..Default::default() },
+                None,
+            ),
+        };
+        local.update_info(proto::TrackInfo {
+            sid: "TR_local".into(),
+            muted: false,
+            ..Default::default()
+        });
+        assert!(local.is_muted());
+        assert!(TrackPublication::Local(local).values().muted);
+    }
+
+    #[tokio::test]
+    async fn publication_mutations_are_owned_observed_and_terminal() {
+        let remote = RemoteTrackPublication::new(
+            proto::TrackInfo {
+                sid: "TR_observed".into(),
+                name: "before".into(),
+                ..Default::default()
+            },
+            None,
+            true,
+        );
+        let publication = TrackPublication::Remote(remote.clone());
+        let mut changes = publication.changes();
+        assert!(changes.next().await);
+        let initial = publication.values();
+        remote.set_subscribed(false);
+        assert!(changes.next().await);
+        assert_eq!(initial.desired, Some(true));
+        assert_eq!(publication.values().desired, Some(false));
+        remote.update_info(proto::TrackInfo {
+            sid: "TR_observed".into(),
+            name: "after".into(),
+            width: 640,
+            height: 480,
+            mime_type: "video/VP8".into(),
+            muted: true,
+            source: proto::TrackSource::Camera as i32,
+            r#type: proto::TrackType::Video as i32,
+            ..Default::default()
+        });
+        assert!(changes.next().await);
+        let changed = publication.values();
+        assert_eq!(changed.name, "after");
+        assert_eq!((changed.width, changed.height), (640, 480));
+        assert_eq!(changed.source, TrackSource::Camera);
+        assert_eq!(changed.kind, TrackKind::Video);
+        assert_eq!(changed.mime_type, "video/VP8");
+        assert!(changed.muted);
+        assert_eq!(initial.name, "before");
+        assert!(!publication.is_ended());
+        publication.finish_observation();
+        assert!(changes.next().await);
+        assert!(publication.is_ended());
+        remote.set_subscribed(true);
+        assert!(!changes.next().await);
+        assert_eq!(publication.values().desired, Some(false));
+    }
+
+    /// A command reaches the room through these handlers. A publication that ended calls none.
+    #[test]
+    fn a_publication_that_ended_rejects_every_command() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let sent = Arc::new(AtomicUsize::new(0));
+        let count = || {
+            let sent = sent.clone();
+            move || drop(sent.fetch_add(1, Ordering::SeqCst))
+        };
+        let remote = || {
+            let remote = RemoteTrackPublication::new(
+                proto::TrackInfo {
+                    sid: "TR_ended".into(),
+                    r#type: proto::TrackType::Video as i32,
+                    simulcast: true,
+                    ..Default::default()
+                },
+                None,
+                true,
+            );
+            let (a, b, c, d) = (count(), count(), count(), count());
+            remote.on_subscription_update_needed(move |_, _| a());
+            remote.on_video_quality_changed(move |_, _| b());
+            remote.on_video_dimensions_changed(move |_, _| c());
+            remote.on_enabled_status_changed(move |_, _| d());
+            remote
+        };
+        let local = || {
+            let local = LocalTrackPublication {
+                unpublished_for_republish: Default::default(),
+                inner: new_inner(
+                    proto::TrackInfo { sid: "TR_local".into(), ..Default::default() },
+                    None,
+                ),
+            };
+            let (a, b) = (count(), count());
+            local.on_muted(move |_| a());
+            local.on_unmuted(move |_| b());
+            local
+        };
+        let command = |remote: &RemoteTrackPublication, local: &LocalTrackPublication| {
+            remote.set_subscribed(false);
+            remote.set_video_quality(crate::track::VideoQuality::Low);
+            remote.update_video_dimensions(TrackDimension(640, 480));
+            remote.set_enabled(false);
+            local.mute();
+            local.unmute();
+        };
+
+        // The control: a live publication sends the four commands that need no track.
+        command(&remote(), &local());
+        assert_eq!(sent.swap(0, Ordering::SeqCst), 4);
+
+        let (remote, local) = (remote(), local());
+        TrackPublication::Remote(remote.clone()).finish_observation();
+        TrackPublication::Local(local.clone()).finish_observation();
+        command(&remote, &local);
+        assert_eq!(sent.load(Ordering::SeqCst), 0);
+        assert_eq!(remote.is_desired(), true);
+        assert_eq!(remote.requested_video_quality(), None);
     }
 }

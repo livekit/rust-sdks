@@ -14,6 +14,7 @@
 
 use std::{fmt::Debug, sync::Arc};
 
+use crate::observation::{Changes, Observed};
 use libwebrtc::enum_dispatch;
 use libwebrtc::{prelude::*, stats::RtcStats};
 use livekit_protocol::{self as proto};
@@ -46,18 +47,21 @@ pub enum TrackError {
     TrackNotFound(TrackSid),
 }
 
+/// Identifies the core audio/video domain without exposing native buffers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrackKind {
     Audio,
     Video,
 }
 
+/// Preserves the server-controlled active/paused state in track observations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StreamState {
     Active,
     Paused,
 }
 
+/// Preserves source intent as domain metadata, independent of host capture adapters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrackSource {
     Unknown,
@@ -123,6 +127,37 @@ pub enum Track {
 impl Track {
     track_dispatch!([LocalAudio, LocalVideo, RemoteAudio, RemoteVideo]);
 
+    fn observation_inner(&self) -> &TrackInner {
+        match self {
+            Self::LocalAudio(t) => &t.inner,
+            Self::LocalVideo(t) => &t.inner,
+            Self::RemoteAudio(t) => &t.inner,
+            Self::RemoteVideo(t) => &t.inner,
+        }
+    }
+
+    /// The values that the core owns for this track, read together. Enabled and codec
+    /// parameters are live WebRTC queries and are not part of it.
+    pub fn values(&self) -> TrackValues {
+        self.observation_inner().info.read().clone()
+    }
+
+    /// The changes of [`Self::values`], for one reader. A reconnect does not end it.
+    pub fn changes(&self) -> Changes {
+        self.observation_inner().info.changes()
+    }
+
+    pub(crate) fn same_instance(&self, other: &Self) -> bool {
+        std::ptr::eq(self.observation_inner(), other.observation_inner())
+    }
+
+    pub(crate) fn finish_observation(&self) {
+        // Local tracks can be republished in another room and keep their lifetime and their readers.
+        if self.is_remote() {
+            self.observation_inner().info.finish(());
+        }
+    }
+
     pub fn rtc_track(&self) -> MediaStreamTrack {
         match self {
             Self::LocalAudio(track) => track.rtc_track().into(),
@@ -166,21 +201,11 @@ struct TrackEvents {
     pub unmuted: Option<UnmutedHandler>,
 }
 
-#[derive(Debug)]
-struct TrackInfo {
-    pub sid: TrackSid,
-    pub name: String,
-    pub kind: TrackKind,
-    pub source: TrackSource,
-    pub stream_state: StreamState,
-    pub muted: bool,
-    pub transceiver: Option<RtpTransceiver>,
-    pub audio_features: Vec<proto::AudioTrackFeature>,
-}
-
 pub(super) struct TrackInner {
-    info: RwLock<TrackInfo>,
+    info: Observed<TrackValues>,
     rtc_track: MediaStreamTrack,
+    // Native resource ownership is independent of the change signal and of the end.
+    transceiver: RwLock<Option<RtpTransceiver>>,
     events: Mutex<TrackEvents>,
 }
 
@@ -191,17 +216,17 @@ pub(super) fn new_inner(
     rtc_track: MediaStreamTrack,
 ) -> TrackInner {
     TrackInner {
-        info: RwLock::new(TrackInfo {
+        info: Observed::new(TrackValues {
             sid,
             name,
             kind,
             source: TrackSource::Unknown,
             stream_state: StreamState::Active,
             muted: false,
-            transceiver: None,
             audio_features: Vec::new(),
         }),
         rtc_track,
+        transceiver: RwLock::new(None),
         events: Default::default(),
     }
 }
@@ -220,7 +245,13 @@ pub(super) fn set_muted(inner: &Arc<TrackInner>, track: &Track, muted: bool) {
         inner.rtc_track.set_enabled(true);
     }
 
-    inner.info.write().muted = muted;
+    {
+        let mut info = inner.info.write();
+        if inner.info.is_terminal() {
+            return;
+        }
+        info.muted = muted;
+    }
 
     if muted {
         if let Some(on_mute) = inner.events.lock().muted.as_ref() {
@@ -233,10 +264,25 @@ pub(super) fn set_muted(inner: &Arc<TrackInner>, track: &Track, muted: bool) {
 
 pub(super) fn update_info(inner: &Arc<TrackInner>, _track: &Track, new_info: proto::TrackInfo) {
     let mut info = inner.info.write();
+    if inner.info.is_terminal() {
+        return;
+    }
     info.kind = TrackKind::try_from(new_info.r#type()).unwrap();
     info.source = TrackSource::from(new_info.source());
     info.name = new_info.name.clone();
     info.sid = new_info.sid.clone().try_into().unwrap();
     info.audio_features =
         new_info.audio_features().into_iter().map(|item| item.try_into().unwrap()).collect();
+}
+
+/// Immutable core track values; native media state is deliberately queried separately.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TrackValues {
+    pub sid: TrackSid,
+    pub name: String,
+    pub kind: TrackKind,
+    pub source: TrackSource,
+    pub stream_state: StreamState,
+    pub muted: bool,
+    pub audio_features: Vec<proto::AudioTrackFeature>,
 }

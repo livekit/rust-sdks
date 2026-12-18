@@ -1,6 +1,10 @@
 [bindings.swift]
 ffi_module_name = "RustLiveKitFFI"
 
+# The room bindings use plain names with no prefix: a core type keeps its core name, and a type
+# of this crate is named for what it is. Foreign code tells them apart by module (`LiveKitFFI` in
+# Swift, `io.livekit.ffi` in Kotlin), as matrix-rust-sdk does.
+
 [bindings.kotlin]
 android = true
 package_name = "io.livekit.ffi"

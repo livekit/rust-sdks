@@ -1,0 +1,13 @@
+# Local cancellation fixture: signaling and advertised server ICE endpoints use loopback.
+# Start with --dev; these development credentials must never be exposed publicly.
+port: 19480
+bind_addresses: [127.0.0.1]
+enable_participant_data_blob: true
+rtc:
+  tcp_port: 19481
+  udp_port: 19482
+  use_external_ip: false
+  node_ip: 127.0.0.1
+  enable_loopback_candidate: true
+  ips:
+    includes: [127.0.0.1/32]

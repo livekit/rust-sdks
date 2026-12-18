@@ -16,6 +16,8 @@ uniffi = { workspace = true, features = ["scaffolding-ffi-buffer-fns"], optional
 # Exposes this crate's shared FFI type registrations. Enabled transitively by
 # livekit-ffi so every component borrows one converter per type.
 uniffi = ["dep:uniffi", "dep:bytes"]
+# Room metadata owns capabilities; legacy core-modules keeps its historical mirror.
+room-uniffi = ["uniffi"]
 
 # How CI checks this crate's features, read by
 # `.github/workflows/feature-combinations-curated.yml` via `cargo metadata`.

@@ -19,7 +19,36 @@ cargo build -p livekit-ffi --no-default-features --features 'room-apis rustls-tl
 # or: cargo build -p livekit-ffi
 ```
 
-Mode specific source lives in `src/room_apis/`.
+Mode specific source lives in `src/room_apis/`. `room-apis` gates the shared
+surface; select exactly one transport. Defaults and TLS features enable
+`room-apis-bundled-transport`, which preserves the bundled network stack.
+
+If you previously built with only `--no-default-features --features room-apis`,
+use `--no-default-features --features room-apis-bundled-transport` instead.
+Selecting the surface alone now fails with a migration diagnostic. Existing
+TLS-based commands and the host command below are unchanged.
+
+### `room-apis-host-transport`
+
+The same room surface, but the host application supplies the network. The
+artifact contains no bundled WebSocket, HTTP or TLS client (no `reqwest`,
+`tokio-tungstenite` or `rustls`). WebRTC media stays in Rust. The build also
+exports the UniFFI interface of [_livekit-net_](../livekit-net): `WsClient`,
+`WsConnection`, `HttpClient`, `set_ws_client` and `set_http_client`.
+
+```sh
+cargo build -p livekit-ffi --no-default-features --features room-apis-host-transport
+```
+
+- Build it alone. `room-apis-bundled-transport`, TLS features, `tracing` and `capture` link
+  the bundled stack again, so a `compile_error!` rejects them beside it.
+- Register both clients one time, at startup, before the first connect. The
+  registry is process-wide, the first registration stays, and a later one is
+  ignored without an error. One owner in the application must do it.
+- Without a client, connect fails with
+  `SignalFailure::TransportNotConfigured`. There is no fallback.
+- No platform row uses this feature yet. `ffi_features.py` accepts only
+  `room-apis` or `core-modules` in a row.
 
 ## `core-modules`
 
@@ -58,6 +87,7 @@ single source of truth, and CI resolves its build flags from it:
   directory, so they need explicit feature flags or they build the default
   livekit-ffi/room-apis and all of libwebrtc. `Makefile.toml` resolves those from
   the table above — do not write them out by hand.
+- **Gate shared room code on `room-apis`.** Both transport selections imply it.
 - **`build.rs` is gated on `room-apis`.** It downloads libwebrtc, configures the
   linker, and panics on any target it does not recognise — visionOS, tvOS and
   Mac Catalyst among them. That gate is what makes the core-modules Apple
@@ -90,6 +120,22 @@ See [support/swift/README.md](./support/swift/README.md) for debugging vs.
 release modes, consumer integration, and prerequisites (Xcode, Rust Apple
 targets).
 
+Build the complete room package (Rust-owned WebRTC) through the same pipeline:
+
+```sh
+cargo make swift-room-package       # bundled WebSocket/HTTP and webpki TLS roots
+cargo make swift-room-host-package  # host registers WsClient and HttpClient
+```
+
+Room packages support macOS 11 and iOS 14 (ARM64 device and simulator). They do not
+use the core-only size budget or include Catalyst, tvOS, or visionOS.
+For a single local slice, use
+`SPM_PLATFORMS=macos SPM_TARGET_FLAG="--target aarch64-apple-darwin" cargo make swift-room-host-package`.
+The output is `packages/swift/LiveKitFFI`, including bindings, XCFramework,
+privacy manifest, and package manifests. Each invocation replaces that output;
+copy it elsewhere before building another transport. Release builds use the same
+`--profile release`, `SPM_VERSION`, and `SPM_HOSTING_REPO` options as core builds.
+
 ### Android
 
 Build native libraries, Kotlin bindings, and a release AAR:
@@ -110,3 +156,120 @@ cargo make dart-package
 ```
 
 See [support/dart/README.md](./support/dart/README.md).
+
+## Typed room boundary
+
+The typed UniFFI surface exports the core room: room, participant, publication and track
+observation, publication controls, data, streams, RPC and encryption. Capture devices, raw
+frames, source and sink adapters, and startup media inputs are in the separate media stack.
+The legacy protobuf and C API does not change.
+
+`connect_room(url, token, options, cancel)` returns a `RoomConnection`: the room, its
+events, the remote participants, and the publications of each participant by identity.
+The room and its events are the two values of the core `Room::connect`. Every event comes
+after that membership. No struct of this crate wraps the room.
+
+`tests/swift-room-only` is a standalone consumer of the generated bindings. It does not
+depend on the Swift v2 SDK or its media adapters, so it does not show full v2
+compatibility.
+
+### Names
+
+The room bindings use plain names with no prefix. A core type keeps its core name: `Room`,
+`Participant`, `TrackPublication`, `Track` and `KeyProvider`. A type of this crate is named
+for what it is: `RoomEvents`, `RoomEvent`, `RoomError` and `Changes`. Foreign code tells
+the two apart by module, for example `LiveKitFFI.Room` in Swift and `io.livekit.ffi.Room` in
+Kotlin. matrix-rust-sdk uses the same rule. `uniffi.toml` renames no room type.
+
+Some binding types have the name of a core type in the `livekit` prelude: `RoomEvent`,
+`RoomOptions`, `RoomError`, `RpcError` and `Changes`. In this crate, `native_room`
+re-exports the binding type by name. A file that also needs the core type imports it with a
+`Core` alias, for example `use livekit::RoomEvent as CoreRoomEvent;`.
+
+### Options
+
+`default_room_options()` returns the core defaults. Edit the returned record before you
+connect. A field that the record does not have keeps its core default. The record is not a
+remote declaration of the core `RoomOptions`, because the core struct is
+`#[non_exhaustive]` and three of its field types have no UniFFI converter.
+
+`KeyProvider` is the core key provider, exported directly. `KeyProvider(options)` uses
+per-participant keys, and `KeyProvider.with_shared_key(options, key)` uses one shared key.
+Put the provider in `RoomOptions.key_provider`. `legacy_media_only` encrypts media only, as
+the deprecated core `RoomOptions::e2ee` does.
+
+### Room controls
+
+`Room.publish_dtmf(code, digit, destination_identities)` sends through the reliable DTMF
+path of the core. Empty destinations send to all participants. The core sends this packet
+without data encryption, also in an encrypted room. An incoming packet comes as
+`RoomEvent::DtmfReceived { code, digit, participant }`. An optional field is `None` when
+the core has no value.
+
+`Room.set_track_subscription_permissions(all_participants_allowed, permissions)` takes the
+core `ParticipantTrackPermission { participant_identity, allow_all, allowed_track_sids }`.
+An invalid SID fails with `InvalidState`. Success means that the core stored the
+permissions. It does not mean that the SFU received them. After a permission is revoked,
+the core can keep a stale subscription status. This crate does not hide that.
+
+`TrackPublication.set_video_quality(quality)` requires a remote video publication. It asks
+for the highest simulcast layer that the caller accepts. The core ignores the request for a
+track without simulcast, and it can select a lower layer when bandwidth is low.
+
+Each command awaits the core operation directly. The FFI runtime helper runs the core work
+off the foreign executor. There is no command queue and no supervisor task.
+
+### Lifecycle
+
+The typed boundary adds no room object, no state machine and no task of its own. The
+protobuf `server::room::FfiRoom` of the C API is a different type and does not change.
+
+- No room exists before the connection. `cancel` ends the wait of `connect_room` at once
+  with `Cancelled`. A connection that completes later has no owner, and the core closes it.
+- `shutdown()` asks the room to close and returns at once. `closed()` waits for the end,
+  and the caller sets the limit of that wait. Both are core methods.
+- A room closes itself when the last handle releases it (`Drop` on the core `Room`).
+- The server can end the room. Then the events end and `closed()` returns.
+
+### Events and state
+
+`RoomEvents` holds the core event receiver. `next()` returns the next event, or `None` at
+the end. `cancel()` is synchronous and ends the stream. The queue has no bound, as in the
+core. The consumer starts from the `RoomConnection` and applies each event. A getter reads
+the core on demand, so a value can be newer than the last event.
+
+State has two reads. Membership (participants, publications, active speakers) comes in
+order through the events. The values of one object come from a getter that returns a core
+record: `info()` on the room and on a participant, `values()` on a publication and on a
+track. A record holds values only, so no record repeats the membership.
+
+`observe()` returns `Changes`, the wait for the changes of one object. It holds no value
+and no queue:
+
+```text
+changes = participant.observe()
+while await changes.next() { apply(participant.info()) }
+```
+
+`next()` returns `true` when the object changed after the last call of this reader. The
+first call returns at once. All changes between two calls give one result. The end of the
+object is one last change, and then `next()` returns `false`. `cancel()` is synchronous and
+ends the reader.
+
+The readers (`next()` of events, `closed()`, `next()` of changes) are polled in
+place, on the thread of the caller. No task holds a value that a dropped call can lose. The
+core sends an event only after it releases its state lock, so a waker can read the room.
+Each command runs on the FFI runtime, because WebRTC can block during a poll and the
+cooperative executor of Swift must not block. The command future owns that hop: a dropped
+caller aborts it, and a completion joins it.
+
+A track publication that the caller drops removes only its own pending registration. It
+does not retract an AddTrack request that the server already has.
+
+Publication commands are methods of the publication object. A command acts on the instance
+that the caller holds, so a replaced SID cannot redirect it. A publication that ended
+returns `Closed`. `Room.unpublish(publication)` compares the instance at removal. The
+removal can race after the check, and an accepted command does not mean that the SFU
+acknowledged it. The error types keep the core codes, and convert the payloads that UniFFI
+cannot export (HTTP status, borrowed strings and WebRTC errors). The v2 error
+classification is in Swift.

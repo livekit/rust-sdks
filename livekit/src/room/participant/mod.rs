@@ -18,7 +18,11 @@ use libwebrtc::enum_dispatch;
 use livekit_protocol as proto;
 use parking_lot::{Mutex, RwLock};
 
-use crate::{prelude::*, rtc_engine::RtcEngine};
+use crate::{
+    observation::{Changes, Observed},
+    prelude::*,
+    rtc_engine::RtcEngine,
+};
 
 mod local_participant;
 mod remote_participant;
@@ -123,6 +127,40 @@ impl Participant {
         pub(crate) fn update_data_encryption_status(self: &Self, is_encrypted: bool) -> ();
     );
 
+    #[cfg(test)]
+    fn contains_publication(&self, publication: &TrackPublication) -> bool {
+        let inner = self.observation_inner();
+        let tracks = inner.track_publications.read();
+        !inner.info.is_terminal()
+            && tracks
+                .get(&publication.sid())
+                .is_some_and(|current| current.same_instance(publication))
+    }
+
+    fn observation_inner(&self) -> &ParticipantInner {
+        match self {
+            Self::Local(p) => &p.inner,
+            Self::Remote(p) => &p.inner,
+        }
+    }
+
+    /// The values of this participant, read together. Publications are not part of it:
+    /// read them with [`Self::track_publications`] and follow them through the room events.
+    pub fn info(&self) -> ParticipantInfo {
+        self.observation_inner().info.read().clone()
+    }
+
+    /// The changes of [`Self::info`], for one reader. It ends when the participant left.
+    pub fn changes(&self) -> Changes {
+        self.observation_inner().info.changes()
+    }
+
+    pub(crate) fn finish_observation(&self) {
+        let inner = self.observation_inner();
+        // The membership lock is held too, so no membership change crosses the end.
+        inner.info.finish(inner.track_publications.write());
+    }
+
     pub fn track_publications(&self) -> HashMap<TrackSid, TrackPublication> {
         match self {
             Participant::Local(p) => p.internal_track_publications(),
@@ -131,7 +169,10 @@ impl Participant {
     }
 }
 
-struct ParticipantInfo {
+/// The values of one participant. Publications are observed separately.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ParticipantInfo {
+    pub is_encrypted: bool,
     pub sid: ParticipantSid,
     pub identity: ParticipantIdentity,
     pub name: String,
@@ -172,10 +213,10 @@ struct ParticipantEvents {
 
 pub(super) struct ParticipantInner {
     rtc_engine: Arc<RtcEngine>,
-    info: RwLock<ParticipantInfo>,
+    /// Counts the writes of `info`. Lock order: `track_publications`, then `info`.
+    info: Observed<ParticipantInfo>,
     track_publications: RwLock<HashMap<TrackSid, TrackPublication>>,
     events: Arc<ParticipantEvents>,
-    is_encrypted: RwLock<bool>,
     is_data_encrypted: RwLock<Option<bool>>,
 }
 
@@ -203,7 +244,8 @@ pub(super) fn new_inner(
 ) -> Arc<ParticipantInner> {
     Arc::new(ParticipantInner {
         rtc_engine,
-        info: RwLock::new(ParticipantInfo {
+        info: Observed::new(ParticipantInfo {
+            is_encrypted: false,
             sid,
             identity,
             name,
@@ -223,7 +265,6 @@ pub(super) fn new_inner(
         }),
         track_publications: Default::default(),
         events: Default::default(),
-        is_encrypted: RwLock::new(false),
         is_data_encrypted: RwLock::new(None),
     })
 }
@@ -234,6 +275,9 @@ pub(super) fn update_info(
     new_info: proto::ParticipantInfo,
 ) {
     let mut info = inner.info.write();
+    if inner.info.is_terminal() {
+        return;
+    }
     info.state = new_info.state().into();
     info.disconnect_reason = new_info.disconnect_reason().into();
     info.kind = new_info.kind().into();
@@ -243,38 +287,35 @@ pub(super) fn update_info(
     info.joined_at = new_info.joined_at_ms;
 
     let old_name = std::mem::replace(&mut info.name, new_info.name.clone());
+    let old_metadata = std::mem::replace(&mut info.metadata, new_info.metadata.clone());
+    let old_attributes = std::mem::replace(&mut info.attributes, new_info.attributes.clone());
+    let changed_attributes =
+        crate::utils::calculate_changed_attributes(old_attributes, new_info.attributes.clone());
+    let old_permission = std::mem::replace(&mut info.permission, new_info.permission.clone());
+    info.client_protocol = new_info.client_protocol;
+    info.capabilities =
+        new_info.capabilities.iter().filter_map(|&c| ClientCapability::try_from(c).ok()).collect();
+    drop(info);
     if old_name != new_info.name {
         if let Some(cb) = inner.events.name_changed.lock().as_ref() {
             cb(participant.clone(), old_name, new_info.name);
         }
     }
-
-    let old_metadata = std::mem::replace(&mut info.metadata, new_info.metadata.clone());
     if old_metadata != new_info.metadata {
         if let Some(cb) = inner.events.metadata_changed.lock().as_ref() {
             cb(participant.clone(), old_metadata, new_info.metadata);
         }
     }
-
-    let old_attributes = std::mem::replace(&mut info.attributes, new_info.attributes.clone());
-    let changed_attributes =
-        crate::utils::calculate_changed_attributes(old_attributes, new_info.attributes.clone());
     if changed_attributes.len() != 0 {
         if let Some(cb) = inner.events.attributes_changed.lock().as_ref() {
             cb(participant.clone(), changed_attributes);
         }
     }
-
-    let old_permission = std::mem::replace(&mut info.permission, new_info.permission.clone());
     if old_permission != new_info.permission {
         if let Some(cb) = inner.events.permission_changed.lock().as_ref() {
             cb(participant.clone(), new_info.permission.clone());
         }
     }
-
-    info.client_protocol = new_info.client_protocol;
-    info.capabilities =
-        new_info.capabilities.iter().filter_map(|&c| ClientCapability::try_from(c).ok()).collect();
 }
 
 pub(super) fn set_speaking(
@@ -282,7 +323,10 @@ pub(super) fn set_speaking(
     _participant: &Participant,
     speaking: bool,
 ) {
-    inner.info.write().speaking = speaking;
+    let mut info = inner.info.write();
+    if !inner.info.is_terminal() {
+        info.speaking = speaking;
+    }
 }
 
 pub(super) fn set_audio_level(
@@ -290,7 +334,11 @@ pub(super) fn set_audio_level(
     _participant: &Participant,
     audio_level: f32,
 ) {
-    inner.info.write().audio_level = audio_level;
+    let mut info = inner.info.write();
+    // Speaker updates repeat levels: an equal value is no change, and wakes no reader.
+    if !inner.info.is_terminal() && info.audio_level != audio_level {
+        info.audio_level = audio_level;
+    }
 }
 
 pub(super) fn set_connection_quality(
@@ -298,7 +346,10 @@ pub(super) fn set_connection_quality(
     _participant: &Participant,
     quality: ConnectionQuality,
 ) {
-    inner.info.write().connection_quality = quality;
+    let mut info = inner.info.write();
+    if !inner.info.is_terminal() && info.connection_quality != quality {
+        info.connection_quality = quality;
+    }
 }
 
 pub(super) fn on_track_muted(
@@ -366,12 +417,13 @@ pub(super) fn update_encryption_status(inner: &Arc<ParticipantInner>, participan
         None => tracks_encrypted, // No data messages yet, only consider tracks
     };
 
-    let mut current_status = inner.is_encrypted.write();
-    if *current_status != is_encrypted {
-        *current_status = is_encrypted;
-        drop(current_status);
+    let mut info = inner.info.write();
+    if !inner.info.is_terminal() && info.is_encrypted != is_encrypted {
+        info.is_encrypted = is_encrypted;
         drop(track_publications);
         drop(data_encryption_status);
+        // Last: the write guard wakes the observers when it drops.
+        drop(info);
 
         if let Some(cb) = inner.events.encryption_status_changed.lock().as_ref() {
             cb(participant.clone(), is_encrypted);
@@ -419,8 +471,27 @@ pub(super) fn remove_publication(
     participant: &Participant,
     sid: &TrackSid,
 ) -> Option<TrackPublication> {
+    remove_publication_if(inner, participant, sid, None)
+}
+
+pub(super) fn remove_publication_if(
+    inner: &Arc<ParticipantInner>,
+    participant: &Participant,
+    sid: &TrackSid,
+    expected: Option<&TrackPublication>,
+) -> Option<TrackPublication> {
     let mut tracks = inner.track_publications.write();
+    if inner.info.is_terminal() {
+        return None;
+    }
+    if expected.is_some_and(|expected| {
+        !tracks.get(sid).is_some_and(|current| current.same_instance(expected))
+    }) {
+        return None;
+    }
     let publication = tracks.remove(sid);
+    // Removal remains atomic; unlink outside the map lock so an in-flight callback can reenter.
+    drop(tracks);
     if let Some(publication) = publication.clone() {
         // remove events
         publication.on_muted(|_| {});
@@ -429,8 +500,6 @@ pub(super) fn remove_publication(
         // shouldn't happen (internal)
         log::warn!("could not find publication to remove: {:?}", sid);
     }
-    drop(tracks);
-
     // Update encryption status after removing publication
     update_encryption_status(inner, participant);
 
@@ -443,7 +512,10 @@ pub(super) fn add_publication(
     publication: TrackPublication,
 ) {
     let mut tracks = inner.track_publications.write();
-    tracks.insert(publication.sid(), publication.clone());
+    if inner.info.is_terminal() {
+        return;
+    }
+    let replaced = tracks.insert(publication.sid(), publication.clone());
 
     publication.on_muted({
         let events = inner.events.clone();
@@ -498,6 +570,354 @@ pub(super) fn add_publication(
     });
     drop(tracks);
 
+    // A publication that lost its place in the map is ended, as after a removal.
+    if let Some(replaced) = replaced.filter(|replaced| !replaced.same_instance(&publication)) {
+        replaced.finish_observation();
+    }
+
     // Update encryption status after adding publication
     update_encryption_status(inner, participant);
+}
+
+#[cfg(test)]
+mod observation_tests {
+    use super::*;
+    use livekit_token::{AccessToken, VideoGrants};
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "requires a local LiveKit server"]
+    async fn association_checks_reject_reused_identity_and_atomic_removal_rejects_replaced_sid() {
+        let token = AccessToken::with_api_key("devkey", "secret")
+            .with_identity("association-owner")
+            .with_grants(VideoGrants {
+                room_join: true,
+                room: format!("association-{}", libwebrtc::native::create_random_uuid()),
+                ..Default::default()
+            })
+            .to_jwt()
+            .unwrap();
+        let url = std::env::var("LK_TEST_URL").unwrap_or_else(|_| "ws://127.0.0.1:7880".into());
+        let (room, _events) = crate::Room::connect(&url, &token, Default::default()).await.unwrap();
+        let info = proto::ParticipantInfo {
+            sid: "PA_instance".into(),
+            identity: "instance".into(),
+            state: proto::participant_info::State::Active as i32,
+            tracks: vec![proto::TrackInfo { sid: "TR_instance".into(), ..Default::default() }],
+            ..Default::default()
+        };
+        room.inner.handle_participant_update(vec![info.clone()]);
+        let original = room.remote_participants().remove(&"instance".into()).unwrap();
+        let participant = Participant::Remote(original.clone());
+        let publication = participant.track_publications().into_values().next().unwrap();
+        assert!(participant.contains_publication(&publication));
+        let replacement = TrackPublication::Remote(RemoteTrackPublication::new(
+            info.tracks[0].clone(),
+            None,
+            true,
+        ));
+        // The insert goes through `add_publication`, which ends the publication it replaces.
+        add_publication(&original.inner, &participant, replacement.clone());
+        assert!(!participant.contains_publication(&publication));
+        assert!(publication.is_ended());
+        assert!(!replacement.is_ended());
+        // The same instance again replaces nothing, so it does not end.
+        add_publication(&original.inner, &participant, replacement.clone());
+        assert!(!replacement.is_ended());
+        assert!(remove_publication_if(
+            &original.inner,
+            &participant,
+            &publication.sid(),
+            Some(&publication)
+        )
+        .is_none());
+        assert!(participant.contains_publication(&replacement));
+        // Releasing an unlinked callback can run user-owned capture destructors.
+        // A bounded second-thread read detects a membership lock held during unlink.
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let reentered = Arc::new(AtomicBool::new(false));
+        struct ReenterOnDrop(Participant, Arc<AtomicBool>);
+        impl Drop for ReenterOnDrop {
+            fn drop(&mut self) {
+                let participant = self.0.clone();
+                let (tx, rx) = std::sync::mpsc::channel();
+                let reader = std::thread::spawn(move || {
+                    let _ = tx.send(participant.identity());
+                });
+                let completed = rx.recv_timeout(std::time::Duration::from_secs(2)).is_ok();
+                self.1.store(completed, Ordering::SeqCst);
+                if completed {
+                    reader.join().unwrap();
+                }
+            }
+        }
+        let capture = ReenterOnDrop(participant.clone(), reentered.clone());
+        replacement.on_muted(move |_| {
+            let _ = &capture;
+        });
+        assert!(remove_publication_if(
+            &original.inner,
+            &participant,
+            &replacement.sid(),
+            Some(&replacement)
+        )
+        .is_some());
+        room.inner.clone().handle_participant_disconnect(original);
+        room.inner.handle_participant_update(vec![info]);
+        let next =
+            Participant::Remote(room.remote_participants().remove(&"instance".into()).unwrap());
+        let next_publication = next.track_publications().into_values().next().unwrap();
+        assert!(!participant.contains_publication(&next_publication));
+        assert!(next.contains_publication(&next_publication));
+        // Rebase contract: republish retains the track/options but retires the old publication.
+        use libwebrtc::audio_source::{
+            native::NativeAudioSource, AudioSourceOptions, RtcAudioSource,
+        };
+        let source = NativeAudioSource::new(AudioSourceOptions::default(), 48_000, 1, 1000);
+        let track = LocalTrack::Audio(LocalAudioTrack::create_audio_track(
+            "republish",
+            RtcAudioSource::Native(source),
+        ));
+        let local = room.local_participant();
+        let published = local.publish_track(track.clone(), Default::default()).await.unwrap();
+        let (_, options) = local.take_track_for_republish(&published.sid()).unwrap();
+        assert_eq!(options.source, published.publish_options().source);
+        assert!(published.was_unpublished_for_republish());
+        assert!(TrackPublication::Local(published).is_ended());
+        assert!(!Track::from(track.clone()).changes().is_ended());
+        // Removal of a trackless publication must also deliver its final observation.
+        let trackless = LocalTrackPublication::new(
+            proto::TrackInfo { sid: "TR_trackless".into(), ..Default::default() },
+            track,
+        );
+        trackless.set_track(None);
+        local
+            .inner
+            .track_publications
+            .write()
+            .insert(trackless.sid(), TrackPublication::Local(trackless.clone()));
+        assert!(local.unpublish_publication(&trackless).await.is_err());
+        assert!(TrackPublication::Local(trackless).is_ended());
+        room.close().await.unwrap();
+        assert!(!next.contains_publication(&next_publication));
+        assert!(reentered.load(Ordering::SeqCst), "callback unlink held participant state");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "requires a local LiveKit server"]
+    async fn core_owned_mutation_coverage_and_callbacks_outside_locks() {
+        let token = AccessToken::with_api_key("devkey", "secret")
+            .with_identity("core-observer")
+            .with_grants(VideoGrants {
+                room_join: true,
+                room: format!("observation-{}", libwebrtc::native::create_random_uuid()),
+                ..Default::default()
+            })
+            .to_jwt()
+            .unwrap();
+        let url = std::env::var("LK_TEST_URL").unwrap_or_else(|_| "ws://127.0.0.1:7880".into());
+        let (room, _events) = crate::Room::connect(&url, &token, Default::default()).await.unwrap();
+        let participant = Participant::Local(room.local_participant());
+        let mut changes = participant.changes();
+        assert!(changes.next().await);
+        let initial = participant.info();
+        let (sent, received) = std::sync::mpsc::channel();
+        if let Participant::Local(local) = &participant {
+            local.on_name_changed(move |p, _, _| {
+                // A callback can read the values. It must not run under info.write().
+                sent.send(p.info()).unwrap();
+            });
+        }
+        participant.update_info(proto::ParticipantInfo {
+            sid: initial.sid.to_string(),
+            identity: initial.identity.to_string(),
+            name: "changed name".into(),
+            metadata: "changed metadata".into(),
+            attributes: HashMap::from([("key".into(), "value".into())]),
+            state: proto::participant_info::State::Active as i32,
+            kind: proto::participant_info::Kind::Agent as i32,
+            joined_at_ms: 123456789,
+            client_protocol: 42,
+            permission: Some(proto::ParticipantPermission {
+                can_publish: true,
+                can_subscribe: true,
+                ..Default::default()
+            }),
+            capabilities: vec![ClientCapability::PacketTrailer as i32],
+            ..Default::default()
+        });
+        let callback = received.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+        assert_eq!(callback.metadata, "changed metadata");
+        assert_eq!(callback.attributes["key"], "value");
+        participant.set_audio_level(0.75);
+        participant.set_speaking(true);
+        participant.set_connection_quality(ConnectionQuality::Poor);
+        // The update and the three setters are one result for this reader.
+        assert!(changes.next().await);
+        let info = participant.info();
+        assert_eq!(info.name, "changed name");
+        assert_eq!(info.state, ParticipantState::Active);
+        assert_eq!(info.kind, ParticipantKind::Agent);
+        assert_eq!(info.joined_at, 123456789);
+        assert_eq!(info.client_protocol, 42);
+        assert_eq!(info.capabilities, [ClientCapability::PacketTrailer]);
+        assert!(info.permission.unwrap().can_publish);
+        assert!(info.speaking);
+        assert_eq!(info.audio_level, 0.75);
+        assert_eq!(info.connection_quality, ConnectionQuality::Poor);
+        assert_ne!(initial.name, info.name);
+
+        let mut room_changes = room.changes();
+        assert!(room_changes.next().await);
+        let before = room.info();
+        room.inner.handle_room_update(proto::Room {
+            name: "updated room".into(),
+            metadata: "room metadata".into(),
+            empty_timeout: 12,
+            departure_timeout: 13,
+            max_participants: 14,
+            num_participants: 15,
+            num_publishers: 16,
+            creation_time_ms: 17,
+            active_recording: true,
+            ..Default::default()
+        });
+        room.inner.handle_data_channel_buffered_low_threshold_change(
+            crate::DataPacketKind::Reliable,
+            1234,
+        );
+        assert!(room_changes.next().await);
+        let info = room.info();
+        assert_eq!(
+            (info.empty_timeout, info.departure_timeout, info.max_participants),
+            (12, 13, 14)
+        );
+        assert_eq!((info.num_participants, info.num_publishers, info.creation_time), (15, 16, 17));
+        assert_eq!(info.name, "updated room");
+        assert_eq!(info.metadata, "room metadata");
+        assert!(info.active_recording);
+        assert_eq!(info.reliable_dc_options.buffered_amount_low_threshold, 1234);
+        assert_ne!(before.name, info.name);
+        room.inner.update_connection_state(crate::ConnectionState::Reconnecting);
+        assert!(room_changes.next().await);
+        assert!(!room.inner.info.is_terminal());
+        room.inner.update_connection_state(crate::ConnectionState::Connected);
+        assert!(room_changes.next().await);
+        // Real writer paths contend with readers of the room values and of the membership.
+        // Callbacks and child teardown must run after releasing the room locks.
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for _ in 0..200 {
+                    room.inner.handle_room_update(proto::Room::default());
+                }
+            });
+            scope.spawn(|| {
+                for _ in 0..200 {
+                    room.inner.handle_speakers_changed(Vec::new());
+                }
+            });
+            scope.spawn(|| {
+                for _ in 0..200 {
+                    room.inner.handle_participant_update(vec![proto::ParticipantInfo {
+                        sid: "PA_lock".into(),
+                        identity: "lock-probe".into(),
+                        ..Default::default()
+                    }]);
+                    if let Some(remote) =
+                        room.inner.get_participant_by_identity(&"lock-probe".into())
+                    {
+                        room.inner.clone().handle_participant_disconnect(remote);
+                    }
+                }
+            });
+            for _ in 0..200 {
+                let _ = (room.info(), room.remote_participants());
+            }
+        });
+        // A data-encryption commit may synchronously wake a reader of both objects.
+        // The stream-header path must release room membership before updating the child.
+        room.inner.handle_participant_update(vec![proto::ParticipantInfo {
+            sid: "PA_encrypted".into(),
+            identity: "encrypted".into(),
+            tracks: vec![proto::TrackInfo {
+                sid: "TR_encrypted".into(),
+                encryption: proto::encryption::Type::Gcm as i32,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }]);
+        let remote = room.inner.get_participant_by_identity(&"encrypted".into()).unwrap();
+        let remote = Participant::Remote(remote);
+        assert!(remote.is_encrypted());
+        struct SnapshotRoomOnWake(std::sync::Weak<crate::room::RoomSession>);
+        impl std::task::Wake for SnapshotRoomOnWake {
+            fn wake(self: Arc<Self>) {
+                // Not through a `Room` value: its drop closes the room.
+                let room = self.0.upgrade().unwrap();
+                // A write attempt fails on any guard of the map, also one of this thread.
+                let limit = std::time::Duration::from_secs(2);
+                assert!(room.remote_participants.try_write_for(limit).is_some());
+                drop(room.info.read());
+                assert!(!room.info.is_terminal());
+            }
+        }
+        let waker =
+            std::task::Waker::from(Arc::new(SnapshotRoomOnWake(Arc::downgrade(&room.inner))));
+        let mut cx = std::task::Context::from_waker(&waker);
+        let mut remote_changes = remote.changes();
+        assert!(remote_changes.next().await);
+        let mut wait = Box::pin(remote_changes.next());
+        assert!(std::future::Future::poll(wait.as_mut(), &mut cx).is_pending());
+        room.inner.handle_data_stream_header(
+            proto::data_stream::Header::default(),
+            "encrypted".into(),
+            proto::encryption::Type::None,
+        );
+        assert!(wait.await);
+        assert!(!remote.info().is_encrypted);
+        room.inner.release_remote_participants();
+        assert!(remote.observation_inner().info.is_terminal());
+        assert!(room.remote_participants().is_empty());
+        assert!(!room.inner.info.is_terminal());
+        room.inner.handle_participant_update(vec![proto::ParticipantInfo {
+            sid: "PA_after_drain".into(),
+            identity: "after-drain".into(),
+            ..Default::default()
+        }]);
+        assert!(room.remote_participants().is_empty());
+
+        room.close().await.unwrap();
+        let final_room = room.info();
+        room.inner
+            .handle_room_update(proto::Room { name: "too late".into(), ..Default::default() });
+        room.inner.handle_data_channel_buffered_low_threshold_change(
+            crate::DataPacketKind::Reliable,
+            999,
+        );
+        room.inner.handle_speakers_changed(Vec::new());
+        assert!(!room.inner.update_connection_state(crate::ConnectionState::Connected));
+        assert_eq!(room.info(), final_room);
+        // The end is the last change of each reader, and a late write adds none.
+        assert!(room_changes.next().await);
+        assert!(!room_changes.next().await);
+        assert!(changes.next().await);
+        assert!(!changes.next().await);
+        let terminal = participant.info();
+        participant.update_data_encryption_status(false);
+        participant.set_speaking(false);
+        participant
+            .update_info(proto::ParticipantInfo { name: "too late".into(), ..Default::default() });
+        assert_eq!(participant.info(), terminal);
+        assert!(!changes.next().await);
+        let late = RemoteTrackPublication::new(
+            proto::TrackInfo { sid: "TR_late".into(), ..Default::default() },
+            None,
+            true,
+        );
+        add_publication(
+            &room.local_participant().inner,
+            &participant,
+            TrackPublication::Remote(late),
+        );
+        assert!(participant.track_publications().is_empty());
+    }
 }

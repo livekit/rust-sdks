@@ -58,7 +58,7 @@ struct RemoteInfo {
 
 #[derive(Clone)]
 pub struct RemoteParticipant {
-    inner: Arc<ParticipantInner>,
+    pub(super) inner: Arc<ParticipantInner>,
     remote: Arc<RemoteInfo>,
 }
 
@@ -141,7 +141,9 @@ impl RemoteParticipant {
                 track.disable();
             }
             publication.set_track(None);
+            TrackPublication::Remote(publication).finish_observation();
         }
+        Participant::Remote(self.clone()).finish_observation();
     }
 
     /// Test-only: returns a probe that reports whether this participant's state has been
@@ -264,6 +266,7 @@ impl RemoteParticipant {
             }
 
             self.remove_publication_inner(sid);
+            TrackPublication::Remote(publication.clone()).finish_observation();
 
             if let Some(track_unpublished) = self.remote.events.track_unpublished.lock().as_ref() {
                 track_unpublished(self.clone(), publication);
@@ -684,7 +687,7 @@ impl RemoteParticipant {
     }
 
     pub fn is_encrypted(&self) -> bool {
-        *self.inner.is_encrypted.read()
+        self.inner.info.read().is_encrypted
     }
 
     #[doc(hidden)]

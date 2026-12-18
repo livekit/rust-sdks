@@ -235,7 +235,7 @@ struct LocalInfo {
 
 #[derive(Clone)]
 pub struct LocalParticipant {
-    inner: Arc<ParticipantInner>,
+    pub(super) inner: Arc<ParticipantInner>,
     local: Arc<LocalInfo>,
 }
 
@@ -742,7 +742,19 @@ impl LocalParticipant {
         // _stop_on_unpublish: bool,
     ) -> RoomResult<LocalTrackPublication> {
         let (publication, track) = self
-            .take_local_publication(sid)
+            .take_local_publication(sid, None)
+            .ok_or_else(|| RoomError::Internal("track not found".to_string()))?;
+        self.finish_unpublish(&publication, &track)?;
+        Ok(publication)
+    }
+
+    /// Removes only the expected instance, leaving a replacement with the same SID intact.
+    pub async fn unpublish_publication(
+        &self,
+        expected: &LocalTrackPublication,
+    ) -> RoomResult<LocalTrackPublication> {
+        let (publication, track) = self
+            .take_local_publication(&expected.sid(), Some(expected))
             .ok_or_else(|| RoomError::Internal("track not found".to_string()))?;
         self.finish_unpublish(&publication, &track)?;
         Ok(publication)
@@ -753,7 +765,7 @@ impl LocalParticipant {
         sid: &TrackSid,
     ) -> Option<(LocalTrack, TrackPublishOptions)> {
         // An explicit unpublish can remove the publication after reconnect snapshots the SIDs.
-        let (publication, track) = self.take_local_publication(sid)?;
+        let (publication, track) = self.take_local_publication(sid, None)?;
         publication.mark_unpublished_for_republish();
 
         // The sender belongs to the old peer connection. Republish even if removing it fails.
@@ -764,11 +776,22 @@ impl LocalParticipant {
     fn take_local_publication(
         &self,
         sid: &TrackSid,
+        expected: Option<&LocalTrackPublication>,
     ) -> Option<(LocalTrackPublication, LocalTrack)> {
-        let TrackPublication::Local(publication) = self.remove_publication(sid)? else {
+        let expected = expected.cloned().map(TrackPublication::Local);
+        let TrackPublication::Local(publication) = super::remove_publication_if(
+            &self.inner,
+            &Participant::Local(self.clone()),
+            sid,
+            expected.as_ref(),
+        )?
+        else {
             return None;
         };
-        let track = publication.track()?;
+        let Some(track) = publication.track() else {
+            TrackPublication::Local(publication).finish_observation();
+            return None;
+        };
         Some((publication, track))
     }
 
@@ -789,6 +812,7 @@ impl LocalParticipant {
         }
 
         publication.set_track(None);
+        TrackPublication::Local(publication.clone()).finish_observation();
         if remove_result.is_ok() {
             self.inner.rtc_engine.publisher_negotiation_needed();
         }
@@ -1140,7 +1164,7 @@ impl LocalParticipant {
     }
 
     pub fn is_encrypted(&self) -> bool {
-        *self.inner.is_encrypted.read()
+        self.inner.info.read().is_encrypted
     }
 
     #[doc(hidden)]
