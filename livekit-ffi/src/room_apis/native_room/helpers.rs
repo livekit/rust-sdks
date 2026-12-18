@@ -14,7 +14,7 @@
 
 //! Stream, data track and schema commands of the room.
 
-use super::{live, FfiRoomError, Room};
+use super::{live, Room, RoomError};
 use crate::data_stream::{
     common::{
         ByteStreamInfo, DataStreamError, StreamByteOptions, StreamTextOptions, TextStreamInfo,
@@ -28,11 +28,11 @@ use crate::data_track::{
 use bytes::Bytes;
 use std::sync::Arc;
 
-fn stream_room_error(error: FfiRoomError) -> DataStreamError {
+fn stream_room_error(error: RoomError) -> DataStreamError {
     match error {
-        FfiRoomError::Cancelled => DataStreamError::Cancelled,
-        FfiRoomError::Closed => DataStreamError::AlreadyClosed,
-        FfiRoomError::InvalidState { reason } => DataStreamError::InvalidState { reason },
+        RoomError::Cancelled => DataStreamError::Cancelled,
+        RoomError::Closed => DataStreamError::AlreadyClosed,
+        RoomError::InvalidState { reason } => DataStreamError::InvalidState { reason },
         _ => DataStreamError::Internal,
     }
 }
@@ -76,13 +76,13 @@ pub(crate) trait RoomStreams {
         self: Arc<Self>,
         id: DataTrackSchemaId,
         definition: String,
-    ) -> Result<(), FfiRoomError>;
+    ) -> Result<(), RoomError>;
     /// Fetches a schema defined by a participant in this room.
     async fn get_schema(
         self: Arc<Self>,
         id: DataTrackSchemaId,
         participant: String,
-    ) -> Result<String, FfiRoomError>;
+    ) -> Result<String, RoomError>;
 }
 
 impl RoomStreams for Room {
@@ -153,8 +153,8 @@ impl RoomStreams for Room {
         options: DataTrackOptions,
     ) -> Result<Arc<LocalDataTrack>, livekit_datatrack::api::PublishError> {
         use livekit_datatrack::api::PublishError;
-        let room_error = |error: FfiRoomError| match error {
-            FfiRoomError::Closed | FfiRoomError::Cancelled => PublishError::Disconnected,
+        let room_error = |error: RoomError| match error {
+            RoomError::Closed | RoomError::Cancelled => PublishError::Disconnected,
             other => {
                 PublishError::Internal(uniffi::deps::anyhow::Error::msg(other.to_string()).into())
             }
@@ -173,7 +173,7 @@ impl RoomStreams for Room {
         self: Arc<Self>,
         id: DataTrackSchemaId,
         definition: String,
-    ) -> Result<(), FfiRoomError> {
+    ) -> Result<(), RoomError> {
         let room = live(&self)?;
         super::on_runtime(async move {
             Ok(room.local_participant().define_schema(id.into(), definition).await?)
@@ -185,7 +185,7 @@ impl RoomStreams for Room {
         self: Arc<Self>,
         id: DataTrackSchemaId,
         participant: String,
-    ) -> Result<String, FfiRoomError> {
+    ) -> Result<String, RoomError> {
         let room = live(&self)?;
         super::on_runtime(async move {
             Ok(room.local_participant().get_schema(id.into(), participant.into()).await?)

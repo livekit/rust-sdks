@@ -14,7 +14,7 @@
 
 use std::{fmt::Debug, sync::Arc};
 
-use crate::observation::{ChangeSignal, Changes, Observed};
+use crate::observation::{Changes, Observed};
 use libwebrtc::enum_dispatch;
 use libwebrtc::{prelude::*, stats::RtcStats};
 use livekit_protocol::{self as proto};
@@ -49,7 +49,6 @@ pub enum TrackError {
 
 /// Identifies the core audio/video domain without exposing native buffers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 pub enum TrackKind {
     Audio,
     Video,
@@ -57,7 +56,6 @@ pub enum TrackKind {
 
 /// Preserves the server-controlled active/paused state in track observations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 pub enum StreamState {
     Active,
     Paused,
@@ -65,7 +63,6 @@ pub enum StreamState {
 
 /// Preserves source intent as domain metadata, independent of host capture adapters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 pub enum TrackSource {
     Unknown,
     Camera,
@@ -142,21 +139,12 @@ impl Track {
     /// The values that the core owns for this track, read together. Enabled and codec
     /// parameters are live WebRTC queries and are not part of it.
     pub fn values(&self) -> TrackValues {
-        let info = self.observation_inner().info.read();
-        TrackValues {
-            sid: info.sid.clone(),
-            name: info.name.clone(),
-            kind: info.kind,
-            source: info.source,
-            stream_state: info.stream_state,
-            muted: info.muted,
-            audio_features: info.audio_features.clone(),
-        }
+        self.observation_inner().info.read().clone()
     }
 
     /// The changes of [`Self::values`], for one reader. A reconnect does not end it.
     pub fn changes(&self) -> Changes {
-        self.observation_inner().signal.changes()
+        self.observation_inner().info.changes()
     }
 
     /// Whether both handles refer to the same core track instance.
@@ -167,11 +155,7 @@ impl Track {
     pub(crate) fn finish_observation(&self) {
         // Local tracks can be republished in another room and keep their lifetime and their readers.
         if self.is_remote() {
-            let inner = self.observation_inner();
-            let info = inner.info.read();
-            let changed = inner.signal.mark_finished();
-            drop(info);
-            drop(changed);
+            self.observation_inner().info.finish(());
         }
     }
 
@@ -218,20 +202,8 @@ struct TrackEvents {
     pub unmuted: Option<UnmutedHandler>,
 }
 
-#[derive(Debug)]
-struct TrackInfo {
-    pub sid: TrackSid,
-    pub name: String,
-    pub kind: TrackKind,
-    pub source: TrackSource,
-    pub stream_state: StreamState,
-    pub muted: bool,
-    pub audio_features: Vec<proto::AudioTrackFeature>,
-}
-
 pub(super) struct TrackInner {
-    signal: Arc<ChangeSignal>,
-    info: Observed<TrackInfo>,
+    info: Observed<TrackValues>,
     rtc_track: MediaStreamTrack,
     // Native resource ownership is independent of the change signal and of the end.
     transceiver: RwLock<Option<RtpTransceiver>>,
@@ -244,21 +216,16 @@ pub(super) fn new_inner(
     kind: TrackKind,
     rtc_track: MediaStreamTrack,
 ) -> TrackInner {
-    let signal = Arc::new(ChangeSignal::default());
     TrackInner {
-        info: Observed::new(
-            TrackInfo {
-                sid,
-                name,
-                kind,
-                source: TrackSource::Unknown,
-                stream_state: StreamState::Active,
-                muted: false,
-                audio_features: Vec::new(),
-            },
-            &signal,
-        ),
-        signal,
+        info: Observed::new(TrackValues {
+            sid,
+            name,
+            kind,
+            source: TrackSource::Unknown,
+            stream_state: StreamState::Active,
+            muted: false,
+            audio_features: Vec::new(),
+        }),
         rtc_track,
         transceiver: RwLock::new(None),
         events: Default::default(),
@@ -281,7 +248,7 @@ pub(super) fn set_muted(inner: &Arc<TrackInner>, track: &Track, muted: bool) {
 
     {
         let mut info = inner.info.write();
-        if inner.signal.is_terminal() {
+        if inner.info.is_terminal() {
             return;
         }
         info.muted = muted;
@@ -298,7 +265,7 @@ pub(super) fn set_muted(inner: &Arc<TrackInner>, track: &Track, muted: bool) {
 
 pub(super) fn update_info(inner: &Arc<TrackInner>, _track: &Track, new_info: proto::TrackInfo) {
     let mut info = inner.info.write();
-    if inner.signal.is_terminal() {
+    if inner.info.is_terminal() {
         return;
     }
     info.kind = TrackKind::try_from(new_info.r#type()).unwrap();
@@ -311,7 +278,6 @@ pub(super) fn update_info(inner: &Arc<TrackInner>, _track: &Track, new_info: pro
 
 /// Immutable core track values; native media state is deliberately queried separately.
 #[derive(Clone, Debug, PartialEq)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct TrackValues {
     pub sid: TrackSid,
     pub name: String,
@@ -320,20 +286,4 @@ pub struct TrackValues {
     pub stream_state: StreamState,
     pub muted: bool,
     pub audio_features: Vec<proto::AudioTrackFeature>,
-}
-
-/// UniFFI converters for the protocol enum that [`TrackValues`] carries.
-///
-/// The derive on [`TrackValues`] needs them in this crate. A higher crate shares them with
-/// `uniffi::use_remote_type!`.
-#[cfg(feature = "uniffi")]
-#[uniffi::remote(Enum)]
-pub enum AudioTrackFeature {
-    TfStereo,
-    TfNoDtx,
-    TfAutoGainControl,
-    TfEchoCancellation,
-    TfNoiseSuppression,
-    TfEnhancedNoiseCancellation,
-    TfPreconnectBuffer,
 }

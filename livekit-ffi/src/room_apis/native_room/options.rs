@@ -18,6 +18,43 @@ pub use livekit::options::{
     AudioEncoding, DegradationPreference, FrameMetadataFeatures, TrackPublishOptions, VideoCodec,
     VideoEncoderBackend, VideoEncoding, VideoPreset,
 };
+use livekit_protocol::PacketTrailerFeature;
+
+#[uniffi::remote(Enum)]
+#[non_exhaustive]
+pub enum VideoEncoderBackend {
+    Auto,
+    Software,
+    Hardware,
+    Nvenc,
+    Vaapi,
+    VideoToolbox,
+    PreEncoded,
+}
+
+// The core struct is non-exhaustive, so a remote record cannot build it. The list of trailer
+// features carries the same three flags, and the core default fills the struct.
+uniffi::custom_type!(FrameMetadataFeatures, Vec<PacketTrailerFeature>, {
+    remote,
+    lower: |features| {
+        use PacketTrailerFeature as F;
+        [
+            (features.user_timestamp, F::PtfUserTimestamp),
+            (features.frame_id, F::PtfFrameId),
+            (features.user_data, F::PtfUserData),
+        ]
+        .into_iter()
+        .filter_map(|(on, feature)| on.then_some(feature))
+        .collect()
+    },
+    try_lift: |list| {
+        let mut features = FrameMetadataFeatures::default();
+        features.user_timestamp = list.contains(&PacketTrailerFeature::PtfUserTimestamp);
+        features.frame_id = list.contains(&PacketTrailerFeature::PtfFrameId);
+        features.user_data = list.contains(&PacketTrailerFeature::PtfUserData);
+        Ok(features)
+    },
+});
 
 /// Retains the configured audio bitrate in publication observations.
 #[uniffi::remote(Record)]
@@ -84,17 +121,24 @@ pub fn default_track_publish_options() -> TrackPublishOptions {
     TrackPublishOptions::default()
 }
 
-use super::{
-    encryption::NativeEncryptionOptions, ContinualGatheringPolicy, FfiRoomError, IceServer,
-    IceTransportPolicy,
-};
-use livekit::RoomOptions;
+use super::{ContinualGatheringPolicy, IceServer, IceTransportPolicy, KeyProvider, RoomError};
+use livekit::RoomOptions as CoreRoomOptions;
+use std::sync::Arc;
 use std::time::Duration;
 
-/// One connection configuration value, with defaults projected from Rust rather than host metadata.
-/// None clears encryption/layered SDKs or resets the stream-limit override. Startup media is separate.
-#[derive(Clone, Debug, uniffi::Record)]
-pub struct FfiRoomOptions {
+/// The exportable part of the core `RoomOptions`. [`default_room_options`] gives the core
+/// defaults, and a field that is not here keeps its core default.
+// Not a remote declaration of `RoomOptions`, for two reasons:
+// - `RoomOptions`, `RoomSdkOptions` and `RtcConfiguration` are `#[non_exhaustive]`. The lift
+//   of a remote record builds the struct with a struct expression, and the compiler rejects
+//   that outside the core crate (E0639).
+// - Three field types have no converter: `encryption` holds the `KeyProvider` object by value
+//   (UniFFI moves objects as `Arc<T>` only), `data_stream` has a private field, and
+//   `publish_tracks` is a list of tuples of a track object and its options.
+// An in-crate derive skips the first reason only. The second needs new core field types,
+// which is a breaking change.
+#[derive(Clone, uniffi::Record)]
+pub struct RoomOptions {
     pub auto_subscribe: bool,
     pub adaptive_stream: bool,
     pub dynacast: bool,
@@ -109,14 +153,17 @@ pub struct FfiRoomOptions {
     pub sdk_version: String,
     pub other_sdks: Option<String>,
     pub max_stream_payload_bytes: Option<u64>,
-    pub encryption: Option<NativeEncryptionOptions>,
+    /// Encrypts media and data with this provider.
+    pub key_provider: Option<Arc<KeyProvider>>,
+    /// Encrypts media only, as the deprecated `RoomOptions::e2ee` does.
+    pub legacy_media_only: bool,
 }
 
 /// Returns actual core defaults; callers edit this value before connecting.
 #[uniffi::export]
-pub fn default_room_options() -> FfiRoomOptions {
-    let core = RoomOptions::default();
-    FfiRoomOptions {
+pub fn default_room_options() -> RoomOptions {
+    let core = CoreRoomOptions::default();
+    RoomOptions {
         auto_subscribe: core.auto_subscribe,
         adaptive_stream: core.adaptive_stream,
         dynacast: core.dynacast,
@@ -131,32 +178,26 @@ pub fn default_room_options() -> FfiRoomOptions {
         sdk_version: core.sdk_options.sdk_version,
         other_sdks: core.sdk_options.other_sdks,
         max_stream_payload_bytes: core.data_stream.max_payload_byte_length().map(|n| n as u64),
-        encryption: None,
+        key_provider: None,
+        legacy_media_only: false,
     }
 }
 
 /// Resolves an override using the same target-width rule and fallback as core's stream receiver.
-#[uniffi::export]
-pub fn effective_stream_payload_bytes(value: Option<u64>) -> Result<u64, FfiRoomError> {
-    Ok(stream_options(value)?.effective_max_payload_byte_length() as u64)
-}
-
-fn stream_options(value: Option<u64>) -> Result<livekit::RoomDataStreamOptions, FfiRoomError> {
+fn stream_options(value: Option<u64>) -> Result<livekit::RoomDataStreamOptions, RoomError> {
     let mut options = livekit::RoomDataStreamOptions::default();
     if let Some(value) = value {
         options = options.with_max_payload_byte_length(usize::try_from(value).map_err(|_| {
-            FfiRoomError::InvalidState {
-                reason: "stream limit exceeds target address space".into(),
-            }
+            RoomError::InvalidState { reason: "stream limit exceeds target address space".into() }
         })?);
     }
     Ok(options)
 }
 
-impl TryFrom<FfiRoomOptions> for RoomOptions {
-    type Error = FfiRoomError;
+impl TryFrom<RoomOptions> for CoreRoomOptions {
+    type Error = RoomError;
 
-    fn try_from(value: FfiRoomOptions) -> Result<Self, Self::Error> {
+    fn try_from(value: RoomOptions) -> Result<Self, Self::Error> {
         // Preserve unexposed core defaults; this is a complete value, not an optional patch overlay.
         let mut core = Self::default();
         core.auto_subscribe = value.auto_subscribe;
@@ -177,12 +218,14 @@ impl TryFrom<FfiRoomOptions> for RoomOptions {
         {
             core.e2ee = None;
             core.encryption = None;
-            if let Some(value) = value.encryption {
-                if value.legacy_media_only {
-                    core.e2ee = Some(value.core());
-                } else {
-                    core.encryption = Some(value.core());
-                }
+            let encryption = value.key_provider.map(|provider| livekit::e2ee::E2eeOptions {
+                encryption_type: livekit::e2ee::EncryptionType::Gcm,
+                key_provider: (*provider).clone(),
+            });
+            if value.legacy_media_only {
+                core.e2ee = encryption;
+            } else {
+                core.encryption = encryption;
             }
         }
         Ok(core)

@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::super::core_objects::PublicationView;
-use super::super::media_frames::{NativeAudioFrame, NativeVideoFrame, NativeVideoPixelFormat};
+use super::super::media_frames::{AudioFrame, VideoFrame, VideoPixelFormat};
+use super::super::publications::PublicationCommands;
 use super::*;
 
 fn media_publish_options(source: TrackSource) -> TrackPublishOptions {
@@ -27,8 +27,8 @@ fn media_publish_options(source: TrackSource) -> TrackPublishOptions {
     }
 }
 
-fn silence() -> NativeAudioFrame {
-    NativeAudioFrame {
+fn silence() -> AudioFrame {
+    AudioFrame {
         samples: vec![0; 480],
         sample_rate: 48_000,
         num_channels: 1,
@@ -36,11 +36,9 @@ fn silence() -> NativeAudioFrame {
     }
 }
 
-fn subscribed(sid: &TrackSid) -> impl FnMut(&NativeRoomEvent) -> Option<FfiPublication> + '_ {
+fn subscribed(sid: &TrackSid) -> impl FnMut(&RoomEvent) -> Option<Arc<TrackPublication>> + '_ {
     move |event| match event {
-        NativeRoomEvent::TrackSubscribed { publication, .. }
-            if publication.publication.sid() == *sid =>
-        {
+        RoomEvent::TrackSubscribed { publication, .. } if publication.sid() == *sid => {
             Some(publication.clone())
         }
         _ => None,
@@ -49,15 +47,15 @@ fn subscribed(sid: &TrackSid) -> impl FnMut(&NativeRoomEvent) -> Option<FfiPubli
 
 #[test]
 fn media_validation_and_handles_need_no_room() {
-    assert!(block_on(NativeLocalAudioTrack::new("bad".into(), 0)).is_err());
-    assert!(block_on(NativeLocalAudioTrack::new("bad".into(), 3)).is_err());
-    assert!(block_on(NativeLocalVideoTrack::new("bad".into(), u32::MAX, 180, false)).is_err());
-    let audio = block_on(NativeLocalAudioTrack::new("local".into(), 1)).expect("source");
+    assert!(block_on(LocalAudioTrack::new("bad".into(), 0)).is_err());
+    assert!(block_on(LocalAudioTrack::new("bad".into(), 3)).is_err());
+    assert!(block_on(LocalVideoTrack::new("bad".into(), u32::MAX, 180, false)).is_err());
+    let audio = block_on(LocalAudioTrack::new("local".into(), 1)).expect("source");
     block_on(audio.set_muted(true)).expect("mute before publishing");
     assert!(audio.info().unwrap().is_muted());
     block_on(audio.set_muted(false)).expect("unmute before publishing");
     assert!(!audio.info().unwrap().is_muted());
-    assert!(block_on(audio.capture_frame(NativeAudioFrame {
+    assert!(block_on(audio.capture_frame(AudioFrame {
         samples: vec![],
         sample_rate: 48_000,
         num_channels: 1,
@@ -76,7 +74,7 @@ fn media_validation_and_handles_need_no_room() {
     assert!(block_on(audio.get_statistics()).is_err());
     assert_eq!(info.name(), "local");
 
-    let video = block_on(NativeLocalVideoTrack::new("pixels".into(), 320, 180, false)).unwrap();
+    let video = block_on(LocalVideoTrack::new("pixels".into(), 320, 180, false)).unwrap();
     assert_eq!(video.info().unwrap().name(), "pixels");
     block_on(video.release());
     assert!(video.info().is_err());
@@ -86,43 +84,42 @@ fn media_validation_and_handles_need_no_room() {
 #[test]
 #[ignore = "requires a local LiveKit server"]
 fn startup_tracks_are_published_with_the_join() {
-    use super::super::media::NativeStartupTrack;
+    use super::super::media::StartupTrack;
     let room = unique("startup");
     let mut receiver = Peer::join(&room, "receiver");
-    let startup = block_on(NativeLocalAudioTrack::new("startup".into(), 1)).unwrap();
-    let entries = vec![NativeStartupTrack {
+    let startup = block_on(LocalAudioTrack::new("startup".into(), 1)).unwrap();
+    let entries = vec![StartupTrack {
         track: Arc::new(startup.info().unwrap()),
         options: media_publish_options(TrackSource::Microphone),
     }];
-    let options = FfiRoomOptions { connect_timeout: Duration::from_secs(30), ..connect_options() };
+    let options = RoomOptions { connect_timeout: Duration::from_secs(30), ..connect_options() };
     let publisher = Peer::join_tracks(&room, "publisher", options, entries);
 
     // The publication is in the first state, with the track of the handle.
-    let local: Vec<_> =
-        publisher.first.publications.iter().filter(|p| p.participant.is_local()).collect();
+    let local = &publisher.publications["publisher"];
     assert_eq!(local.len(), 1);
-    let sid = local[0].publication.sid();
-    let published = local[0].publication.current_track().expect("published track");
+    let sid = local[0].sid();
+    let published = local[0].current_track().expect("published track");
     assert!(published.same_instance(&startup.info().unwrap()));
-    assert_eq!(local[0].publication.name(), "startup");
+    assert_eq!(local[0].name(), "startup");
 
     let (publication, track) = receiver.expect(|event| match event {
-        NativeRoomEvent::TrackSubscribed { publication, track } => {
+        RoomEvent::TrackSubscribed { publication, track, .. } => {
             Some((publication.clone(), track.clone()))
         }
         _ => None,
     });
-    assert_eq!(publication.publication.sid(), sid);
-    let reader = block_on(publication.publication.clone().audio_frames(1, 1)).unwrap();
+    assert_eq!(publication.sid(), sid);
+    let reader = block_on(publication.clone().audio_frames(1, 1)).unwrap();
     assert!(reader.matches_track(track.clone()));
 
     // Only a local track can be published with the join. The check is before the network.
-    let remote = NativeStartupTrack { track, options: Default::default() };
+    let remote = StartupTrack { track, options: Default::default() };
     let error = connect("ws://127.0.0.1:1".into(), String::new(), connect_options(), vec![remote])
         .err()
         .expect("joined with a remote track");
     assert!(
-        matches!(&error, FfiRoomError::InvalidState { reason } if reason.contains("only local tracks")),
+        matches!(&error, RoomError::InvalidState { reason } if reason.contains("only local tracks")),
         "{error:?}"
     );
 
@@ -148,18 +145,16 @@ macro_rules! read_to_end {
 fn frame_readers_end_with_the_subscription_and_with_the_room() {
     let name = unique("reader-end");
     let sender = Peer::join(&name, "publisher");
-    let audio = block_on(NativeLocalAudioTrack::new("pcm".into(), 1)).unwrap();
+    let audio = block_on(LocalAudioTrack::new("pcm".into(), 1)).unwrap();
     let audio_sid = block_on(
         audio.publish(sender.room.clone(), media_publish_options(TrackSource::Microphone)),
     )
     .expect("publish audio")
-    .publication
     .sid();
-    let video = block_on(NativeLocalVideoTrack::new("pixels".into(), 320, 180, false)).unwrap();
+    let video = block_on(LocalVideoTrack::new("pixels".into(), 320, 180, false)).unwrap();
     let video_sid =
         block_on(video.publish(sender.room.clone(), media_publish_options(TrackSource::Camera)))
             .expect("publish video")
-            .publication
             .sid();
     let mut receiver = Peer::join(&name, "subscriber");
     let remote_audio = receiver.expect(subscribed(&audio_sid));
@@ -167,14 +162,14 @@ fn frame_readers_end_with_the_subscription_and_with_the_room() {
         Some(publication) => publication,
         None => receiver.expect(subscribed(&video_sid)),
     };
-    let audio_frames = block_on(remote_audio.publication.clone().audio_frames(1, 4)).unwrap();
-    let video_frames = block_on(remote_video.publication.clone().video_frames(2)).unwrap();
+    let audio_frames = block_on(remote_audio.clone().audio_frames(1, 4)).unwrap();
+    let video_frames = block_on(remote_video.clone().video_frames(2)).unwrap();
 
     // A reader ends when its publication loses the track.
     let reading = read_to_end!(audio_frames);
     thread::sleep(Duration::from_millis(100));
     assert!(!reading.is_finished(), "the audio reader ended with its subscription in place");
-    block_on(remote_audio.publication.clone().set_subscribed(false)).expect("unsubscribe");
+    block_on(remote_audio.clone().set_subscribed(false)).expect("unsubscribe");
     reading.join().expect("audio reader");
 
     // A read that waits for a frame ends when the room closes. Nobody sends a video frame.
@@ -185,10 +180,7 @@ fn frame_readers_end_with_the_subscription_and_with_the_room() {
     reading.join().expect("video reader");
     assert!(block_on(video_frames.next()).is_none());
     // A closed room gives no new reader.
-    assert_eq!(
-        block_on(remote_video.publication.clone().video_frames(2)).err(),
-        Some(FfiRoomError::Closed)
-    );
+    assert_eq!(block_on(remote_video.clone().video_frames(2)).err(), Some(RoomError::Closed));
     receiver.leave();
     sender.leave();
 }
@@ -199,16 +191,15 @@ fn frame_readers_end_with_the_subscription_and_with_the_room() {
 fn a_frame_reader_stays_ended_after_the_subscription() {
     let name = unique("reader-ended");
     let sender = Peer::join(&name, "publisher");
-    let audio = block_on(NativeLocalAudioTrack::new("pcm".into(), 1)).unwrap();
+    let audio = block_on(LocalAudioTrack::new("pcm".into(), 1)).unwrap();
     let sid = block_on(
         audio.publish(sender.room.clone(), media_publish_options(TrackSource::Microphone)),
     )
     .expect("publish audio")
-    .publication
     .sid();
     let mut receiver = Peer::join(&name, "subscriber");
     let remote = receiver.expect(subscribed(&sid));
-    let frames = block_on(remote.publication.clone().audio_frames(1, 4)).unwrap();
+    let frames = block_on(remote.clone().audio_frames(1, 4)).unwrap();
 
     // The publisher sends audio for the whole test, and the reader receives a steady flow.
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -222,7 +213,7 @@ fn a_frame_reader_stays_ended_after_the_subscription() {
     };
     let flowing = (0..50).all(|_| block_on(frames.next()).is_some());
 
-    let unsubscribed = block_on(remote.publication.clone().set_subscribed(false));
+    let unsubscribed = block_on(remote.clone().set_subscribed(false));
     read_to_end!(frames).join().expect("audio reader");
     // WebRTC delivers decoded audio for some time after the unsubscribe. The reader ended,
     // so it does not return these frames.
@@ -248,58 +239,43 @@ fn real_room_media_initial_publications_audio_video_and_teardown() {
         let name = unique("media");
         let options = || if encrypted { encrypted_options(&name) } else { connect_options() };
         let sender = Peer::join_options(&name, "publisher", options());
-        let audio = block_on(NativeLocalAudioTrack::new("pcm".into(), 1)).expect("PCM source");
+        let audio = block_on(LocalAudioTrack::new("pcm".into(), 1)).expect("PCM source");
         let publication = block_on(
             audio.publish(sender.room.clone(), media_publish_options(TrackSource::Microphone)),
         )
         .expect("publish audio");
         let info = &publication;
         assert_eq!(
-            info.publication.encryption_type(),
+            info.encryption_type(),
             if encrypted { EncryptionType::Gcm } else { EncryptionType::None }
         );
-        let sid = info.publication.sid();
+        let sid = info.sid();
         let mut receiver = Peer::join_options(
             &name,
             "subscriber",
-            FfiRoomOptions {
+            RoomOptions {
                 auto_subscribe: false,
                 connect_timeout: Duration::from_secs(10),
                 ..options()
             },
         );
-        assert!(
-            receiver
-                .first
-                .publications
-                .iter()
-                .any(|p| p.publication.sid() == sid
-                    && p.participant.identity().as_str() == "publisher"),
-            "initial publication missing"
-        );
-        let remote_publication = receiver
-            .first
-            .publications
+        let remote_publication = receiver.publications["publisher"]
             .iter()
-            .find(|p| p.publication.sid() == sid)
-            .unwrap()
+            .find(|p| p.sid() == sid)
+            .expect("initial publication missing")
             .clone();
         // A reader needs the subscription.
-        assert!(block_on(remote_publication.publication.clone().audio_frames(1, 4)).is_err());
-        block_on(remote_publication.publication.clone().set_subscribed(true))
-            .expect("subscribe audio");
+        assert!(block_on(remote_publication.clone().audio_frames(1, 4)).is_err());
+        block_on(remote_publication.clone().set_subscribed(true)).expect("subscribe audio");
         receiver.expect(|event| match event {
-            NativeRoomEvent::TrackSubscribed { publication, track }
-                if publication.publication.sid() == sid =>
-            {
+            RoomEvent::TrackSubscribed { publication, track, .. } if publication.sid() == sid => {
                 assert_eq!(track.sid(), sid);
-                assert_eq!(track.name(), publication.publication.name());
+                assert_eq!(track.name(), publication.name());
                 Some(())
             }
             _ => None,
         });
-        let frames =
-            block_on(remote_publication.publication.clone().audio_frames(1, 4)).expect("PCM sink");
+        let frames = block_on(remote_publication.clone().audio_frames(1, 4)).expect("PCM sink");
         let capture = audio.clone();
         let producer = thread::spawn(move || {
             for n in 0..80 {
@@ -309,7 +285,7 @@ fn real_room_media_initial_publications_audio_video_and_teardown() {
                             * 8000.0) as i16
                     })
                     .collect();
-                block_on(capture.capture_frame(NativeAudioFrame {
+                block_on(capture.capture_frame(AudioFrame {
                     samples,
                     sample_rate: 48_000,
                     num_channels: 1,
@@ -344,35 +320,27 @@ fn real_room_media_initial_publications_audio_video_and_teardown() {
         assert!(first_outbound.sent.bytes_sent > 0 && first_outbound.sent.packets_sent > 0);
         assert!(first_outbound.rtc.timestamp > 0 && !first_outbound.rtc.id.is_empty());
         assert!(outgoing.iter().any(|s| matches!(&s.stats, Some(crate::proto::rtc_stats::Stats::Codec(codec)) if codec.rtc.id == first_outbound.stream.codec_id)));
-        let incoming = block_on(remote_publication.publication.clone().statistics())
-            .expect("remote audio stats");
+        let incoming =
+            block_on(remote_publication.clone().statistics()).expect("remote audio stats");
         assert!(incoming.iter().any(|s| matches!(&s.stats, Some(crate::proto::rtc_stats::Stats::InboundRtp(rtp)) if rtp.inbound.bytes_received > 0 && rtp.received.packets_received > 0 && rtp.rtc.timestamp > 0)));
-        assert!(!block_on(publication.publication.clone().statistics()).unwrap().is_empty());
+        assert!(!block_on(publication.clone().statistics()).unwrap().is_empty());
 
         if encrypted {
             receiver.expect(|event| match event {
-                NativeRoomEvent::EncryptionStateChanged { state: EncryptionState::Ok, .. } => {
-                    Some(())
-                }
+                RoomEvent::EncryptionStateChanged { state: EncryptionState::Ok, .. } => Some(()),
                 _ => None,
             });
             assert!(sender.room.e2ee_manager().frame_cryptors().values().all(|c| c.enabled()));
         }
 
-        block_on(publication.publication.clone().set_muted(true)).expect("mute");
+        block_on(publication.clone().set_muted(true)).expect("mute");
         receiver.expect(|e| match e {
-            NativeRoomEvent::TrackMuted { publication } if publication.publication.sid() == sid => {
-                Some(())
-            }
+            RoomEvent::TrackMuted { publication, .. } if publication.sid() == sid => Some(()),
             _ => None,
         });
-        block_on(publication.publication.clone().set_muted(false)).expect("unmute");
+        block_on(publication.clone().set_muted(false)).expect("unmute");
         receiver.expect(|e| match e {
-            NativeRoomEvent::TrackUnmuted { publication }
-                if publication.publication.sid() == sid =>
-            {
-                Some(())
-            }
+            RoomEvent::TrackUnmuted { publication, .. } if publication.sid() == sid => Some(()),
             _ => None,
         });
         let second_stats = block_on(audio.get_statistics()).unwrap();
@@ -391,73 +359,60 @@ fn real_room_media_initial_publications_audio_video_and_teardown() {
         assert!(second_outbound.sent.bytes_sent >= first_outbound.sent.bytes_sent);
         frames.cancel();
         assert!(block_on(frames.next()).is_none());
-        block_on(remote_publication.publication.clone().set_subscribed(false))
-            .expect("unsubscribe");
+        block_on(remote_publication.clone().set_subscribed(false)).expect("unsubscribe");
         receiver.expect(|e| match e {
-            NativeRoomEvent::TrackUnsubscribed { publication, track }
-                if publication.publication.sid() == sid =>
-            {
+            RoomEvent::TrackUnsubscribed { publication, track, .. } if publication.sid() == sid => {
                 assert_eq!(track.sid(), sid);
-                assert_eq!(track.name(), publication.publication.name());
+                assert_eq!(track.name(), publication.name());
                 Some(())
             }
             _ => None,
         });
         // Core's unsubscribe event is optimistic, not an SFU acknowledgment. An immediate
         // false->true flip can coalesce away unsubscribe and never produce a new track event.
-        block_on(sender.room.clone().unpublish(publication.publication.clone()))
-            .expect("unpublish audio");
+        block_on(sender.room.clone().unpublish(publication.clone())).expect("unpublish audio");
         receiver.expect(|e| match e {
-            NativeRoomEvent::TrackUnpublished { publication }
-                if publication.publication.sid() == sid =>
-            {
-                Some(())
-            }
+            RoomEvent::TrackUnpublished { publication, .. } if publication.sid() == sid => Some(()),
             _ => None,
         });
-        let unsub = receiver.seen.iter().rposition(|e| matches!(e, NativeRoomEvent::TrackUnsubscribed { publication, .. } if publication.publication.sid() == sid)).expect("unsubscribed event");
-        let unpub = receiver.seen.iter().rposition(|e| matches!(e, NativeRoomEvent::TrackUnpublished { publication } if publication.publication.sid() == sid)).expect("unpublished event");
+        let unsub = receiver.seen.iter().rposition(|e| matches!(e, RoomEvent::TrackUnsubscribed { publication, .. } if publication.sid() == sid)).expect("unsubscribed event");
+        let unpub = receiver.seen.iter().rposition(|e| matches!(e, RoomEvent::TrackUnpublished { publication, .. } if publication.sid() == sid)).expect("unpublished event");
         assert!(unsub < unpub);
         block_on(audio.release());
         assert!(audio.info().is_err());
 
-        let video = block_on(NativeLocalVideoTrack::new("pixels".into(), 320, 180, false))
-            .expect("video source");
+        let video =
+            block_on(LocalVideoTrack::new("pixels".into(), 320, 180, false)).expect("video source");
         let video_publication = block_on(
             video.publish(sender.room.clone(), media_publish_options(TrackSource::Camera)),
         )
         .expect("publish video");
         let video_info = &video_publication;
         assert_eq!(
-            video_info.publication.encryption_type(),
+            video_info.encryption_type(),
             if encrypted { EncryptionType::Gcm } else { EncryptionType::None }
         );
-        let video_sid = video_info.publication.sid();
+        let video_sid = video_info.sid();
         let remote_video = receiver.expect(|e| match e {
-            NativeRoomEvent::TrackPublished { publication }
-                if publication.publication.sid() == video_sid =>
-            {
+            RoomEvent::TrackPublished { publication, .. } if publication.sid() == video_sid => {
                 Some(publication.clone())
             }
             _ => None,
         });
-        block_on(remote_video.publication.clone().set_subscribed(true)).expect("subscribe video");
+        block_on(remote_video.clone().set_subscribed(true)).expect("subscribe video");
         receiver.expect(|e| match e {
-            NativeRoomEvent::TrackSubscribed { publication, .. }
-                if publication.publication.sid() == video_sid =>
-            {
+            RoomEvent::TrackSubscribed { publication, .. } if publication.sid() == video_sid => {
                 Some(())
             }
             _ => None,
         });
-        let video_frames =
-            block_on(remote_video.publication.clone().video_frames(2)).expect("video sink");
+        let video_frames = block_on(remote_video.clone().video_frames(2)).expect("video sink");
         let capture = video.clone();
         let producer = thread::spawn(move || {
             for n in 0..40 {
                 let data = [16u8, 32, 220, 255].repeat(320 * 180);
-                block_on(capture.capture_frame(NativeVideoFrame {
-                    format: NativeVideoPixelFormat::Bgra,
+                block_on(capture.capture_frame(VideoFrame {
+                    format: VideoPixelFormat::Bgra,
                     chroma_stride: None,
                     data,
                     width: 320,
@@ -482,12 +437,12 @@ fn real_room_media_initial_publications_audio_video_and_teardown() {
         assert!(colored, "synthetic color did not survive VP8 transport");
         assert!(block_on(video.get_statistics()).unwrap().iter().any(|s| matches!(&s.stats,
             Some(crate::proto::rtc_stats::Stats::OutboundRtp(rtp)) if rtp.stream.kind == "video" && rtp.outbound.frames_encoded > 0 && rtp.sent.bytes_sent > 0)));
-        assert!(block_on(remote_video.publication.clone().statistics()).unwrap().iter().any(|s| matches!(&s.stats,
+        assert!(block_on(remote_video.clone().statistics()).unwrap().iter().any(|s| matches!(&s.stats,
             Some(crate::proto::rtc_stats::Stats::InboundRtp(rtp)) if rtp.stream.kind == "video" && rtp.inbound.frames_decoded > 0)));
 
         // A reader does not keep the room: `leave` checks that the room is released.
         receiver.leave();
-        assert!(remote_video.publication.is_ended());
+        assert!(remote_video.is_ended());
         sender.leave();
         // A local track does not end with the room that published it.
         assert!(video.info().is_ok());
@@ -508,17 +463,17 @@ fn real_device_microphone_to_remote_pcm() {
     let name = unique("microphone");
     let sender = Peer::join_options(&name, "microphone", encrypted_options(&name));
     let mut receiver = Peer::join_options(&name, "listener", encrypted_options(&name));
-    let audio = block_on(NativeLocalAudioTrack::microphone("device".into(), None))
-        .expect("physical microphone");
+    let audio =
+        block_on(LocalAudioTrack::microphone("device".into(), None)).expect("physical microphone");
     let publication = block_on(
         audio.publish(sender.room.clone(), media_publish_options(TrackSource::Microphone)),
     )
     .expect("publish physical microphone");
     let info = &publication;
-    assert_eq!(info.publication.encryption_type(), EncryptionType::Gcm);
-    let sid = info.publication.sid();
+    assert_eq!(info.encryption_type(), EncryptionType::Gcm);
+    let sid = info.sid();
     let association = receiver.expect(subscribed(&sid));
-    let frames = block_on(association.publication.clone().audio_frames(1, 4)).expect("sink");
+    let frames = block_on(association.clone().audio_frames(1, 4)).expect("sink");
     let mut samples = 0;
     let mut peak = 0u16;
     for _ in 0..100 {
@@ -528,8 +483,7 @@ fn real_device_microphone_to_remote_pcm() {
     }
     assert!(samples >= 48_000, "less than one second captured");
     eprintln!("Encrypted physical microphone: {samples} decoded samples, peak {peak}; no PCM saved; speaker output not tested");
-    block_on(sender.room.clone().unpublish(publication.publication.clone()))
-        .expect("unpublish microphone");
+    block_on(sender.room.clone().unpublish(publication.clone())).expect("unpublish microphone");
     block_on(audio.release());
     sender.leave();
     receiver.leave();
@@ -537,8 +491,8 @@ fn real_device_microphone_to_remote_pcm() {
 
 #[test]
 fn video_frame_layout_validation_and_nv12_conversion() {
-    let frame = NativeVideoFrame {
-        format: NativeVideoPixelFormat::Nv12,
+    let frame = VideoFrame {
+        format: VideoPixelFormat::Nv12,
         chroma_stride: Some(8),
         data: [vec![81; 8 * 4], [90, 240].repeat(8)].concat(),
         width: 4,
@@ -547,7 +501,7 @@ fn video_frame_layout_validation_and_nv12_conversion() {
         timestamp_us: 123,
         rotation: 90,
     };
-    let output = NativeVideoFrame::from_core(frame.clone().into_core().unwrap()).unwrap();
+    let output = VideoFrame::from_core(frame.clone().into_core().unwrap()).unwrap();
     assert_eq!(
         (output.width, output.height, output.timestamp_us, output.rotation),
         (4, 4, 123, 90)
@@ -585,15 +539,15 @@ fn typed_stats_preserve_large_numbers_groups_and_timestamps() {
 
 #[test]
 fn decoded_video_accepts_odd_and_portrait_sizes() {
-    use livekit::webrtc::video_frame::{I420Buffer, VideoFrame, VideoRotation};
+    use livekit::webrtc::video_frame::{I420Buffer, VideoFrame as CoreVideoFrame, VideoRotation};
     for (width, height) in [(5, 3), (3, 2161)] {
-        let core = VideoFrame {
+        let core = CoreVideoFrame {
             rotation: VideoRotation::VideoRotation0,
             timestamp_us: 42,
             frame_metadata: None,
             buffer: Box::new(I420Buffer::new(width, height)) as _,
         };
-        let decoded = NativeVideoFrame::from_core(core).unwrap();
+        let decoded = VideoFrame::from_core(core).unwrap();
         assert_eq!((decoded.width, decoded.height), (width, height));
         assert_eq!(decoded.data.len(), (width * height * 4) as usize);
     }
@@ -611,7 +565,7 @@ fn real_receive_then_pcm_does_not_request_platform_audio() {
     let room = unique("receive-then-pcm");
     let sender = Peer::join(&room, "early");
     let publish = |peer: &Peer, name: &str| {
-        let track = block_on(NativeLocalAudioTrack::new(name.into(), 1)).unwrap();
+        let track = block_on(LocalAudioTrack::new(name.into(), 1)).unwrap();
         let publication = block_on(
             track.publish(peer.room.clone(), media_publish_options(TrackSource::Microphone)),
         )
@@ -619,7 +573,7 @@ fn real_receive_then_pcm_does_not_request_platform_audio() {
         (track, publication)
     };
     let (early, publication) = publish(&sender, "early PCM");
-    let sid = publication.publication.sid();
+    let sid = publication.sid();
     let mut receiver = Peer::join(&room, "receiver");
     receiver.expect(subscribed(&sid));
     receive_then_pcm_privacy_checkpoint(1);

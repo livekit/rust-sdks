@@ -14,11 +14,12 @@
 
 //! Copied, validated media frames at the foreign boundary.
 
-use super::FfiRoomError;
+use super::RoomError;
 use livekit::webrtc::{
-    audio_frame::AudioFrame,
+    audio_frame::AudioFrame as CoreAudioFrame,
     video_frame::{
-        BoxVideoFrame, I420Buffer, NV12Buffer, VideoBufferType, VideoFrame, VideoRotation,
+        BoxVideoFrame, I420Buffer, NV12Buffer, VideoBufferType, VideoFrame as CoreVideoFrame,
+        VideoRotation,
     },
 };
 
@@ -28,14 +29,14 @@ use livekit::webrtc::{
 // values and all frame fields survive the copy. The narrower accepted input
 // range is existing source policy, rejected explicitly rather than resampled.
 #[derive(Clone, Debug, uniffi::Record)]
-pub struct NativeAudioFrame {
+pub struct AudioFrame {
     pub samples: Vec<i16>,
     pub sample_rate: u32,
     pub num_channels: u32,
     pub samples_per_channel: u32,
 }
-impl NativeAudioFrame {
-    pub(super) fn validate(&self) -> Result<(), FfiRoomError> {
+impl AudioFrame {
+    pub(super) fn validate(&self) -> Result<(), RoomError> {
         if self.sample_rate != 48_000
             || !(1..=2).contains(&self.num_channels)
             || self.samples_per_channel == 0
@@ -46,8 +47,8 @@ impl NativeAudioFrame {
         }
         Ok(())
     }
-    pub(super) fn into_core(self) -> AudioFrame<'static> {
-        AudioFrame {
+    pub(super) fn into_core(self) -> CoreAudioFrame<'static> {
+        CoreAudioFrame {
             data: self.samples.into(),
             sample_rate: self.sample_rate,
             num_channels: self.num_channels,
@@ -55,8 +56,8 @@ impl NativeAudioFrame {
         }
     }
 }
-impl From<AudioFrame<'_>> for NativeAudioFrame {
-    fn from(frame: AudioFrame<'_>) -> Self {
+impl From<CoreAudioFrame<'_>> for AudioFrame {
+    fn from(frame: CoreAudioFrame<'_>) -> Self {
         Self {
             samples: frame.data.into_owned(),
             sample_rate: frame.sample_rate,
@@ -68,7 +69,7 @@ impl From<AudioFrame<'_>> for NativeAudioFrame {
 
 /// CPU pixel layout accepted by a local video source. Decoded output is always BGRA8.
 #[derive(Clone, Copy, Debug, PartialEq, uniffi::Enum)]
-pub enum NativeVideoPixelFormat {
+pub enum VideoPixelFormat {
     Bgra,
     Nv12,
 }
@@ -83,8 +84,8 @@ pub enum NativeVideoPixelFormat {
 // timestamp and rotation survive; unsupported formats fail explicitly. Keep
 // these existing media restrictions distinct from the direct core type boundary.
 #[derive(Clone, Debug, uniffi::Record)]
-pub struct NativeVideoFrame {
-    pub format: NativeVideoPixelFormat,
+pub struct VideoFrame {
+    pub format: VideoPixelFormat,
     /// UV row stride for NV12; None uses the luma stride. Unused for BGRA.
     #[uniffi(default = None)]
     pub chroma_stride: Option<u32>,
@@ -95,12 +96,12 @@ pub struct NativeVideoFrame {
     pub timestamp_us: i64,
     pub rotation: u16,
 }
-impl NativeVideoFrame {
-    pub(super) fn into_core(self) -> Result<BoxVideoFrame, FfiRoomError> {
+impl VideoFrame {
+    pub(super) fn into_core(self) -> Result<BoxVideoFrame, RoomError> {
         dimensions(self.width, self.height)?;
-        let bytes_per_pixel = if self.format == NativeVideoPixelFormat::Bgra { 4 } else { 1 };
+        let bytes_per_pixel = if self.format == VideoPixelFormat::Bgra { 4 } else { 1 };
         let uv_stride = self.chroma_stride.unwrap_or(self.stride);
-        let extra = if self.format == NativeVideoPixelFormat::Nv12 {
+        let extra = if self.format == VideoPixelFormat::Nv12 {
             if uv_stride < self.width || uv_stride > self.width + 4096 {
                 return Err(invalid("invalid NV12 UV stride"));
             }
@@ -122,7 +123,7 @@ impl NativeVideoFrame {
             _ => return Err(invalid("rotation must be 0, 90, 180 or 270")),
         };
         let buffer: livekit::webrtc::video_frame::BoxVideoBuffer = match self.format {
-            NativeVideoPixelFormat::Bgra => {
+            VideoPixelFormat::Bgra => {
                 // Same libyuv conversion as the existing FFI BGRA source, using owned slices directly.
                 let chroma = self.width / 2;
                 let mut buffer =
@@ -143,7 +144,7 @@ impl NativeVideoFrame {
                 );
                 Box::new(buffer)
             }
-            NativeVideoPixelFormat::Nv12 => {
+            VideoPixelFormat::Nv12 => {
                 let mut buffer =
                     NV12Buffer::with_strides(self.width, self.height, self.stride, uv_stride);
                 let (y, uv) = buffer.data_mut();
@@ -153,10 +154,15 @@ impl NativeVideoFrame {
                 Box::new(buffer)
             }
         };
-        Ok(VideoFrame { rotation, timestamp_us: self.timestamp_us, frame_metadata: None, buffer })
+        Ok(CoreVideoFrame {
+            rotation,
+            timestamp_us: self.timestamp_us,
+            frame_metadata: None,
+            buffer,
+        })
     }
 
-    pub(super) fn from_core(frame: BoxVideoFrame) -> Result<Self, FfiRoomError> {
+    pub(super) fn from_core(frame: BoxVideoFrame) -> Result<Self, RoomError> {
         // Decoded frames may be odd-sized or portrait. Bound the BGRA allocation,
         // not the local capture format; conversion below handles chroma rounding.
         let bytes =
@@ -186,7 +192,7 @@ impl NativeVideoFrame {
         )
         .map_err(|e| invalid(&e.to_string()))?;
         Ok(Self {
-            format: NativeVideoPixelFormat::Bgra,
+            format: VideoPixelFormat::Bgra,
             chroma_stride: None,
             data: dst.into_vec(),
             width: info.width,
@@ -200,7 +206,7 @@ impl NativeVideoFrame {
 
 use super::publications::invalid;
 
-pub(super) fn dimensions(width: u32, height: u32) -> Result<(), FfiRoomError> {
+pub(super) fn dimensions(width: u32, height: u32) -> Result<(), RoomError> {
     if !(2..=4096).contains(&width)
         || !(2..=2160).contains(&height)
         || !width.is_multiple_of(2)

@@ -7,7 +7,7 @@ interface Participant {
     /// The values of this participant, read together.
     ParticipantInfo info();
     /// The changes of `info`, for one reader. It ends when the participant left.
-    FfiChanges observe();
+    Changes observe();
     ParticipantIdentity identity();
     float audio_level();
     boolean is_local();
@@ -21,42 +21,56 @@ interface TrackPublication {
     /// The subscribed track of a remote publication, or the track of a local one.
     Track? current_track();
     /// The changes of `values` and `current_track`, for one reader.
-    FfiChanges observe();
+    Changes observe();
     /// Whether this publication ended. An ended publication rejects each command.
     boolean is_ended();
     TrackSid sid();
     boolean is_muted();
     boolean is_remote();
-    [Async, Self=ByArc, Throws=FfiRoomError]
+    [Async, Self=ByArc, Throws=RoomError]
     void set_muted(boolean muted);
-    [Async, Self=ByArc, Throws=FfiRoomError]
+    [Async, Self=ByArc, Throws=RoomError]
     void set_subscribed(boolean subscribed);
-    [Async, Self=ByArc, Throws=FfiRoomError]
+    [Async, Self=ByArc, Throws=RoomError]
     void set_enabled(boolean enabled);
-    [Async, Self=ByArc, Throws=FfiRoomError]
+    [Async, Self=ByArc, Throws=RoomError]
     void set_video_quality(VideoQuality quality);
-    [Async, Self=ByArc, Throws=FfiRoomError]
+    [Async, Self=ByArc, Throws=RoomError]
     void set_video_dimensions(u32 width, u32 height);
-    [Async, Self=ByArc, Throws=FfiRoomError]
+    [Async, Self=ByArc, Throws=RoomError]
     sequence<RtcStats> statistics();
     /// Decoded 48 kHz PCM of a subscribed remote audio track.
-    [Async, Self=ByArc, Throws=FfiRoomError]
-    NativeAudioFrames audio_frames(u32 channels, u32 capacity);
+    [Async, Self=ByArc, Throws=RoomError]
+    AudioFrames audio_frames(u32 channels, u32 capacity);
     /// Decoded video of a subscribed remote video track.
-    [Async, Self=ByArc, Throws=FfiRoomError]
-    NativeVideoFrames video_frames(u32 capacity);
+    [Async, Self=ByArc, Throws=RoomError]
+    VideoFrames video_frames(u32 capacity);
 };
-// `is_enabled` and the codec are live WebRTC queries. They signal no change.
+// `is_enabled` is a live WebRTC query. It signals no change.
 [Remote]
 interface Track {
     boolean same_instance([ByRef] Track other);
     /// The values that the core owns for this track, read together.
     TrackValues values();
     /// The changes of `values`, for one reader. A local track does not end with its room.
-    FfiChanges observe();
+    Changes observe();
     boolean is_enabled();
     boolean is_remote();
-    u32? codec_clock_rate();
+};
+
+// The core key provider. A key goes to one participant, or to all with the shared key.
+[Remote]
+interface KeyProvider {
+    constructor(KeyProviderOptions options);
+    [Name=with_shared_key]
+    constructor(KeyProviderOptions options, bytes shared_key);
+    boolean set_shared_key(bytes shared_key, i32 key_index);
+    boolean set_key([ByRef] ParticipantIdentity identity, i32 key_index, bytes key);
+    bytes? ratchet_shared_key(i32 key_index);
+    bytes? get_shared_key(i32 key_index);
+    bytes? ratchet_key([ByRef] ParticipantIdentity identity, i32 key_index);
+    bytes? get_key([ByRef] ParticipantIdentity identity, i32 key_index);
+    void set_sif_trailer(bytes trailer);
 };
 
 // The core room itself. `connect_room` returns it, and no struct of this crate wraps it.
@@ -66,7 +80,7 @@ interface Room {
     /// The values of the room, read together. Membership comes through the events.
     RoomInfo info();
     /// The changes of `info`, for one reader. It ends when the room ended.
-    FfiChanges observe();
+    Changes observe();
     /// The local participant. It stays valid after the room closed.
     Participant local();
 
@@ -76,25 +90,20 @@ interface Room {
     /// Returns when the room ended: after `shutdown`, or after the server closed it.
     [Async, Self=ByArc]
     void closed();
-    [Async, Self=ByArc, Throws=FfiRoomError]
-    void publish_data(bytes payload, NativeDataPublishOptions options);
-    [Async, Self=ByArc, Throws=FfiRoomError]
+    [Async, Self=ByArc, Throws=RoomError]
+    void publish_data(DataPacket packet);
+    [Async, Self=ByArc, Throws=RoomError]
     void set_metadata(string metadata);
-    [Async, Self=ByArc, Throws=FfiRoomError]
+    [Async, Self=ByArc, Throws=RoomError]
     void set_name(string name);
     /// An empty value removes a key.
-    [Async, Self=ByArc, Throws=FfiRoomError]
+    [Async, Self=ByArc, Throws=RoomError]
     void set_attributes(record<string, string> attributes);
 
-    [Async, Self=ByArc, Throws=FfiRoomError]
+    [Async, Self=ByArc, Throws=RoomError]
     void publish_dtmf(u32 code, string digit, sequence<string> destination_identities);
-    [Async, Self=ByArc, Throws=FfiRoomError]
+    [Async, Self=ByArc, Throws=RoomError]
     void set_track_subscription_permissions(boolean all_participants_allowed, sequence<ParticipantTrackPermission> permissions);
-
-    [Throws=FfiRoomError]
-    NativeEncryptionStatus encryption_status();
-    [Async, Self=ByArc, Throws=FfiRoomError]
-    void set_media_encryption_enabled(boolean enabled);
 
     [Async, Self=ByArc, Throws=DataStreamError]
     TextStreamInfo send_text(string text, StreamTextOptions options);
@@ -108,54 +117,54 @@ interface Room {
     ByteStreamWriter stream_bytes(StreamByteOptions options);
     [Async, Self=ByArc, Throws=PublishError]
     LocalDataTrack publish_data_track(DataTrackOptions options);
-    [Async, Self=ByArc, Throws=FfiRoomError]
+    [Async, Self=ByArc, Throws=RoomError]
     void define_schema(DataTrackSchemaId id, string definition);
-    [Async, Self=ByArc, Throws=FfiRoomError]
+    [Async, Self=ByArc, Throws=RoomError]
     string get_schema(DataTrackSchemaId id, string participant);
 
-    [Async, Self=ByArc, Throws=FfiRoomError]
+    [Async, Self=ByArc, Throws=RoomError]
     void unpublish(TrackPublication publication);
 
-    [Async, Self=ByArc, Throws=NativeRpcError]
-    string perform_rpc(NativeRpcOptions options);
+    [Async, Self=ByArc, Throws=RpcError]
+    string perform_rpc(PerformRpcData data);
     /// The requests of `method` arrive on `events` as `RpcRequested`.
-    [Async, Self=ByArc, Throws=FfiRoomError]
-    void register_rpc_method(string method, FfiRoomEvents events);
-    [Async, Self=ByArc, Throws=FfiRoomError]
+    [Async, Self=ByArc, Throws=RoomError]
+    void register_rpc_method(string method, RoomEvents events);
+    [Async, Self=ByArc, Throws=RoomError]
     void unregister_rpc_method(string method);
 };
 
-[External="livekit"] typedef record RoomInfo;
-[External="livekit"] typedef record TrackValues;
+[External="livekit_ffi"] typedef record RoomInfo;
+[External="livekit_ffi"] typedef record TrackValues;
 [External="livekit_ffi"] typedef record ParticipantInfo;
 [External="livekit_ffi"] typedef record PublicationValues;
-[External="livekit_ffi"] typedef interface FfiChanges;
-[External="livekit_ffi"] typedef record NativeDataPublishOptions;
+[External="livekit_ffi"] typedef interface Changes;
+[External="livekit_ffi"] typedef record DataPacket;
 [External="livekit_ffi"] typedef record ParticipantTrackPermission;
-[External="livekit_ffi"] typedef record NativeEncryptionStatus;
+[External="livekit_ffi"] typedef record KeyProviderOptions;
 [External="livekit_ffi"] typedef record StreamTextOptions;
 [External="livekit_ffi"] typedef record StreamByteOptions;
 [External="livekit_ffi"] typedef record TextStreamInfo;
 [External="livekit_ffi"] typedef record ByteStreamInfo;
 [External="livekit_ffi"] typedef record DataTrackOptions;
 [External="livekit_ffi"] typedef record DataTrackSchemaId;
-[External="livekit_ffi"] typedef record NativeRpcOptions;
+[External="livekit_ffi"] typedef record PerformRpcData;
 [External="livekit_ffi"] typedef record RtcStats;
-[External="livekit_ffi"] typedef enum FfiRoomError;
+[External="livekit_ffi"] typedef enum RoomError;
 [External="livekit_ffi"] typedef enum DataStreamError;
 [External="livekit_datatrack"] typedef enum PublishError;
-[External="livekit_ffi"] typedef enum NativeRpcError;
+[External="livekit_ffi"] typedef enum RpcError;
 [External="livekit_ffi"] typedef enum VideoQuality;
 [External="livekit_ffi"] typedef interface TextStreamWriter;
 [External="livekit_ffi"] typedef interface ByteStreamWriter;
 [External="livekit_ffi"] typedef interface LocalDataTrack;
-[External="livekit_ffi"] typedef interface FfiRoomEvents;
-[External="livekit_ffi"] typedef interface NativeAudioFrames;
-[External="livekit_ffi"] typedef interface NativeVideoFrames;
+[External="livekit_ffi"] typedef interface RoomEvents;
+[External="livekit_ffi"] typedef interface AudioFrames;
+[External="livekit_ffi"] typedef interface VideoFrames;
 
 [Custom="livekit_ffi"] typedef string ParticipantSid;
 [Custom="livekit_ffi"] typedef string ParticipantIdentity;
-[Custom="livekit"] typedef string TrackSid;
+[Custom="livekit_ffi"] typedef string TrackSid;
 [External="livekit_ffi"] typedef record ParticipantPermission;
 [External="livekit_ffi"] typedef record TrackPublishOptions;
 [External="livekit_common"] typedef enum ClientCapability;
@@ -164,9 +173,9 @@ interface Room {
 [External="livekit_ffi"] typedef enum ParticipantKindDetail;
 [External="livekit_ffi"] typedef enum ConnectionQuality;
 [External="livekit_ffi"] typedef enum DisconnectReason;
-[External="livekit"] typedef enum TrackKind;
-[External="livekit"] typedef enum TrackSource;
+[External="livekit_ffi"] typedef enum TrackKind;
+[External="livekit_ffi"] typedef enum TrackSource;
 [External="livekit_ffi"] typedef enum EncryptionType;
-[External="livekit"] typedef enum AudioTrackFeature;
+[External="livekit_ffi"] typedef enum AudioTrackFeature;
 [External="livekit_ffi"] typedef enum PacketTrailerFeature;
-[External="livekit"] typedef enum StreamState;
+[External="livekit_ffi"] typedef enum StreamState;

@@ -26,15 +26,14 @@ struct RoomOnlyTests {
     @Test func defaults() throws {
         let options = defaultRoomOptions()
         #expect(options.autoSubscribe)
-        #expect(options.encryption == nil)
-        #expect(try effectiveStreamPayloadBytes(value: 0) == 0)
+        #expect(options.keyProvider == nil)
     }
 
     // No room exists before the connection. The cancel object ends the connect.
     @Test func cancelBeforeConnect() async throws {
-        let cancel = FfiCancellation()
+        let cancel = Cancellation()
         cancel.cancel()
-        await #expect(throws: FfiRoomError.Cancelled) {
+        await #expect(throws: RoomError.Cancelled) {
             _ = try await connectRoom(url: Self.url, token: "unused", options: defaultRoomOptions(), tracks: [], cancel: cancel)
         }
     }
@@ -58,20 +57,21 @@ struct RoomOnlyTests {
         // A reader that did not read yet gets the end as one change, and then nothing.
         #expect(await sibling.next())
         #expect(await sibling.next() == false)
-        await #expect(throws: FfiRoomError.Closed) { try await room.setName(name: "closed") }
+        await #expect(throws: RoomError.Closed) { try await room.setName(name: "closed") }
     }
 
     @Test(.enabled(if: server), arguments: 0..<3)
     func realRoomStateOrderedEventsAndCleanup(round: Int) async throws {
         let name = "room-only-\(round)-\(UUID())"
-        weak var released: FfiParticipant?
+        weak var released: Participant?
         do {
             let connection = try await connect(name: name)
             let room = connection.room
             let events = connection.events
-            let participant = connection.state.localParticipant
+            let participant = room.local()
             released = participant
-            #expect(connection.state.room.name == name)
+            #expect(room.info().name == name)
+            #expect(connection.publications[participant.identity()] != nil)
             #expect(participant.identity() == "direct")
             #expect(participant.isLocal())
             let observer = participant.observe()
@@ -129,41 +129,41 @@ struct RoomOnlyTests {
         let events = connection.events
         defer { if process.isRunning { process.terminate() }; events.cancel(); room.shutdown() }
         try process.run()
-        var association: FfiPublication?
+        var association: (Participant, TrackPublication)?
         while let event = await events.next() {
-            if case let .trackSubscribed(publication, _) = event {
-                association = publication
+            if case let .trackSubscribed(participant, publication, _) = event {
+                association = (participant, publication)
                 break
             }
         }
-        let publication = try #require(association)
-        let historical = publication.publication.values()
-        let track = try #require(publication.publication.currentTrack())
-        #expect(publication.participant.identity() == "core-publisher")
-        #expect(publication.publication.isRemote())
+        let (owner, publication) = try #require(association)
+        let historical = publication.values()
+        let track = try #require(publication.currentTrack())
+        #expect(owner.identity() == "core-publisher")
+        #expect(publication.isRemote())
         #expect(historical.desired == true)
         #expect(track.isRemote())
         #expect(track.values().name == "core source")
-        try await publication.publication.setEnabled(enabled: false)
-        try await publication.publication.setEnabled(enabled: true)
+        try await publication.setEnabled(enabled: false)
+        try await publication.setEnabled(enabled: true)
         while let event = await events.next() {
             if case .participantDisconnected = event { break }
         }
-        #expect(publication.publication.isEnded())
-        for changes in [publication.participant.observe(), publication.publication.observe(), track.observe()] {
+        #expect(publication.isEnded())
+        for changes in [owner.observe(), publication.observe(), track.observe()] {
             #expect(await changes.next())
             #expect(await changes.next() == false)
         }
         await #expect(throws: (any Error).self) {
-            try await publication.publication.setEnabled(enabled: false)
+            try await publication.setEnabled(enabled: false)
         }
         room.shutdown()
         await room.closed()
         for await status in exited { #expect(status == 0) }
     }
 
-    private func connect(name: String) async throws -> FfiRoomConnection {
-        try await connectRoom(url: Self.url, token: token(name: name), options: defaultRoomOptions(), tracks: [], cancel: FfiCancellation())
+    private func connect(name: String) async throws -> RoomConnection {
+        try await connectRoom(url: Self.url, token: token(name: name), options: defaultRoomOptions(), tracks: [], cancel: Cancellation())
     }
 
     private func token(name: String) throws -> String {

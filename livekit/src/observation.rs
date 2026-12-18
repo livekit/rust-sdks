@@ -14,15 +14,12 @@
 
 //! The change signal of one object.
 //!
-//! The values stay under the locks of the object. A write of an observed value bumps one
-//! signal for the object, and the end of the object raises one flag. A reader waits on the
+//! The values stay under the lock of the object. [`Observed`] is that lock: a write of its
+//! value bumps one signal, and the end of the object raises one flag. A reader waits on the
 //! signal with [`Changes`] and then reads the object. There is no copy of the state, no
 //! observer registry, no task and no queue.
 use parking_lot::{RwLock, RwLockReadGuard, RwLockWriteGuard};
-use std::{
-    ops::{Deref, DerefMut},
-    sync::Arc,
-};
+use std::ops::{Deref, DerefMut};
 use tokio::sync::watch;
 
 /// The changes of one object, for one reader.
@@ -53,65 +50,52 @@ impl Changes {
     }
 }
 
-/// One for each object, shared by its authoritative locks. A change is a new version of
-/// the watch channel, and the value of the channel says whether the object ended.
-pub(crate) struct ChangeSignal {
+/// A core lock that carries the change signal of its object.
+///
+/// A write that changed the value is a new version of the watch channel, and the value of
+/// the channel says whether the object ended. The wake of a reader always comes after the
+/// unlock: a wake can run a reader inline, and that reader takes the lock. The watch
+/// releases its own lock before it wakes.
+// Getters keep shared parking_lot reads. Only a write that changed the value signals.
+pub(crate) struct Observed<T> {
+    value: RwLock<T>,
     ended: watch::Sender<bool>,
 }
-
-impl Default for ChangeSignal {
-    fn default() -> Self {
-        Self { ended: watch::Sender::new(false) }
+impl<T> Observed<T> {
+    pub(crate) fn new(value: T) -> Self {
+        Self { value: RwLock::new(value), ended: watch::Sender::new(false) }
     }
-}
-
-/// An end that is written and not announced yet. The drop wakes the readers, so the caller
-/// drops it after it released the authoritative locks.
-pub(crate) struct Wake<'a> {
-    signal: &'a ChangeSignal,
-    changed: bool,
-}
-
-impl Drop for Wake<'_> {
-    fn drop(&mut self) {
-        if self.changed {
-            self.signal.announce();
-        }
+    pub(crate) fn read(&self) -> RwLockReadGuard<'_, T> {
+        self.value.read()
     }
-}
+    pub(crate) fn write(&self) -> Write<'_, T> {
+        Write { guard: Some(self.value.write()), ended: &self.ended, dirty: false }
+    }
 
-impl ChangeSignal {
     pub(crate) fn changes(&self) -> Changes {
         let mut changes = self.ended.subscribe();
         changes.mark_changed();
         Changes(changes)
     }
 
-    /// Wakes the readers. The caller released the authoritative locks: a wake can run a
-    /// reader inline, and that reader takes those locks. The watch releases its own lock
-    /// before it wakes.
-    fn announce(&self) {
-        self.ended.send_if_modified(|_| true);
+    pub(crate) fn is_terminal(&self) -> bool {
+        *self.ended.borrow()
     }
 
-    /// Writes the end and wakes nobody. Call it under the authoritative locks, and hold the
-    /// returned wake until those locks are released.
-    pub(crate) fn mark_finished(&self) -> Wake<'_> {
+    /// Ends the object: writes the end under this lock, so no write crosses it, and wakes
+    /// the readers after the unlock. `also_locked` holds the other locks of the object that
+    /// the end must not cross. A second call does nothing.
+    pub(crate) fn finish<G>(&self, also_locked: G) {
+        let value = self.value.read();
         let mut first = false;
         self.ended.send_if_modified(|ended| {
             first = !std::mem::replace(ended, true);
             false
         });
-        Wake { signal: self, changed: first }
-    }
-
-    pub(crate) fn is_terminal(&self) -> bool {
-        *self.ended.borrow()
-    }
-
-    #[cfg(test)]
-    fn finish(&self) {
-        drop(self.mark_finished());
+        drop((value, also_locked));
+        if first {
+            announce(&self.ended);
+        }
     }
 
     /// Returns after the end. A caller can drop it and wait again.
@@ -120,27 +104,14 @@ impl ChangeSignal {
     }
 }
 
-/// A core lock whose writes cannot omit the change signal.
-// Getters keep shared parking_lot reads. Only a write that changed the value signals.
-pub(crate) struct Observed<T> {
-    value: RwLock<T>,
-    signal: Arc<ChangeSignal>,
+fn announce(ended: &watch::Sender<bool>) {
+    ended.send_if_modified(|_| true);
 }
-impl<T> Observed<T> {
-    pub(crate) fn new(value: T, signal: &Arc<ChangeSignal>) -> Self {
-        Self { value: RwLock::new(value), signal: signal.clone() }
-    }
-    pub(crate) fn read(&self) -> RwLockReadGuard<'_, T> {
-        self.value.read()
-    }
-    pub(crate) fn write(&self) -> Write<'_, T> {
-        Write { guard: Some(self.value.write()), signal: &self.signal, dirty: false }
-    }
-}
+
 pub(crate) struct Write<'a, T> {
     dirty: bool,
     guard: Option<RwLockWriteGuard<'a, T>>,
-    signal: &'a ChangeSignal,
+    ended: &'a watch::Sender<bool>,
 }
 impl<T> Deref for Write<'_, T> {
     type Target = T;
@@ -159,7 +130,7 @@ impl<T> Drop for Write<'_, T> {
         // The lock goes first. A reader that wakes then finds the new value.
         drop(self.guard.take());
         if self.dirty {
-            self.signal.announce();
+            announce(self.ended);
         }
     }
 }
@@ -170,7 +141,10 @@ mod tests {
     use std::{
         future::Future,
         pin::pin,
-        sync::atomic::{AtomicUsize, Ordering},
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        },
         task::{Context, Poll, Wake, Waker},
     };
 
@@ -189,10 +163,8 @@ mod tests {
 
     #[test]
     fn readers_are_independent_and_coalesce() {
-        let a = Arc::new(ChangeSignal::default());
-        let b = Arc::new(ChangeSignal::default());
-        let value = Observed::new(vec![0], &a);
-        let (mut first, mut second, mut other) = (a.changes(), a.changes(), b.changes());
+        let (value, b) = (Observed::new(vec![0]), Observed::new(()));
+        let (mut first, mut second, mut other) = (value.changes(), value.changes(), b.changes());
         // The first call is the start value.
         for changes in [&mut first, &mut second, &mut other] {
             assert_eq!(poll(changes), Poll::Ready(true));
@@ -219,8 +191,8 @@ mod tests {
         }
         assert_eq!(*value.read(), vec![0, 1, 2]);
         // A reader that starts late gets the current value as its start.
-        assert_eq!(poll(&mut a.changes()), Poll::Ready(true));
-        b.finish();
+        assert_eq!(poll(&mut value.changes()), Poll::Ready(true));
+        b.finish(());
         // The end is one last change, then nothing.
         let mut late = b.changes();
         for changes in [&mut other, &mut late] {
@@ -244,12 +216,11 @@ mod tests {
                 self.seen.fetch_add(1, Ordering::SeqCst);
             }
         }
-        let signal = Arc::new(ChangeSignal::default());
-        let value = Arc::new(Observed::new(0, &signal));
+        let value = Arc::new(Observed::new(0));
         let wake = Arc::new(ReadOnWake { value: value.clone(), seen: AtomicUsize::new(0) });
         let waker = Waker::from(wake.clone());
         let mut cx = Context::from_waker(&waker);
-        let (mut left, mut right) = (signal.changes(), signal.changes());
+        let (mut left, mut right) = (value.changes(), value.changes());
         assert_eq!((poll(&mut left), poll(&mut right)), (Poll::Ready(true), Poll::Ready(true)));
         {
             let mut abandoned = Box::pin(left.next());
@@ -263,20 +234,26 @@ mod tests {
         }
         let mut end = Box::pin(right.next());
         assert!(end.as_mut().poll(&mut cx).is_pending());
-        let domain = value.read();
-        let finished = signal.mark_finished();
-        assert!(signal.is_terminal(), "the end is visible under the lock");
+        // The other locks of the object are released after the end is written and before
+        // the wake.
+        struct OnDrop<F: FnMut()>(F);
+        impl<F: FnMut()> Drop for OnDrop<F> {
+            fn drop(&mut self) {
+                (self.0)()
+            }
+        }
         let wakes = wake.seen.load(Ordering::SeqCst);
-        drop(domain);
-        assert_eq!(wake.seen.load(Ordering::SeqCst), wakes, "the end woke under the lock");
-        drop(finished);
+        value.finish(OnDrop(|| {
+            assert!(value.is_terminal(), "the end is visible under the lock");
+            assert_eq!(wake.seen.load(Ordering::SeqCst), wakes, "the end woke under the lock");
+        }));
         assert!(wake.seen.load(Ordering::SeqCst) > wakes);
         assert_eq!(end.as_mut().poll(&mut cx), Poll::Ready(true));
         drop(end);
         assert_eq!(poll(&mut right), Poll::Ready(false));
         // A second end changes nothing and wakes nobody.
         let wakes = wake.seen.load(Ordering::SeqCst);
-        signal.finish();
+        value.finish(());
         assert_eq!(wake.seen.load(Ordering::SeqCst), wakes);
         // The reader that was dropped mid-wait lost nothing: it sees the end too.
         assert_eq!(poll(&mut left), Poll::Ready(true));
@@ -285,9 +262,8 @@ mod tests {
 
     #[test]
     fn an_unwinding_writer_still_signals_and_a_read_only_guard_does_not() {
-        let signal = Arc::new(ChangeSignal::default());
-        let value = Observed::new(0, &signal);
-        let mut changes = signal.changes();
+        let value = Observed::new(0);
+        let mut changes = value.changes();
         assert_eq!(poll(&mut changes), Poll::Ready(true));
         drop(value.write());
         assert!(poll(&mut changes).is_pending());
@@ -305,13 +281,12 @@ mod tests {
     /// A follower that reads after its last wake must find the last value.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn followers_reach_the_end_while_a_writer_races_their_registration() {
-        let signal = Arc::new(ChangeSignal::default());
-        let value = Arc::new(Observed::new(0u64, &signal));
+        let value = Arc::new(Observed::new(0u64));
         let followers: Vec<_> = (0..8)
             .map(|_| {
-                let (signal, value) = (signal.clone(), value.clone());
+                let value = value.clone();
                 tokio::spawn(async move {
-                    let mut changes = signal.changes();
+                    let mut changes = value.changes();
                     // No read after the loop: the last change of the loop is the end.
                     let mut seen = 0;
                     while changes.next().await {
@@ -324,12 +299,12 @@ mod tests {
             })
             .collect();
         let writer = std::thread::spawn({
-            let (signal, value) = (signal.clone(), value.clone());
+            let value = value.clone();
             move || {
                 for _ in 0..50_000 {
                     *value.write() += 1;
                 }
-                signal.finish();
+                value.finish(());
             }
         });
         for follower in followers {

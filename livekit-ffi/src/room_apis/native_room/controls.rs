@@ -13,7 +13,7 @@
 // limitations under the License.
 
 //! Thin commands supported by the public core; no signaling or media backend is recreated.
-use super::{live, FfiRoomError, Room};
+use super::{live, Room, RoomError};
 use std::sync::Arc;
 
 use livekit::id::{ParticipantIdentity, TrackSid};
@@ -44,13 +44,13 @@ pub(crate) trait RoomControls {
         code: u32,
         digit: String,
         destination_identities: Vec<String>,
-    ) -> Result<(), FfiRoomError>;
+    ) -> Result<(), RoomError>;
     /// Updates core's desired subscription permissions. Completion is not an SFU acknowledgement.
     async fn set_track_subscription_permissions(
         self: Arc<Self>,
         all_participants_allowed: bool,
         permissions: Vec<ParticipantTrackPermission>,
-    ) -> Result<(), FfiRoomError>;
+    ) -> Result<(), RoomError>;
 }
 
 impl RoomControls for Room {
@@ -59,7 +59,7 @@ impl RoomControls for Room {
         code: u32,
         digit: String,
         destination_identities: Vec<String>,
-    ) -> Result<(), FfiRoomError> {
+    ) -> Result<(), RoomError> {
         let room = live(&self)?;
         super::on_runtime(async move {
             room.local_participant()
@@ -81,7 +81,7 @@ impl RoomControls for Room {
         self: Arc<Self>,
         all_participants_allowed: bool,
         permissions: Vec<ParticipantTrackPermission>,
-    ) -> Result<(), FfiRoomError> {
+    ) -> Result<(), RoomError> {
         let room = live(&self)?;
         super::on_runtime(async move {
             room.local_participant()

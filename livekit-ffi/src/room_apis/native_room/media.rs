@@ -17,10 +17,12 @@
 //! A local track lives until `release` or until its handle is dropped. A frame reader ends when
 //! its publication loses the track, when the room closes, and after `cancel`.
 
-use super::media_frames::{dimensions, NativeAudioFrame, NativeVideoFrame};
+use super::media_frames::{dimensions, AudioFrame, VideoFrame};
 use super::publications::{invalid, published, remote};
-use super::{live, on_runtime, FfiPublication, FfiRoomError, Room, Track};
+use super::{live, on_runtime, Room, RoomError, Track};
 use futures_util::StreamExt;
+use livekit::track::LocalAudioTrack as CoreLocalAudioTrack;
+use livekit::track::LocalVideoTrack as CoreLocalVideoTrack;
 use livekit::{
     options::TrackPublishOptions,
     prelude::*,
@@ -53,15 +55,15 @@ impl Local {
         Self(parking_lot::Mutex::new(Some(Arc::new(owned))))
     }
 
-    fn get(&self) -> Result<Arc<OwnedTrack>, FfiRoomError> {
+    fn get(&self) -> Result<Arc<OwnedTrack>, RoomError> {
         self.0.lock().clone().ok_or_else(|| invalid("local track was released"))
     }
 
-    async fn statistics(&self) -> Result<Vec<crate::proto::RtcStats>, FfiRoomError> {
+    async fn statistics(&self) -> Result<Vec<crate::proto::RtcStats>, RoomError> {
         statistics(self.get()?.track.clone().into()).await
     }
 
-    async fn set_muted(&self, muted: bool) -> Result<(), FfiRoomError> {
+    async fn set_muted(&self, muted: bool) -> Result<(), RoomError> {
         let owned = self.get()?;
         on_runtime(async move {
             if muted {
@@ -78,16 +80,13 @@ impl Local {
         &self,
         room: &Arc<Room>,
         options: TrackPublishOptions,
-    ) -> Result<FfiPublication, FfiRoomError> {
+    ) -> Result<Arc<TrackPublication>, RoomError> {
         let (owned, room) = (self.get()?, live(room)?);
         on_runtime(async move {
             let _publishing = owned.publication_gate.lock().await;
             let local = room.local_participant();
             let publication = local.publish_track(owned.track.clone(), options).await?;
-            Ok(FfiPublication::new(
-                &Participant::Local(local),
-                &TrackPublication::Local(publication),
-            ))
+            Ok(Arc::new(TrackPublication::Local(publication)))
         })
         .await
     }
@@ -102,7 +101,7 @@ impl Local {
     }
 }
 
-async fn statistics(track: Track) -> Result<Vec<crate::proto::RtcStats>, FfiRoomError> {
+async fn statistics(track: Track) -> Result<Vec<crate::proto::RtcStats>, RoomError> {
     on_runtime(async move {
         track
             .get_stats()
@@ -116,26 +115,27 @@ async fn statistics(track: Track) -> Result<Vec<crate::proto::RtcStats>, FfiRoom
 /// A local audio track with its source. Release it, or drop the handle, to stop the source.
 /// It does not depend on a room: create it before the connection to publish it with the join.
 #[derive(uniffi::Object)]
-pub struct NativeLocalAudioTrack(Local);
+pub struct LocalAudioTrack(Local);
 /// A local video track with its BGRA/NV12 source.
 #[derive(uniffi::Object)]
-pub struct NativeLocalVideoTrack(Local);
+pub struct LocalVideoTrack(Local);
 
 #[uniffi::export]
-impl NativeLocalAudioTrack {
+impl LocalAudioTrack {
     /// Creates a manual 48 kHz PCM16 source with a bounded 100 ms input queue, mono or stereo.
     /// This injects PCM without requesting microphone capture itself.
     /// Core recording is process-global: an explicitly created microphone track anywhere
     /// in the process can cause physical microphone input to mix into later PCM tracks.
     #[uniffi::constructor]
-    pub async fn new(name: String, channels: u32) -> Result<Arc<Self>, FfiRoomError> {
+    pub async fn new(name: String, channels: u32) -> Result<Arc<Self>, RoomError> {
         if !(1..=2).contains(&channels) {
             return Err(invalid("audio channels must be 1 or 2"));
         }
         on_runtime(async move {
             let source =
                 NativeAudioSource::new(AudioSourceOptions::default(), 48_000, channels, 100);
-            let track = LocalAudioTrack::create_audio_track(&name, RtcAudioSource::Native(source));
+            let track =
+                CoreLocalAudioTrack::create_audio_track(&name, RtcAudioSource::Native(source));
             Ok(Arc::new(Self(Local::new(LocalTrack::Audio(track), None))))
         })
         .await
@@ -147,7 +147,7 @@ impl NativeLocalAudioTrack {
     pub async fn microphone(
         name: String,
         device_id: Option<String>,
-    ) -> Result<Arc<Self>, FfiRoomError> {
+    ) -> Result<Arc<Self>, RoomError> {
         // The platform calls do not suspend. If the foreign caller drops this call, the task
         // still ends, and the track stops the device when it drops.
         on_runtime(async move {
@@ -157,7 +157,7 @@ impl NativeLocalAudioTrack {
                     .set_recording_device(&RecordingDeviceId::from_unchecked_guid(&id))
                     .map_err(|e| invalid(&e.to_string()))?;
             }
-            let track = LocalAudioTrack::create_audio_track(&name, device.rtc_source());
+            let track = CoreLocalAudioTrack::create_audio_track(&name, device.rtc_source());
             let local = Local::new(LocalTrack::Audio(track), Some(device.clone()));
             device.start_recording().map_err(|e| invalid(&e.to_string()))?;
             Ok(Arc::new(Self(local)))
@@ -165,13 +165,13 @@ impl NativeLocalAudioTrack {
         .await
     }
 
-    pub async fn get_statistics(&self) -> Result<Vec<crate::proto::RtcStats>, FfiRoomError> {
+    pub async fn get_statistics(&self) -> Result<Vec<crate::proto::RtcStats>, RoomError> {
         self.0.statistics().await
     }
-    pub fn info(&self) -> Result<Track, FfiRoomError> {
+    pub fn info(&self) -> Result<Track, RoomError> {
         Ok(self.0.get()?.track.clone().into())
     }
-    pub async fn set_muted(&self, muted: bool) -> Result<(), FfiRoomError> {
+    pub async fn set_muted(&self, muted: bool) -> Result<(), RoomError> {
         self.0.set_muted(muted).await
     }
     /// Publishes the track to `room`.
@@ -179,11 +179,11 @@ impl NativeLocalAudioTrack {
         &self,
         room: Arc<Room>,
         options: TrackPublishOptions,
-    ) -> Result<FfiPublication, FfiRoomError> {
+    ) -> Result<Arc<TrackPublication>, RoomError> {
         self.0.publish(&room, options).await
     }
     /// Queues PCM on a manual source. Device microphone sources reject manual injection.
-    pub async fn capture_frame(&self, frame: NativeAudioFrame) -> Result<(), FfiRoomError> {
+    pub async fn capture_frame(&self, frame: AudioFrame) -> Result<(), RoomError> {
         frame.validate()?;
         let LocalTrack::Audio(track) = self.0.get()?.track.clone() else {
             return Err(invalid("not an audio track"));
@@ -199,7 +199,7 @@ impl NativeLocalAudioTrack {
         })
         .await
     }
-    pub fn clear_buffer(&self) -> Result<(), FfiRoomError> {
+    pub fn clear_buffer(&self) -> Result<(), RoomError> {
         if let LocalTrack::Audio(track) = self.0.get()?.track.clone() {
             if let RtcAudioSource::Native(source) = track.rtc_source() {
                 source.clear_buffer();
@@ -214,7 +214,7 @@ impl NativeLocalAudioTrack {
 }
 
 #[uniffi::export]
-impl NativeLocalVideoTrack {
+impl LocalVideoTrack {
     /// Creates a raw video source. Swift capture owns the camera and submits copied BGRA or NV12 frames.
     #[uniffi::constructor]
     pub async fn new(
@@ -222,23 +222,24 @@ impl NativeLocalVideoTrack {
         width: u32,
         height: u32,
         screencast: bool,
-    ) -> Result<Arc<Self>, FfiRoomError> {
+    ) -> Result<Arc<Self>, RoomError> {
         dimensions(width, height)?;
         on_runtime(async move {
             let source = NativeVideoSource::new(VideoResolution { width, height }, screencast);
-            let track = LocalVideoTrack::create_video_track(&name, RtcVideoSource::Native(source));
+            let track =
+                CoreLocalVideoTrack::create_video_track(&name, RtcVideoSource::Native(source));
             Ok(Arc::new(Self(Local::new(LocalTrack::Video(track), None))))
         })
         .await
     }
 
-    pub async fn get_statistics(&self) -> Result<Vec<crate::proto::RtcStats>, FfiRoomError> {
+    pub async fn get_statistics(&self) -> Result<Vec<crate::proto::RtcStats>, RoomError> {
         self.0.statistics().await
     }
-    pub fn info(&self) -> Result<Track, FfiRoomError> {
+    pub fn info(&self) -> Result<Track, RoomError> {
         Ok(self.0.get()?.track.clone().into())
     }
-    pub async fn set_muted(&self, muted: bool) -> Result<(), FfiRoomError> {
+    pub async fn set_muted(&self, muted: bool) -> Result<(), RoomError> {
         self.0.set_muted(muted).await
     }
     /// Publishes the track to `room`.
@@ -246,18 +247,18 @@ impl NativeLocalVideoTrack {
         &self,
         room: Arc<Room>,
         options: TrackPublishOptions,
-    ) -> Result<FfiPublication, FfiRoomError> {
+    ) -> Result<Arc<TrackPublication>, RoomError> {
         self.0.publish(&room, options).await
     }
     /// Converts copied BGRA/NV12 and offers it to the core; false means frame adaptation dropped it.
-    pub async fn capture_frame(&self, frame: NativeVideoFrame) -> Result<bool, FfiRoomError> {
+    pub async fn capture_frame(&self, frame: VideoFrame) -> Result<bool, RoomError> {
         let LocalTrack::Video(track) = self.0.get()?.track.clone() else {
             return Err(invalid("not a video track"));
         };
         let RtcVideoSource::Native(source) = track.rtc_source() else {
             return Err(invalid("unsupported video source"));
         };
-        on_runtime(async move { Ok::<_, FfiRoomError>(source.capture_frame(&frame.into_core()?)) })
+        on_runtime(async move { Ok::<_, RoomError>(source.capture_frame(&frame.into_core()?)) })
             .await
     }
     /// Stops the source. Unpublish first.
@@ -268,13 +269,13 @@ impl NativeLocalVideoTrack {
 
 /// A local track to publish with the join. See [`connect_room`](super::connect_room).
 #[derive(uniffi::Record)]
-pub struct NativeStartupTrack {
+pub struct StartupTrack {
     pub track: Arc<Track>,
     pub options: TrackPublishOptions,
 }
 
-impl NativeStartupTrack {
-    pub(super) fn local(&self) -> Result<LocalTrack, FfiRoomError> {
+impl StartupTrack {
+    pub(super) fn local(&self) -> Result<LocalTrack, RoomError> {
         match self.track.as_ref() {
             Track::LocalAudio(t) => Ok(LocalTrack::Audio(t.clone())),
             Track::LocalVideo(t) => Ok(LocalTrack::Video(t.clone())),
@@ -340,22 +341,19 @@ impl<S> Sink<S> {
 /// The media commands of a publication. `core_objects.udl` exports them on [`TrackPublication`].
 pub(crate) trait PublicationMedia {
     /// Samples WebRTC statistics on the track of a publication.
-    async fn statistics(self: Arc<Self>) -> Result<Vec<crate::proto::RtcStats>, FfiRoomError>;
+    async fn statistics(self: Arc<Self>) -> Result<Vec<crate::proto::RtcStats>, RoomError>;
     /// Attaches a bounded decoded 48 kHz PCM16 sink (1..64 frames, mono/stereo).
     async fn audio_frames(
         self: Arc<Self>,
         channels: u32,
         capacity: u32,
-    ) -> Result<Arc<NativeAudioFrames>, FfiRoomError>;
+    ) -> Result<Arc<AudioFrames>, RoomError>;
     /// Attaches a bounded decoded video sink (1..8 frames). Slow consumers lose frames.
-    async fn video_frames(
-        self: Arc<Self>,
-        capacity: u32,
-    ) -> Result<Arc<NativeVideoFrames>, FfiRoomError>;
+    async fn video_frames(self: Arc<Self>, capacity: u32) -> Result<Arc<VideoFrames>, RoomError>;
 }
 
 impl PublicationMedia for TrackPublication {
-    async fn statistics(self: Arc<Self>) -> Result<Vec<crate::proto::RtcStats>, FfiRoomError> {
+    async fn statistics(self: Arc<Self>) -> Result<Vec<crate::proto::RtcStats>, RoomError> {
         let p = published(&self)?;
         statistics(p.track().ok_or_else(|| invalid("publication has no track"))?).await
     }
@@ -364,7 +362,7 @@ impl PublicationMedia for TrackPublication {
         self: Arc<Self>,
         channels: u32,
         capacity: u32,
-    ) -> Result<Arc<NativeAudioFrames>, FfiRoomError> {
+    ) -> Result<Arc<AudioFrames>, RoomError> {
         if !(1..=2).contains(&channels) || !(1..=64).contains(&capacity) {
             return Err(invalid("channels must be 1..2 and capacity 1..64"));
         }
@@ -379,15 +377,12 @@ impl PublicationMedia for TrackPublication {
                 channels as i32,
                 NativeAudioStreamOptions { queue_size_frames: Some(capacity as usize) },
             );
-            Ok(Arc::new(NativeAudioFrames(Sink::new(p, Track::RemoteAudio(track), stream))))
+            Ok(Arc::new(AudioFrames(Sink::new(p, Track::RemoteAudio(track), stream))))
         })
         .await
     }
 
-    async fn video_frames(
-        self: Arc<Self>,
-        capacity: u32,
-    ) -> Result<Arc<NativeVideoFrames>, FfiRoomError> {
+    async fn video_frames(self: Arc<Self>, capacity: u32) -> Result<Arc<VideoFrames>, RoomError> {
         if !(1..=8).contains(&capacity) {
             return Err(invalid("video capacity must be 1..8"));
         }
@@ -400,7 +395,7 @@ impl PublicationMedia for TrackPublication {
                 track.rtc_track(),
                 NativeVideoStreamOptions { queue_size_frames: Some(capacity as usize) },
             );
-            Ok(Arc::new(NativeVideoFrames(Sink::new(p, Track::RemoteVideo(track), stream))))
+            Ok(Arc::new(VideoFrames(Sink::new(p, Track::RemoteVideo(track), stream))))
         })
         .await
     }
@@ -408,20 +403,20 @@ impl PublicationMedia for TrackPublication {
 
 /// Bounded decoded PCM of one remote track. Ends with the subscription, and after `cancel`.
 #[derive(uniffi::Object)]
-pub struct NativeAudioFrames(Sink<NativeAudioStream>);
+pub struct AudioFrames(Sink<NativeAudioStream>);
 /// Bounded decoded BGRA of one remote track. Ends with the subscription, and after `cancel`.
 #[derive(uniffi::Object)]
-pub struct NativeVideoFrames(Sink<NativeVideoStream>);
+pub struct VideoFrames(Sink<NativeVideoStream>);
 
 #[uniffi::export]
-impl NativeAudioFrames {
+impl AudioFrames {
     pub fn matches_track(&self, track: Arc<Track>) -> bool {
         self.0.track.same_instance(&track)
     }
 
     /// The next frame, or `None` at the end. Concurrent reads take turns. Polled in place: a
     /// caller that drops this future loses no frame.
-    pub async fn next(&self) -> Option<NativeAudioFrame> {
+    pub async fn next(&self) -> Option<AudioFrame> {
         let mut reader = self.0.stream.lock().await;
         tokio::select! { biased;
             () = self.0.ended() => None,
@@ -432,21 +427,21 @@ impl NativeAudioFrames {
         self.0.cancelled.cancel();
     }
 }
-impl Drop for NativeAudioFrames {
+impl Drop for AudioFrames {
     fn drop(&mut self) {
         self.cancel();
     }
 }
 
 #[uniffi::export]
-impl NativeVideoFrames {
+impl VideoFrames {
     pub fn matches_track(&self, track: Arc<Track>) -> bool {
         self.0.track.same_instance(&track)
     }
 
     /// The next frame, or `None` at the end. Concurrent reads take turns. Polled in place: the
     /// BGRA conversion runs on the thread of the caller.
-    pub async fn next(&self) -> Option<NativeVideoFrame> {
+    pub async fn next(&self) -> Option<VideoFrame> {
         let mut reader = self.0.stream.lock().await;
         tokio::select! { biased;
             () = self.0.ended() => None,
@@ -460,20 +455,20 @@ impl NativeVideoFrames {
 async fn next_video_frame(
     reader: &mut (impl futures_util::Stream<Item = livekit::webrtc::video_frame::BoxVideoFrame> + Unpin),
     cancelled: &CancellationToken,
-) -> Option<NativeVideoFrame> {
+) -> Option<VideoFrame> {
     loop {
         let frame = tokio::select! { biased;
             _ = cancelled.cancelled() => return None,
             frame = reader.next() => frame?,
         };
-        match NativeVideoFrame::from_core(frame) {
+        match VideoFrame::from_core(frame) {
             Ok(frame) => return Some(frame),
             Err(error) => log::debug!("skipping decoded video frame: {error}"),
         }
     }
 }
 
-impl Drop for NativeVideoFrames {
+impl Drop for VideoFrames {
     fn drop(&mut self) {
         self.cancel();
     }
@@ -486,9 +481,9 @@ mod lifecycle_tests {
     #[tokio::test]
     async fn unsupported_video_is_skipped_before_valid_frame_and_eof() {
         use livekit::webrtc::video_frame::{
-            BoxVideoBuffer, I420Buffer, I422Buffer, VideoFrame, VideoRotation,
+            BoxVideoBuffer, I420Buffer, I422Buffer, VideoFrame as CoreVideoFrame, VideoRotation,
         };
-        let frame = |buffer: BoxVideoBuffer, timestamp_us| VideoFrame {
+        let frame = |buffer: BoxVideoBuffer, timestamp_us| CoreVideoFrame {
             rotation: VideoRotation::VideoRotation0,
             timestamp_us,
             frame_metadata: None,
@@ -511,7 +506,7 @@ mod lifecycle_tests {
 
     #[tokio::test]
     async fn release_drops_the_track_while_in_flight_work_keeps_its_clone() {
-        let source = NativeLocalAudioTrack::new("busy".into(), 1).await.unwrap();
+        let source = LocalAudioTrack::new("busy".into(), 1).await.unwrap();
         let in_flight = source.0.get().unwrap();
         source.release().await;
         assert!(source.info().is_err());
