@@ -455,9 +455,7 @@ fn dispose_cleans_up_resources() {
 mod worker_threads {
     use std::ffi::OsStr;
 
-    use crate::server::{
-        resolve_worker_threads, MAX_WORKER_THREADS, MIN_WORKER_THREADS, WORKER_THREADS_ENV,
-    };
+    use crate::server::{resolve_worker_threads, MIN_WORKER_THREADS, WORKER_THREADS_ENV};
 
     fn resolve(
         livekit: Option<&str>,
@@ -467,31 +465,17 @@ mod worker_threads {
         resolve_worker_threads(livekit.map(OsStr::new), tokio_env.map(OsStr::new), available)
     }
 
-    /// A constrained host is raised to the floor, so a CPU-quota container never ends up
-    /// with the single worker that stalls a room; a large one is capped, because these
-    /// workers block in the client rather than compute and a host with more cores buys
-    /// threads rather than concurrency.
+    /// A host with plenty of cores keeps them; a constrained one is raised to the floor,
+    /// so a CPU-quota container never ends up with the single worker that stalls a room.
     #[test]
-    fn parallelism_is_clamped_to_the_range() {
+    fn the_floor_only_applies_below_it() {
+        let roomy = resolve(None, None, 16);
+        assert_eq!((roomy.count, roomy.warning), (Some(16), None));
+        assert_eq!(roomy.source, "available_parallelism");
+
         let constrained = resolve(None, None, 1);
-        assert_eq!((constrained.count, constrained.warning), (Some(MIN_WORKER_THREADS), None));
+        assert_eq!(constrained.count, Some(MIN_WORKER_THREADS));
         assert_eq!(constrained.source, "available_parallelism, raised to the floor");
-
-        let roomy = resolve(None, None, 64);
-        assert_eq!(roomy.count, Some(MAX_WORKER_THREADS));
-        assert_eq!(roomy.source, "available_parallelism, capped");
-
-        let between = resolve(None, None, MIN_WORKER_THREADS + 1);
-        assert_eq!(between.count, Some(MIN_WORKER_THREADS + 1), "untouched inside the range");
-        assert_eq!(between.source, "available_parallelism");
-    }
-
-    /// The ceiling is for what the host reports, not for what an embedder asks: one that
-    /// sets a count has a reason, and overriding it would be the silent surprise the
-    /// reporting elsewhere exists to avoid.
-    #[test]
-    fn an_explicit_override_is_not_capped() {
-        assert_eq!(resolve(Some("64"), None, 4).count, Some(64));
     }
 
     /// The explicit override wins over everything, including the floor: an embedder asking
