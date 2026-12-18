@@ -94,7 +94,9 @@ pub struct RoomConnection {
     /// Every event of this stream comes after the membership below.
     pub events: Arc<RoomEvents>,
     pub remote_participants: Vec<Arc<Participant>>,
-    /// The publications of each participant, the local one included, by participant identity.
+    /// The publications of each participant, the local one included, by participant SID. Not by
+    /// identity: two identities that differ in Rust can be one key in Swift, which compares
+    /// strings after Unicode normalization.
     pub publications: HashMap<String, Vec<Arc<TrackPublication>>>,
 }
 
@@ -114,12 +116,15 @@ pub async fn connect_room(
     for entry in tracks {
         options.publish_tracks.push((entry.local()?, entry.options));
     }
-    // Not aborted on cancel. The core bounds the attempt, and its result closes when dropped.
-    let connecting = crate::FFI_SERVER
-        .async_runtime
-        .spawn(async move { Room::connect(&url, &token, options).await });
     let (room, mut events) = cancel
-        .until_cancelled(async { connecting.await.expect("connect panicked") })
+        .until_cancelled(async move {
+            // Started only before a cancel. Then not aborted: the core bounds the attempt, and
+            // its result closes when dropped.
+            let connecting = crate::FFI_SERVER
+                .async_runtime
+                .spawn(async move { Room::connect(&url, &token, options).await });
+            connecting.await.expect("connect panicked")
+        })
         .await
         .ok_or(RoomError::Cancelled)??;
 
@@ -129,7 +134,7 @@ pub async fn connect_room(
     };
     let local = room.local_participant();
     let mut publications = HashMap::from([(
-        local.identity().into(),
+        local.sid().into(),
         local
             .track_publications()
             .into_values()
@@ -139,7 +144,7 @@ pub async fn connect_room(
     let mut remote_participants = Vec::new();
     for (participant, tracks) in participants_with_tracks {
         publications.insert(
-            participant.identity().into(),
+            participant.sid().into(),
             tracks.into_iter().map(|p| Arc::new(TrackPublication::Remote(p))).collect(),
         );
         remote_participants.push(Arc::new(Participant::Remote(participant)));

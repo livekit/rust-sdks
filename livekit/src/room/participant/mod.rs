@@ -335,7 +335,8 @@ pub(super) fn set_audio_level(
     audio_level: f32,
 ) {
     let mut info = inner.info.write();
-    if !inner.info.is_terminal() {
+    // Speaker updates repeat levels: an equal value is no change, and wakes no reader.
+    if !inner.info.is_terminal() && info.audio_level != audio_level {
         info.audio_level = audio_level;
     }
 }
@@ -346,7 +347,7 @@ pub(super) fn set_connection_quality(
     quality: ConnectionQuality,
 ) {
     let mut info = inner.info.write();
-    if !inner.info.is_terminal() {
+    if !inner.info.is_terminal() && info.connection_quality != quality {
         info.connection_quality = quality;
     }
 }

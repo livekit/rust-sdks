@@ -21,10 +21,15 @@
 
 use std::{
     collections::VecDeque,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
 };
 
 use log::{Level, LevelFilter};
+
+use super::Cancellation;
 
 /// Largest number of entries that wait for the consumer.
 // ponytail: fixed bound, the oldest entry goes first. Make it an argument if a host needs more.
@@ -76,18 +81,24 @@ pub(crate) fn log_forward_bootstrap(level: LevelFilter) {
     FILTER.store(level as usize, Ordering::Relaxed);
 }
 
-/// Waits for the next forwarded log entry.
+/// Waits for the next forwarded log entry. Returns `None` after `cancel`.
 ///
-/// Call it repeatedly. The logger lives as long as the process, so this
-/// surface never returns `None`.
+/// Call it repeatedly with one `cancel` for each listener, and cancel it when the listener
+/// ends. Concurrent calls compete: each entry goes to one call. With UniFFI 0.31, do not
+/// cancel from a Swift `onCancel` handler, because the wake can deadlock in the handler.
 #[uniffi::export]
-pub(crate) async fn log_forward_receive() -> Option<LogForwardEntry> {
-    loop {
-        if let Some(entry) = ENTRIES.lock().pop_front() {
-            return Some(entry);
-        }
-        ADDED.notified().await;
-    }
+pub(crate) async fn log_forward_receive(cancel: Arc<Cancellation>) -> Option<LogForwardEntry> {
+    cancel
+        .until_cancelled(async {
+            loop {
+                if let Some(entry) = ENTRIES.lock().pop_front() {
+                    return entry;
+                }
+                // A cancelled wait passes its wake on to the next waiter.
+                ADDED.notified().await;
+            }
+        })
+        .await
 }
 
 /// Filters process-wide diagnostics independently from Room event and state lifetimes.

@@ -560,7 +560,6 @@ pub(crate) struct RoomSession {
     info: Observed<RoomInfo>,
     dispatcher: Dispatcher<RoomEvent>,
     options: RoomOptions,
-    active_speakers: RwLock<Vec<Participant>>,
     local_participant: LocalParticipant,
     remote_participants: RwLock<HashMap<ParticipantIdentity, RemoteParticipant>>,
     e2ee_manager: E2eeManager,
@@ -905,7 +904,6 @@ impl Room {
                 reliable_dc_options: Default::default(),
             }),
             remote_participants: Default::default(),
-            active_speakers: Default::default(),
             options: options.clone(),
             rtc_engine: rtc_engine.clone(),
             local_participant,
@@ -1035,10 +1033,11 @@ impl Room {
         };
         inner.handle.lock().await.replace(handle);
 
-        let room = Self { inner };
-        let close_on_cancel = CloseOnDrop(Some((room.inner.clone(), restore_on_failure)));
-        let published = room.complete_pre_publish(publish_tracks, pre_publish_receivers).await;
-        let (inner, restore_on_failure) = close_on_cancel.disarm();
+        // A `Room` closes when dropped, so it exists only after this guard: one owner of teardown.
+        let close_on_cancel = CloseOnDrop(Some((inner.clone(), restore_on_failure)));
+        let published =
+            Self::complete_pre_publish(&inner, publish_tracks, pre_publish_receivers).await;
+        let (_, restore_on_failure) = close_on_cancel.disarm();
         if let Err(err) = published {
             // Spawned so that cancelling `connect` cannot interrupt the cleanup. Restored after
             // the close, which detaches the tracks it unpublishes.
@@ -1053,27 +1052,26 @@ impl Room {
             return Err(err);
         }
         restore_on_failure.disarm();
-        room.inner.replay_deferred_publication_events();
+        inner.replay_deferred_publication_events();
 
-        Ok((room, events))
+        Ok((Self { inner }, events))
     }
 
     /// Completes the join-time publishes; tracks the server never saw are published normally.
     async fn complete_pre_publish(
-        &self,
+        inner: &RoomSession,
         tracks: Vec<(LocalTrack, TrackPublishOptions)>,
         receivers: Vec<(String, oneshot::Receiver<EngineResult<proto::TrackInfo>>)>,
     ) -> RoomResult<()> {
         let mut receivers: HashMap<_, _> = receivers.into_iter().collect();
-        let local_participant = &self.inner.local_participant;
+        let local_participant = &inner.local_participant;
         for (track, options) in tracks {
             let cid = track.rtc_track().id();
             let Some(rx) = receivers.remove(&cid) else {
                 local_participant.publish_track(track, options).await?;
                 continue;
             };
-            let completed = self
-                .inner
+            let completed = inner
                 .rtc_engine
                 .complete_join_track(cid, rx, |track_info| {
                     local_participant.complete_publish(track.clone(), options.clone(), track_info);
@@ -1755,7 +1753,7 @@ impl RoomSession {
     }
 
     /// Active speakers changed
-    /// Update the participants & sort the active_speakers by audio_level
+    /// Update the participants & sort the speakers by audio_level
     fn handle_speakers_changed(&self, speakers_info: Vec<proto::SpeakerInfo>) {
         let mut speakers = Vec::new();
 
@@ -1780,7 +1778,6 @@ impl RoomSession {
         }
 
         speakers.sort_by(|a, b| a.audio_level().partial_cmp(&b.audio_level()).unwrap());
-        *self.active_speakers.write() = speakers.clone();
 
         self.dispatcher.dispatch(&RoomEvent::ActiveSpeakersChanged { speakers });
     }

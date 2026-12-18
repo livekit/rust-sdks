@@ -71,7 +71,7 @@ struct RoomOnlyTests {
             let participant = room.local()
             released = participant
             #expect(room.info().name == name)
-            #expect(connection.publications[participant.identity()] != nil)
+            #expect(connection.publications[participant.info().sid] != nil)
             #expect(participant.identity() == "direct")
             #expect(participant.isLocal())
             let observer = participant.observe()

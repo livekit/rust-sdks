@@ -199,12 +199,17 @@ fn cancel_during_connect_returns_at_once() {
     assert!(started.elapsed() < Duration::from_secs(1), "cancel waited for the connect");
     assert_eq!(error, RoomError::Cancelled);
 
-    // The cancel is final for its object: a later connect with it ends before the network.
+    // The cancel is final for its object: a later connect with it never reaches the network.
+    // A second listener, because the first connect still runs and connects late.
+    let unused = TcpListener::bind("127.0.0.1:0").expect("bind");
+    unused.set_nonblocking(true).expect("nonblocking");
     let started = Instant::now();
-    let url = format!("ws://127.0.0.1:{port}");
+    let url = format!("ws://127.0.0.1:{}", unused.local_addr().expect("addr").port());
     let again = block_on(connect_room(url, "t".into(), connect_options(), vec![], cancel)).err();
     assert_eq!(again, Some(RoomError::Cancelled));
     assert!(started.elapsed() < Duration::from_secs(1));
+    thread::sleep(Duration::from_secs(1));
+    assert!(unused.accept().is_err(), "a connect that was cancelled first reached the server");
     drop(listener);
 }
 
@@ -219,15 +224,29 @@ fn log_forward_delivers_records_of_the_selected_level() {
 
     // Other tests log too, so read until the probe arrives.
     let deadline = Instant::now() + LIMIT;
+    let cancel = Cancellation::new();
     loop {
         assert!(Instant::now() < deadline, "the probe did not arrive");
-        let entry = block_on(log_forward_receive()).expect("the log never ends");
+        let entry = block_on(log_forward_receive(cancel.clone())).expect("not cancelled");
         assert!(!entry.message.ends_with("below the level"));
         if entry.message == marker {
             assert_eq!(entry.level, log::Level::Info);
             break;
         }
     }
+
+    // A cancel ends a parked receive at once, and the cancelled object ends later calls.
+    log_forward_bootstrap(log::LevelFilter::Off);
+    while poll_for(Duration::ZERO, log_forward_receive(cancel.clone())).is_some() {}
+    let parked = thread::spawn({
+        let cancel = cancel.clone();
+        move || block_on(log_forward_receive(cancel))
+    });
+    thread::sleep(Duration::from_millis(50));
+    assert!(!parked.is_finished(), "the receive did not park");
+    cancel.cancel();
+    assert!(parked.join().expect("receive").is_none());
+    assert!(block_on(log_forward_receive(cancel)).is_none());
 }
 
 // The tests below need a server.
@@ -311,7 +330,15 @@ impl Peer {
         assert!(connected.local().is_local());
         // Each participant has its entry, the local one included.
         assert_eq!(publications.len(), remote_participants.len() + 1);
-        assert!(publications.contains_key(identity));
+        assert!(publications.contains_key(connected.local().info().sid.as_str()));
+        // The tests look publications up by identity: each identity here is unique.
+        let publications = std::iter::once(connected.local())
+            .chain(remote_participants.iter().cloned())
+            .map(|participant| {
+                let info = participant.info();
+                (info.identity.as_str().to_owned(), publications[info.sid.as_str()].clone())
+            })
+            .collect();
         Self {
             identity: identity.to_owned(),
             room: connected,
@@ -848,8 +875,8 @@ fn rpc_request_fails_after_the_callee_cancelled_its_events() {
     };
     thread::sleep(Duration::from_millis(50));
     let started = Instant::now();
-    callee.events.cancel();
-    callee.events.cancel();
+    callee.events.clone().cancel();
+    callee.events.clone().cancel();
     reader.join().expect("a parked read ends at the cancel");
     assert!(started.elapsed() < Duration::from_secs(1), "the cancel did not wake the read");
     let error = waiting.join().expect("caller").expect_err("a reply without a consumer");
@@ -862,7 +889,9 @@ fn rpc_request_fails_after_the_callee_cancelled_its_events() {
     assert!(matches!(&error, RpcError::Failed { code, .. } if *code == gone), "{error:?}");
     assert!(block_on(callee.events.clone().next()).is_none());
 
-    // The cancel ends the events, not the room.
+    // The cancel ends the events, not the room. It also closes the core receiver, so the
+    // events of the room do not queue behind the ended stream.
+    assert!(wait_until(|| block_on(callee.events.is_retired())));
     assert_eq!(callee.room.info().state, ConnectionState::Connected);
     block_on(callee.room.clone().set_name("still here".into())).expect("command after the cancel");
 
@@ -890,6 +919,51 @@ fn rpc_request_fails_after_the_callee_cancelled_its_events() {
 
     end(third);
     end(callee.room.clone());
+    caller.leave();
+}
+
+#[serial_test::serial]
+#[test]
+#[ignore = "needs a local livekit-server"]
+fn rpc_requests_that_wait_for_a_reply_are_capped_and_end_with_the_room() {
+    let name = unique("rpc-cap");
+    let caller = Peer::join(&name, "caller");
+    let mut callee = Peer::join(&name, "callee");
+    block_on(callee.room.clone().register_rpc_method("parked".into(), callee.events.clone()))
+        .expect("register RPC");
+    let (done, finished) = std::sync::mpsc::channel();
+    for _ in 0..65 {
+        let (room, done) = (caller.room.clone(), done.clone());
+        thread::spawn(move || {
+            let _ = done.send(block_on(room.perform_rpc(PerformRpcData {
+                destination_identity: "callee".into(),
+                method: "parked".into(),
+                payload: String::new(),
+                response_timeout: Duration::from_millis(15_000),
+                max_round_trip_latency: Duration::from_millis(1_000),
+            })));
+        });
+    }
+
+    // The consumer reads each request at once and never replies: 64 wait, and one more fails.
+    let invocations: Vec<_> = (0..64)
+        .map(|_| {
+            callee.expect(|event| match event {
+                RoomEvent::RpcRequested { invocation } => Some(invocation.clone()),
+                _ => None,
+            })
+        })
+        .collect();
+    let busy = finished.recv_timeout(Duration::from_secs(5)).expect("a request over the cap");
+    let code = RpcErrorCode::ApplicationError as u32;
+    assert!(matches!(&busy, Err(RpcError::Failed { code: c, .. }) if *c == code), "{busy:?}");
+
+    // The end of the room releases the waits at once, so a late reply goes nowhere.
+    end(callee.room.clone());
+    let started = Instant::now();
+    assert!(wait_until(|| invocations.iter().all(|invocation| !invocation.is_answerable())));
+    assert!(started.elapsed() < Duration::from_secs(2), "the waits lasted until their timeout");
+    assert!(!invocations[0].respond("late".into()));
     caller.leave();
 }
 
