@@ -43,7 +43,7 @@ pub mod yuv_helper;
 
 use webrtc_sys::{rtc_error as sys_err, webrtc as sys_rtc};
 
-use crate::{MediaType, RtcError, RtcErrorType};
+use crate::{stats::RtcStats, MediaType, RtcError, RtcErrorType};
 
 impl From<sys_err::ffi::RtcErrorType> for RtcErrorType {
     fn from(value: sys_err::ffi::RtcErrorType) -> Self {
@@ -67,6 +67,47 @@ impl From<MediaType> for sys_rtc::ffi::MediaType {
             MediaType::Video => Self::Video,
             MediaType::Data => Self::Data,
             MediaType::Unsupported => Self::Unsupported,
+        }
+    }
+}
+
+/// Parses the JSON stats report that libwebrtc passes to a `get_stats` callback.
+///
+/// The callbacks run inside a cxx bridge, where a panic aborts the process, so a report that
+/// does not parse is returned as an error instead.
+fn parse_stats(json: &str) -> Result<Vec<RtcStats>, RtcError> {
+    if json.is_empty() {
+        return Ok(vec![]);
+    }
+    serde_json::from_str(json).map_err(|e| RtcError {
+        error_type: RtcErrorType::Internal,
+        message: format!("failed to parse stats: {e}"),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_stats;
+    use crate::{stats::RtcStats, RtcErrorType};
+
+    #[test]
+    fn parse_stats_accepts_an_empty_report() {
+        assert!(parse_stats("").unwrap().is_empty());
+        assert!(parse_stats("[]").unwrap().is_empty());
+    }
+
+    #[test]
+    fn parse_stats_parses_a_report() {
+        let stats = parse_stats(r#"[{"type":"track"}]"#).unwrap();
+        assert!(matches!(stats[..], [RtcStats::Track]));
+    }
+
+    #[test]
+    fn parse_stats_returns_an_error_instead_of_panicking() {
+        // An unknown stats type, and a non-finite double as libwebrtc prints it.
+        for json in [r#"[{"type":"not-a-stats-type"}]"#, r#"[{"type":"codec","clockRate":nan}]"#] {
+            let err = parse_stats(json).unwrap_err();
+            assert_eq!(err.error_type, RtcErrorType::Internal);
         }
     }
 }
