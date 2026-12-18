@@ -14,6 +14,7 @@
 
 use std::{
     error::Error,
+    ffi::OsStr,
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc,
@@ -144,7 +145,7 @@ const MIN_WORKER_THREADS: usize = 8;
 
 /// How the general-purpose runtime's worker count was chosen.
 #[derive(Debug, PartialEq, Eq)]
-struct WorkerThreads {
+pub(crate) struct WorkerThreads {
     /// `None` leaves the builder unset, so tokio applies its own `TOKIO_WORKER_THREADS`
     /// handling — including the panic it raises on a value that is not a positive integer.
     count: Option<usize>,
@@ -155,24 +156,31 @@ struct WorkerThreads {
 
 /// Resolves the worker count from the two overrides and the host's parallelism.
 ///
-/// `LIVEKIT_FFI_WORKER_THREADS` wins; a value that is not a positive integer is reported
-/// and ignored rather than silently becoming one worker. `TOKIO_WORKER_THREADS` comes next
-/// and is deferred to rather than reinterpreted, so tokio's documented behaviour is
-/// unchanged for anyone already setting it. Otherwise the host's parallelism applies, with
+/// `LIVEKIT_FFI_WORKER_THREADS` wins; a value it cannot use is reported and ignored rather
+/// than silently becoming one worker. `TOKIO_WORKER_THREADS` comes next and is deferred to
+/// rather than reinterpreted, so tokio's documented behaviour is unchanged for anyone
+/// already setting it. Otherwise the host's parallelism applies, with
 /// [`MIN_WORKER_THREADS`] as a floor.
+///
+/// Both arrive as `OsStr`: reading them as `String` would turn a value that is not valid
+/// unicode into an absent one, which for tokio's variable is the difference between the
+/// startup failure it raises today and a silent default.
 fn resolve_worker_threads(
-    livekit: Option<&str>,
-    tokio_env: Option<&str>,
+    livekit: Option<&OsStr>,
+    tokio_env: Option<&OsStr>,
     available: usize,
 ) -> WorkerThreads {
-    let invalid = |raw: &str, why: &str| {
+    let invalid = |raw: &OsStr, why: &str| {
         Some(format!(
             "{WORKER_THREADS_ENV}={raw:?} is ignored: {why}. \
              Falling back to the usual worker count."
         ))
     };
-    let warning = match livekit.map(str::trim) {
-        Some(raw) if !raw.is_empty() => match raw.parse::<usize>() {
+    let warning = match livekit.map(|raw| (raw, raw.to_str())) {
+        Some((raw, None)) => invalid(raw, "it is not valid unicode"),
+        // Blank is how deployment tooling spells "unset", so it is not a misconfiguration.
+        Some((_, Some(text))) if text.trim().is_empty() => None,
+        Some((raw, Some(text))) => match text.trim().parse::<usize>() {
             Ok(0) => invalid(raw, "it must be greater than 0"),
             Ok(count) => {
                 return WorkerThreads {
@@ -183,12 +191,14 @@ fn resolve_worker_threads(
             }
             Err(err) => invalid(raw, &err.to_string()),
         },
-        _ => None,
+        None => None,
     };
 
-    // Leaving the count unset is what lets tokio read this itself; setting it here would
-    // override a deployment that is relying on it today.
-    if tokio_env.is_some_and(|raw| !raw.trim().is_empty()) {
+    // Presence alone defers, whatever the value: tokio reads and validates this itself,
+    // and refuses to start on one it cannot use. Leaving the count unset is what lets it,
+    // and skipping the deferral for a value that merely looks unusable here — blank, or
+    // not unicode — would quietly turn that startup failure into a default.
+    if tokio_env.is_some() {
         return WorkerThreads { count: None, source: TOKIO_WORKER_THREADS_ENV, warning };
     }
 
@@ -204,8 +214,8 @@ fn resolve_worker_threads(
 impl Default for FfiServer {
     fn default() -> Self {
         let workers = resolve_worker_threads(
-            std::env::var(WORKER_THREADS_ENV).ok().as_deref(),
-            std::env::var(TOKIO_WORKER_THREADS_ENV).ok().as_deref(),
+            std::env::var_os(WORKER_THREADS_ENV).as_deref(),
+            std::env::var_os(TOKIO_WORKER_THREADS_ENV).as_deref(),
             std::thread::available_parallelism().map_or(1, |n| n.get()),
         );
         let mut builder = tokio::runtime::Builder::new_multi_thread();

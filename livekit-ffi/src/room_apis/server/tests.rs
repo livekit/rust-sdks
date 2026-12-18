@@ -453,17 +453,27 @@ fn dispose_cleans_up_resources() {
 }
 
 mod worker_threads {
+    use std::ffi::OsStr;
+
     use crate::server::{resolve_worker_threads, MIN_WORKER_THREADS, WORKER_THREADS_ENV};
+
+    fn resolve(
+        livekit: Option<&str>,
+        tokio_env: Option<&str>,
+        available: usize,
+    ) -> crate::server::WorkerThreads {
+        resolve_worker_threads(livekit.map(OsStr::new), tokio_env.map(OsStr::new), available)
+    }
 
     /// A host with plenty of cores keeps them; a constrained one is raised to the floor,
     /// so a CPU-quota container never ends up with the single worker that stalls a room.
     #[test]
     fn the_floor_only_applies_below_it() {
-        let roomy = resolve_worker_threads(None, None, 16);
+        let roomy = resolve(None, None, 16);
         assert_eq!((roomy.count, roomy.warning), (Some(16), None));
         assert_eq!(roomy.source, "available_parallelism");
 
-        let constrained = resolve_worker_threads(None, None, 1);
+        let constrained = resolve(None, None, 1);
         assert_eq!(constrained.count, Some(MIN_WORKER_THREADS));
         assert_eq!(constrained.source, "available_parallelism, raised to the floor");
     }
@@ -472,43 +482,70 @@ mod worker_threads {
     /// for fewer workers than the floor is making a choice, not a mistake.
     #[test]
     fn the_livekit_override_wins() {
-        let over = resolve_worker_threads(Some("32"), Some("8"), 4);
+        let over = resolve(Some("32"), Some("8"), 4);
         assert_eq!((over.count, over.source, over.warning), (Some(32), WORKER_THREADS_ENV, None));
-        assert_eq!(resolve_worker_threads(Some("2"), None, 16).count, Some(2));
+        assert_eq!(resolve(Some("2"), None, 16).count, Some(2));
         // Padding from a templated environment variable must not change the answer.
-        assert_eq!(resolve_worker_threads(Some(" 6 "), None, 16).count, Some(6));
+        assert_eq!(resolve(Some(" 6 "), None, 16).count, Some(6));
     }
 
-    /// A value that is not a positive integer is reported and ignored. It must never turn
-    /// into one worker, which is the configuration this floor exists to prevent.
+    /// A value that cannot be used is reported and ignored. It must never turn into one
+    /// worker, which is the configuration this floor exists to prevent.
     #[test]
     fn an_unusable_override_warns_and_falls_back() {
         for raw in ["0", "-1", "many", "4.5"] {
-            let bad = resolve_worker_threads(Some(raw), None, 1);
+            let bad = resolve(Some(raw), None, 1);
             assert_eq!(bad.count, Some(MIN_WORKER_THREADS), "{raw:?} must not be honoured");
             let warning = bad.warning.expect("an ignored value is reported");
             assert!(warning.contains(WORKER_THREADS_ENV) && warning.contains(raw), "{warning}");
         }
         // An empty or unset value is the normal case, not a misconfiguration.
         for raw in [Some(""), Some("  "), None] {
-            assert_eq!(resolve_worker_threads(raw, None, 8).warning, None);
+            assert_eq!(resolve(raw, None, 8).warning, None);
         }
+    }
+
+    /// Bytes that are not unicode are reported too. Reading the variable as a `String`
+    /// would drop them, leaving the value silently ignored.
+    #[test]
+    #[cfg(unix)]
+    fn an_override_that_is_not_unicode_is_reported() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let mangled = OsStr::from_bytes(&[b'8', 0xff]);
+        let bad = resolve_worker_threads(Some(mangled), None, 1);
+        assert_eq!(bad.count, Some(MIN_WORKER_THREADS));
+        assert!(bad.warning.is_some_and(|w| w.contains("not valid unicode")));
     }
 
     /// `TOKIO_WORKER_THREADS` is left to tokio: the builder keeps its count unset so the
     /// value a deployment already relies on still applies, floor included.
     #[test]
     fn tokios_own_override_is_deferred_to() {
-        let deferred = resolve_worker_threads(None, Some("16"), 1);
+        let deferred = resolve(None, Some("16"), 1);
         assert_eq!(deferred.count, None, "setting a count here would override tokio");
         assert_eq!(deferred.source, "TOKIO_WORKER_THREADS");
 
-        // Even a value tokio will reject stays tokio's to reject, so its behaviour is
-        // unchanged for anyone setting it.
-        assert_eq!(resolve_worker_threads(None, Some("nonsense"), 8).count, None);
-        // ...but an unusable LiveKit override is still reported before deferring.
-        let both = resolve_worker_threads(Some("0"), Some("16"), 8);
+        // An unusable LiveKit override is still reported before deferring.
+        let both = resolve(Some("0"), Some("16"), 8);
         assert_eq!(both.count, None);
         assert!(both.warning.is_some(), "the ignored override is still reported");
+    }
+
+    /// Tokio refuses to start on a value it cannot use, and that stays its decision:
+    /// treating one as absent here would turn a startup failure into a silent default.
+    #[test]
+    fn a_tokio_value_that_looks_unusable_still_defers() {
+        for raw in ["", "   ", "0", "nonsense"] {
+            let deferred = resolve(None, Some(raw), 1);
+            assert_eq!(deferred.count, None, "{raw:?} is tokio's to reject, not ours");
+            assert_eq!(deferred.source, "TOKIO_WORKER_THREADS");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let mangled = OsStr::from_bytes(&[0xff]);
+            assert_eq!(resolve_worker_threads(None, Some(mangled), 1).count, None);
+        }
     }
 }
