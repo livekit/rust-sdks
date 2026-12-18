@@ -595,3 +595,42 @@ mod worker_threads {
         }
     }
 }
+
+mod media_runtime {
+    use std::ffi::OsStr;
+
+    use crate::server::{media_worker_threads, MEDIA_WORKER_THREADS};
+
+    /// The override is honoured, and anything unusable leaves the default rather than
+    /// collapsing the lane to a single worker — which is the shape that starves streams.
+    #[test]
+    fn the_override_falls_back_to_the_default() {
+        assert_eq!(media_worker_threads(Some(OsStr::new("6"))), 6);
+        assert_eq!(media_worker_threads(Some(OsStr::new(" 2 "))), 2);
+        for raw in [Some("0"), Some("-1"), Some("lots"), Some(""), Some("  "), None] {
+            assert_eq!(
+                media_worker_threads(raw.map(OsStr::new)),
+                MEDIA_WORKER_THREADS,
+                "{raw:?} must leave the default"
+            );
+        }
+    }
+
+    /// Frames are delivered away from the runtime the room runs on, which is the whole
+    /// point: a slow callback must cost the stream it belongs to, not signalling.
+    #[test]
+    fn media_does_not_share_the_room_runtime() {
+        let server = &*crate::FFI_SERVER;
+        assert_eq!(server.media_runtime.metrics().num_workers(), MEDIA_WORKER_THREADS);
+        assert_ne!(
+            server.media_runtime.handle().id(),
+            server.async_runtime.handle().id(),
+            "the media tasks would be back on the room's runtime"
+        );
+        assert_ne!(
+            server.media_runtime.handle().id(),
+            server.audio_runtime.handle().id(),
+            "capture is paced by real time and must not share with delivery"
+        );
+    }
+}

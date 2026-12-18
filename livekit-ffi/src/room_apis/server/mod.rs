@@ -94,6 +94,14 @@ pub struct FfiServer {
     pub async_runtime: tokio::runtime::Runtime,
     /// Dedicated runtime for audio capture to reduce scheduling delays
     pub audio_runtime: tokio::runtime::Runtime,
+    /// Delivers incoming audio and video frames, away from [`Self::async_runtime`].
+    ///
+    /// Frames are the overwhelming majority of what crosses to the client — 3,000 of the
+    /// 3,085 callbacks in a six-second session with five `AudioStream`s — and
+    /// [`Self::send_event`] runs the client's callback inline, so on a shared runtime they
+    /// are what the room's own tasks end up queued behind. Here a slow callback costs the
+    /// stream it belongs to and the other streams, never signalling or negotiation.
+    pub media_runtime: tokio::runtime::Runtime,
 
     next_id: AtomicU64,
     config: Mutex<Option<FfiConfig>>,
@@ -108,6 +116,18 @@ pub struct FfiServer {
 
 /// Overrides the worker count of the general-purpose runtime.
 pub const WORKER_THREADS_ENV: &str = "LIVEKIT_FFI_WORKER_THREADS";
+
+/// Overrides the worker count of the media runtime.
+pub const MEDIA_WORKER_THREADS_ENV: &str = "LIVEKIT_FFI_MEDIA_WORKER_THREADS";
+
+/// Workers delivering incoming frames.
+///
+/// Not one per media kind: tokio steals work across its whole pool, so this is the number
+/// of callbacks that can be in flight at once, not an assignment of audio to one worker
+/// and video to another. Callbacks are serialized by the client anyway in the bindings
+/// this exists for, so more workers buy no throughput — what they buy is that a stream
+/// whose callback is slow does not hold up every other stream behind it.
+const MEDIA_WORKER_THREADS: usize = 4;
 
 /// Tokio's own override, read by `Builder::build` whenever the builder leaves the worker
 /// count unset. Honoured as-is so that deployments already relying on it keep the count
@@ -231,6 +251,17 @@ fn build_general_runtime() -> (tokio::runtime::Runtime, WorkerThreads) {
     (builder.enable_all().build().unwrap(), workers)
 }
 
+/// The media runtime's worker count, from [`MEDIA_WORKER_THREADS_ENV`]. A value that is
+/// not a positive integer leaves the default in place; unlike the general runtime's
+/// count, nothing downstream validates this one, so there is nothing to defer to.
+fn media_worker_threads(raw: Option<&OsStr>) -> usize {
+    raw.and_then(OsStr::to_str)
+        .map(str::trim)
+        .and_then(|text| text.parse::<usize>().ok())
+        .filter(|count| *count > 0)
+        .unwrap_or(MEDIA_WORKER_THREADS)
+}
+
 impl Default for FfiServer {
     fn default() -> Self {
         let (async_runtime, workers) = build_general_runtime();
@@ -240,6 +271,15 @@ impl Default for FfiServer {
         let audio_runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .thread_name("livekit-audio")
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let media_runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(media_worker_threads(
+                std::env::var_os(MEDIA_WORKER_THREADS_ENV).as_deref(),
+            ))
+            .thread_name("livekit-media")
             .enable_all()
             .build()
             .unwrap();
@@ -273,6 +313,7 @@ impl Default for FfiServer {
             next_id: AtomicU64::new(1), // 0 is invalid
             async_runtime,
             audio_runtime,
+            media_runtime,
             config: Default::default(),
             logger,
             handle_dropped_txs: Default::default(),

@@ -133,7 +133,7 @@ impl FfiVideoStream {
                         .queue_size_frames
                         .map(|capacity| capacity as usize),
                 };
-                let handle = server.async_runtime.spawn(Self::native_video_stream_task(
+                let handle = server.media_runtime.spawn(Self::native_video_stream_task(
                     server,
                     handle_id,
                     new_stream.format.and_then(|_| Some(new_stream.format())),
@@ -168,7 +168,7 @@ impl FfiVideoStream {
             #[cfg(not(target_arch = "wasm32"))]
             proto::VideoStreamType::VideoStreamNative => {
                 let video_stream = Self { handle_id, self_dropped_tx, stream_type };
-                let handle = server.async_runtime.spawn(Self::participant_video_stream_task(
+                let handle = server.media_runtime.spawn(Self::participant_video_stream_task(
                     server,
                     request,
                     handle_id,
@@ -294,7 +294,7 @@ impl FfiVideoStream {
         let queue_size_frames = request.queue_size_frames.map(|capacity| capacity as usize);
         let (track_tx, mut track_rx) = mpsc::channel::<Track>(1);
         let (track_finished_tx, track_finished_rx) = broadcast::channel::<Track>(1);
-        server.async_runtime.spawn(utils::track_changed_trigger(
+        server.media_runtime.spawn(utils::track_changed_trigger(
             ffi_participant,
             track_source.into(),
             track_tx,
@@ -315,7 +315,7 @@ impl FfiVideoStream {
                 let options = NativeVideoStreamOptions { queue_size_frames };
 
                 let mut track_finished_rx = track_finished_tx.subscribe();
-                server.async_runtime.spawn(async move {
+                server.media_runtime.spawn(async move {
                     tokio::select! {
                             t = track_finished_rx.recv() => {
                             let Ok(t) = t else {
@@ -329,7 +329,7 @@ impl FfiVideoStream {
                     }
                 });
 
-                server.async_runtime.spawn(async move {
+                server.media_runtime.spawn(async move {
                     Self::native_video_stream_task(
                         server,
                         stream_handle,
