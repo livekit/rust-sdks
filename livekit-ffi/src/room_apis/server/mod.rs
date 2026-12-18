@@ -134,35 +134,40 @@ const MEDIA_WORKER_THREADS: usize = 4;
 /// they asked for, including counts below [`MIN_WORKER_THREADS`].
 pub(crate) const TOKIO_WORKER_THREADS_ENV: &str = "TOKIO_WORKER_THREADS";
 
-/// The fewest workers the general-purpose runtime starts with when nothing overrides it.
+/// The range the general-purpose runtime is sized to when nothing overrides it.
 ///
 /// [`FfiServer::send_event`] calls the client's callback inline, so a worker stays blocked
-/// for as long as the foreign language takes to return. The worker count therefore bounds
-/// how much head-of-line blocking the room's own tasks — signalling, negotiation, log
-/// forwarding — can suffer while callbacks are slow. Sizing the runtime from
-/// `available_parallelism()` alone leaves a CPU-quota container with a single worker, where
-/// one slow callback stalls the whole room.
+/// for as long as the foreign language takes to return, and the count is how many of those
+/// the runtime can absorb before the room's own tasks — signalling, negotiation,
+/// publishing — stop making progress.
 ///
-/// Measured against a local SFU with an agent holding ten `AudioStream`s open while the
-/// embedder blocked inside the callback for 6 s, timing the publish callback:
+/// Frames are delivered on [`FfiServer::media_runtime`], which is almost all of that
+/// traffic: a six-second session with five `AudioStream`s made 3,000 media callbacks
+/// against 85 for logs and control together. What is left here is sparse, so the count is
+/// not about keeping up with a rate. It is about how many of these callbacks can be stuck
+/// at once without the room stopping, and the answer measured against a local SFU, with
+/// log forwarding blocked inside the client for five seconds, is that one is not enough
+/// and two is:
 ///
-/// | workers | median | worst  |
-/// |---------|--------|--------|
-/// | 2       | 2,029 ms | 4,038 ms |
-/// | 3       | 58 ms  | 59 ms  |
-/// | 4       | 23 ms  | 1,166 ms |
-/// | 8       | 7 ms   | 20 ms  |
-/// | 16      | 6 ms   | 51 ms  |
+/// | workers | job start to publish callback |
+/// |---------|-------------------------------|
+/// | 1       | 5,801 ms and 5,842 ms         |
+/// | 2       | 1,203 ms and 1,208 ms         |
+/// | 3       | 1,226 ms and 1,207 ms         |
+/// | 4       | 1,211 ms and 1,214 ms         |
 ///
-/// Returns flatten at eight: sixteen is no better, which follows from the callbacks being
-/// serialized on the embedder's side anyway — extra workers do not run more of them at
-/// once, they only keep a worker free for the room's own tasks. Eight costs about six
-/// threads over four, with no resident-size difference outside the noise.
+/// At one worker the blocked callback holds the only one, so room events stop arriving and
+/// the agent does not even reach its publish until the client frees it. From two upwards
+/// one worker absorbs the stall and another keeps the room running, and nothing improves
+/// further. The floor doubles that for the case this could not reproduce: more than one
+/// kind of callback stuck at the same time.
 ///
-/// It buys headroom, it does not remove the coupling: a callback that blocks long enough
-/// still stalls the room at any count. The fix for that is to stop blocking a room worker
-/// at all.
-const MIN_WORKER_THREADS: usize = 8;
+/// The ceiling exists because `available_parallelism` answers a question that stopped
+/// being relevant. These workers spend their time blocked in the client rather than
+/// computing, and every binding this serves marshals the callback onto one host thread, so
+/// a large host buys threads and no concurrency.
+const MIN_WORKER_THREADS: usize = 4;
+const MAX_WORKER_THREADS: usize = 8;
 
 /// How the general-purpose runtime's worker count was chosen.
 #[derive(Debug, PartialEq, Eq)]
@@ -223,11 +228,11 @@ fn resolve_worker_threads(
         return WorkerThreads { count: None, source: TOKIO_WORKER_THREADS_ENV, warning };
     }
 
-    let count = available.max(MIN_WORKER_THREADS);
-    let source = if count > available {
-        "available_parallelism, raised to the floor"
-    } else {
-        "available_parallelism"
+    let count = available.clamp(MIN_WORKER_THREADS, MAX_WORKER_THREADS);
+    let source = match count {
+        _ if count > available => "available_parallelism, raised to the floor",
+        _ if count < available => "available_parallelism, capped",
+        _ => "available_parallelism",
     };
     WorkerThreads { count: Some(count), source, warning }
 }
