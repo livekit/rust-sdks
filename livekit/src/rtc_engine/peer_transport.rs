@@ -678,6 +678,16 @@ impl PeerTransport {
             inner.start_bitrate_applied = true;
         }
 
+        // The one place an offer actually leaves: both early returns above set
+        // `renegotiate` and send nothing, so a caller cannot tell from the `Ok(())` alone
+        // whether the track it just added is on its way to the server or waiting for an
+        // answer that has not arrived.
+        log::debug!(
+            "{:?}: sending offer with {} m-sections",
+            self.signal_target,
+            offer.to_string().matches("\r\nm=").count()
+                + usize::from(offer.to_string().starts_with("m=")),
+        );
         if let Some(handler) = self.on_offer_handler.lock().as_mut() {
             handler(offer);
         }

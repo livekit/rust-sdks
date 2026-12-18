@@ -51,6 +51,7 @@ use livekit_protocol as proto;
 use livekit_signaling::SignalError;
 use parking_lot::{Mutex, RwLock};
 use proto::request_response::Reason;
+use std::time::Instant;
 use tokio::time::timeout;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
@@ -543,13 +544,30 @@ impl LocalParticipant {
 
         let (req, encodings) =
             prepare_publish(&track, &options, self.local.encryption_type, video_send_encodings);
+
+        // The server measures a publish from the `AddTrack` it receives to the offer that
+        // carries the track, which spans both awaits below and the negotiation that starts
+        // after this function has already returned. Timing the stages here is what tells
+        // the two apart: waiting on the server's answer, waiting on libwebrtc's signalling
+        // thread, or waiting on neither because the runtime could not get to it.
+        let cid = req.cid.clone();
+        let started = Instant::now();
         let track_info = self.inner.rtc_engine.add_track(req).await?;
+        let added = started.elapsed();
 
         let transceiver =
             self.inner.rtc_engine.create_sender(track.clone(), options.clone(), encodings).await?;
         track.set_transceiver(Some(transceiver));
+        let sender_created = started.elapsed();
 
         self.inner.rtc_engine.publisher_negotiation_needed();
+        log::debug!(
+            "published {cid} as {}: add_track {} ms, create_sender {} ms, negotiation queued at {} ms",
+            track_info.sid,
+            added.as_millis(),
+            (sender_created - added).as_millis(),
+            started.elapsed().as_millis(),
+        );
 
         Ok(self.complete_publish(track, options, track_info))
     }
