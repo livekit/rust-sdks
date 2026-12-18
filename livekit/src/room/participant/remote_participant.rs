@@ -685,7 +685,7 @@ fn track_settings(
 ) -> proto::UpdateTrackSettings {
     let mut update = proto::UpdateTrackSettings {
         track_sids: vec![publication.sid().into()],
-        disabled: !publication.is_enabled(),
+        disabled: !publication.forwarding_enabled(),
         fec: if flex_fec && (!adaptive_stream || publication.requested_fec_protection().is_some()) {
             publication.fec_protection().map(Into::into)
         } else {
@@ -726,6 +726,45 @@ mod tests {
             ..Default::default()
         };
         RemoteTrackPublication::new(info, None, true)
+    }
+
+    /// Choosing a layer before attachment must not pause forwarding.
+    #[test]
+    fn quality_before_subscription_keeps_forwarding_enabled() {
+        let publication = video_publication();
+        publication.set_video_quality(VideoQuality::Medium);
+        assert!(!publication.is_enabled());
+        for flex_fec in [false, true] {
+            let update = super::track_settings(&publication, false, flex_fec);
+            assert!(!update.disabled);
+            assert_eq!(update.quality, proto::VideoQuality::Medium as i32);
+        }
+    }
+
+    /// Local playback pauses must not become persistent SFU forwarding pauses.
+    #[tokio::test]
+    async fn local_pause_does_not_change_forwarding_preference() {
+        use libwebrtc::prelude::{RtcVideoSource, VideoResolution};
+        use libwebrtc::video_source::native::NativeVideoSource;
+        let publication = video_publication();
+        let source = NativeVideoSource::new(VideoResolution { width: 64, height: 64 }, false);
+        let local = LocalVideoTrack::create_video_track("video", RtcVideoSource::Native(source));
+        let track = RemoteVideoTrack::new(publication.sid(), "video".into(), local.rtc_track());
+        publication.set_track(Some(RemoteTrack::Video(track.clone())));
+        track.disable();
+        publication.set_video_quality(VideoQuality::Medium);
+        assert!(!super::track_settings(&publication, false, true).disabled);
+        publication.update_video_dimensions(TrackDimension(640, 360));
+        let update = super::track_settings(&publication, false, true);
+        assert!(!update.disabled);
+        assert_eq!((update.width, update.height), (640, 360));
+        // An explicit publication pause still takes effect even if playback is already paused.
+        publication.set_enabled(false);
+        assert!(super::track_settings(&publication, false, true).disabled);
+        track.enable();
+        assert!(super::track_settings(&publication, false, true).disabled);
+        publication.set_enabled(true);
+        assert!(!super::track_settings(&publication, false, true).disabled);
     }
 
     /// A blocked FEC send must read a newer quality request when it gets its turn.

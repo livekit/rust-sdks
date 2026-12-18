@@ -49,6 +49,8 @@ struct RemoteEvents {
 struct RemoteInfo {
     subscribed: bool,
     allowed: bool,
+    /// SFU forwarding preference, independent of local playback state.
+    forwarding_enabled: bool,
     /// Last protection requested through [`RemoteTrackPublication::set_fec_protection`].
     fec_protection: Option<FecProtection>,
     /// Protection the room applies when the app has not requested one; never restored after a
@@ -103,6 +105,7 @@ impl RemoteTrackPublication {
                 info: RwLock::new(RemoteInfo {
                     subscribed: auto_subscribe,
                     allowed: true,
+                    forwarding_enabled: true,
                     fec_protection: None,
                     default_fec_protection: None,
                     video_quality: None,
@@ -388,16 +391,29 @@ impl RemoteTrackPublication {
         self.remote.info.read().video_dimensions
     }
 
-    pub fn set_enabled(&self, enabled: bool) {
-        if self.is_subscribed() && enabled != self.is_enabled() {
-            let track = self.track().unwrap();
-            if self.is_enabled() {
-                track.disable();
-            } else {
-                track.enable();
-            }
+    /// Whether the application wants the SFU to forward this publication.
+    pub(crate) fn forwarding_enabled(&self) -> bool {
+        self.remote.info.read().forwarding_enabled
+    }
 
-            // Request to send an update to the SFU
+    pub fn set_enabled(&self, enabled: bool) {
+        if !self.is_subscribed() {
+            return;
+        }
+        let changed = {
+            let mut info = self.remote.info.write();
+            let changed = info.forwarding_enabled != enabled;
+            info.forwarding_enabled = enabled;
+            changed
+        };
+        if let Some(track) = self.track() {
+            if enabled {
+                track.enable();
+            } else {
+                track.disable();
+            }
+        }
+        if changed {
             if let Some(enabled_status_changed) =
                 self.remote.events.enabled_status_changed.lock().as_ref()
             {
