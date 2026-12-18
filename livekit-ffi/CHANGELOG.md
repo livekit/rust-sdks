@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.19.1
+
+### Patch Changes
+
+- Fix data track frames on different tracks evicting each other when sent together. - [#1792](https://github.com/livekit/rust-sdks/pull/1792) ([@ladvoc](https://github.com/ladvoc))
+- Updated dependencies: livekit@0.14.1, livekit-capture@0.3.5, livekit-common@0.2.4, livekit-data-stream@0.3.4, livekit-datatrack@0.5.0, livekit-protocol@0.13.0, livekit-signaling@0.4.3, livekit-telemetry@0.3.4, livekit-token@0.6.3, webrtc-sys@0.4.2
+
 ## 0.19.0
 
 ### Minor Changes
