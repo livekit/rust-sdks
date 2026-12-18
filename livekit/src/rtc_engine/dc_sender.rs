@@ -14,6 +14,7 @@
 
 use bytes::Bytes;
 use libwebrtc::{self as rtc, data_channel::DataChannel};
+use livekit_datatrack::backend::local::TrackKey;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use tokio::sync::{mpsc, watch, Notify};
@@ -33,56 +34,59 @@ pub struct DataChannelSenderOptions {
     pub close_rx: watch::Receiver<bool>,
 }
 
-/// Bounded, drop-oldest send queue for the [`DataChannelSender`] task.
+/// Send queue for the [`DataChannelSender`] task holding at most one frame per track.
 ///
 /// Each queue slot holds a [`DataTrackFramePackets`] — the full set of packets
-/// for one application frame. When full, the oldest *frame* is evicted in
-/// favour of the newer arrival; partial frames are never queued, which keeps
+/// for one application frame. A newer frame from a track replaces that track's
+/// queued frame in place, keeping its position; frames from different tracks
+/// never evict each other. Partial frames are never queued, which keeps
 /// reassembly on the receiver side intact.
 ///
 /// Cloneable so producers and the sender task can share it.
 #[derive(Clone)]
-pub struct DataTrackSendQueue {
-    inner: Arc<DataTrackSendQueueInner>,
+pub struct DataTrackSendQueue<K> {
+    inner: Arc<DataTrackSendQueueInner<K>>,
 }
 
-struct DataTrackSendQueueInner {
-    queue: Mutex<VecDeque<DataTrackFramePackets>>,
+struct DataTrackSendQueueInner<K> {
+    queue: Mutex<VecDeque<(K, DataTrackFramePackets)>>,
     notify: Notify,
-    capacity: usize,
 }
 
-impl DataTrackSendQueue {
-    fn new(capacity: usize) -> Self {
-        debug_assert!(capacity >= 1);
+impl<K: PartialEq> DataTrackSendQueue<K> {
+    fn new() -> Self {
         Self {
             inner: Arc::new(DataTrackSendQueueInner {
-                queue: Mutex::new(VecDeque::with_capacity(capacity)),
+                queue: Mutex::new(VecDeque::new()),
                 notify: Notify::new(),
-                capacity,
             }),
         }
     }
 
-    /// Enqueue all packets for a single frame, returning the evicted oldest
-    /// frame if the queue was at capacity.
-    pub fn send(&self, packets: DataTrackFramePackets) -> Option<DataTrackFramePackets> {
+    /// Enqueue all packets for a single frame, returning the evicted frame
+    /// if one from the same track was already queued.
+    pub fn send(&self, key: K, packets: DataTrackFramePackets) -> Option<DataTrackFramePackets> {
         if packets.is_empty() {
             return None;
         }
         let mut queue = self.inner.queue.lock().expect("send queue mutex poisoned");
-        let dropped = if queue.len() >= self.inner.capacity { queue.pop_front() } else { None };
-        queue.push_back(packets);
+        let dropped = match queue.iter_mut().find(|(queued, _)| *queued == key) {
+            Some((_, queued)) => Some(std::mem::replace(queued, packets)),
+            None => {
+                queue.push_back((key, packets));
+                None
+            }
+        };
         drop(queue);
         self.inner.notify.notify_one();
         dropped
     }
 
     fn try_pop(&self) -> Option<DataTrackFramePackets> {
-        self.inner.queue.lock().expect("send queue mutex poisoned").pop_front()
+        self.inner.queue.lock().expect("send queue mutex poisoned").pop_front().map(|(_, p)| p)
     }
 
-    fn drain(&self) -> VecDeque<DataTrackFramePackets> {
+    fn drain(&self) -> VecDeque<(K, DataTrackFramePackets)> {
         std::mem::take(&mut *self.inner.queue.lock().expect("send queue mutex poisoned"))
     }
 
@@ -109,15 +113,15 @@ impl DataTrackSendQueue {
 /// buffered-amount backpressure.
 ///
 /// Forwards opaque packets verbatim (no encoding, sequencing, or retries) and
-/// holds only the freshest pending frame via [`DataTrackSendQueue`]. A frame's
+/// holds only the freshest pending frame per track via [`DataTrackSendQueue`]. A frame's
 /// packets are dispatched in order and never interleaved with, or evicted in
 /// favour of, another frame — partial frames are never left on the wire.
 /// Not used for reliable/lossy data packets, which go through
 /// `SessionInner::data_channel_task` since they need unbounded queueing,
 /// retries, and per-kind sequencing.
 pub struct DataChannelSender {
-    /// Drop-oldest queue of whole frames waiting for the DC to drain.
-    queue: DataTrackSendQueue,
+    /// Queue of whole frames, at most one per track, waiting for the DC to drain.
+    queue: DataTrackSendQueue<TrackKey>,
 
     /// Packets from the frame currently being dispatched, in FIFO order.
     /// Non-empty only while a frame is still being drained to the DC.
@@ -141,17 +145,13 @@ pub struct DataChannelSender {
 }
 
 impl DataChannelSender {
-    /// Queue capacity in frames. Set to 1 so only the freshest pending frame
-    /// is held; older queued frames are evicted on the next send.
-    const QUEUE_CAPACITY: usize = 1;
-
     /// Creates a new sender.
     ///
     /// Returns a tuple containing the following:
     /// - The sender itself to be spawned by the caller (see [`DataChannelSender::run`]).
     /// - A cloneable queue handle for producers to push frames onto.
-    pub fn new(options: DataChannelSenderOptions) -> (Self, DataTrackSendQueue) {
-        let queue = DataTrackSendQueue::new(Self::QUEUE_CAPACITY);
+    pub fn new(options: DataChannelSenderOptions) -> (Self, DataTrackSendQueue<TrackKey>) {
+        let queue = DataTrackSendQueue::new();
         let (dc_event_tx, dc_event_rx) = mpsc::unbounded_channel();
 
         let sender = Self {
@@ -195,7 +195,7 @@ impl DataChannelSender {
         let remaining = self.queue.drain();
         if !remaining.is_empty() {
             let unsent_bytes: usize =
-                remaining.iter().flat_map(|frame| frame.iter()).map(|p| p.len()).sum();
+                remaining.iter().flat_map(|(_, frame)| frame.iter()).map(|p| p.len()).sum();
             log::info!("{} byte(s) remain in queue", unsent_bytes);
         }
         log::debug!("Send task ended for data channel '{}'", self.dc.label());
@@ -269,32 +269,32 @@ mod tests {
 
     #[test]
     fn send_empty_frame_is_noop() {
-        let q = DataTrackSendQueue::new(1);
-        assert!(q.send(Vec::new()).is_none());
+        let q = DataTrackSendQueue::<u16>::new();
+        assert!(q.send(1, Vec::new()).is_none());
         assert!(q.try_pop().is_none());
     }
 
     #[test]
     fn send_keeps_multi_packet_frame_intact() {
-        let q = DataTrackSendQueue::new(1);
+        let q = DataTrackSendQueue::<u16>::new();
         let f = frame(0xAA, 13, 16_000);
-        assert!(q.send(f.clone()).is_none());
+        assert!(q.send(1, f.clone()).is_none());
         let got = q.try_pop().expect("frame should be queued");
         assert_eq!(got.len(), 13, "all packets for the frame must remain together");
         assert!(got.iter().all(|p| p.len() == 16_000 && p[0] == 0xAA));
     }
 
     #[test]
-    fn send_drops_oldest_whole_frame_when_full() {
-        let q = DataTrackSendQueue::new(1);
+    fn send_drops_oldest_whole_frame_from_same_track() {
+        let q = DataTrackSendQueue::<u16>::new();
         let older = frame(0x01, 4, 128);
         let newer = frame(0x02, 3, 128);
 
-        assert!(q.send(older.clone()).is_none());
+        assert!(q.send(1, older.clone()).is_none());
 
-        // Pushing a second frame while at capacity evicts the entire older
+        // Pushing a second frame on the same track evicts the entire older
         // frame, not just a prefix of it.
-        let evicted = q.send(newer.clone()).expect("older frame should be evicted");
+        let evicted = q.send(1, newer.clone()).expect("older frame should be evicted");
         assert_eq!(evicted.len(), older.len());
         assert!(evicted.iter().all(|p| p[0] == 0x01));
 
@@ -305,15 +305,30 @@ mod tests {
         assert!(q.try_pop().is_none());
     }
 
+    #[test]
+    fn send_keeps_frames_from_different_tracks() {
+        let q = DataTrackSendQueue::<u16>::new();
+
+        assert!(q.send(1, frame(0x01, 1, 8)).is_none());
+        assert!(q.send(2, frame(0x02, 1, 8)).is_none());
+
+        // Replacing track 1's frame keeps its position ahead of track 2.
+        assert!(q.send(1, frame(0x03, 1, 8)).is_some());
+
+        assert_eq!(q.try_pop().expect("track 1 frame")[0][0], 0x03);
+        assert_eq!(q.try_pop().expect("track 2 frame")[0][0], 0x02);
+        assert!(q.try_pop().is_none());
+    }
+
     #[tokio::test]
     async fn recv_returns_whole_frame() {
-        let q = DataTrackSendQueue::new(1);
+        let q = DataTrackSendQueue::<u16>::new();
         let f = frame(0x33, 5, 64);
 
         let q_send = q.clone();
         let f_sent = f.clone();
         tokio::spawn(async move {
-            q_send.send(f_sent);
+            q_send.send(1, f_sent);
         });
 
         let got = q.recv().await;

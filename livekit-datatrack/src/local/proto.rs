@@ -72,6 +72,15 @@ impl TryFrom<proto::UnpublishDataTrackResponse> for SfuUnpublishResponse {
     }
 }
 
+impl TryFrom<proto::DataTrackDemandUpdate> for SfuDemandUpdate {
+    type Error = InternalError;
+
+    fn try_from(msg: proto::DataTrackDemandUpdate) -> Result<Self, Self::Error> {
+        let handle: Handle = msg.pub_handle.try_into().map_err(anyhow::Error::from)?;
+        Ok(Self { handle, has_subscribers: msg.has_subscribers })
+    }
+}
+
 impl TryFrom<proto::DataTrackInfo> for DataTrackInfo {
     type Error = InternalError;
 
@@ -110,6 +119,7 @@ pub fn publish_result_from_request_response(
         Reason::NotAllowed => PublishError::NotAllowed,
         Reason::DuplicateName => PublishError::DuplicateName,
         Reason::InvalidName => PublishError::InvalidName,
+        Reason::LimitExceeded => PublishError::LimitReached,
         _ => PublishError::Internal(anyhow!("SFU rejected: {}", msg.message).into()),
     };
     let event = SfuPublishResponse { handle, result: Err(error) };

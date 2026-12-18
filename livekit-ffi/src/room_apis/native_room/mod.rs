@@ -35,9 +35,8 @@ pub(crate) mod core_objects;
 pub use core_objects::{Participant, Room, Track, TrackPublication};
 mod observation;
 pub use observation::*;
-mod options;
-pub use options::*;
 mod controls;
+mod options;
 pub use controls::*;
 mod encryption;
 pub use encryption::*;
@@ -56,7 +55,6 @@ mod records;
 pub use records::*;
 // Binding types that share a name with a core type in the prelude above. An explicit
 // re-export takes priority over a glob, so these names mean the binding type here.
-pub use media::{LocalAudioTrack, LocalVideoTrack};
 pub use observation::Changes;
 pub use options::RoomOptions;
 pub use records::{RoomError, RoomEvent};

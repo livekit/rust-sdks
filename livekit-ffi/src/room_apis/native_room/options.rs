@@ -15,10 +15,34 @@
 //! Core publishing values: metadata only, no parallel options model or conversion.
 use super::TrackSource;
 pub use livekit::options::{
-    AudioEncoding, DegradationPreference, FrameMetadataFeatures, TrackPublishOptions, VideoCodec,
-    VideoEncoderBackend, VideoEncoding, VideoPreset,
+    AudioEncoding, DegradationPreference, FecProtection, FecProtectionLevel, FecProtectionMode,
+    FrameMetadataFeatures, TrackPublishOptions, VideoCodec, VideoEncoderBackend, VideoEncoding,
+    VideoPreset,
 };
 use livekit_protocol::PacketTrailerFeature;
+
+#[uniffi::remote(Enum)]
+#[non_exhaustive]
+pub enum FecProtectionMode {
+    Disabled,
+    Adaptive,
+    Fixed,
+    Minimum,
+}
+
+#[uniffi::remote(Enum)]
+#[non_exhaustive]
+pub enum FecProtectionLevel {
+    Low,
+    Medium,
+    High,
+}
+
+#[uniffi::remote(Record)]
+pub struct FecProtection {
+    pub mode: FecProtectionMode,
+    pub level: FecProtectionLevel,
+}
 
 #[uniffi::remote(Enum)]
 #[non_exhaustive]
@@ -111,6 +135,7 @@ pub struct TrackPublishOptions {
     pub preconnect_buffer: bool,
     pub frame_metadata_features: FrameMetadataFeatures,
     pub video_encoder: VideoEncoderBackend,
+    pub fec: FecProtection,
     pub scalability_mode: Option<String>,
     pub degradation_preference: Option<DegradationPreference>,
 }

@@ -21,6 +21,7 @@
 Object.defineProperty(exports, "__esModule", { value: true });
 
 const { proto2 } = require("@bufbuild/protobuf");
+const { FecProtection } = require("./room_pb.js");
 
 /**
  * Video quality for simulcasted tracks.
@@ -100,6 +101,28 @@ const SetRemoteTrackPublicationQualityResponse = /*@__PURE__*/ proto2.makeMessag
   [],
 );
 
+/**
+ * Request FlexFEC repair packets from the SFU for a subscribed video track.
+ * The protection is kept across resubscriptions and takes effect without renegotiation.
+ *
+ * @generated from message livekit.proto.SetRemoteTrackPublicationFecProtectionRequest
+ */
+const SetRemoteTrackPublicationFecProtectionRequest = /*@__PURE__*/ proto2.makeMessageType(
+  "livekit.proto.SetRemoteTrackPublicationFecProtectionRequest",
+  () => [
+    { no: 1, name: "track_publication_handle", kind: "scalar", T: 4 /* ScalarType.UINT64 */, req: true },
+    { no: 2, name: "protection", kind: "message", T: FecProtection, req: true },
+  ],
+);
+
+/**
+ * @generated from message livekit.proto.SetRemoteTrackPublicationFecProtectionResponse
+ */
+const SetRemoteTrackPublicationFecProtectionResponse = /*@__PURE__*/ proto2.makeMessageType(
+  "livekit.proto.SetRemoteTrackPublicationFecProtectionResponse",
+  [],
+);
+
 
 exports.VideoQuality = VideoQuality;
 exports.EnableRemoteTrackPublicationRequest = EnableRemoteTrackPublicationRequest;
@@ -108,3 +131,5 @@ exports.UpdateRemoteTrackPublicationDimensionRequest = UpdateRemoteTrackPublicat
 exports.UpdateRemoteTrackPublicationDimensionResponse = UpdateRemoteTrackPublicationDimensionResponse;
 exports.SetRemoteTrackPublicationQualityRequest = SetRemoteTrackPublicationQualityRequest;
 exports.SetRemoteTrackPublicationQualityResponse = SetRemoteTrackPublicationQualityResponse;
+exports.SetRemoteTrackPublicationFecProtectionRequest = SetRemoteTrackPublicationFecProtectionRequest;
+exports.SetRemoteTrackPublicationFecProtectionResponse = SetRemoteTrackPublicationFecProtectionResponse;

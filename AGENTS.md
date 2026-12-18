@@ -157,6 +157,7 @@ A crate with no such table is not feature-checked at all. Today twelve crates ar
 ## Documenting changes
 
 - Releases are managed by [_verwalter_](https://github.com/livekit/verwalter), configured in `verwalter.toml`
+- The release steps and the recovery commands are in [`RELEASING.md`](RELEASING.md)
 - Every PR that changes a crate needs a changeset; a PR that needs no release takes the `internal` label instead
 - Write the changeset with `verwalter changeset --level <patch|minor|major>` or create it manually in `/.changeset`
 - List only the crates whose own behavior changed
@@ -169,4 +170,5 @@ A crate with no such table is not feature-checked at all. Today twelve crates ar
   - Do not add the PR number or the author: verwalter adds both to the changelog entry
   - Keep it to a sentence or two written for someone reading the release notes; rationale, alternatives, and migration detail belong in the PR description
 - Never edit a version or the release PR (`release/main`) by hand; a push to `main` regenerates it
+- Never merge the release PR yourself. If you want to cut a new release, ask the human user to do it for you by manually merging the release PR, therefore strictly confirming the intention.
 - A new published workspace crate needs its directory in `[workspace] members` of `verwalter.toml`; the changeset check fails the PR until it is there

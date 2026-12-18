@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use super::super::media::{LocalAudioTrack, LocalVideoTrack};
 use super::super::media_frames::{AudioFrame, VideoFrame, VideoPixelFormat};
 use super::super::publications::PublicationCommands;
 use super::*;

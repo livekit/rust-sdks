@@ -369,6 +369,45 @@ dependencies = [
 ]
 
 [[package]]
+name = "asn1-rs"
+version = "0.7.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b7f43a50ac4fdca5df8e885c21b835997f0a1cdee65494a6847694a98652d9d8"
+dependencies = [
+ "asn1-rs-derive",
+ "asn1-rs-impl",
+ "displaydoc",
+ "nom 7.1.3",
+ "num-traits",
+ "rusticata-macros",
+ "thiserror 2.0.19",
+ "time",
+]
+
+[[package]]
+name = "asn1-rs-derive"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3109e49b1e4909e9db6515a30c633684d68cdeaa252f215214cb4fa1a5bfee2c"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+ "synstructure",
+]
+
+[[package]]
+name = "asn1-rs-impl"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7b18050c2cd6fe86c3a76584ef5e0baf286d038cda203eb6223df2cc413565f7"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "async-compat"
 version = "0.2.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -669,6 +708,9 @@ name = "bit-vec"
 version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b71798fca2c1fe1086445a7258a4bc81e6e49dcd24c8d0dd9a1e57395b603f51"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "bit_field"
@@ -1644,6 +1686,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "der-parser"
+version = "10.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "07da5016415d5a3c4dd39b11ed26f915f52fc4e0dc197d87908bc916e51bc1a6"
+dependencies = [
+ "asn1-rs",
+ "displaydoc",
+ "nom 7.1.3",
+ "num-bigint",
+ "num-traits",
+ "rusticata-macros",
+]
+
+[[package]]
 name = "deranged"
 version = "0.5.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2091,6 +2147,20 @@ name = "fearless_simd"
 version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b97b65636e5b9ef369943878ac74335ba1c55c1cb6adbf1e2c293c624248d693"
+
+[[package]]
+name = "fec_test"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "env_logger 0.11.11",
+ "futures",
+ "livekit",
+ "livekit-api",
+ "log",
+ "tokio",
+]
 
 [[package]]
 name = "filetime"
@@ -3645,7 +3715,7 @@ dependencies = [
 
 [[package]]
 name = "libwebrtc"
-version = "0.4.2"
+version = "0.5.1"
 dependencies = [
  "cxx",
  "env_logger 0.11.11",
@@ -3762,7 +3832,7 @@ checksum = "11d3d7f243d5c5a8b9bb5d6dd2b1602c0cb0b9db1621bafc7ed66e35ff9fe092"
 
 [[package]]
 name = "livekit"
-version = "0.12.2"
+version = "0.14.0"
 dependencies = [
  "anyhow",
  "bmrng",
@@ -3797,7 +3867,7 @@ dependencies = [
 
 [[package]]
 name = "livekit-api"
-version = "0.12.0"
+version = "0.12.2"
 dependencies = [
  "async-trait",
  "base64 0.21.7",
@@ -3826,7 +3896,7 @@ dependencies = [
 
 [[package]]
 name = "livekit-capture"
-version = "0.3.2"
+version = "0.3.4"
 dependencies = [
  "bytes",
  "chrono",
@@ -3845,7 +3915,7 @@ dependencies = [
 
 [[package]]
 name = "livekit-common"
-version = "0.2.1"
+version = "0.2.3"
 dependencies = [
  "bytes",
  "livekit-protocol",
@@ -3854,7 +3924,7 @@ dependencies = [
 
 [[package]]
 name = "livekit-data-stream"
-version = "0.3.1"
+version = "0.3.3"
 dependencies = [
  "async-compression",
  "bmrng",
@@ -3877,7 +3947,7 @@ dependencies = [
 
 [[package]]
 name = "livekit-datatrack"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -3899,7 +3969,7 @@ dependencies = [
 
 [[package]]
 name = "livekit-ffi"
-version = "0.17.0"
+version = "0.19.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -3943,7 +4013,7 @@ dependencies = [
 
 [[package]]
 name = "livekit-net"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "async-trait",
  "base64 0.21.7",
@@ -3952,8 +4022,10 @@ dependencies = [
  "futures-util",
  "http 1.4.2",
  "log",
+ "rcgen",
  "reqwest 0.12.28",
  "rustls-native-certs",
+ "tempfile",
  "tokio",
  "tokio-rustls",
  "tokio-tungstenite",
@@ -3963,7 +4035,7 @@ dependencies = [
 
 [[package]]
 name = "livekit-protocol"
-version = "0.10.0"
+version = "0.12.0"
 dependencies = [
  "pbjson",
  "pbjson-types",
@@ -3980,7 +4052,7 @@ dependencies = [
 
 [[package]]
 name = "livekit-rpc"
-version = "0.4.1"
+version = "0.4.3"
 dependencies = [
  "bytes",
  "chrono",
@@ -3997,7 +4069,7 @@ dependencies = [
 
 [[package]]
 name = "livekit-session"
-version = "0.0.0"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4015,7 +4087,7 @@ dependencies = [
 
 [[package]]
 name = "livekit-signaling"
-version = "0.4.0"
+version = "0.4.2"
 dependencies = [
  "async-trait",
  "base64 0.21.7",
@@ -4040,7 +4112,7 @@ dependencies = [
 
 [[package]]
 name = "livekit-telemetry"
-version = "0.3.1"
+version = "0.3.3"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -4061,7 +4133,7 @@ dependencies = [
 
 [[package]]
 name = "livekit-token"
-version = "0.6.0"
+version = "0.6.2"
 dependencies = [
  "hmac",
  "jsonwebtoken",
@@ -4075,7 +4147,7 @@ dependencies = [
 
 [[package]]
 name = "livekit-token-source"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "async-trait",
  "base64 0.21.7",
@@ -5202,6 +5274,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "oid-registry"
+version = "0.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "12f40cff3dde1b6087cc5d5f5d4d65712f34016a03ed60e9c08dcc392736b5b7"
+dependencies = [
+ "asn1-rs",
+]
+
+[[package]]
 name = "once_cell"
 version = "1.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5473,6 +5554,16 @@ name = "peeking_take_while"
 version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "19b17cddbe7ec3f8bc800887bab5e717348c95ea2ca0b1bf0837fb964dc67099"
+
+[[package]]
+name = "pem"
+version = "4.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d354a98a3d1251555de99e8fdd8afda05573c31b82f59063a7b0a29b5527f120"
+dependencies = [
+ "base64 0.23.1",
+ "serde_core",
+]
 
 [[package]]
 name = "peniko"
@@ -6181,6 +6272,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "rcgen"
+version = "0.14.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "583c44c2a24fa99b42f798a62fb22a13ec819d1d381d58a424453ebfda8e724e"
+dependencies = [
+ "pem",
+ "ring",
+ "rustls-pki-types",
+ "time",
+ "x509-parser",
+ "yasna",
+]
+
+[[package]]
 name = "read-fonts"
 version = "0.39.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6482,6 +6587,15 @@ dependencies = [
  "primal-check",
  "strength_reduce",
  "transpose",
+]
+
+[[package]]
+name = "rusticata-macros"
+version = "4.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "faf0c4a6ece9950b9abdb62b1cfcf2a68b3b67a10ba445b3bb85be2a293d0632"
+dependencies = [
+ "nom 7.1.3",
 ]
 
 [[package]]
@@ -8172,7 +8286,7 @@ dependencies = [
 [[package]]
 name = "uniffi-dart"
 version = "0.2.1+v0.31.2"
-source = "git+https://github.com/Uniffi-Dart/uniffi-dart?rev=304bae0604c4735d130b989a3708b5f01a343430#304bae0604c4735d130b989a3708b5f01a343430"
+source = "git+https://github.com/Uniffi-Dart/uniffi-dart?rev=dde1fa08016286c3060fa8315a75b50934c3267c#dde1fa08016286c3060fa8315a75b50934c3267c"
 dependencies = [
  "anyhow",
  "camino",
@@ -8290,7 +8404,7 @@ dependencies = [
 [[package]]
 name = "uniffi_dart_macro"
 version = "0.2.1+v0.31.2"
-source = "git+https://github.com/Uniffi-Dart/uniffi-dart?rev=304bae0604c4735d130b989a3708b5f01a343430#304bae0604c4735d130b989a3708b5f01a343430"
+source = "git+https://github.com/Uniffi-Dart/uniffi-dart?rev=dde1fa08016286c3060fa8315a75b50934c3267c#dde1fa08016286c3060fa8315a75b50934c3267c"
 dependencies = [
  "futures",
  "proc-macro2",
@@ -8865,7 +8979,7 @@ dependencies = [
 
 [[package]]
 name = "webrtc-sys"
-version = "0.3.55"
+version = "0.4.1"
 dependencies = [
  "cc",
  "cxx",
@@ -8878,7 +8992,7 @@ dependencies = [
 
 [[package]]
 name = "webrtc-sys-build"
-version = "0.3.21"
+version = "0.3.22"
 dependencies = [
  "anyhow",
  "fs2",
@@ -9618,6 +9732,24 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ea6fc2961e4ef194dcbfe56bb845534d0dc8098940c7e5c012a258bfec6701bd"
 
 [[package]]
+name = "x509-parser"
+version = "0.18.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d43b0f71ce057da06bc0851b23ee24f3f86190b07203dd8f567d0b706a185202"
+dependencies = [
+ "asn1-rs",
+ "data-encoding",
+ "der-parser",
+ "lazy_static",
+ "nom 7.1.3",
+ "oid-registry",
+ "ring",
+ "rusticata-macros",
+ "thiserror 2.0.19",
+ "time",
+]
+
+[[package]]
 name = "xattr"
 version = "1.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9663,6 +9795,16 @@ name = "y4m"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7a5a4b21e1a62b67a2970e6831bc091d7b87e119e7f9791aef9702e3bef04448"
+
+[[package]]
+name = "yasna"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b5f6765e852b9b4dc8e2a76843e4d64d1cea8e79bcde0b6901aea8e7c7f08282"
+dependencies = [
+ "bit-vec 0.9.1",
+ "time",
+]
 
 [[package]]
 name = "yoke"

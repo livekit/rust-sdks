@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.12.0
+
+### Minor Changes
+
+- AgentDB wire exec, query and batch requests and column batches of 1 KiB or more may travel zstd-compressed, as a `CompressedRequest` or `CompressedAnswer` in the new `zstd` member of `ClientMessage` and `ServerMessage`, with `request_id` kept on the outer message. - [#1790](https://github.com/livekit/rust-sdks/pull/1790) ([@theomonnom](https://github.com/theomonnom))
+- Update the protocol to 1.56.0, which adds `last_pong_timestamp` to `JoinRequest` and `StartSession`, sensitive-input messages for SIP and connectors, v2 auto-egress configuration, a weighted agent split in SIP dispatch rules, join report fields on `JobState`, and `metadata` on `DataPacket`. - [#1805](https://github.com/livekit/rust-sdks/pull/1805) ([@lukasIO](https://github.com/lukasIO))
+
+## 0.11.0
+
+### Minor Changes
+
+- Negotiate FlexFEC for every published video track and choose send-side protection per track with a mode (disabled, adaptive, fixed, or minimum) and a level (low, medium, or high) that mirror `FECProtection` in the LiveKit protocol, applied through the new `RtpParameters::fec_protection` sender policy; simulcast tracks do not negotiate FlexFEC. - [#1424](https://github.com/livekit/rust-sdks/pull/1424) ([@chenosaurus](https://github.com/chenosaurus))
+
 ## 0.10.0
 
 ### Minor Changes

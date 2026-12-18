@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.3.3
+
+### Patch Changes
+
+- Updated dependencies: livekit-net@0.2.1, livekit-protocol@0.12.0
+
+## 0.3.2
+
+### Patch Changes
+
+- Updated dependencies: livekit-protocol@0.11.0
+
 ## 0.3.1
 
 ### Patch Changes

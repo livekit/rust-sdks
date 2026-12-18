@@ -62,6 +62,8 @@ pub use self::{
     e2ee::{manager::E2eeManager, E2eeOptions},
     participant::{ClientCapability, ParticipantKind, ParticipantKindDetail, ParticipantState},
 };
+#[cfg(feature = "__lk-e2e-test")]
+pub use crate::rtc_engine::HoldSignalCloses;
 pub use crate::rtc_engine::SimulateScenario;
 use crate::{
     e2ee::data_track::{DataTrackDecryptionProvider, DataTrackEncryptionProvider},
@@ -451,6 +453,8 @@ impl RoomDataStreamOptions {
 pub struct RoomOptions {
     pub auto_subscribe: bool,
     pub adaptive_stream: bool,
+    /// Stops sending what no one subscribes to: simulcast video layers, and the frames of a
+    /// local data track that has no subscribers.
     pub dynacast: bool,
     // TODO: link to encryption docs in deprecation notice once available
     #[deprecated(note = "Use `encryption` field instead")]
@@ -657,11 +661,28 @@ impl Drop for CloseOnDrop {
 }
 
 impl Room {
-    /// Picks the best region of a LiveKit Cloud project before [`Room::connect`], so that the
-    /// next connect to `url` dials that region directly. Does nothing for other URLs.
+    /// Prepares the next [`Room::connect`] to `url`, so that it skips work it would otherwise
+    /// wait for.
     ///
-    /// The region list is refreshed in the background until that connect, until a later
-    /// `prepare_connection` to the same project, or until `token` expires.
+    /// For a LiveKit Cloud project, picks the best region, so that the connect dials that
+    /// region directly. The region list is refreshed in the background until that connect,
+    /// until a later `prepare_connection` to the same project, or until `token` expires.
+    ///
+    /// Then opens the TCP and TLS connection that the connect's signal WebSocket uses, to that
+    /// region or to `url`. The connect sends its WebSocket upgrade on it at once, when it runs on
+    /// the same Tokio runtime. No URL gets this when a proxy is set.
+    ///
+    /// One connection is kept per process. A later `prepare_connection` closes the earlier
+    /// connection at once, also while its own region lookup or connection setup is still
+    /// pending. A connect takes the connection only within 30 s of this call, checked on both the
+    /// monotonic and the wall clock. An untaken connection closes on a monotonic timer that needs
+    /// the Tokio runtime to run, so in a suspended process it can close later.
+    ///
+    /// A `wss` URL gets this only when `rustls-tls-native-roots` is the only TLS feature enabled
+    /// on `livekit-net` and no crate in the build enables the `native-tls` feature of
+    /// `tokio-tungstenite`. Otherwise this skips the connection, and the connect is unchanged.
+    /// The prepared connection uses the SDK's rustls with the platform's native roots, from
+    /// `rustls-native-certs`, which reads `SSL_CERT_FILE` when it is set.
     ///
     /// Best effort: a failure is logged, and the next connect starts at `url` as usual.
     pub async fn prepare_connection(url: &str, token: &str) {
@@ -670,8 +691,12 @@ impl Room {
         }
     }
 
-    /// Undoes [`Room::prepare_connection`] for `url`: stops its background refresh, and the next
-    /// connect to `url` starts at `url`.
+    /// Undoes [`Room::prepare_connection`] for `url`: stops its background refresh, so the next
+    /// connect to `url` starts at `url`. Also keeps a socket from being parked: the prepared
+    /// connection is closed, whichever URL it is for, because the process keeps one, and a
+    /// `prepare_connection` that began before this call parks nothing. A TLS handshake in flight
+    /// is not stopped: it ends within 3 s, and its connection is then closed. A region lookup in
+    /// flight is not stopped either: its refresh still starts when it ends, as before.
     pub fn cancel_prepared_connection(url: &str) {
         RegionUrlProvider::cancel_prepared(url);
     }
@@ -1119,6 +1144,32 @@ impl Room {
         self.inner.rtc_engine.drop_disconnected_updates(enabled);
     }
 
+    /// Test-only: hold back every signal close from now on, so it reaches the engine late.
+    /// See [`HoldSignalCloses`].
+    #[cfg(feature = "__lk-e2e-test")]
+    pub fn hold_signal_closes(&self, until: HoldSignalCloses) {
+        self.inner.rtc_engine.hold_signal_closes(until);
+    }
+
+    /// Test-only: how many signal closes are held.
+    #[cfg(feature = "__lk-e2e-test")]
+    pub fn held_signal_close_count(&self) -> usize {
+        self.inner.rtc_engine.held_signal_close_count()
+    }
+
+    /// Test-only: deliver the held signal closes now and stop holding.
+    #[cfg(feature = "__lk-e2e-test")]
+    pub fn release_held_signal_closes(&self) {
+        self.inner.rtc_engine.release_held_signal_closes();
+    }
+
+    /// Test-only: act as if the server sent `Leave{action: Resume}`, as it does when it
+    /// moves the participant to another server.
+    #[cfg(feature = "__lk-e2e-test")]
+    pub fn simulate_server_move(&self) {
+        self.inner.rtc_engine.simulate_server_move();
+    }
+
     /// Test-only: the publisher transport's current connection state. Lets a test assert
     /// that teardown really closed the transport, rather than inferring it from room-level
     /// state that can reach `Disconnected` while the transport is still open.
@@ -1257,7 +1308,6 @@ impl RoomSession {
         loop {
             tokio::select! {
                 Some(event) = engine_events.recv() => {
-                    let debug = format!("{:?}", event);
                     let inner = self.clone();
                     let (tx, rx) = oneshot::channel();
                     let task = tokio::spawn(async move {
@@ -1271,7 +1321,7 @@ impl RoomSession {
                     tokio::select! {
                         _ = rx => {},
                         _ = tokio::time::sleep(Duration::from_secs(10)) => {
-                            log::error!("engine_event is taking too much time: {}", debug);
+                            log::error!("engine_event is taking too much time");
                         }
                     }
 
@@ -1411,6 +1461,12 @@ impl RoomSession {
                 }
             }
             EngineEvent::LocalDataTrackInput(event) => {
+                if !self.options.dynacast
+                    && matches!(event, dt::local::InputEvent::SfuDemandUpdate(_))
+                {
+                    // without dynacast, local data tracks keep sending whatever the demand
+                    return Ok(());
+                }
                 _ = self.local_dt_input.send(event);
             }
             EngineEvent::RemoteDataTrackInput(event) => {

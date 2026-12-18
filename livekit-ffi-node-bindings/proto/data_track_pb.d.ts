@@ -685,6 +685,57 @@ export declare class LocalDataTrackIsPublishedResponse extends Message<LocalData
 }
 
 /**
+ * Checks if the track may have subscribers. False once the SFU has reported that no
+ * participant subscribes to the track (data track dynacast): pushed frames are then dropped.
+ *
+ * @generated from message livekit.proto.LocalDataTrackHasSubscribersRequest
+ */
+export declare class LocalDataTrackHasSubscribersRequest extends Message<LocalDataTrackHasSubscribersRequest> {
+  /**
+   * @generated from field: required uint64 track_handle = 1;
+   */
+  trackHandle?: bigint;
+
+  constructor(data?: PartialMessage<LocalDataTrackHasSubscribersRequest>);
+
+  static readonly runtime: typeof proto2;
+  static readonly typeName = "livekit.proto.LocalDataTrackHasSubscribersRequest";
+  static readonly fields: FieldList;
+
+  static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): LocalDataTrackHasSubscribersRequest;
+
+  static fromJson(jsonValue: JsonValue, options?: Partial<JsonReadOptions>): LocalDataTrackHasSubscribersRequest;
+
+  static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): LocalDataTrackHasSubscribersRequest;
+
+  static equals(a: LocalDataTrackHasSubscribersRequest | PlainMessage<LocalDataTrackHasSubscribersRequest> | undefined, b: LocalDataTrackHasSubscribersRequest | PlainMessage<LocalDataTrackHasSubscribersRequest> | undefined): boolean;
+}
+
+/**
+ * @generated from message livekit.proto.LocalDataTrackHasSubscribersResponse
+ */
+export declare class LocalDataTrackHasSubscribersResponse extends Message<LocalDataTrackHasSubscribersResponse> {
+  /**
+   * @generated from field: required bool has_subscribers = 1;
+   */
+  hasSubscribers?: boolean;
+
+  constructor(data?: PartialMessage<LocalDataTrackHasSubscribersResponse>);
+
+  static readonly runtime: typeof proto2;
+  static readonly typeName = "livekit.proto.LocalDataTrackHasSubscribersResponse";
+  static readonly fields: FieldList;
+
+  static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): LocalDataTrackHasSubscribersResponse;
+
+  static fromJson(jsonValue: JsonValue, options?: Partial<JsonReadOptions>): LocalDataTrackHasSubscribersResponse;
+
+  static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): LocalDataTrackHasSubscribersResponse;
+
+  static equals(a: LocalDataTrackHasSubscribersResponse | PlainMessage<LocalDataTrackHasSubscribersResponse> | undefined, b: LocalDataTrackHasSubscribersResponse | PlainMessage<LocalDataTrackHasSubscribersResponse> | undefined): boolean;
+}
+
+/**
  * Unpublishes the track.
  *
  * @generated from message livekit.proto.LocalDataTrackUnpublishRequest

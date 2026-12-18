@@ -31,12 +31,14 @@ use std::time::Duration;
 
 use anyhow::{anyhow, bail, Result};
 use futures_util::StreamExt;
+use livekit::e2ee::key_provider::{KeyProvider, KeyProviderOptions};
+use livekit::e2ee::EncryptionType;
 use livekit::options::TrackPublishOptions;
 use livekit::prelude::*;
 use livekit::webrtc::audio_source::native::NativeAudioSource;
 use livekit::webrtc::prelude::{AudioSourceOptions, RtcVideoSource, VideoResolution};
 use livekit::webrtc::video_source::native::NativeVideoSource;
-use livekit::{SendTextOptions, StreamReader, StreamTextOptions, StreamWriter};
+use livekit::{E2eeOptions, SendTextOptions, StreamReader, StreamTextOptions, StreamWriter};
 use livekit_session::*;
 use tokio::time::timeout;
 
@@ -383,6 +385,60 @@ async fn timed_out_agent_keeps_its_audio_track() -> Result<()> {
     assert_eq!(state.agent.audio_track().map(RemoteAudioTrack::sid), Some(microphone.sid()));
     drop(state);
 
+    session.end().await;
+    Ok(())
+}
+
+/// Whether the session's room encrypts its media and its data packets.
+fn encryption_enabled(session: &Session) -> Result<bool> {
+    let room = session.room().ok_or_else(|| anyhow!("no room"))?;
+    let e2ee_manager = room.e2ee_manager();
+    assert_eq!(e2ee_manager.enabled(), e2ee_manager.is_dc_encryption_enabled());
+    Ok(e2ee_manager.enabled())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn encryption_toggles_and_each_start_begins_encrypted() -> Result<()> {
+    let env = TestEnv::new();
+    let key_provider =
+        KeyProvider::with_shared_key(KeyProviderOptions::default(), b"shared-key".to_vec());
+    let mut room_options = RoomOptions::default();
+    room_options.encryption =
+        Some(E2eeOptions { key_provider, encryption_type: EncryptionType::Gcm });
+    let session =
+        Session::new(text_options(env.user_source(false)).with_room_options(room_options));
+
+    session.start().await?;
+    assert!(encryption_enabled(&session)?);
+    session.set_encryption_enabled(false)?;
+    assert!(!encryption_enabled(&session)?);
+    session.set_encryption_enabled(true)?;
+    assert!(encryption_enabled(&session)?);
+    session.set_encryption_enabled(false)?;
+
+    session.end().await;
+    assert!(matches!(
+        session.set_encryption_enabled(true),
+        Err(EncryptionToggleError::NotConnected)
+    ));
+
+    session.start().await?;
+    assert!(encryption_enabled(&session)?);
+    session.end().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn encryption_toggle_without_encryption_fails() -> Result<()> {
+    let env = TestEnv::new();
+    let session = Session::new(text_options(env.user_source(false)));
+
+    session.start().await?;
+    assert!(matches!(
+        session.set_encryption_enabled(true),
+        Err(EncryptionToggleError::NotConfigured)
+    ));
+    assert!(!encryption_enabled(&session)?);
     session.end().await;
     Ok(())
 }

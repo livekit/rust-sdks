@@ -278,11 +278,12 @@ mod permissions {
         pub agent: bool,
         pub can_subscribe_metrics: bool,
         pub can_manage_agent_session: bool,
+        /// Raw `SensitivityClass` values, kept as they are like `can_publish_sources`.
+        pub can_receive_sensitive_data: Vec<i32>,
     }
 }
 pub use permissions::ParticipantPermission;
 
-/// Associates original core objects for ordered membership and instance-validated commands.
 /// The exported form of the core `RoomEvent`, plus `RpcRequested`.
 // Not a remote declaration of `RoomEvent`: such a declaration needs a converter for each
 // field of each variant, and these core fields have none.

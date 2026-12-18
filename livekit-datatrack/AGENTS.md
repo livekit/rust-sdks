@@ -33,3 +33,4 @@
 - Consequently:
   - The `proto` modules are the sole import sites for `livekit_protocol`
   - New wire conversions go there and `livekit_protocol` must not be referenced anywhere else
+- The `packet` module is deliberately private; packet structure, packetization/depacketization, etc. are internal implementation details that should never leak outside this crate
