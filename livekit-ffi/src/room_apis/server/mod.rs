@@ -111,7 +111,7 @@ pub const WORKER_THREADS_ENV: &str = "LIVEKIT_FFI_WORKER_THREADS";
 /// Tokio's own override, read by `Builder::build` whenever the builder leaves the worker
 /// count unset. Honoured as-is so that deployments already relying on it keep the count
 /// they asked for, including counts below [`MIN_WORKER_THREADS`].
-const TOKIO_WORKER_THREADS_ENV: &str = "TOKIO_WORKER_THREADS";
+pub(crate) const TOKIO_WORKER_THREADS_ENV: &str = "TOKIO_WORKER_THREADS";
 
 /// The fewest workers the general-purpose runtime starts with when nothing overrides it.
 ///
@@ -211,18 +211,28 @@ fn resolve_worker_threads(
     WorkerThreads { count: Some(count), source, warning }
 }
 
+/// Builds the general-purpose runtime from the environment, and reports how its worker
+/// count was chosen.
+///
+/// Separate from [`FfiServer::default`] so that a test can exercise the environment it
+/// reads in a child process, where setting a variable is safe and tokio's refusal to start
+/// is observable as an exit status.
+fn build_general_runtime() -> (tokio::runtime::Runtime, WorkerThreads) {
+    let workers = resolve_worker_threads(
+        std::env::var_os(WORKER_THREADS_ENV).as_deref(),
+        std::env::var_os(TOKIO_WORKER_THREADS_ENV).as_deref(),
+        std::thread::available_parallelism().map_or(1, |n| n.get()),
+    );
+    let mut builder = tokio::runtime::Builder::new_multi_thread();
+    if let Some(count) = workers.count {
+        builder.worker_threads(count);
+    }
+    (builder.enable_all().build().unwrap(), workers)
+}
+
 impl Default for FfiServer {
     fn default() -> Self {
-        let workers = resolve_worker_threads(
-            std::env::var_os(WORKER_THREADS_ENV).as_deref(),
-            std::env::var_os(TOKIO_WORKER_THREADS_ENV).as_deref(),
-            std::thread::available_parallelism().map_or(1, |n| n.get()),
-        );
-        let mut builder = tokio::runtime::Builder::new_multi_thread();
-        if let Some(count) = workers.count {
-            builder.worker_threads(count);
-        }
-        let async_runtime = builder.enable_all().build().unwrap();
+        let (async_runtime, workers) = build_general_runtime();
 
         // Dedicated single-threaded runtime for audio capture
         // This ensures audio tasks never compete with other operations

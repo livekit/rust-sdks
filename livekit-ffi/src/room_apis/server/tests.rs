@@ -532,6 +532,52 @@ mod worker_threads {
         assert!(both.warning.is_some(), "the ignored override is still reported");
     }
 
+    /// The decisions above only matter if leaving the count unset really does hand the
+    /// value back to tokio. Each case runs in a child process: setting an environment
+    /// variable is safe there, and tokio's refusal to start shows up as an exit status.
+    #[test]
+    fn tokio_still_refuses_to_start_on_a_value_it_cannot_use() {
+        for (value, starts) in
+            [("4", true), ("", false), ("   ", false), ("0", false), ("x", false)]
+        {
+            assert_eq!(
+                child_builds_runtime(OsStr::new(value)),
+                starts,
+                "TOKIO_WORKER_THREADS={value:?} must {} startup",
+                if starts { "allow" } else { "fail" }
+            );
+        }
+        // Bytes that are not unicode are tokio's to reject as well; reading them as a
+        // `String` here would drop the value and start on the floor instead.
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            assert!(!child_builds_runtime(OsStr::from_bytes(&[0xff])));
+        }
+    }
+
+    /// Whether a child process built the runtime with `TOKIO_WORKER_THREADS` set to `value`.
+    fn child_builds_runtime(value: &OsStr) -> bool {
+        std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([CHILD, "--exact", "--ignored", "--nocapture", "--test-threads=1"])
+            .env(crate::server::TOKIO_WORKER_THREADS_ENV, value)
+            .env_remove(WORKER_THREADS_ENV)
+            .output()
+            .expect("the child runs")
+            .status
+            .success()
+    }
+
+    const CHILD: &str =
+        "room_apis::server::tests::worker_threads::child_builds_the_general_runtime";
+
+    #[test]
+    #[ignore = "spawned by tokio_still_refuses_to_start_on_a_value_it_cannot_use"]
+    fn child_builds_the_general_runtime() {
+        let (runtime, _) = crate::server::build_general_runtime();
+        drop(runtime);
+    }
+
     /// Tokio refuses to start on a value it cannot use, and that stays its decision:
     /// treating one as absent here would turn a startup failure into a silent default.
     #[test]
