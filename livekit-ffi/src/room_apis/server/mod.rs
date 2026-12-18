@@ -37,6 +37,7 @@ use crate::{proto, proto::FfiEvent, FfiError, FfiHandleId, FfiResult, INVALID_HA
 pub mod audio_plugin;
 pub mod audio_source;
 pub mod audio_stream;
+pub mod callback_stats;
 #[cfg(feature = "capture")]
 pub mod capture;
 pub mod colorcvt;
@@ -372,8 +373,27 @@ impl FfiServer {
             .as_ref()
             .map_or_else(|| Err(FfiError::NotConfigured), |c| Ok(c.callback_fn.clone()))?;
 
+        // The callback runs inline, on whichever runtime worker got here, and returns only
+        // when the client is done with the event. Timing it is the only way to see that a
+        // worker is blocked in the client rather than running the room.
+        let _in_flight = callback_stats::InFlight::enter(callback_stats::EventKind::of(&message));
         cb(proto::FfiEvent { message: Some(message) });
         Ok(())
+    }
+
+    /// The worker count of [`Self::async_runtime`], for the stats snapshot.
+    pub fn worker_threads(&self) -> usize {
+        self.async_runtime.metrics().num_workers()
+    }
+
+    /// Sets the lowest level forwarded to the client.
+    pub fn set_forward_log_level(&self, level: log::LevelFilter) {
+        self.logger.set_forward_level(level);
+    }
+
+    /// A snapshot of the log forwarding path, for the stats snapshot.
+    pub fn log_forward_stats(&self) -> logger::LogForwardStats {
+        self.logger.stats()
     }
 
     pub fn next_id(&self) -> FfiHandleId {

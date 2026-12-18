@@ -203,3 +203,79 @@ pub mod android {
         livekit::webrtc::android::initialize_android_context(&vm, &context)
     }
 }
+
+/// Sets the lowest level forwarded to the callback, by name: `off`, `error`, `warn`,
+/// `info`, `debug` or `trace`, matched without regard to case.
+///
+/// Additive rather than a parameter on [`livekit_ffi_initialize`], whose signature is
+/// already depended on by every binding built against this ABI. A client that never calls
+/// this keeps forwarding everything, which is what it got before.
+///
+/// Filtering here instead of after delivery is what makes it worth doing: a record that
+/// does not pass is never formatted, never crosses the ABI and never occupies the
+/// callback, where a client filtering on its own side has already paid for all three.
+///
+/// Returns whether `level` was recognised; an unrecognised one leaves the level unchanged.
+///
+/// # Safety
+///
+/// `level` must be a valid, NUL-terminated C string.
+#[no_mangle]
+pub unsafe extern "C" fn livekit_ffi_set_log_level(level: *const c_char) -> bool {
+    if level.is_null() {
+        return false;
+    }
+    let Ok(level) = CStr::from_ptr(level).to_str() else { return false };
+    let Ok(level) = level.trim().parse::<log::LevelFilter>() else { return false };
+    FFI_SERVER.set_forward_log_level(level);
+    true
+}
+
+/// Writes a snapshot of the forwarding path into `buf` as JSON, and returns the number of
+/// bytes it needs.
+///
+/// A return value above `cap` means nothing was written and the call should be repeated
+/// with a buffer that size. `buf` may be null when `cap` is 0, to ask for the size alone.
+///
+/// Reporting this through the forwarded logger would be useless: a log record is delivered
+/// by the same callback these numbers describe, so it arrives late by exactly the amount
+/// worth knowing about. The fields are `worker_threads`, `in_flight` (callbacks entered
+/// and not yet returned), `log_backlog`, `log_dropped`, and per event kind the number of
+/// `calls` with their `total_us` and `max_us`.
+///
+/// # Safety
+///
+/// `buf` must be writable for `cap` bytes, or null when `cap` is 0.
+#[no_mangle]
+pub unsafe extern "C" fn livekit_ffi_runtime_stats(buf: *mut u8, cap: usize) -> usize {
+    let callbacks = server::callback_stats::snapshot();
+    let logs = FFI_SERVER.log_forward_stats();
+    let kinds = callbacks
+        .kinds
+        .iter()
+        .map(|k| {
+            format!(
+                "\"{}\":{{\"calls\":{},\"total_us\":{},\"max_us\":{}}}",
+                k.kind.as_str(),
+                k.calls,
+                k.total_us,
+                k.max_us
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    let json = format!(
+        "{{\"worker_threads\":{},\"in_flight\":{},\"log_backlog\":{},\"log_dropped\":{},{}}}",
+        FFI_SERVER.worker_threads(),
+        callbacks.in_flight,
+        logs.backlog,
+        logs.dropped,
+        kinds
+    );
+
+    let bytes = json.as_bytes();
+    if bytes.len() <= cap && !buf.is_null() {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf, bytes.len());
+    }
+    bytes.len()
+}
