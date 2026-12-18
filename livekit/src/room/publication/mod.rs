@@ -15,7 +15,7 @@
 use std::sync::Arc;
 
 use crate::{
-    observation::{ChangeSignal, Changes, Observed},
+    observation::{Changes, Observed},
     options::TrackPublishOptions,
 };
 use libwebrtc::enum_dispatch;
@@ -111,21 +111,17 @@ impl TrackPublication {
     /// The changes of [`Self::values`] and [`Self::track`], for one reader. It ends when
     /// the publication ended.
     pub fn changes(&self) -> Changes {
-        self.observation_inner().signal.changes()
+        self.observation_inner().info.changes()
     }
 
     /// Whether this publication ended: it was unpublished or replaced, or its participant
     /// left. An ended publication ignores commands.
     pub fn is_ended(&self) -> bool {
-        self.observation_inner().signal.is_terminal()
+        self.observation_inner().info.is_terminal()
     }
 
     pub(crate) fn finish_observation(&self) {
-        let inner = self.observation_inner();
-        let info = inner.info.read();
-        let changed = inner.signal.mark_finished();
-        drop(info);
-        drop(changed);
+        self.observation_inner().info.finish(());
     }
 
     #[allow(dead_code)]
@@ -173,7 +169,6 @@ struct PublicationEvents {
 }
 
 pub(super) struct TrackPublicationInner {
-    signal: Arc<ChangeSignal>,
     info: Observed<PublicationInfo>,
     events: Arc<PublicationEvents>,
 }
@@ -192,7 +187,6 @@ pub(super) fn new_inner(
     info: proto::TrackInfo,
     track: Option<Track>,
 ) -> Arc<TrackPublicationInner> {
-    let signal = Arc::new(ChangeSignal::default());
     let info = PublicationInfo {
         desired: None,
         allowed: None,
@@ -220,11 +214,7 @@ pub(super) fn new_inner(
             .collect(),
     };
 
-    Arc::new(TrackPublicationInner {
-        info: Observed::new(info, &signal),
-        signal,
-        events: Default::default(),
-    })
+    Arc::new(TrackPublicationInner { info: Observed::new(info), events: Default::default() })
 }
 
 pub(super) fn update_info(
@@ -233,7 +223,7 @@ pub(super) fn update_info(
     new_info: proto::TrackInfo,
 ) -> Option<bool> {
     let mut info = inner.info.write();
-    if inner.signal.is_terminal() {
+    if inner.info.is_terminal() {
         return None;
     }
     // Remote mute transitions must use the value replaced by this same write.
@@ -266,7 +256,7 @@ pub(super) fn set_track(
     track: Option<Track>,
 ) {
     let mut info = inner.info.write();
-    if inner.signal.is_terminal() {
+    if inner.info.is_terminal() {
         return;
     }
     let previous = info.track.clone();

@@ -25,6 +25,9 @@
 //! For local cancellation tests, use `livekit-ffi/tests/native-room-server.yaml`
 //! as described in its README: loopback signaling alone does not constrain ICE.
 
+use livekit::track::LocalVideoTrack as CoreLocalVideoTrack;
+use livekit::RoomError as CoreRoomError;
+use livekit::RoomOptions as CoreRoomOptions;
 use std::{
     collections::HashMap,
     future::Future,
@@ -39,8 +42,8 @@ use std::{
 use livekit_token::{AccessToken, VideoGrants};
 
 use super::{
-    core_objects::{Observe, ParticipantView, RoomView},
-    *,
+    core_objects::{Observe, ParticipantView},
+    Changes, RoomError, RoomEvent, RoomOptions, RpcError, *,
 };
 
 const LIMIT: Duration = Duration::from_secs(20);
@@ -95,9 +98,9 @@ fn wait_until(mut done: impl FnMut() -> bool) -> bool {
     true
 }
 
-fn connect_options() -> FfiRoomOptions {
+fn connect_options() -> RoomOptions {
     // This bounds signaling, not the core's separate ICE establishment wait.
-    FfiRoomOptions {
+    RoomOptions {
         join_retries: 0,
         connect_timeout: Duration::from_secs(2),
         ..default_room_options()
@@ -105,16 +108,12 @@ fn connect_options() -> FfiRoomOptions {
 }
 
 /// Connects with a cancel object that nobody cancels.
-fn connect(
-    url: String,
-    token: String,
-    options: FfiRoomOptions,
-) -> Result<FfiRoomConnection, FfiRoomError> {
-    block_on(connect_room(url, token, options, FfiCancellation::new()))
+fn connect(url: String, token: String, options: RoomOptions) -> Result<RoomConnection, RoomError> {
+    block_on(connect_room(url, token, options, Cancellation::new()))
 }
 
-fn token_event(token: &str) -> NativeRoomEvent {
-    NativeRoomEvent::TokenRefreshed { token: token.to_owned() }
+fn token_event(token: &str) -> RoomEvent {
+    RoomEvent::TokenRefreshed { token: token.to_owned() }
 }
 
 /// Counts the wakes of a future that a test polls by hand.
@@ -142,11 +141,7 @@ fn connect_failure_reports_the_cause_and_finishes() {
     let error = connect(format!("ws://127.0.0.1:{port}"), "t".into(), connect_options())
         .err()
         .expect("connected to a closed port");
-    assert!(
-        matches!(error, FfiRoomError::Connection { .. } | FfiRoomError::Signal { .. }),
-        "{error:?}"
-    );
-    assert!(!ffi_room_error_is_shutdown(error));
+    assert!(matches!(error, RoomError::Connection { .. } | RoomError::Signal { .. }), "{error:?}");
 }
 
 /// The check of the `room-apis-host-transport` build: with no host client
@@ -160,16 +155,13 @@ fn connect_failure_reports_the_cause_and_finishes() {
 #[cfg(feature = "room-apis-host-transport")]
 #[test]
 fn connect_without_host_transport_is_not_configured() {
-    use super::errors::NativeSignalFailure;
+    use super::errors::SignalFailure;
 
     assert!(!livekit_net::has_ws_client() && !livekit_net::has_http_client());
     let error = connect("ws://127.0.0.1:1".to_owned(), "t".into(), connect_options())
         .err()
         .expect("connected without a transport");
-    assert_eq!(
-        error,
-        FfiRoomError::Signal { failure: NativeSignalFailure::TransportNotConfigured }
-    );
+    assert_eq!(error, RoomError::Signal { failure: SignalFailure::TransportNotConfigured });
 }
 
 // Only with the bundled stack: this test needs a handshake that stays pending
@@ -182,7 +174,7 @@ fn cancel_during_connect_returns_at_once() {
     // answers, so the signal handshake waits for its timeout.
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
     let port = listener.local_addr().expect("addr").port();
-    let cancel = FfiCancellation::new();
+    let cancel = Cancellation::new();
 
     let connecting = {
         let cancel = cancel.clone();
@@ -199,14 +191,13 @@ fn cancel_during_connect_returns_at_once() {
     cancel.cancel();
     let error = connecting.join().expect("connect").expect("connected to a silent listener");
     assert!(started.elapsed() < Duration::from_secs(1), "cancel waited for the connect");
-    assert_eq!(error, FfiRoomError::Cancelled);
-    assert!(ffi_room_error_is_shutdown(error));
+    assert_eq!(error, RoomError::Cancelled);
 
     // The cancel is final for its object: a later connect with it ends before the network.
     let started = Instant::now();
     let url = format!("ws://127.0.0.1:{port}");
     let again = block_on(connect_room(url, "t".into(), connect_options(), cancel)).err();
-    assert_eq!(again, Some(FfiRoomError::Cancelled));
+    assert_eq!(again, Some(RoomError::Cancelled));
     assert!(started.elapsed() < Duration::from_secs(1));
     drop(listener);
 }
@@ -267,13 +258,21 @@ fn token(room: &str, identity: &str) -> String {
     .expect("token")
 }
 
+/// The fields of one `DataReceived` event.
+struct Data {
+    payload: Vec<u8>,
+    topic: Option<String>,
+    kind: DataPacketKind,
+    participant: Option<Arc<Participant>>,
+}
+
 struct Peer {
     identity: String,
     room: Arc<Room>,
-    events: Arc<FfiRoomEvents>,
+    events: Arc<RoomEvents>,
     /// Membership at connect; its participant and publication handles remain live.
-    first: FfiRoomState,
-    seen: Vec<NativeRoomEvent>,
+    remote_participants: Vec<Arc<Participant>>,
+    seen: Vec<RoomEvent>,
 }
 
 impl Peer {
@@ -281,23 +280,32 @@ impl Peer {
         Self::join_options(
             room,
             identity,
-            FfiRoomOptions { connect_timeout: Duration::from_secs(10), ..connect_options() },
+            RoomOptions { connect_timeout: Duration::from_secs(10), ..connect_options() },
         )
     }
 
-    fn join_options(room: &str, identity: &str, options: FfiRoomOptions) -> Self {
-        let FfiRoomConnection { room: connected, events, state: first } =
+    fn join_options(room: &str, identity: &str, options: RoomOptions) -> Self {
+        let RoomConnection { room: connected, events, remote_participants, publications } =
             connect(url(), token(room, identity), options).expect("connect");
 
         assert_eq!(connected.info().state, ConnectionState::Connected);
-        assert_eq!(first.room.name, room);
-        assert_eq!(first.local_participant.identity().as_str(), identity);
-        assert!(first.local_participant.is_local());
-        Self { identity: identity.to_owned(), room: connected, events, first, seen: Vec::new() }
+        assert_eq!(connected.info().name, room);
+        assert_eq!(connected.local().identity().as_str(), identity);
+        assert!(connected.local().is_local());
+        // Each participant has its entry, the local one included.
+        assert_eq!(publications.len(), remote_participants.len() + 1);
+        assert!(publications.contains_key(identity));
+        Self {
+            identity: identity.to_owned(),
+            room: connected,
+            events,
+            remote_participants,
+            seen: Vec::new(),
+        }
     }
 
     /// Reads events until `pick` accepts one.
-    fn expect<T>(&mut self, mut pick: impl FnMut(&NativeRoomEvent) -> Option<T>) -> T {
+    fn expect<T>(&mut self, mut pick: impl FnMut(&RoomEvent) -> Option<T>) -> T {
         loop {
             let event = block_on(self.events.clone().next())
                 .expect("the events ended before the expected event");
@@ -308,32 +316,39 @@ impl Peer {
         }
     }
 
-    fn expect_data(&mut self) -> NativeDataPacket {
+    /// Reads events until data arrives.
+    fn expect_data(&mut self) -> Data {
         self.expect(|event| match event {
-            NativeRoomEvent::DataReceived { packet } => Some(packet.clone()),
+            RoomEvent::DataReceived { payload, topic, kind, participant } => Some(Data {
+                payload: payload.clone(),
+                topic: topic.clone(),
+                kind: *kind,
+                participant: participant.clone(),
+            }),
             _ => None,
         })
     }
 
     fn send(&self, payload: &[u8], reliable: bool, topic: Option<&str>) {
-        let options = NativeDataPublishOptions {
+        let packet = DataPacket {
+            payload: payload.to_vec(),
             reliable,
             topic: topic.map(str::to_owned),
             destination_identities: Vec::new(),
         };
-        block_on(self.room.clone().publish_data(payload.to_vec(), options)).expect("publish data");
+        block_on(self.room.clone().publish_data(packet)).expect("publish data");
     }
 
     /// Disconnects, reads the events to their end and checks that nothing
     /// holds the room. Returns every event that the peer read.
-    fn leave(mut self) -> Vec<NativeRoomEvent> {
+    fn leave(mut self) -> Vec<RoomEvent> {
         end(self.room.clone());
         let reason = DisconnectReason::ClientInitiated;
         while let Some(event) = block_on(self.events.clone().next()) {
             self.seen.push(event);
         }
         assert!(
-            matches!(self.seen.last(), Some(NativeRoomEvent::Disconnected { reason: actual }) if *actual == reason),
+            matches!(self.seen.last(), Some(RoomEvent::Disconnected { reason: actual }) if *actual == reason),
             "{} ended with {:?}",
             self.identity,
             self.seen.last()
@@ -342,8 +357,6 @@ impl Peer {
         assert!(ended(self.room.observe()));
         assert_eq!(self.room.info().state, ConnectionState::Disconnected);
         assert!(self.room.remote_participants().is_empty());
-        // The first state is a value. The room did not change it.
-        assert_eq!(self.first.room.state, ConnectionState::Connected);
 
         let room = Arc::downgrade(&self.room);
         drop((self.room, self.events));
@@ -358,33 +371,33 @@ fn remote_identities(participants: &[Arc<Participant>]) -> Vec<String> {
     identities
 }
 
-fn payloads(events: &[NativeRoomEvent]) -> Vec<&[u8]> {
+fn payloads(events: &[RoomEvent]) -> Vec<&[u8]> {
     events
         .iter()
         .filter_map(|event| match event {
-            NativeRoomEvent::DataReceived { packet } => Some(packet.payload.as_slice()),
+            RoomEvent::DataReceived { payload, .. } => Some(payload.as_slice()),
             _ => None,
         })
         .collect()
 }
 
-fn joined(event: &NativeRoomEvent) -> Option<Arc<Participant>> {
+fn joined(event: &RoomEvent) -> Option<Arc<Participant>> {
     match event {
-        NativeRoomEvent::ParticipantConnected { participant } => Some(participant.clone()),
+        RoomEvent::ParticipantConnected { participant } => Some(participant.clone()),
         _ => None,
     }
 }
 
-fn left(event: &NativeRoomEvent) -> Option<Arc<Participant>> {
+fn left(event: &RoomEvent) -> Option<Arc<Participant>> {
     match event {
-        NativeRoomEvent::ParticipantDisconnected { participant } => Some(participant.clone()),
+        RoomEvent::ParticipantDisconnected { participant } => Some(participant.clone()),
         _ => None,
     }
 }
 
-fn metadata_changed(event: &NativeRoomEvent) -> Option<String> {
+fn metadata_changed(event: &RoomEvent) -> Option<String> {
     match event {
-        NativeRoomEvent::ParticipantMetadataChanged { metadata, .. } => Some(metadata.clone()),
+        RoomEvent::ParticipantMetadataChanged { metadata, .. } => Some(metadata.clone()),
         _ => None,
     }
 }
@@ -396,12 +409,12 @@ fn settled(room: &Arc<Room>) {
 }
 
 /// Reads `changes` until nothing changed for a moment.
-fn quiet(changes: &FfiChanges) {
+fn quiet(changes: &Changes) {
     while poll_for(Duration::from_millis(300), changes.next()) == Some(true) {}
 }
 
 /// Whether the object of a new reader ended: it gets its start, and then the end at once.
-fn ended(changes: Arc<FfiChanges>) -> bool {
+fn ended(changes: Arc<Changes>) -> bool {
     block_on(changes.next()) && poll_for(Duration::ZERO, changes.next()) == Some(false)
 }
 
@@ -415,15 +428,15 @@ fn two_rooms_exchange_state_and_data() {
 
     // Room A and room B are live in this process at the same time.
     let mut alice = Peer::join(&room_a, "alice");
-    assert!(alice.first.remote_participants.is_empty());
+    assert!(alice.remote_participants.is_empty());
     let mut carol = Peer::join(&room_b, "carol");
     let mut bob = Peer::join(&room_a, "bob");
     let mut dave = Peer::join(&room_b, "dave");
 
     // Initial order: a participant that was present is in the first state
     // and has no event. A participant that joins later has an event.
-    assert_eq!(remote_identities(&bob.first.remote_participants), ["alice"]);
-    assert_eq!(remote_identities(&dave.first.remote_participants), ["carol"]);
+    assert_eq!(remote_identities(&bob.remote_participants), ["alice"]);
+    assert_eq!(remote_identities(&dave.remote_participants), ["carol"]);
     let seen_bob = alice.expect(joined);
     assert_eq!((seen_bob.identity().as_str(), seen_bob.is_local()), ("bob", false));
     assert_eq!(carol.expect(joined).identity().as_str(), "dave");
@@ -458,13 +471,13 @@ fn two_rooms_exchange_state_and_data() {
         let stopped = stop.clone();
         let sending = thread::spawn(move || {
             while !stopped.load(std::sync::atomic::Ordering::Relaxed) {
-                let options = NativeDataPublishOptions {
+                let packet = DataPacket {
+                    payload: b"lossy".to_vec(),
                     reliable: false,
                     topic: None,
-                    destination_identities: vec!["alice".to_owned()],
+                    destination_identities: vec!["alice".into()],
                 };
-                block_on(sender.clone().publish_data(b"lossy".to_vec(), options))
-                    .expect("publish lossy");
+                block_on(sender.clone().publish_data(packet)).expect("publish lossy");
                 thread::sleep(Duration::from_millis(100));
             }
         });
@@ -486,7 +499,7 @@ fn two_rooms_exchange_state_and_data() {
     block_on(alice.room.clone().set_attributes(attributes.clone())).expect("set attributes");
     block_on(alice.room.clone().set_name("Alice A".to_owned())).expect("set name");
     let (changed, participant) = bob.expect(|event| match event {
-        NativeRoomEvent::ParticipantAttributesChanged { participant, changed_attributes } => {
+        RoomEvent::ParticipantAttributesChanged { participant, changed_attributes } => {
             Some((changed_attributes.clone(), participant.clone()))
         }
         _ => None,
@@ -494,13 +507,13 @@ fn two_rooms_exchange_state_and_data() {
     assert_eq!((changed, participant.identity().as_str()), (attributes.clone(), "alice"));
     assert_eq!(participant.attributes(), attributes);
     bob.expect(|event| match event {
-        NativeRoomEvent::ParticipantNameChanged { participant, .. } => {
+        RoomEvent::ParticipantNameChanged { participant, .. } => {
             (participant.name() == "Alice A").then_some(())
         }
         _ => None,
     });
     assert_eq!(
-        bob.first.remote_participants[0].attributes(),
+        bob.remote_participants[0].attributes(),
         attributes,
         "retained handles read current core values"
     );
@@ -524,7 +537,7 @@ fn two_rooms_exchange_state_and_data() {
     assert_eq!(payloads(&dave_events), [b"room-b"]);
     for events in [&bob_events, &dave_events] {
         assert!(
-            !events.iter().any(|e| matches!(e, NativeRoomEvent::ParticipantConnected { .. })),
+            !events.iter().any(|e| matches!(e, RoomEvent::ParticipantConnected { .. })),
             "a participant of the first state also had an event"
         );
     }
@@ -541,7 +554,7 @@ fn lifecycle_orders_events_ends_and_rejects_commands() {
     let changes = room.observe();
     assert!(block_on(changes.next()));
     let local = room.local();
-    assert_eq!(local.identity(), peer.first.local_participant.identity());
+    assert_eq!(local.identity().as_str(), peer.identity);
 
     // The events keep the order of the commands.
     for value in ["first", "second", "third"] {
@@ -556,7 +569,7 @@ fn lifecycle_orders_events_ends_and_rejects_commands() {
     }
     assert!(matches!(
         peer.seen.last(),
-        Some(NativeRoomEvent::Disconnected { reason: DisconnectReason::ClientInitiated })
+        Some(RoomEvent::Disconnected { reason: DisconnectReason::ClientInitiated })
     ));
     // The end stays.
     assert!(block_on(peer.events.clone().next()).is_none());
@@ -568,14 +581,13 @@ fn lifecycle_orders_events_ends_and_rejects_commands() {
     assert!(!block_on(changes.next()));
 
     // Every command of a closed room fails with `Closed`, in the error type of the command.
-    let closed = Err(FfiRoomError::Closed);
+    let closed = Err(RoomError::Closed);
     assert_eq!(block_on(room.clone().set_metadata("late".into())), closed);
     assert_eq!(block_on(room.clone().set_name("late".into())), closed);
     assert_eq!(block_on(room.clone().set_attributes(HashMap::new())), closed);
     assert_eq!(block_on(room.clone().publish_dtmf(1, "1".into(), Vec::new())), closed);
-    let options =
-        NativeDataPublishOptions { reliable: true, topic: None, destination_identities: vec![] };
-    assert_eq!(block_on(room.clone().publish_data(vec![1], options)), closed);
+    let packet = DataPacket { payload: vec![1], reliable: true, ..Default::default() };
+    assert_eq!(block_on(room.clone().publish_data(packet)), closed);
     assert_eq!(block_on(room.clone().unregister_rpc_method("none".into())), closed);
     assert_eq!(
         block_on(room.clone().register_rpc_method("none".into(), peer.events.clone())),
@@ -585,15 +597,15 @@ fn lifecycle_orders_events_ends_and_rejects_commands() {
         block_on(room.clone().send_text("late".into(), StreamTextOptions::default())),
         Err(DataStreamError::AlreadyClosed)
     ));
-    let late = block_on(room.clone().perform_rpc(NativeRpcOptions {
+    let late = block_on(room.clone().perform_rpc(PerformRpcData {
         destination_identity: "nobody".into(),
         method: "none".into(),
         payload: String::new(),
-        response_timeout_ms: 1_000,
-        max_round_trip_latency_ms: 100,
+        response_timeout: Duration::from_millis(1_000),
+        max_round_trip_latency: Duration::from_millis(100),
     }));
     assert!(
-        matches!(&late, Err(NativeRpcError::Failed { code, .. }) if *code == RpcErrorCode::SendFailed as u32),
+        matches!(&late, Err(RpcError::Failed { code, .. }) if *code == RpcErrorCode::SendFailed as u32),
         "{late:?}"
     );
     // A second disconnect finds the finished teardown.
@@ -611,7 +623,7 @@ fn server_disconnect_ends_the_events_and_the_room() {
     // The server ends a connection when its identity joins again.
     let second = Peer::join(&name, "same");
     let reason = first.expect(|event| match event {
-        NativeRoomEvent::Disconnected { reason } => Some(*reason),
+        RoomEvent::Disconnected { reason } => Some(*reason),
         _ => None,
     });
     assert_eq!(reason, DisconnectReason::DuplicateIdentity);
@@ -621,7 +633,7 @@ fn server_disconnect_ends_the_events_and_the_room() {
     let changes = first.room.observe();
     while block_on(changes.next()) {}
     assert_eq!(first.room.info().state, ConnectionState::Disconnected);
-    assert_eq!(block_on(first.room.clone().set_name("late".into())), Err(FfiRoomError::Closed));
+    assert_eq!(block_on(first.room.clone().set_name("late".into())), Err(RoomError::Closed));
     end(first.room.clone());
     let room = Arc::downgrade(&first.room);
     drop(first);
@@ -655,7 +667,7 @@ fn drop_without_disconnect_closes_the_room() {
     }
     assert!(matches!(
         last,
-        Some(NativeRoomEvent::Disconnected { reason: DisconnectReason::ClientInitiated })
+        Some(RoomEvent::Disconnected { reason: DisconnectReason::ClientInitiated })
     ));
     assert!(wait_until(|| ended(local.observe())), "the dropped room did not finish its teardown");
     assert!(observer.room.remote_participants().is_empty());
@@ -672,7 +684,7 @@ fn an_abandoned_wait_for_the_end_can_be_joined_again() {
     assert!(poll_for(Duration::ZERO, peer.room.clone().closed()).is_none());
     block_on(peer.room.clone().closed());
     assert!(ended(peer.room.observe()));
-    assert_eq!(block_on(peer.room.clone().set_name("late".into())), Err(FfiRoomError::Closed));
+    assert_eq!(block_on(peer.room.clone().set_name("late".into())), Err(RoomError::Closed));
     peer.leave();
 }
 
@@ -770,8 +782,8 @@ fn an_abandoned_next_loses_no_event() {
     let packets = poll_for(Duration::from_secs(5), async move {
         let mut packets = Vec::new();
         while let Some(event) = events.clone().next().await {
-            let NativeRoomEvent::DataReceived { packet } = event else { continue };
-            packets.push(String::from_utf8(packet.payload).expect("text"));
+            let RoomEvent::DataReceived { payload, .. } = event else { continue };
+            packets.push(String::from_utf8(payload).expect("text"));
             if packets.last().is_some_and(|last| last == "second") {
                 break;
             }
@@ -795,12 +807,12 @@ fn rpc_request_fails_after_the_callee_cancelled_its_events() {
     let call = |room: &Arc<Room>| {
         let room = room.clone();
         thread::spawn(move || {
-            block_on(room.perform_rpc(NativeRpcOptions {
+            block_on(room.perform_rpc(PerformRpcData {
                 destination_identity: "callee".into(),
                 method: "parked".into(),
                 payload: String::new(),
-                response_timeout_ms: 10_000,
-                max_round_trip_latency_ms: 1_000,
+                response_timeout: Duration::from_millis(10_000),
+                max_round_trip_latency: Duration::from_millis(1_000),
             }))
         })
     };
@@ -809,7 +821,7 @@ fn rpc_request_fails_after_the_callee_cancelled_its_events() {
     // A request that waits for its reply ends with the events.
     let waiting = call(&caller.room);
     let invocation = callee.expect(|event| match event {
-        NativeRoomEvent::RpcRequested { invocation } => Some(invocation.clone()),
+        RoomEvent::RpcRequested { invocation } => Some(invocation.clone()),
         _ => None,
     });
     let reader = {
@@ -823,13 +835,13 @@ fn rpc_request_fails_after_the_callee_cancelled_its_events() {
     reader.join().expect("a parked read ends at the cancel");
     assert!(started.elapsed() < Duration::from_secs(1), "the cancel did not wake the read");
     let error = waiting.join().expect("caller").expect_err("a reply without a consumer");
-    assert!(matches!(&error, NativeRpcError::Failed { code, .. } if *code == gone), "{error:?}");
+    assert!(matches!(&error, RpcError::Failed { code, .. } if *code == gone), "{error:?}");
     assert!(started.elapsed() < Duration::from_secs(5), "the caller waited for its timeout");
     assert!(!invocation.respond("late".into()));
 
     // A request that arrives after the cancel fails in the same way, and the stream stays ended.
     let error = call(&caller.room).join().expect("caller").expect_err("no consumer");
-    assert!(matches!(&error, NativeRpcError::Failed { code, .. } if *code == gone), "{error:?}");
+    assert!(matches!(&error, RpcError::Failed { code, .. } if *code == gone), "{error:?}");
     assert!(block_on(callee.events.clone().next()).is_none());
 
     // The cancel ends the events, not the room.
@@ -846,17 +858,17 @@ fn rpc_request_fails_after_the_callee_cancelled_its_events() {
     let released = thread::spawn({
         let room = caller.room.clone();
         move || {
-            block_on(room.perform_rpc(NativeRpcOptions {
+            block_on(room.perform_rpc(PerformRpcData {
                 destination_identity: "third".into(),
                 method: "parked".into(),
                 payload: String::new(),
-                response_timeout_ms: 10_000,
-                max_round_trip_latency_ms: 1_000,
+                response_timeout: Duration::from_millis(10_000),
+                max_round_trip_latency: Duration::from_millis(1_000),
             }))
         }
     });
     let error = released.join().expect("caller").expect_err("no consumer");
-    assert!(matches!(&error, NativeRpcError::Failed { code, .. } if *code == gone), "{error:?}");
+    assert!(matches!(&error, RpcError::Failed { code, .. } if *code == gone), "{error:?}");
 
     end(third);
     end(callee.room.clone());
@@ -873,7 +885,7 @@ fn cancel_races_a_real_connect() {
     let observer = Peer::join(&room, "observer");
 
     for round in 0..6u64 {
-        let cancel = FfiCancellation::new();
+        let cancel = Cancellation::new();
         let connecting = {
             let (cancel, token) = (cancel.clone(), token(&room, &format!("victim-{round}")));
             thread::spawn(move || block_on(connect_room(url(), token, connect_options(), cancel)))
@@ -888,7 +900,7 @@ fn cancel_races_a_real_connect() {
                 assert_eq!(connection.room.info().state, ConnectionState::Connected);
                 end(connection.room.clone());
             }
-            Err(error) => assert_eq!(error, FfiRoomError::Cancelled),
+            Err(error) => assert_eq!(error, RoomError::Cancelled),
         }
     }
 
@@ -932,19 +944,9 @@ fn foreign_future_runs_off_the_calling_executor() {
     }));
 }
 
-fn encrypted_options(key: &str) -> FfiRoomOptions {
-    use super::encryption::{NativeEncryptionOptions, NativeKeyProvider, NativeKeyProviderOptions};
-    FfiRoomOptions {
-        encryption: Some(NativeEncryptionOptions {
-            key_provider: NativeKeyProvider::new(
-                NativeKeyProviderOptions::default(),
-                Some(bytes::Bytes::copy_from_slice(key.as_bytes())),
-            )
-            .unwrap(),
-            legacy_media_only: false,
-        }),
-        ..connect_options()
-    }
+fn encrypted_options(key: &str) -> RoomOptions {
+    let provider = KeyProvider::with_shared_key(Default::default(), key.as_bytes().to_vec());
+    RoomOptions { key_provider: Some(Arc::new(provider)), ..connect_options() }
 }
 
 #[serial_test::serial]
@@ -962,22 +964,14 @@ fn real_room_helpers_streams_tracks_schema_and_rpc() {
         let options = || if encrypted { encrypted_options(&room) } else { connect_options() };
         let sender = Peer::join_options(&room, "sender", options());
         let mut receiver = Peer::join_options(&room, "receiver", options());
-        assert_eq!(sender.room.encryption_status().unwrap().data_enabled, encrypted);
-        assert_eq!(receiver.room.encryption_status().unwrap().data_enabled, encrypted);
-        block_on(sender.room.clone().publish_data(
-            vec![0, 1, 255],
-            NativeDataPublishOptions {
-                reliable: true,
-                topic: Some("encrypted-proof".into()),
-                destination_identities: vec![],
-            },
-        ))
-        .unwrap();
+        assert_eq!(sender.room.e2ee_manager().is_dc_encryption_enabled(), encrypted);
+        assert_eq!(receiver.room.e2ee_manager().is_dc_encryption_enabled(), encrypted);
+        sender.send(&[0, 1, 255], true, Some("encrypted-proof"));
         receiver.expect(|event| match event {
-            NativeRoomEvent::DataReceived { packet }
-                if packet.topic.as_deref() == Some("encrypted-proof") =>
+            RoomEvent::DataReceived { payload, topic, .. }
+                if topic.as_deref() == Some("encrypted-proof") =>
             {
-                assert_eq!(packet.payload, vec![0, 1, 255]);
+                assert_eq!(payload, &vec![0, 1, 255]);
                 Some(())
             }
             _ => None,
@@ -987,7 +981,7 @@ fn real_room_helpers_streams_tracks_schema_and_rpc() {
             block_on(sender.room.clone().send_text("hello λ".into(), StreamTextOptions::default()))
                 .expect("text");
         let reader = receiver.expect(|event| match event {
-            NativeRoomEvent::TextStreamOpened { reader, identity } if identity == "sender" => {
+            RoomEvent::TextStreamOpened { reader, identity } if identity == "sender" => {
                 Some(reader.clone())
             }
             _ => None,
@@ -1006,7 +1000,7 @@ fn real_room_helpers_streams_tracks_schema_and_rpc() {
         block_on(sender.room.clone().send_bytes(bytes.to_vec(), StreamByteOptions::default()))
             .expect("bytes");
         let reader = receiver.expect(|event| match event {
-            NativeRoomEvent::ByteStreamOpened { reader, .. } => Some(reader.clone()),
+            RoomEvent::ByteStreamOpened { reader, .. } => Some(reader.clone()),
             _ => None,
         });
         assert_eq!(block_on(reader.read_all()).expect("read bytes"), bytes);
@@ -1021,7 +1015,7 @@ fn real_room_helpers_streams_tracks_schema_and_rpc() {
         .expect("send file");
         std::fs::remove_file(path).expect("remove file");
         let reader = receiver.expect(|event| match event {
-            NativeRoomEvent::ByteStreamOpened { reader, .. } => Some(reader.clone()),
+            RoomEvent::ByteStreamOpened { reader, .. } => Some(reader.clone()),
             _ => None,
         });
         assert_eq!(block_on(reader.read_all()).expect("read file").as_ref(), b"file payload");
@@ -1031,7 +1025,7 @@ fn real_room_helpers_streams_tracks_schema_and_rpc() {
         block_on(writer.close(None, HashMap::from([("done".into(), "yes".into())])))
             .expect("text close");
         let reader = receiver.expect(|event| match event {
-            NativeRoomEvent::TextStreamOpened { reader, .. } => Some(reader.clone()),
+            RoomEvent::TextStreamOpened { reader, .. } => Some(reader.clone()),
             _ => None,
         });
         assert_eq!(block_on(reader.read_all()).expect("incremental text"), "incremental");
@@ -1040,7 +1034,7 @@ fn real_room_helpers_streams_tracks_schema_and_rpc() {
             .expect("byte writer");
         block_on(writer.write(bytes.clone())).expect("byte write");
         let reader = receiver.expect(|event| match event {
-            NativeRoomEvent::ByteStreamOpened { reader, .. } => Some(reader.clone()),
+            RoomEvent::ByteStreamOpened { reader, .. } => Some(reader.clone()),
             _ => None,
         });
         assert_eq!(block_on(reader.next()).expect("byte chunk"), Some(bytes));
@@ -1052,13 +1046,13 @@ fn real_room_helpers_streams_tracks_schema_and_rpc() {
         let first =
             block_on(sender.room.clone().stream_text(StreamTextOptions::default())).unwrap();
         let first_reader = receiver.expect(|event| match event {
-            NativeRoomEvent::TextStreamOpened { reader, .. } => Some(reader.clone()),
+            RoomEvent::TextStreamOpened { reader, .. } => Some(reader.clone()),
             _ => None,
         });
         let second =
             block_on(sender.room.clone().stream_text(StreamTextOptions::default())).unwrap();
         let second_reader = receiver.expect(|event| match event {
-            NativeRoomEvent::TextStreamOpened { reader, .. } => Some(reader.clone()),
+            RoomEvent::TextStreamOpened { reader, .. } => Some(reader.clone()),
             _ => None,
         });
         block_on(first.write("first".into())).unwrap();
@@ -1088,15 +1082,13 @@ fn real_room_helpers_streams_tracks_schema_and_rpc() {
         }))
         .expect("publish data track");
         let remote = receiver.expect(|event| match event {
-            NativeRoomEvent::DataTrackPublished { track, identity } if identity == "sender" => {
+            RoomEvent::DataTrackPublished { track, identity } if identity == "sender" => {
                 Some(track.clone())
             }
             _ => None,
         });
         assert_eq!(remote.info().uses_e2ee, encrypted);
         let sid = remote.info().sid.to_string();
-        let recovered = receiver.events.remote_data_track(sid.clone()).expect("published handle");
-        assert!(Arc::ptr_eq(&remote, &recovered));
         let stream = block_on(remote.subscribe()).expect("subscribe");
         local
             .try_push(DataTrackFrame {
@@ -1112,35 +1104,33 @@ fn real_room_helpers_streams_tracks_schema_and_rpc() {
         block_on(remote.wait_for_unpublish());
         assert!(block_on(stream.next()).is_none());
         let unpublished = receiver.expect(|event| match event {
-            NativeRoomEvent::DataTrackUnpublished { track, sid, identity }
-                if identity == "sender" =>
-            {
+            RoomEvent::DataTrackUnpublished { track, sid, identity } if identity == "sender" => {
                 Some((track.clone(), sid.clone()))
             }
             _ => None,
         });
         assert!(Arc::ptr_eq(&remote, &unpublished.0) && unpublished.1 == sid);
-        assert!(receiver.events.remote_data_track(sid).is_none());
 
         block_on(receiver.room.clone().register_rpc_method("echo".into(), receiver.events.clone()))
             .expect("register RPC");
         for reply in [true, false] {
             let session = sender.room.clone();
             let call = thread::spawn(move || {
-                block_on(session.perform_rpc(NativeRpcOptions {
+                block_on(session.perform_rpc(PerformRpcData {
                     destination_identity: "receiver".into(),
                     method: "echo".into(),
                     payload: "rpc payload".into(),
-                    response_timeout_ms: if reply { 10_000 } else { 1_000 },
-                    max_round_trip_latency_ms: 100,
+                    response_timeout: Duration::from_millis(if reply { 10_000 } else { 1_000 }),
+                    max_round_trip_latency: Duration::from_millis(100),
                 }))
             });
             let invocation = receiver.expect(|event| match event {
-                NativeRoomEvent::RpcRequested { invocation } => Some(invocation.clone()),
+                RoomEvent::RpcRequested { invocation } => Some(invocation.clone()),
                 _ => None,
             });
-            assert_eq!(invocation.info().payload, "rpc payload");
-            assert_eq!(invocation.info().caller_identity, "sender");
+            assert_eq!(invocation.method(), "echo");
+            assert_eq!(invocation.data().payload, "rpc payload");
+            assert_eq!(invocation.data().caller_identity.as_str(), "sender");
             if reply {
                 assert!(invocation.respond("answer".into()));
             }
@@ -1160,16 +1150,16 @@ fn real_room_helpers_streams_tracks_schema_and_rpc() {
         .expect("register pending");
         let session = sender.room.clone();
         let pending = thread::spawn(move || {
-            block_on(session.perform_rpc(NativeRpcOptions {
+            block_on(session.perform_rpc(PerformRpcData {
                 destination_identity: "receiver".into(),
                 method: "pending".into(),
                 payload: String::new(),
-                response_timeout_ms: 10_000,
-                max_round_trip_latency_ms: 100,
+                response_timeout: Duration::from_millis(10_000),
+                max_round_trip_latency: Duration::from_millis(100),
             }))
         });
         let invocation = receiver.expect(|event| match event {
-            NativeRoomEvent::RpcRequested { invocation } => Some(invocation.clone()),
+            RoomEvent::RpcRequested { invocation } => Some(invocation.clone()),
             _ => None,
         });
         end(receiver.room.clone());
@@ -1191,7 +1181,7 @@ fn real_room_helpers_streams_tracks_schema_and_rpc() {
 
 #[test]
 fn key_derivation_uses_core_values_and_preserves_wire_tags() {
-    use super::encryption::NativeKeyDerivationAlgorithm as Algorithm;
+    use super::encryption::KeyDerivationAlgorithm as Algorithm;
     use livekit::e2ee::key_provider::KeyDerivationAlgorithm;
     use uniffi::FfiConverter;
 
@@ -1211,56 +1201,30 @@ fn key_derivation_uses_core_values_and_preserves_wire_tags() {
     }
 }
 
+/// The binding passes any key index and ring size to the core. The C++ ring clamps its size
+/// and checks each index, so none of them crashes.
 #[test]
-fn encryption_provider_defaults_and_unsupported_options() {
-    use super::encryption::{NativeKeyProvider, NativeKeyProviderOptions};
-    let key = bytes::Bytes::from_static(b"test-only-shared-key");
-    let provider =
-        NativeKeyProvider::new(NativeKeyProviderOptions::default(), Some(key.clone())).unwrap();
-    assert_eq!(provider.export_key(None, 0).unwrap(), Some(key));
-    assert_eq!(provider.latest_key_index(), 0);
-    let ratcheted = provider.ratchet_key(None, 0).unwrap().unwrap();
-    assert_eq!(provider.export_key(None, 0).unwrap(), Some(ratcheted));
-    assert!(provider.export_key(None, -1).is_err());
-    assert!(NativeKeyProvider::new(NativeKeyProviderOptions::default(), None).is_err());
-    assert!(NativeKeyProvider::new(
-        NativeKeyProviderOptions { key_size: 256, ..Default::default() },
-        None
-    )
-    .is_err());
-    assert!(NativeKeyProvider::new(
-        NativeKeyProviderOptions {
-            discard_frame_when_cryptor_not_ready: true,
-            ..Default::default()
-        },
-        None
-    )
-    .is_err());
-    let individual = NativeKeyProvider::new(
-        NativeKeyProviderOptions { shared_key: false, ..Default::default() },
-        None,
-    )
-    .unwrap();
-    individual
-        .set_key(bytes::Bytes::from_static(b"participant-key"), Some("remote".into()), 0)
-        .unwrap();
-    assert_eq!(
-        individual.export_key(Some("remote".into()), 0).unwrap().unwrap().as_ref(),
-        b"participant-key"
-    );
-    assert!(individual.export_key(None, 0).is_err());
-    let options = FfiRoomOptions {
-        encryption: Some(super::encryption::NativeEncryptionOptions {
-            key_provider: NativeKeyProvider::new(
-                NativeKeyProviderOptions::default(),
-                Some(bytes::Bytes::from_static(b"test-only-key")),
-            )
-            .unwrap(),
-            legacy_media_only: true,
-        }),
+fn key_provider_accepts_any_index_and_maps_legacy_options() {
+    for key_ring_size in [0, -5, 1000] {
+        let options = KeyProviderOptions { key_ring_size, ..Default::default() };
+        let provider = KeyProvider::with_shared_key(options, b"key".to_vec());
+        let _ = provider.set_shared_key(b"other".to_vec(), 300);
+        let _ = provider.ratchet_shared_key(300);
+    }
+    let key = b"test-only-shared-key".to_vec();
+    let provider = KeyProvider::with_shared_key(KeyProviderOptions::default(), key.clone());
+    assert_eq!(provider.get_shared_key(0), Some(key));
+    for index in [-2, -1, 16, 1000, i32::MAX] {
+        let _ = provider.get_shared_key(index);
+        let _ = provider.ratchet_shared_key(index);
+        let _ = provider.set_shared_key(b"other".to_vec(), index);
+    }
+    let options = RoomOptions {
+        key_provider: Some(Arc::new(provider)),
+        legacy_media_only: true,
         ..connect_options()
     };
-    let core: RoomOptions = options.try_into().unwrap();
+    let core: CoreRoomOptions = options.try_into().unwrap();
     assert!(core.encryption.is_none());
     #[allow(deprecated)]
     {
@@ -1292,11 +1256,11 @@ fn connect_core_options_preserve_nested_values_and_defaults() {
     // An encrypted core default would require an explicit provider projection.
     #[allow(deprecated)]
     {
-        let core = RoomOptions::default();
+        let core = CoreRoomOptions::default();
         assert!(core.encryption.is_none() && core.e2ee.is_none());
     }
     let defaults = default_room_options();
-    let options = FfiRoomOptions {
+    let options = RoomOptions {
         ice_servers: vec![IceServer {
             urls: vec!["turn:127.0.0.1:3478".into()],
             username: "user".into(),
@@ -1312,13 +1276,8 @@ fn connect_core_options_preserve_nested_values_and_defaults() {
         max_stream_payload_bytes: Some(1u64 << 33),
         ..defaults.clone()
     };
-    let core: RoomOptions = options.try_into().unwrap();
+    let core: CoreRoomOptions = options.try_into().unwrap();
     assert_eq!(core.data_stream.effective_max_payload_byte_length() as u64, 1u64 << 33);
-    assert_eq!(
-        effective_stream_payload_bytes(None).unwrap(),
-        RoomOptions::default().data_stream.effective_max_payload_byte_length() as u64
-    );
-    assert_eq!(effective_stream_payload_bytes(Some(0)).unwrap(), 0);
     assert_eq!(core.rtc_config.ice_servers[0].username, "user");
     assert_eq!(core.rtc_config.ice_servers[0].password, "credential");
     assert_eq!(core.rtc_config.ice_transport_type, IceTransportPolicy::Relay);
@@ -1326,7 +1285,7 @@ fn connect_core_options_preserve_nested_values_and_defaults() {
     assert!(core.rtc_config.enable_sctp_snap);
     assert_eq!(core.sdk_options.other_sdks.as_deref(), Some("components:1"));
     assert_eq!(core.connect_timeout, Duration::from_micros(1234567));
-    assert_eq!(defaults.connect_timeout, RoomOptions::default().connect_timeout);
+    assert_eq!(defaults.connect_timeout, CoreRoomOptions::default().connect_timeout);
     assert!(defaults.ice_servers.is_empty(), "builder must not mutate prior options");
     let publishing = default_track_publish_options();
     assert_eq!(publishing.simulcast, TrackPublishOptions::default().simulcast);
@@ -1337,45 +1296,45 @@ fn connect_core_options_preserve_nested_values_and_defaults() {
 fn structured_error_codes_are_not_derived_from_text() {
     use super::errors::*;
     use livekit_signaling::SignalError;
-    let http = FfiRoomError::from(SignalError::Client(
+    let http = RoomError::from(SignalError::Client(
         401.try_into().unwrap(),
         "not a classification string".into(),
     ));
     assert!(matches!(
         http,
-        FfiRoomError::Signal {
-            failure: NativeSignalFailure::Http {
-                source: NativeHttpFailureSource::ClientValidation,
+        RoomError::Signal {
+            failure: SignalFailure::Http {
+                source: HttpFailureSource::ClientValidation,
                 status: 401,
                 ..
             }
         }
     ));
-    let handshake = FfiRoomError::from(SignalError::Handshake { status: 403.try_into().unwrap() });
+    let handshake = RoomError::from(SignalError::Handshake { status: 403.try_into().unwrap() });
     assert!(matches!(
         handshake,
-        FfiRoomError::Signal {
-            failure: NativeSignalFailure::Http {
-                source: NativeHttpFailureSource::WebSocketHandshake,
+        RoomError::Signal {
+            failure: SignalFailure::Http {
+                source: HttpFailureSource::WebSocketHandshake,
                 status: 403,
                 ..
             }
         }
     ));
     assert!(matches!(
-        FfiRoomError::from(RoomError::Request {
+        RoomError::from(CoreRoomError::Request {
             reason: livekit_protocol::request_response::Reason::NotAllowed,
             message: "401 timeout unrelated text".into()
         }),
-        FfiRoomError::RequestFailure { code: NativeRequestFailureCode::NotAllowed, .. }
+        RoomError::RequestFailure { code: RequestFailureCode::NotAllowed, .. }
     ));
     assert!(matches!(
-        FfiRoomError::from(SignalError::Timeout("403".into())),
-        FfiRoomError::Signal { failure: NativeSignalFailure::Timeout { .. } }
+        RoomError::from(SignalError::Timeout("403".into())),
+        RoomError::Signal { failure: SignalFailure::Timeout { .. } }
     ));
     assert!(matches!(
-        FfiRoomError::from(SignalError::Connection("401 unauthorized".into())),
-        FfiRoomError::Signal { failure: NativeSignalFailure::Transport { .. } }
+        RoomError::from(SignalError::Connection("401 unauthorized".into())),
+        RoomError::Signal { failure: SignalFailure::Transport { .. } }
     ));
 }
 
@@ -1391,10 +1350,10 @@ fn real_structured_connection_and_stream_errors() {
     assert!(
         matches!(
             error,
-            FfiRoomError::Signal {
-                failure: NativeSignalFailure::Http {
+            RoomError::Signal {
+                failure: SignalFailure::Http {
                     status: 401,
-                    source: NativeHttpFailureSource::ClientValidation,
+                    source: HttpFailureSource::ClientValidation,
                     ..
                 }
             }
@@ -1417,10 +1376,7 @@ fn real_structured_connection_and_stream_errors() {
     let restricted = connect(url(), token, connect_options()).expect("connect").room;
     let error = block_on(restricted.clone().set_name("not-allowed".into())).unwrap_err();
     assert!(
-        matches!(
-            error,
-            FfiRoomError::RequestFailure { code: NativeRequestFailureCode::NotAllowed, .. }
-        ),
+        matches!(error, RoomError::RequestFailure { code: RequestFailureCode::NotAllowed, .. }),
         "{error:?}"
     );
     end(restricted);
@@ -1456,7 +1412,7 @@ fn secrets_are_not_debug_formatted() {
         username: "secret-user".into(),
         password: "secret-password".into(),
     });
-    let debug = format!("{options:?} {:?}", token_event("secret-token"));
+    let debug = format!("{:?} {:?}", options.ice_servers, token_event("secret-token"));
     for secret in ["secret-url", "secret-user", "secret-password", "secret-token"] {
         assert!(!debug.contains(secret));
     }
@@ -1652,32 +1608,34 @@ fn room_publication_commands_validate_associations_and_terminal_handles() {
     }))
     .unwrap();
     let local = sender.expect(|event| match event {
-        NativeRoomEvent::LocalTrackPublished { publication, .. } => Some(publication.clone()),
+        RoomEvent::LocalTrackPublished { publication, .. } => Some(publication.clone()),
         _ => None,
     });
-    let remote = receiver.expect(|event| match event {
-        NativeRoomEvent::TrackSubscribed { publication, .. } => Some(publication.clone()),
+    let (remote_participant, remote) = receiver.expect(|event| match event {
+        RoomEvent::TrackSubscribed { participant, publication, .. } => {
+            Some((participant.clone(), publication.clone()))
+        }
         _ => None,
     });
     // A command acts on the object that the caller holds, and each side has its own commands.
-    assert!(block_on(remote.publication.clone().set_muted(true)).is_err());
-    assert!(block_on(local.publication.clone().set_enabled(false)).is_err());
+    assert!(block_on(remote.clone().set_muted(true)).is_err());
+    assert!(block_on(local.clone().set_enabled(false)).is_err());
     // Another room cannot unpublish it: the core removes the instance of its own participant.
-    assert!(block_on(receiver.room.clone().unpublish(local.publication.clone())).is_err());
-    block_on(local.publication.clone().set_muted(true)).unwrap();
-    assert!(local.publication.is_muted());
-    block_on(remote.publication.clone().set_enabled(false)).unwrap();
-    block_on(remote.publication.clone().set_enabled(true)).unwrap();
-    block_on(remote.publication.clone().set_subscribed(false)).unwrap();
-    block_on(sender.room.clone().unpublish(local.publication.clone())).unwrap();
-    assert!(local.publication.is_ended());
-    assert!(block_on(sender.room.clone().unpublish(local.publication.clone())).is_err());
+    assert!(block_on(receiver.room.clone().unpublish(local.clone())).is_err());
+    block_on(local.clone().set_muted(true)).unwrap();
+    assert!(local.is_muted());
+    block_on(remote.clone().set_enabled(false)).unwrap();
+    block_on(remote.clone().set_enabled(true)).unwrap();
+    block_on(remote.clone().set_subscribed(false)).unwrap();
+    block_on(sender.room.clone().unpublish(local.clone())).unwrap();
+    assert!(local.is_ended());
+    assert!(block_on(sender.room.clone().unpublish(local.clone())).is_err());
     // A publication that ended rejects every command.
-    assert_eq!(block_on(local.publication.clone().set_muted(false)), Err(FfiRoomError::Closed));
+    assert_eq!(block_on(local.clone().set_muted(false)), Err(RoomError::Closed));
     receiver.leave();
     sender.leave();
-    assert!(ended(remote.participant.observe()));
-    assert!(remote.publication.is_ended());
+    assert!(ended(remote_participant.observe()));
+    assert!(remote.is_ended());
 }
 
 #[serial_test::serial]
@@ -1693,19 +1651,20 @@ fn subscription_dimensions_preserve_core_layout_requests() {
     let core = sender.room.clone();
     block_on(on_runtime(async move {
         let source = NativeVideoSource::new(VideoResolution { width: 64, height: 64 }, false);
-        let track = LocalVideoTrack::create_video_track("layout", RtcVideoSource::Native(source));
+        let track =
+            CoreLocalVideoTrack::create_video_track("layout", RtcVideoSource::Native(source));
         core.local_participant()
             .publish_track(livekit::track::LocalTrack::Video(track), TrackPublishOptions::default())
             .await
     }))
     .unwrap();
     let remote = receiver.expect(|event| match event {
-        NativeRoomEvent::TrackSubscribed { publication, .. } => Some(publication.clone()),
+        RoomEvent::TrackSubscribed { publication, .. } => Some(publication.clone()),
         _ => None,
     });
     for (width, height) in [(1440, 2560), (2160, 3840), (375, 667), (1, 1), (0, 0), (8192, 8192)] {
-        block_on(remote.publication.clone().set_video_dimensions(width, height)).unwrap();
-        assert_eq!(remote.publication.dimension(), livekit::track::TrackDimension(width, height));
+        block_on(remote.clone().set_video_dimensions(width, height)).unwrap();
+        assert_eq!(remote.dimension(), livekit::track::TrackDimension(width, height));
     }
     receiver.leave();
     sender.leave();

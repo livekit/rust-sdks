@@ -46,7 +46,7 @@ cargo build -p livekit-ffi --no-default-features --features room-apis-host-trans
   registry is process-wide, the first registration stays, and a later one is
   ignored without an error. One owner in the application must do it.
 - Without a client, connect fails with
-  `NativeSignalFailure::TransportNotConfigured`. There is no fallback.
+  `SignalFailure::TransportNotConfigured`. There is no fallback.
 - No platform row uses this feature yet. `ffi_features.py` accepts only
   `room-apis` or `core-modules` in a row.
 
@@ -157,82 +157,94 @@ cargo make dart-package
 
 See [support/dart/README.md](./support/dart/README.md).
 
-## Room-only typed boundary
+## Typed room boundary
 
-The typed UniFFI surface retains Room, participant, publication and track observation,
-publication controls, data, streams, RPC and encryption. Capture devices, raw frames,
-source/sink adapters, startup media inputs and typed RTC statistics are deferred to a
-separate media stack. Telemetry remains available. The legacy protobuf/C API is unchanged.
+The typed UniFFI surface exports the core room: room, participant, publication and track
+observation, publication controls, data, streams, RPC and encryption. Capture devices, raw
+frames, source and sink adapters, and startup media inputs are in the separate media stack.
+The legacy protobuf and C API does not change.
 
-`connect_room(url, token, options, cancel)` returns the two values of the core
-`Room::connect`, and the membership at that moment: the room, its events, and one state
-record. The exported room is the core `livekit::Room` under its own name. No struct of this
-crate wraps it.
+`connect_room(url, token, options, cancel)` returns a `RoomConnection`: the room, its
+events, the remote participants, and the publications of each participant by identity.
+The room and its events are the two values of the core `Room::connect`. Every event comes
+after that membership. No struct of this crate wraps the room.
 
-Use `default_room_options()` to obtain Rust defaults and edit the returned record.
-`None` clears encryption/layered SDKs or resets the stream-limit override. The effective
-stream-limit query uses the same core rule as the receiver; no host default table exists.
+`tests/swift-room-only` is a standalone consumer of the generated bindings. It does not
+depend on the Swift v2 SDK or its media adapters, so it does not show full v2
+compatibility.
 
-`tests/swift-room-only` is a standalone generated-binding consumer. It has no dependency
-on the Swift v2 SDK or its media adapters. Full-v2 compatibility requires the separate
-media stack; compiling this consumer is not a full-v2 compatibility claim.
+### Names
 
-## Native room controls
+The room bindings use plain names with no prefix. A core type keeps its core name: `Room`,
+`Participant`, `TrackPublication`, `Track` and `KeyProvider`. A type of this crate is named
+for what it is: `RoomEvents`, `RoomEvent`, `RoomError` and `Changes`. Foreign code tells
+the two apart by module, for example `LiveKitFFI.Room` in Swift and `io.livekit.ffi.Room` in
+Kotlin. matrix-rust-sdk uses the same rule. `uniffi.toml` renames no room type.
 
-`Room.publish_dtmf(code, digit, destination_identities)` sends through
-public core's reliable DTMF path; empty destinations use core broadcast semantics.
-Core sends this packet without data E2EE even in encrypted rooms. Incoming packets
-appear as `NativeRoomEvent::DtmfReceived { code, digit, participant_identity }`;
-optional fields retain core absence.
+Some binding types have the name of a core type in the `livekit` prelude: `RoomEvent`,
+`RoomOptions`, `RoomError`, `RpcError` and `Changes`. In this crate, `native_room`
+re-exports the binding type by name. A file that also needs the core type imports it with a
+`Core` alias, for example `use livekit::RoomEvent as CoreRoomEvent;`.
 
-`Room.set_track_subscription_permissions(all_participants_allowed,
-permissions)` accepts `NativeTrackPermission { participant_identity, allow_all,
-allowed_track_sids }`. Invalid SIDs fail with `InvalidState`; successful completion
-means core stored the desired permissions; it does not guarantee the signaling request
-was sent or acknowledged by the SFU. Current core
-may retain stale permission/attached-track status after revoking an existing subscription;
-the wrapper does not synthesize status or callbacks to conceal that limit.
+### Options
 
-`TrackPublication.set_video_quality(VideoQuality::{Low, Medium, High})`
-requires a remote video publication and requests the highest acceptable simulcast
-layer. Core ignores requests for non-simulcast tracks and may select lower quality
-under bandwidth pressure. This does not add FPS, volume or server-layer diagnostics.
-These commands directly await core operations through UniFFI. The FFI runtime helper
-runs core work off the foreign executor, joining a caller-owned runtime hop. There is
-no command supervisor, admission queue or result-forwarding channel.
-No transcription export or private-core adapter is included.
+`default_room_options()` returns the core defaults. Edit the returned record before you
+connect. A field that the record does not have keeps its core default. The record is not a
+remote declaration of the core `RoomOptions`, because the core struct is
+`#[non_exhaustive]` and three of its field types have no UniFFI converter.
 
-Reader `wait_closed` remains a room-apis-only export; core-modules retains the shipped
-reader protocols without new requirements. It observes closure independently of the room
-events.
+`KeyProvider` is the core key provider, exported directly. `KeyProvider(options)` uses
+per-participant keys, and `KeyProvider.with_shared_key(options, key)` uses one shared key.
+Put the provider in `RoomOptions.key_provider`. `legacy_media_only` encrypts media only, as
+the deprecated core `RoomOptions::e2ee` does.
 
-### Thin typed room boundary
+### Room controls
 
-The typed boundary exports the core room. It adds no room object, no state machine and no
-task of its own. The separate protobuf `server::room::FfiRoom` is unchanged. The Swift and
-Kotlin bindings name the core room `FfiRoom` through the rename table in `uniffi.toml`,
-because each mobile SDK has a public `Room` class.
+`Room.publish_dtmf(code, digit, destination_identities)` sends through the reliable DTMF
+path of the core. Empty destinations send to all participants. The core sends this packet
+without data encryption, also in an encrypted room. An incoming packet comes as
+`RoomEvent::DtmfReceived { code, digit, participant }`. An optional field is `None` when
+the core has no value.
 
-Lifecycle is the lifecycle of the core room:
+`Room.set_track_subscription_permissions(all_participants_allowed, permissions)` takes the
+core `ParticipantTrackPermission { participant_identity, allow_all, allowed_track_sids }`.
+An invalid SID fails with `InvalidState`. Success means that the core stored the
+permissions. It does not mean that the SFU received them. After a permission is revoked,
+the core can keep a stale subscription status. This crate does not hide that.
+
+`TrackPublication.set_video_quality(quality)` requires a remote video publication. It asks
+for the highest simulcast layer that the caller accepts. The core ignores the request for a
+track without simulcast, and it can select a lower layer when bandwidth is low.
+
+Each command awaits the core operation directly. The FFI runtime helper runs the core work
+off the foreign executor. There is no command queue and no supervisor task.
+
+### Lifecycle
+
+The typed boundary adds no room object, no state machine and no task of its own. The
+protobuf `server::room::FfiRoom` of the C API is a different type and does not change.
 
 - No room exists before the connection. `cancel` ends the wait of `connect_room` at once
   with `Cancelled`. A connection that completes later has no owner, and the core closes it.
-- `shutdown()` asks the room to close and returns at once. `closed()` waits for the end, and
-  the caller sets the limit of that wait. Both are core methods.
-- A room that the last handle releases closes itself (`Drop` on the core `Room`).
+- `shutdown()` asks the room to close and returns at once. `closed()` waits for the end,
+  and the caller sets the limit of that wait. Both are core methods.
+- A room closes itself when the last handle releases it (`Drop` on the core `Room`).
 - The server can end the room. Then the events end and `closed()` returns.
 
-`FfiRoomEvents` is the core event receiver. `next()` returns the next event, or `None` at
-the end. `cancel()` is synchronous and ends the stream. The queue is not bounded, as in the
-core. The consumer starts from the state of `connect_room` and applies each event. Values are read from the core on demand and can be newer than an event.
+### Events and state
 
-State has two reads. Membership (participants, publications, active speakers) comes through
-the events, in order. The values of one object come through a getter that returns a core
+`RoomEvents` holds the core event receiver. `next()` returns the next event, or `None` at
+the end. `cancel()` is synchronous and ends the stream. The queue has no bound, as in the
+core. The consumer starts from the `RoomConnection` and applies each event. A getter reads
+the core on demand, so a value can be newer than the last event.
+
+State has two reads. Membership (participants, publications, active speakers) comes in
+order through the events. The values of one object come from a getter that returns a core
 record: `info()` on the room and on a participant, `values()` on a publication and on a
 track. A record holds values only, so no record repeats the membership.
 
-`observe()` returns an `FfiChanges`, the wait for the changes of one object. It holds no
-value and no queue:
+`observe()` returns `Changes`, the wait for the changes of one object. It holds no value
+and no queue:
 
 ```text
 changes = participant.observe()
@@ -240,23 +252,24 @@ while await changes.next() { apply(participant.info()) }
 ```
 
 `next()` returns `true` when the object changed after the last call of this reader. The
-first call returns at once. Changes between two calls are one result. The end of the object
-is one last change, and then `next()` returns `false`. `cancel()` is synchronous and ends
-the reader.
+first call returns at once. All changes between two calls give one result. The end of the
+object is one last change, and then `next()` returns `false`. `cancel()` is synchronous and
+ends the reader.
 
 The readers (`next()` of events, `closed()`, `next()` of changes) are polled in
-place, on the thread of the caller. No task holds a value that a dropped call could lose.
-The core sends an event only after it released its state lock, so a waker can read the room.
-Each command still runs on the FFI runtime, because WebRTC can block during an ordinary poll
-and Swift's cooperative executor must not block. The command future owns that hop: a
-dropped caller aborts it, and an ordinary completion joins it.
+place, on the thread of the caller. No task holds a value that a dropped call can lose. The
+core sends an event only after it releases its state lock, so a waker can read the room.
+Each command runs on the FFI runtime, because WebRTC can block during a poll and the
+cooperative executor of Swift must not block. The command future owns that hop: a dropped
+caller aborts it, and a completion joins it.
 
-A track publication that the caller drops removes only its own pending registration. This
+A track publication that the caller drops removes only its own pending registration. It
 does not retract an AddTrack request that the server already has.
 
-Publication commands are methods of the publication object, so a command acts on the
-instance that the caller holds and a replaced SID cannot redirect it. A publication that
-ended returns `Closed`. `Room.unpublish(publication)` compares the instance at removal.
-Removal may race after the check, and accepted commands do not promise SFU acknowledgment.
-Error adapters preserve core codes and convert non-exportable payloads (HTTP status,
-borrowed strings and WebRTC errors); v2 error classification belongs in Swift.
+Publication commands are methods of the publication object. A command acts on the instance
+that the caller holds, so a replaced SID cannot redirect it. A publication that ended
+returns `Closed`. `Room.unpublish(publication)` compares the instance at removal. The
+removal can race after the check, and an accepted command does not mean that the SFU
+acknowledged it. The error types keep the core codes, and convert the payloads that UniFFI
+cannot export (HTTP status, borrowed strings and WebRTC errors). The v2 error
+classification is in Swift.

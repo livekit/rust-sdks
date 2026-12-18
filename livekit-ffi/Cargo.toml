@@ -17,7 +17,6 @@ default = ["room-apis-bundled-transport", "rustls-tls-native-roots"]
 # Shared room surface, including Rust-owned WebRTC. Select a transport below.
 room-apis = [
   "dep:livekit",
-  "livekit/uniffi",
   "livekit-common/room-uniffi",
   "dep:uniffi-build",
   "dep:webrtc-sys",
@@ -52,7 +51,7 @@ room-apis-bundled-transport = ["room-apis", "livekit/default"]
 # clients through generated bindings. WebRTC media stays in Rust.
 #
 # The host must register both clients before the first connect. Without them,
-# connect fails with `NativeSignalFailure::TransportNotConfigured`. There is no
+# connect fails with `SignalFailure::TransportNotConfigured`. There is no
 # fallback.
 #
 # Build it alone: `--no-default-features --features room-apis-host-transport`.

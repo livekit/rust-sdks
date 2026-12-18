@@ -14,6 +14,7 @@
 
 //! The ordered event stream of one connection.
 
+use livekit::RoomEvent as CoreRoomEvent;
 use std::{
     collections::HashMap,
     sync::{Arc, Weak},
@@ -24,7 +25,7 @@ use parking_lot::Mutex;
 use tokio::sync::mpsc::{self, UnboundedReceiver};
 use tokio_util::sync::CancellationToken;
 
-use super::{FfiPublication, NativeDataPacket, NativeRoomEvent, NativeRpcInvocation};
+use super::{RoomEvent, RpcInvocation};
 use crate::data_track::remote::RemoteDataTrack;
 
 /// Most incoming RPC requests that wait for the consumer.
@@ -36,22 +37,22 @@ const PENDING_RPC_REQUESTS: usize = 64;
 /// It owns the receiver that [`Room::connect`] returns, and the two things that the core does
 /// not keep: the foreign wrappers of the remote data tracks, and the incoming RPC requests.
 #[derive(uniffi::Object)]
-pub struct FfiRoomEvents {
+pub struct RoomEvents {
     room: Weak<Room>,
     // ponytail: the core receiver is unbounded, as in the protobuf surface. Bound the core
     // dispatcher if a slow consumer shows in memory profiles.
-    streams: tokio::sync::Mutex<(UnboundedReceiver<RoomEvent>, mpsc::Receiver<RpcRequest>)>,
+    streams: tokio::sync::Mutex<(UnboundedReceiver<CoreRoomEvent>, mpsc::Receiver<RpcRequest>)>,
     rpc_requests: mpsc::Sender<RpcRequest>,
     data_tracks: Mutex<HashMap<String, Arc<RemoteDataTrack>>>,
     cancelled: CancellationToken,
 }
 
-type RpcRequest = Arc<NativeRpcInvocation>;
+type RpcRequest = Arc<RpcInvocation>;
 
 #[uniffi::export]
-impl FfiRoomEvents {
+impl RoomEvents {
     /// Waits for the next event. Returns `None` after the room closed or after `cancel`.
-    pub async fn next(self: Arc<Self>) -> Option<NativeRoomEvent> {
+    pub async fn next(self: Arc<Self>) -> Option<RoomEvent> {
         // Polled in place, on the thread of the caller: no task holds an event that a dropped
         // call could lose. The core wakes this reader outside its state locks.
         let mut streams = self.streams.lock().await;
@@ -61,7 +62,7 @@ impl FfiRoomEvents {
                 biased;
                 () = self.cancelled.cancelled() => return None,
                 Some(invocation) = rpc.recv() => {
-                    return Some(NativeRoomEvent::RpcRequested { invocation });
+                    return Some(RoomEvent::RpcRequested { invocation });
                 }
                 event = core.recv() => {
                     if let Some(event) = self.convert(event?) {
@@ -79,21 +80,16 @@ impl FfiRoomEvents {
     pub fn cancel(&self) {
         self.cancelled.cancel();
     }
-
-    /// A remote data track that is published now, by its SID.
-    pub fn remote_data_track(&self, sid: String) -> Option<Arc<RemoteDataTrack>> {
-        self.data_tracks.lock().get(&sid).cloned()
-    }
 }
 
-impl Drop for FfiRoomEvents {
+impl Drop for RoomEvents {
     fn drop(&mut self) {
         self.cancelled.cancel();
     }
 }
 
-impl FfiRoomEvents {
-    pub(super) fn new(room: &Arc<Room>, events: UnboundedReceiver<RoomEvent>) -> Arc<Self> {
+impl RoomEvents {
+    pub(super) fn new(room: &Arc<Room>, events: UnboundedReceiver<CoreRoomEvent>) -> Arc<Self> {
         let (rpc_requests, rpc) = mpsc::channel(PENDING_RPC_REQUESTS);
         Arc::new(Self {
             room: Arc::downgrade(room),
@@ -110,22 +106,23 @@ impl FfiRoomEvents {
     }
 
     /// Converts one core event. Reads no membership: the consumer folds the events.
-    fn convert(&self, event: RoomEvent) -> Option<NativeRoomEvent> {
-        use NativeRoomEvent as Out;
+    fn convert(&self, event: CoreRoomEvent) -> Option<RoomEvent> {
+        use RoomEvent as Out;
         let remote = |p: RemoteParticipant| Arc::new(Participant::Remote(p));
+        let local = |p: LocalParticipant| Arc::new(Participant::Local(p));
         Some(match event {
             // `Disconnected` carries the reason and arrives next.
-            RoomEvent::ConnectionStateChanged(ConnectionState::Disconnected) => return None,
-            RoomEvent::ConnectionStateChanged(state) => Out::ConnectionStateChanged { state },
-            RoomEvent::Disconnected { reason } => Out::Disconnected { reason: reason.into() },
-            RoomEvent::RoomMetadataChanged { old_metadata, metadata } => {
+            CoreRoomEvent::ConnectionStateChanged(ConnectionState::Disconnected) => return None,
+            CoreRoomEvent::ConnectionStateChanged(state) => Out::ConnectionStateChanged { state },
+            CoreRoomEvent::Disconnected { reason } => Out::Disconnected { reason: reason.into() },
+            CoreRoomEvent::RoomMetadataChanged { old_metadata, metadata } => {
                 let mut room = self.room.upgrade()?.info();
                 room.metadata = metadata;
                 Out::RoomMetadataChanged { room, old_metadata }
             }
-            RoomEvent::RoomUpdated { room } => Out::RoomUpdated { room },
-            RoomEvent::Moved { room } => Out::RoomMoved { room },
-            RoomEvent::ByteStreamOpened { reader, participant_identity, .. } => {
+            CoreRoomEvent::RoomUpdated { room } => Out::RoomUpdated { room },
+            CoreRoomEvent::Moved { room } => Out::RoomMoved { room },
+            CoreRoomEvent::ByteStreamOpened { reader, participant_identity, .. } => {
                 Out::ByteStreamOpened {
                     reader: Arc::new(crate::data_stream::incoming::ByteStreamReader::new(
                         reader.take()?,
@@ -133,7 +130,7 @@ impl FfiRoomEvents {
                     identity: participant_identity.into(),
                 }
             }
-            RoomEvent::TextStreamOpened { reader, participant_identity, .. } => {
+            CoreRoomEvent::TextStreamOpened { reader, participant_identity, .. } => {
                 Out::TextStreamOpened {
                     reader: Arc::new(crate::data_stream::incoming::TextStreamReader::new(
                         reader.take()?,
@@ -141,12 +138,12 @@ impl FfiRoomEvents {
                     identity: participant_identity.into(),
                 }
             }
-            RoomEvent::DataTrackPublished(track) => {
+            CoreRoomEvent::DataTrackPublished(track) => {
                 let track = Arc::new(RemoteDataTrack::new(track));
                 self.data_tracks.lock().insert(track.info().sid.to_string(), track.clone());
                 Out::DataTrackPublished { identity: track.publisher_identity(), track }
             }
-            RoomEvent::DataTrackUnpublished(sid) => {
+            CoreRoomEvent::DataTrackUnpublished(sid) => {
                 let track = self.data_tracks.lock().remove(&sid.to_string())?;
                 Out::DataTrackUnpublished {
                     sid: sid.to_string(),
@@ -154,143 +151,134 @@ impl FfiRoomEvents {
                     track,
                 }
             }
-            RoomEvent::TokenRefreshed { token } => Out::TokenRefreshed { token },
-            RoomEvent::SipDTMFReceived { code, digit, participant } => {
+            CoreRoomEvent::TokenRefreshed { token } => Out::TokenRefreshed { token },
+            CoreRoomEvent::SipDTMFReceived { code, digit, participant } => {
                 Out::DtmfReceived { code, digit, participant: participant.map(remote) }
             }
-            RoomEvent::ParticipantConnected(participant) => {
+            CoreRoomEvent::ParticipantConnected(participant) => {
                 Out::ParticipantConnected { participant: remote(participant) }
             }
-            RoomEvent::ParticipantDisconnected(participant) => {
+            CoreRoomEvent::ParticipantDisconnected(participant) => {
                 Out::ParticipantDisconnected { participant: remote(participant) }
             }
-            RoomEvent::ParticipantActive(participant) => {
+            CoreRoomEvent::ParticipantActive(participant) => {
                 Out::ParticipantActive { participant: remote(participant) }
             }
-            RoomEvent::ParticipantsUpdated { participants } => Out::ParticipantsUpdated {
+            CoreRoomEvent::ParticipantsUpdated { participants } => Out::ParticipantsUpdated {
                 participants: participants.into_iter().map(Arc::new).collect(),
             },
-            RoomEvent::ParticipantMetadataChanged { participant, old_metadata, metadata } => {
+            CoreRoomEvent::ParticipantMetadataChanged { participant, old_metadata, metadata } => {
                 Out::ParticipantMetadataChanged {
                     participant: Arc::new(participant),
                     old_metadata,
                     metadata,
                 }
             }
-            RoomEvent::ParticipantNameChanged { participant, old_name, name } => {
+            CoreRoomEvent::ParticipantNameChanged { participant, old_name, name } => {
                 Out::ParticipantNameChanged { participant: Arc::new(participant), old_name, name }
             }
-            RoomEvent::ParticipantAttributesChanged { participant, changed_attributes } => {
+            CoreRoomEvent::ParticipantAttributesChanged { participant, changed_attributes } => {
                 Out::ParticipantAttributesChanged {
                     participant: Arc::new(participant),
                     changed_attributes,
                 }
             }
-            RoomEvent::ParticipantPermissionChanged { participant, permission } => {
+            CoreRoomEvent::ParticipantPermissionChanged { participant, permission } => {
                 Out::ParticipantPermissionChanged { participant: Arc::new(participant), permission }
             }
-            RoomEvent::E2eeStateChanged { participant, state } => {
+            CoreRoomEvent::E2eeStateChanged { participant, state } => {
                 Out::EncryptionStateChanged { participant: Arc::new(participant), state }
             }
-            RoomEvent::ParticipantEncryptionStatusChanged { participant, is_encrypted } => {
+            CoreRoomEvent::ParticipantEncryptionStatusChanged { participant, is_encrypted } => {
                 Out::ParticipantEncryptionStatusChanged {
                     participant: Arc::new(participant),
                     is_encrypted,
                 }
             }
-            RoomEvent::ConnectionQualityChanged { participant, quality } => {
+            CoreRoomEvent::ConnectionQualityChanged { participant, quality } => {
                 Out::ConnectionQualityChanged { participant: Arc::new(participant), quality }
             }
-            RoomEvent::ActiveSpeakersChanged { speakers } => Out::ActiveSpeakersChanged {
+            CoreRoomEvent::ActiveSpeakersChanged { speakers } => Out::ActiveSpeakersChanged {
                 speakers: speakers.into_iter().map(Arc::new).collect(),
             },
-            RoomEvent::TrackPublished { publication, participant } => Out::TrackPublished {
-                publication: FfiPublication::new(
-                    &Participant::Remote(participant),
-                    &TrackPublication::Remote(publication),
-                ),
+            CoreRoomEvent::TrackPublished { publication, participant } => Out::TrackPublished {
+                participant: remote(participant),
+                publication: Arc::new(TrackPublication::Remote(publication)),
             },
-            RoomEvent::LocalTrackPublished { publication, participant, track } => {
+            CoreRoomEvent::LocalTrackPublished { publication, participant, track } => {
                 Out::LocalTrackPublished {
-                    publication: FfiPublication::new(
-                        &Participant::Local(participant),
-                        &TrackPublication::Local(publication),
-                    ),
+                    participant: local(participant),
+                    publication: Arc::new(TrackPublication::Local(publication)),
                     track: Arc::new(track.into()),
                 }
             }
-            RoomEvent::TrackUnpublished { publication, participant } => Out::TrackUnpublished {
-                publication: FfiPublication::new(
-                    &Participant::Remote(participant),
-                    &TrackPublication::Remote(publication),
-                ),
+            CoreRoomEvent::TrackUnpublished { publication, participant } => Out::TrackUnpublished {
+                participant: remote(participant),
+                publication: Arc::new(TrackPublication::Remote(publication)),
             },
-            RoomEvent::LocalTrackUnpublished { publication, participant } => {
+            CoreRoomEvent::LocalTrackUnpublished { publication, participant } => {
                 Out::TrackUnpublished {
-                    publication: FfiPublication::new(
-                        &Participant::Local(participant),
-                        &TrackPublication::Local(publication),
-                    ),
+                    participant: local(participant),
+                    publication: Arc::new(TrackPublication::Local(publication)),
                 }
             }
-            RoomEvent::LocalTrackRepublished { previous_sid, publication, participant, track } => {
-                Out::LocalTrackRepublished {
-                    previous_sid: previous_sid.into(),
-                    publication: FfiPublication::new(
-                        &Participant::Local(participant),
-                        &TrackPublication::Local(publication),
-                    ),
-                    track: Arc::new(track.into()),
-                }
-            }
-            RoomEvent::TrackMuted { participant, publication } => {
-                Out::TrackMuted { publication: FfiPublication::new(&participant, &publication) }
-            }
-            RoomEvent::TrackUnmuted { participant, publication } => {
-                Out::TrackUnmuted { publication: FfiPublication::new(&participant, &publication) }
-            }
-            RoomEvent::TrackSubscribed { publication, participant, track } => {
+            CoreRoomEvent::LocalTrackRepublished {
+                previous_sid,
+                publication,
+                participant,
+                track,
+            } => Out::LocalTrackRepublished {
+                previous_sid: previous_sid.into(),
+                participant: local(participant),
+                publication: Arc::new(TrackPublication::Local(publication)),
+                track: Arc::new(track.into()),
+            },
+            CoreRoomEvent::TrackMuted { participant, publication } => Out::TrackMuted {
+                participant: Arc::new(participant),
+                publication: Arc::new(publication),
+            },
+            CoreRoomEvent::TrackUnmuted { participant, publication } => Out::TrackUnmuted {
+                participant: Arc::new(participant),
+                publication: Arc::new(publication),
+            },
+            CoreRoomEvent::TrackSubscribed { publication, participant, track } => {
                 Out::TrackSubscribed {
-                    publication: FfiPublication::new(
-                        &Participant::Remote(participant),
-                        &TrackPublication::Remote(publication),
-                    ),
+                    participant: remote(participant),
+                    publication: Arc::new(TrackPublication::Remote(publication)),
                     track: Arc::new(track.into()),
                 }
             }
-            RoomEvent::TrackUnsubscribed { publication, participant, track } => {
+            CoreRoomEvent::TrackUnsubscribed { publication, participant, track } => {
                 Out::TrackUnsubscribed {
-                    publication: FfiPublication::new(
-                        &Participant::Remote(participant),
-                        &TrackPublication::Remote(publication),
-                    ),
+                    participant: remote(participant),
+                    publication: Arc::new(TrackPublication::Remote(publication)),
                     track: Arc::new(track.into()),
                 }
             }
-            RoomEvent::TrackSubscriptionFailed { participant, error, track_sid } => {
+            CoreRoomEvent::TrackSubscriptionFailed { participant, error, track_sid } => {
                 Out::TrackSubscriptionFailed { participant: remote(participant), track_sid, error }
             }
-            RoomEvent::DataReceived { payload, topic, kind, participant } => Out::DataReceived {
-                packet: NativeDataPacket {
+            CoreRoomEvent::DataReceived { payload, topic, kind, participant } => {
+                Out::DataReceived {
                     payload: Arc::unwrap_or_clone(payload),
                     topic,
                     kind,
                     participant: participant.map(remote),
-                },
-            },
-            // `connect_room` consumed `Connected`. The next two repeat `ConnectionStateChanged`.
-            RoomEvent::Connected { .. } | RoomEvent::Reconnecting | RoomEvent::Reconnected => {
-                return None
+                }
             }
+            // `connect_room` consumed `Connected`. The next two repeat `ConnectionStateChanged`.
+            CoreRoomEvent::Connected { .. }
+            | CoreRoomEvent::Reconnecting
+            | CoreRoomEvent::Reconnected => return None,
             // The raw parts of a stream. The readers of the `…StreamOpened` events carry them.
-            RoomEvent::StreamHeaderReceived { .. }
-            | RoomEvent::StreamChunkReceived { .. }
-            | RoomEvent::StreamTrailerReceived { .. } => return None,
+            CoreRoomEvent::StreamHeaderReceived { .. }
+            | CoreRoomEvent::StreamChunkReceived { .. }
+            | CoreRoomEvent::StreamTrailerReceived { .. } => return None,
             // ponytail: not exported. Add a variant when a binding needs one of these.
-            RoomEvent::LocalTrackSubscribed { .. }
-            | RoomEvent::TranscriptionReceived { .. }
-            | RoomEvent::ChatMessage { .. }
-            | RoomEvent::DataChannelBufferedAmountLowThresholdChanged { .. } => return None,
+            CoreRoomEvent::LocalTrackSubscribed { .. }
+            | CoreRoomEvent::TranscriptionReceived { .. }
+            | CoreRoomEvent::ChatMessage { .. }
+            | CoreRoomEvent::DataChannelBufferedAmountLowThresholdChanged { .. } => return None,
             // `RoomEvent` is non-exhaustive: a new core event shows here, and is not lost silently.
             other => {
                 log::warn!("room event without a binding: {other:?}");

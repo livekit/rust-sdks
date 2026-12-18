@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use crate::e2ee::EncryptionType;
-use crate::observation::{ChangeSignal, Changes, Observed};
+use crate::observation::{Changes, Observed};
 
 pub use crate::utils::take_cell::TakeCell;
 use bmrng::unbounded::UnboundedRequestReceiver;
@@ -293,7 +293,6 @@ pub enum RoomEvent {
 
 /// Core connection progress, independent of a foreign pre-connect operation owner.
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 pub enum ConnectionState {
     Disconnected,
     Connected,
@@ -522,7 +521,6 @@ impl Debug for Room {
 
 /// The values of the room. Participants are observed separately.
 #[derive(Clone, Debug, PartialEq)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct RoomInfo {
     pub sid: Option<RoomSid>,
     pub name: String,
@@ -541,7 +539,6 @@ pub struct RoomInfo {
 
 /// Core channel limits and low-watermark configuration, preserved for flow-control inspection.
 #[derive(Clone, Debug, PartialEq)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct DataChannelOptions {
     pub buffered_amount_low_threshold: u64,
 }
@@ -556,7 +553,6 @@ pub(crate) struct RoomSession {
     rtc_engine: Arc<RtcEngine>,
     sid_promise: Promise<RoomSid>,
     /// Counts the writes of `info`.
-    signal: Arc<ChangeSignal>,
     info: Observed<RoomInfo>,
     dispatcher: Dispatcher<RoomEvent>,
     options: RoomOptions,
@@ -866,28 +862,23 @@ impl Room {
         let (outgoing_stream_manager, packet_rx) = ds::outgoing::Manager::new();
 
         let room_info = join_response.room.unwrap();
-        let signal = Arc::new(ChangeSignal::default());
         let inner = Arc::new(RoomSession {
             sid_promise: Promise::new(),
-            info: Observed::new(
-                RoomInfo {
-                    sid: room_info.sid.try_into().ok(),
-                    name: room_info.name,
-                    metadata: room_info.metadata,
-                    empty_timeout: room_info.empty_timeout,
-                    departure_timeout: room_info.departure_timeout,
-                    max_participants: room_info.max_participants,
-                    creation_time: room_info.creation_time_ms,
-                    num_publishers: room_info.num_publishers,
-                    num_participants: room_info.num_participants,
-                    active_recording: room_info.active_recording,
-                    state: ConnectionState::Disconnected,
-                    lossy_dc_options: Default::default(),
-                    reliable_dc_options: Default::default(),
-                },
-                &signal,
-            ),
-            signal,
+            info: Observed::new(RoomInfo {
+                sid: room_info.sid.try_into().ok(),
+                name: room_info.name,
+                metadata: room_info.metadata,
+                empty_timeout: room_info.empty_timeout,
+                departure_timeout: room_info.departure_timeout,
+                max_participants: room_info.max_participants,
+                creation_time: room_info.creation_time_ms,
+                num_publishers: room_info.num_publishers,
+                num_participants: room_info.num_participants,
+                active_recording: room_info.active_recording,
+                state: ConnectionState::Disconnected,
+                lossy_dc_options: Default::default(),
+                reliable_dc_options: Default::default(),
+            }),
             remote_participants: Default::default(),
             active_speakers: Default::default(),
             options: options.clone(),
@@ -1097,7 +1088,7 @@ impl Room {
     /// Returns when the room ended: after a close, or after the server disconnected it.
     /// This wait starts no close. A caller can drop it and wait again.
     pub async fn closed(&self) {
-        self.inner.signal.finished().await
+        self.inner.info.finished().await
     }
 
     pub async fn simulate_scenario(&self, scenario: SimulateScenario) -> EngineResult<()> {
@@ -1170,7 +1161,7 @@ impl Room {
     /// The changes of [`Self::info`], for one reader. It ends when the room ended.
     /// Participants are not part of it: follow them through the room events.
     pub fn changes(&self) -> Changes {
-        self.inner.signal.changes()
+        self.inner.info.changes()
     }
 
     /// Returns a coherent snapshot of the current room information.
@@ -1483,11 +1474,7 @@ impl RoomSession {
         let _ = handle.room_handle.await;
 
         Participant::Local(self.local_participant.clone()).finish_observation();
-        // The `info` lock is held, so no write crosses the end. The wake comes after the unlock.
-        let info = self.info.read();
-        let ended = self.signal.mark_finished();
-        drop(info);
-        drop(ended);
+        self.info.finish(());
         self.dispatcher.clear();
         Ok(())
     }
@@ -1924,7 +1911,7 @@ impl RoomSession {
 
     fn handle_room_update(self: &Arc<Self>, room: proto::Room) {
         let mut info = self.info.write();
-        if self.signal.is_terminal() {
+        if self.info.is_terminal() {
             return;
         }
         let old_metadata = std::mem::replace(&mut info.metadata, room.metadata.clone());
@@ -2344,7 +2331,7 @@ impl RoomSession {
         threshold: u64,
     ) {
         let mut info = self.info.write();
-        if self.signal.is_terminal() {
+        if self.info.is_terminal() {
             return;
         }
         match kind {

@@ -15,10 +15,10 @@
 //! The changes of one core object, for a foreign reader.
 //!
 //! State is pulled, not queued. A getter of a core object returns its current values as a
-//! core record. An [`FfiChanges`] waits for a change that its reader did not see, and carries
-//! no value. Membership comes in order through [`FfiRoomEvents`](super::FfiRoomEvents).
+//! core record. An [`Changes`] waits for a change that its reader did not see, and carries
+//! no value. Membership comes in order through [`RoomEvents`](super::RoomEvents).
 use super::*;
-use livekit::observation::Changes;
+use livekit::observation::Changes as CoreChanges;
 // The generated code of `core_objects.udl` names these three records.
 pub use livekit::{
     participant::ParticipantInfo, publication::PublicationValues, track::TrackValues,
@@ -46,6 +46,18 @@ pub struct ParticipantInfo {
     pub permission: Option<ParticipantPermission>,
     pub client_protocol: i32,
     pub capabilities: Vec<livekit_common::ClientCapability>,
+}
+
+/// The core track values. `is_enabled` and the codec are live WebRTC queries, not values.
+#[uniffi::remote(Record)]
+pub struct TrackValues {
+    pub sid: TrackSid,
+    pub name: String,
+    pub kind: TrackKind,
+    pub source: TrackSource,
+    pub stream_state: StreamState,
+    pub muted: bool,
+    pub audio_features: Vec<livekit_protocol::AudioTrackFeature>,
 }
 
 /// The core publication values. `desired` and `allowed` are set on a remote publication only.
@@ -76,22 +88,22 @@ pub struct PublicationValues {
 /// ```
 ///
 /// Use one for each reader: each has its own position. A local track stays usable after its
-/// room closed, so its reader ends with [`FfiChanges::cancel`].
+/// room closed, so its reader ends with [`Changes::cancel`].
 #[derive(uniffi::Object)]
-pub struct FfiChanges {
+pub struct Changes {
     // A reader calls `next` in sequence. The lock makes a second parallel call wait.
-    changes: tokio::sync::Mutex<Changes>,
+    changes: tokio::sync::Mutex<CoreChanges>,
     cancel: CancellationToken,
 }
 
-impl FfiChanges {
-    pub(super) fn new(changes: Changes) -> Arc<Self> {
+impl Changes {
+    pub(super) fn new(changes: CoreChanges) -> Arc<Self> {
         Arc::new(Self { changes: changes.into(), cancel: CancellationToken::new() })
     }
 }
 
 #[uniffi::export]
-impl FfiChanges {
+impl Changes {
     /// Waits for a change that this reader did not see, and returns `true`: read the object
     /// now. Returns `false` when the object ended and the reader saw its last change, and
     /// after a cancel.
@@ -119,11 +131,11 @@ impl FfiChanges {
 }
 
 /// The cancellation of one [`connect_room`]. The same `onCancel` rule as
-/// [`FfiChanges::cancel`] applies.
+/// [`Changes::cancel`] applies.
 #[derive(uniffi::Object, Default)]
-pub struct FfiCancellation(CancellationToken);
+pub struct Cancellation(CancellationToken);
 
-impl FfiCancellation {
+impl Cancellation {
     /// `None` after a cancel. Each poll tests the cancel first.
     pub(super) async fn until_cancelled<T>(&self, wait: impl Future<Output = T>) -> Option<T> {
         tokio::select! {
@@ -135,7 +147,7 @@ impl FfiCancellation {
 }
 
 #[uniffi::export]
-impl FfiCancellation {
+impl Cancellation {
     #[uniffi::constructor]
     pub fn new() -> Arc<Self> {
         Arc::default()

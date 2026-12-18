@@ -19,7 +19,7 @@ use livekit_protocol as proto;
 use parking_lot::{Mutex, RwLock};
 
 use crate::{
-    observation::{ChangeSignal, Changes, Observed},
+    observation::{Changes, Observed},
     prelude::*,
     rtc_engine::RtcEngine,
 };
@@ -131,7 +131,7 @@ impl Participant {
     fn contains_publication(&self, publication: &TrackPublication) -> bool {
         let inner = self.observation_inner();
         let tracks = inner.track_publications.read();
-        !inner.signal.is_terminal()
+        !inner.info.is_terminal()
             && tracks
                 .get(&publication.sid())
                 .is_some_and(|current| current.same_instance(publication))
@@ -152,18 +152,13 @@ impl Participant {
 
     /// The changes of [`Self::info`], for one reader. It ends when the participant left.
     pub fn changes(&self) -> Changes {
-        self.observation_inner().signal.changes()
+        self.observation_inner().info.changes()
     }
 
     pub(crate) fn finish_observation(&self) {
         let inner = self.observation_inner();
-        // Both locks are held, so no write and no membership change crosses the end.
-        let tracks = inner.track_publications.write();
-        let info = inner.info.read();
-        let changed = inner.signal.mark_finished();
-        drop(info);
-        drop(tracks);
-        drop(changed);
+        // The membership lock is held too, so no membership change crosses the end.
+        inner.info.finish(inner.track_publications.write());
     }
 
     pub fn track_publications(&self) -> HashMap<TrackSid, TrackPublication> {
@@ -219,7 +214,6 @@ struct ParticipantEvents {
 pub(super) struct ParticipantInner {
     rtc_engine: Arc<RtcEngine>,
     /// Counts the writes of `info`. Lock order: `track_publications`, then `info`.
-    signal: Arc<ChangeSignal>,
     info: Observed<ParticipantInfo>,
     track_publications: RwLock<HashMap<TrackSid, TrackPublication>>,
     events: Arc<ParticipantEvents>,
@@ -248,32 +242,27 @@ pub(super) fn new_inner(
     client_protocol: i32,
     capabilities: Vec<ClientCapability>,
 ) -> Arc<ParticipantInner> {
-    let signal = Arc::new(ChangeSignal::default());
     Arc::new(ParticipantInner {
         rtc_engine,
-        info: Observed::new(
-            ParticipantInfo {
-                is_encrypted: false,
-                sid,
-                identity,
-                name,
-                state,
-                metadata,
-                attributes,
-                kind,
-                kind_details,
-                speaking: false,
-                audio_level: 0.0,
-                connection_quality: ConnectionQuality::Excellent,
-                disconnect_reason: DisconnectReason::UnknownReason,
-                joined_at,
-                permission,
-                client_protocol,
-                capabilities,
-            },
-            &signal,
-        ),
-        signal,
+        info: Observed::new(ParticipantInfo {
+            is_encrypted: false,
+            sid,
+            identity,
+            name,
+            state,
+            metadata,
+            attributes,
+            kind,
+            kind_details,
+            speaking: false,
+            audio_level: 0.0,
+            connection_quality: ConnectionQuality::Excellent,
+            disconnect_reason: DisconnectReason::UnknownReason,
+            joined_at,
+            permission,
+            client_protocol,
+            capabilities,
+        }),
         track_publications: Default::default(),
         events: Default::default(),
         is_data_encrypted: RwLock::new(None),
@@ -286,7 +275,7 @@ pub(super) fn update_info(
     new_info: proto::ParticipantInfo,
 ) {
     let mut info = inner.info.write();
-    if inner.signal.is_terminal() {
+    if inner.info.is_terminal() {
         return;
     }
     info.state = new_info.state().into();
@@ -335,7 +324,7 @@ pub(super) fn set_speaking(
     speaking: bool,
 ) {
     let mut info = inner.info.write();
-    if !inner.signal.is_terminal() {
+    if !inner.info.is_terminal() {
         info.speaking = speaking;
     }
 }
@@ -346,7 +335,7 @@ pub(super) fn set_audio_level(
     audio_level: f32,
 ) {
     let mut info = inner.info.write();
-    if !inner.signal.is_terminal() {
+    if !inner.info.is_terminal() {
         info.audio_level = audio_level;
     }
 }
@@ -357,7 +346,7 @@ pub(super) fn set_connection_quality(
     quality: ConnectionQuality,
 ) {
     let mut info = inner.info.write();
-    if !inner.signal.is_terminal() {
+    if !inner.info.is_terminal() {
         info.connection_quality = quality;
     }
 }
@@ -428,7 +417,7 @@ pub(super) fn update_encryption_status(inner: &Arc<ParticipantInner>, participan
     };
 
     let mut info = inner.info.write();
-    if !inner.signal.is_terminal() && info.is_encrypted != is_encrypted {
+    if !inner.info.is_terminal() && info.is_encrypted != is_encrypted {
         info.is_encrypted = is_encrypted;
         drop(track_publications);
         drop(data_encryption_status);
@@ -491,7 +480,7 @@ pub(super) fn remove_publication_if(
     expected: Option<&TrackPublication>,
 ) -> Option<TrackPublication> {
     let mut tracks = inner.track_publications.write();
-    if inner.signal.is_terminal() {
+    if inner.info.is_terminal() {
         return None;
     }
     if expected.is_some_and(|expected| {
@@ -522,7 +511,7 @@ pub(super) fn add_publication(
     publication: TrackPublication,
 ) {
     let mut tracks = inner.track_publications.write();
-    if inner.signal.is_terminal() {
+    if inner.info.is_terminal() {
         return;
     }
     let replaced = tracks.insert(publication.sid(), publication.clone());
@@ -809,7 +798,7 @@ mod observation_tests {
         assert_ne!(before.name, info.name);
         room.inner.update_connection_state(crate::ConnectionState::Reconnecting);
         assert!(room_changes.next().await);
-        assert!(!room.inner.signal.is_terminal());
+        assert!(!room.inner.info.is_terminal());
         room.inner.update_connection_state(crate::ConnectionState::Connected);
         assert!(room_changes.next().await);
         // Real writer paths contend with readers of the room values and of the membership.
@@ -867,7 +856,7 @@ mod observation_tests {
                 let limit = std::time::Duration::from_secs(2);
                 assert!(room.remote_participants.try_write_for(limit).is_some());
                 drop(room.info.read());
-                assert!(!room.signal.is_terminal());
+                assert!(!room.info.is_terminal());
             }
         }
         let waker =
@@ -885,9 +874,9 @@ mod observation_tests {
         assert!(wait.await);
         assert!(!remote.info().is_encrypted);
         room.inner.release_remote_participants();
-        assert!(remote.observation_inner().signal.is_terminal());
+        assert!(remote.observation_inner().info.is_terminal());
         assert!(room.remote_participants().is_empty());
-        assert!(!room.inner.signal.is_terminal());
+        assert!(!room.inner.info.is_terminal());
         room.inner.handle_participant_update(vec![proto::ParticipantInfo {
             sid: "PA_after_drain".into(),
             identity: "after-drain".into(),

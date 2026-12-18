@@ -22,12 +22,9 @@ use crate::{
 
 /// ICE endpoint credentials stay with their owning configuration; Debug redacts secrets.
 #[derive(Clone)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct IceServer {
     pub urls: Vec<String>,
-    #[cfg_attr(feature = "uniffi", uniffi(default = ""))]
     pub username: String,
-    #[cfg_attr(feature = "uniffi", uniffi(default = ""))]
     pub password: String,
 }
 

@@ -13,14 +13,14 @@
 // limitations under the License.
 
 //! Exact public core error causes. Display text is context, never a classification input.
-use super::FfiRoomError;
-use livekit::{rtc_engine::EngineError, RoomError};
+use super::RoomError;
+use livekit::{rtc_engine::EngineError, RoomError as CoreRoomError};
 use livekit_signaling::SignalError;
 
-pub use livekit_protocol::request_response::Reason as NativeRequestFailureCode;
+pub use livekit_protocol::request_response::Reason as RequestFailureCode;
 /// Authoritative request-response reason returned by the server.
 #[uniffi::remote(Enum)]
-pub enum NativeRequestFailureCode {
+pub enum RequestFailureCode {
     Ok,
     NotFound,
     NotAllowed,
@@ -34,10 +34,10 @@ pub enum NativeRequestFailureCode {
     DuplicateName,
     InvalidRequest,
 }
-pub use livekit::webrtc::RtcErrorType as NativeRtcFailureKind;
+pub use livekit::webrtc::RtcErrorType as RtcFailureKind;
 /// Exact WebRTC error category exposed by core.
 #[uniffi::remote(Enum)]
-pub enum NativeRtcFailureKind {
+pub enum RtcFailureKind {
     Internal,
     InvalidSdp,
     InvalidState,
@@ -45,7 +45,7 @@ pub enum NativeRtcFailureKind {
 
 /// Distinguishes authoritative validation status from a WebSocket-upgrade HTTP status.
 #[derive(Clone, Copy, Debug, PartialEq, uniffi::Enum)]
-pub enum NativeHttpFailureSource {
+pub enum HttpFailureSource {
     ClientValidation,
     ServerValidation,
     WebSocketHandshake,
@@ -57,17 +57,17 @@ pub enum NativeHttpFailureSource {
 // Leave reason/action integers exactly. DecodeError becomes Display text (its
 // structured source chain is lost); future unknown variants likewise retain only
 // Display text. This is a deliberate error-wire adapter, not mobile classification.
-// FfiRoomError additionally represents cursor overflow/cancellation and
+// RoomError additionally represents cursor overflow/cancellation and
 // lifecycle failures absent from RoomError; RTC kind/request codes remain core
 // enums, and Cow<str> engine context becomes an owned String without text loss.
 #[derive(Clone, Debug, PartialEq, uniffi::Enum)]
-pub enum NativeSignalFailure {
+pub enum SignalFailure {
     UrlParse {
         reason: String,
     },
     TokenFormat,
     Http {
-        source: NativeHttpFailureSource,
+        source: HttpFailureSource,
         status: u16,
         reason: Option<String>,
     },
@@ -98,10 +98,10 @@ pub enum NativeSignalFailure {
         reason: String,
     },
 }
-impl From<SignalError> for FfiRoomError {
+impl From<SignalError> for RoomError {
     fn from(error: SignalError) -> Self {
-        use NativeHttpFailureSource as H;
-        use NativeSignalFailure as F;
+        use HttpFailureSource as H;
+        use SignalFailure as F;
         let cause = match error {
             SignalError::Cancelled => return Self::Cancelled,
             SignalError::UrlParse(reason) => F::UrlParse { reason },
@@ -135,25 +135,25 @@ impl From<SignalError> for FfiRoomError {
         Self::Signal { failure: cause }
     }
 }
-impl From<RoomError> for FfiRoomError {
-    fn from(error: RoomError) -> Self {
+impl From<CoreRoomError> for RoomError {
+    fn from(error: CoreRoomError) -> Self {
         match error {
-            RoomError::Engine(EngineError::Signal(error)) => error.into(),
-            RoomError::Engine(EngineError::Rtc(error)) | RoomError::Rtc(error) => {
+            CoreRoomError::Engine(EngineError::Signal(error)) => error.into(),
+            CoreRoomError::Engine(EngineError::Rtc(error)) | CoreRoomError::Rtc(error) => {
                 Self::Rtc { kind: error.error_type, reason: error.message }
             }
-            RoomError::Engine(EngineError::Connection(reason)) => {
+            CoreRoomError::Engine(EngineError::Connection(reason)) => {
                 Self::Connection { reason: reason.into_owned() }
             }
-            RoomError::Engine(EngineError::Internal(reason)) => {
+            CoreRoomError::Engine(EngineError::Internal(reason)) => {
                 Self::Internal { reason: reason.into_owned() }
             }
-            RoomError::AlreadyClosed => Self::Closed,
-            RoomError::TrackAlreadyPublished => Self::TrackAlreadyPublished,
-            RoomError::Request { reason, message } => {
+            CoreRoomError::AlreadyClosed => Self::Closed,
+            CoreRoomError::TrackAlreadyPublished => Self::TrackAlreadyPublished,
+            CoreRoomError::Request { reason, message } => {
                 Self::RequestFailure { code: reason, reason: message }
             }
-            RoomError::Internal(reason) => Self::Internal { reason },
+            CoreRoomError::Internal(reason) => Self::Internal { reason },
         }
     }
 }
