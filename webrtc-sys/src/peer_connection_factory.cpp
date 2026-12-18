@@ -111,6 +111,12 @@ class CompositeFieldTrials final : public webrtc::FieldTrialsView {
       : views_(std::move(views)) {}
 
   std::string Lookup(absl::string_view key) const override {
+    if (key == "WebRTC-Video-Pacing") {
+      return "max_delay:50ms";
+    }
+    if (key == "WebRTC-CongestionWindow") {
+      return "Disabled";
+    }
     for (const auto& view : views_) {
       std::string value = view->Lookup(key);
       if (!value.empty()) {

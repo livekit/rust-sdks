@@ -675,6 +675,11 @@ impl PeerTransport {
 
         // Only consume the one-shot hint once the offer carrying it is accepted locally.
         if has_start_bitrate {
+            // Benchmark the nine camera streams with a shared 8 Mbps starting estimate.
+            self.peer_connection.set_bitrate(libwebrtc::peer_connection::BitrateSettings {
+                start_bitrate_bps: Some(8_000_000),
+                ..Default::default()
+            })?;
             inner.start_bitrate_applied = true;
         }
 
