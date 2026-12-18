@@ -106,6 +106,16 @@ pub enum SimulateScenario {
     DisconnectSignalOnResume,
 }
 
+/// Test-only: when to deliver the signal closes held by [`RtcEngine::hold_signal_closes`].
+#[cfg(feature = "__lk-e2e-test")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HoldSignalCloses {
+    /// Right after the next resume attempt has reopened the signal link.
+    UntilSignalReopened,
+    /// When the test calls [`RtcEngine::release_held_signal_closes`].
+    UntilReleased,
+}
+
 #[derive(Error, Debug)]
 pub enum EngineError {
     #[error("signal failure: {0}")]
@@ -272,7 +282,21 @@ struct EngineHandle {
     // server-side telemetry can attribute why clients reconnect. Set from the
     // failure that started the episode and not overwritten by later failures,
     // which are consequences of the first.
+    //
+    // The reason of a later failure also decides recovery: see
+    // `concurrent_failure_escalates`. Changing which reason a failure reports can change
+    // whether it escalates to a full reconnect.
     reported_reconnect_reason: proto::ReconnectReason,
+
+    // True once the running resume attempt has reopened the signal link. Until then,
+    // a report that the signal transport closed is the old link going away, which
+    // the attempt is about to replace anyway (see `concurrent_failure_escalates`).
+    signal_reopened: bool,
+
+    // Signal closes numbered at or below this came from links that a resume has since
+    // replaced (see `SignalClient::closes_reported`), so they are ignored whenever they
+    // arrive. Reset when a full reconnect installs a new session, whose numbering starts over.
+    replaced_signal_closes: u64,
     engine_task: Option<(JoinHandle<()>, oneshot::Sender<()>)>,
 }
 
@@ -312,6 +336,11 @@ struct EngineInner {
     /// a full reconnect. Always false in production builds.
     #[cfg(feature = "__lk-e2e-test")]
     fail_transport_during_next_resume: std::sync::atomic::AtomicBool,
+
+    /// Test-only: signal closes held back from the engine so a test can deliver them
+    /// late, with when to deliver them. `None` when nothing is held.
+    #[cfg(feature = "__lk-e2e-test")]
+    held_signal_closes: parking_lot::Mutex<Option<(HoldSignalCloses, Vec<SessionEvent>)>>,
 }
 
 pub struct RtcEngine {
@@ -516,6 +545,39 @@ impl RtcEngine {
     pub fn drop_disconnected_updates(&self, enabled: bool) {
         self.session().drop_disconnected_updates(enabled);
     }
+
+    /// Test-only: hold back every signal close from now on, so it reaches the engine late,
+    /// as when it is still queued. `until` says when the held closes are delivered.
+    #[cfg(feature = "__lk-e2e-test")]
+    pub fn hold_signal_closes(&self, until: HoldSignalCloses) {
+        *self.inner.held_signal_closes.lock() = Some((until, Vec::new()));
+    }
+
+    /// Test-only: how many signal closes are held.
+    #[cfg(feature = "__lk-e2e-test")]
+    pub fn held_signal_close_count(&self) -> usize {
+        self.inner.held_signal_closes.lock().as_ref().map_or(0, |(_, events)| events.len())
+    }
+
+    /// Test-only: deliver the held signal closes now and stop holding.
+    #[cfg(feature = "__lk-e2e-test")]
+    pub fn release_held_signal_closes(&self) {
+        self.inner.release_held_signal_closes(None);
+    }
+
+    /// Test-only: report what the session reports for a server `Leave{action: Resume}`,
+    /// the message the server sends when it moves the participant to another server.
+    #[cfg(feature = "__lk-e2e-test")]
+    pub fn simulate_server_move(&self) {
+        self.inner.on_recoverable_close(
+            "simulated server move".into(),
+            DisconnectReason::Migration,
+            proto::ReconnectReason::RrUnknown,
+            proto::leave_request::Action::Resume,
+            true,
+            None,
+        );
+    }
 }
 
 impl EngineInner {
@@ -568,6 +630,8 @@ impl EngineInner {
                             full_reconnect: false,
                             reconnect_reason: DisconnectReason::UnknownReason,
                             reported_reconnect_reason: proto::ReconnectReason::RrUnknown,
+                            signal_reopened: false,
+                            replaced_signal_closes: 0,
                             engine_task: None,
                         }),
                         options,
@@ -579,6 +643,8 @@ impl EngineInner {
                         fail_transport_during_next_resume: std::sync::atomic::AtomicBool::new(
                             false,
                         ),
+                        #[cfg(feature = "__lk-e2e-test")]
+                        held_signal_closes: parking_lot::Mutex::new(None),
                     });
 
                     // Start initial tasks
@@ -672,34 +738,114 @@ impl EngineInner {
         log::debug!("engine task closed");
     }
 
+    /// Test-only: hold `event` back if it is a signal close and closes are being held.
+    #[cfg(feature = "__lk-e2e-test")]
+    fn hold_signal_close(&self, event: SessionEvent) -> Option<SessionEvent> {
+        let mut held = self.held_signal_closes.lock();
+        match held.as_mut() {
+            Some((_, events))
+                if matches!(event, SessionEvent::Close { signal_close: Some(_), .. }) =>
+            {
+                events.push(event);
+                None
+            }
+            _ => Some(event),
+        }
+    }
+
+    /// Test-only: deliver the held signal closes and stop holding. With `at`, only if they
+    /// were held until that point.
+    #[cfg(feature = "__lk-e2e-test")]
+    fn release_held_signal_closes(self: &Arc<Self>, at: Option<HoldSignalCloses>) {
+        let events = {
+            let mut held = self.held_signal_closes.lock();
+            match (held.as_ref(), at) {
+                (None, _) => return,
+                (Some((until, _)), Some(at)) if *until != at => return,
+                _ => held.take().map(|(_, events)| events).unwrap_or_default(),
+            }
+        };
+        for event in events {
+            if let SessionEvent::Close {
+                source,
+                reason,
+                reconnect_reason,
+                action,
+                retry_now,
+                signal_close,
+            } = event
+            {
+                self.on_recoverable_close(
+                    source,
+                    reason,
+                    reconnect_reason,
+                    action,
+                    retry_now,
+                    signal_close,
+                );
+            }
+        }
+    }
+
+    /// Handle a failure that asks for a resume or a reconnect.
+    fn on_recoverable_close(
+        self: &Arc<Self>,
+        source: String,
+        reason: DisconnectReason,
+        reconnect_reason: proto::ReconnectReason,
+        action: proto::leave_request::Action,
+        retry_now: bool,
+        signal_close: Option<u64>,
+    ) {
+        {
+            let running_handle = self.running_handle.read();
+
+            // server could have sent a leave & disconnected signal client
+            // we don't want to start another resume cycle
+            if !running_handle.can_reconnect {
+                return;
+            }
+            if is_replaced_signal_close(signal_close, running_handle.replaced_signal_closes) {
+                log::debug!("ignoring the close of a signal link a resume already replaced");
+                return;
+            }
+            // ensure we release the lock from this scope, it'll be used again in reconnection_needed
+        }
+
+        log::warn!("received session close: {:?} {:?} {:?}", source, reason, action);
+        self.reconnection_needed(
+            retry_now,
+            action == proto::leave_request::Action::Reconnect,
+            reason,
+            reconnect_reason,
+        );
+    }
+
     async fn on_session_event(self: &Arc<Self>, event: SessionEvent) -> EngineResult<()> {
+        #[cfg(feature = "__lk-e2e-test")]
+        let Some(event) = self.hold_signal_close(event) else {
+            return Ok(());
+        };
+
         match event {
-            SessionEvent::Close { source, reason, reconnect_reason, action, retry_now } => {
+            SessionEvent::Close {
+                source,
+                reason,
+                reconnect_reason,
+                action,
+                retry_now,
+                signal_close,
+            } => {
                 match action {
                     proto::leave_request::Action::Resume
                     | proto::leave_request::Action::Reconnect => {
-                        {
-                            let running_handle = self.running_handle.read();
-
-                            // server could have sent a leave & disconnected signal client
-                            // we don't want to start another resume cycle
-                            if !running_handle.can_reconnect {
-                                return Ok(());
-                            }
-                            // ensure we release the lock from this scope, it'll be used again in reconnection_needed
-                        }
-
-                        log::warn!(
-                            "received session close: {:?} {:?} {:?}",
+                        self.on_recoverable_close(
                             source,
                             reason,
-                            action
-                        );
-                        self.reconnection_needed(
-                            retry_now,
-                            action == proto::leave_request::Action::Reconnect,
-                            reason,
                             reconnect_reason,
+                            action,
+                            retry_now,
+                            signal_close,
                         );
                     }
                     proto::leave_request::Action::Disconnect => {
@@ -914,6 +1060,22 @@ impl EngineInner {
         }
 
         if running_handle.reconnecting {
+            // Retry as soon as possible when asked, rather than waiting out the backoff.
+            // Separate from whether this failure escalates the episode.
+            if retry_now {
+                self.retry_now_notify.notify_one();
+            }
+
+            if !concurrent_failure_escalates(
+                reported_reconnect_reason,
+                running_handle.signal_reopened,
+            ) {
+                log::debug!(
+                    "signal link closed before the reconnect attempt reopened it; not escalating"
+                );
+                return;
+            }
+
             // A new failure surfaced while we're already reconnecting. That means the
             // in-progress resume isn't holding — e.g. a PeerConnection moved to `Failed`
             // mid-resume, or a stale resume reported a false success and the transport
@@ -925,16 +1087,11 @@ impl EngineInner {
             // us back to resuming. It's cleared only once a full reconnect installs a
             // fresh session (see `try_restart_connection`).
             running_handle.full_reconnect = true;
-
-            // Retry as soon as possible when asked, rather than waiting out the backoff.
-            if retry_now {
-                self.retry_now_notify.notify_one();
-            }
-
             return;
         }
 
         running_handle.reconnecting = true;
+        running_handle.signal_reopened = false;
         // Never downgrade a sticky escalation: if a prior cycle decided we need a full
         // reconnect (a failed/false-successful resume), keep it. Cleared on a successful
         // full reconnect in `try_restart_connection`.
@@ -1107,6 +1264,7 @@ impl EngineInner {
                 }
 
                 log::error!("resuming connection... attempt: {}", i);
+                self.running_handle.write().signal_reopened = false;
                 match self.try_resume_connection().await {
                     Ok(()) => {
                         let (tx, rx) = oneshot::channel();
@@ -1211,6 +1369,7 @@ impl EngineInner {
         let mut handle = self.running_handle.write();
         handle.session = Arc::new(new_session);
         handle.full_reconnect = false;
+        handle.replaced_signal_closes = 0;
 
         let (close_tx, close_rx) = oneshot::channel();
         let task = tokio::spawn(Self::engine_task(Arc::downgrade(self), session_events, close_rx));
@@ -1271,6 +1430,16 @@ impl EngineInner {
         //    (`reconnecting=true`) so queueable mutations buffer until step 4.
         let reported_reason = self.running_handle.read().reported_reconnect_reason;
         let reconnect_response = session.restart(reported_reason).await?;
+        // From here on, a closed signal link is the new one failing, a real failure of
+        // this attempt. Closes of the links it replaced may still be queued; they are
+        // ignored whenever they arrive.
+        {
+            let mut handle = self.running_handle.write();
+            handle.signal_reopened = true;
+            handle.replaced_signal_closes = session.signal_closes_reported();
+        }
+        #[cfg(feature = "__lk-e2e-test")]
+        self.release_held_signal_closes(Some(HoldSignalCloses::UntilSignalReopened));
 
         // 2. Hand the ReconnectResponse to the room and wait until it has sent
         //    SyncState, which must precede the publisher re-offer.
@@ -1327,6 +1496,32 @@ impl From<livekit_datatrack::api::InternalError> for EngineError {
     }
 }
 
+/// Whether a failure reported while a reconnect is already running escalates the
+/// episode to a full reconnect.
+///
+/// This reads the failure's `ReconnectReason`, which is also what the server is told on
+/// resume. A change to which reason a failure reports can therefore change recovery.
+///
+/// Most do: a transport failing or the server asking to resume again means the
+/// resume is not holding. The exception is the signal link closing before the
+/// running attempt has reopened it. That is the link the attempt is replacing, not a
+/// new failure. It happens on every server-initiated resume, such as a move to
+/// another server: the server sends `Leave{Resume}` and then closes the WebSocket,
+/// and the close is reported as its own event.
+fn concurrent_failure_escalates(
+    reported_reconnect_reason: proto::ReconnectReason,
+    signal_reopened: bool,
+) -> bool {
+    signal_reopened || reported_reconnect_reason != proto::ReconnectReason::RrSignalDisconnected
+}
+
+/// Whether a reported failure is the close of a signal link that a resume has already
+/// replaced. Such a close can arrive late, after the resume reopened the link or even after
+/// recovery finished, because it passes through two event queues.
+fn is_replaced_signal_close(signal_close: Option<u64>, replaced_signal_closes: u64) -> bool {
+    signal_close.is_some_and(|n| n <= replaced_signal_closes)
+}
+
 /// Inspect a reconnect-attempt error and return the server-supplied disconnect
 /// reason iff the server sent `LeaveRequest{action: Disconnect}` while we were
 /// trying to (re)connect. In that case the reconnect loop should bail out
@@ -1367,6 +1562,45 @@ fn auth_failure_reason(err: &EngineError) -> Option<DisconnectReason> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn signal_close_before_reopen_does_not_escalate() {
+        // The old link closing after a server Leave{Resume}: the running attempt is
+        // about to reopen it, so the episode keeps resuming.
+        assert!(!concurrent_failure_escalates(proto::ReconnectReason::RrSignalDisconnected, false));
+        // Once the attempt has reopened the link, it closing again is a real failure.
+        assert!(concurrent_failure_escalates(proto::ReconnectReason::RrSignalDisconnected, true));
+    }
+
+    #[test]
+    fn only_closes_of_replaced_links_are_ignored() {
+        // Nothing replaced yet: every signal close counts.
+        assert!(!is_replaced_signal_close(Some(1), 0));
+        // A resume replaced the links of closes 1 and 2.
+        assert!(is_replaced_signal_close(Some(1), 2));
+        assert!(is_replaced_signal_close(Some(2), 2));
+        // A close of the link the resume opened.
+        assert!(!is_replaced_signal_close(Some(3), 2));
+        // Other failures are never ignored.
+        assert!(!is_replaced_signal_close(None, 2));
+    }
+
+    #[test]
+    fn other_concurrent_failures_escalate() {
+        for reason in [
+            proto::ReconnectReason::RrUnknown, // a server Leave
+            proto::ReconnectReason::RrPublisherFailed,
+            proto::ReconnectReason::RrSubscriberFailed,
+            proto::ReconnectReason::RrSwitchCandidate,
+        ] {
+            for reopened in [false, true] {
+                assert!(
+                    concurrent_failure_escalates(reason, reopened),
+                    "{reason:?} (signal reopened: {reopened}) must escalate"
+                );
+            }
+        }
+    }
 
     #[test]
     fn leave_disconnect_reason_returns_some_only_for_disconnect_action() {

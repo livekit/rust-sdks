@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.4.0
+
+### Minor Changes
+
+- Data track dynacast: with `dynacast` enabled in the room options, when the SFU reports that a local data track has no subscribers, `try_push` drops frames instead of sending them, and the new `has_subscribers` returns false - [#1696](https://github.com/livekit/rust-sdks/pull/1696) ([@ladvoc](https://github.com/ladvoc))
+
+### Patch Changes
+
+- Expose error when data track publish limit reached - [#1795](https://github.com/livekit/rust-sdks/pull/1795) ([@ladvoc](https://github.com/ladvoc))
+- Updated dependencies: livekit-common@0.2.3, livekit-protocol@0.12.0
+
 ## 0.3.2
 
 ### Patch Changes

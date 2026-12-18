@@ -61,7 +61,7 @@ permissions:
 # default keeps one waiting run only: a third run would cancel it, and the
 # versions of its commit would never get a tag.
 # A closed PR that is not the merged release PR starts a run too, with every
-# job skipped. It gets a group of its own. The test is the one of the `plan`
+# job skipped. It gets a group of its own. The test is the one of the `gate`
 # job without the marker, not the branch name alone: any person can open and
 # close a PR from a branch named `release/...`.
 concurrency:
@@ -70,6 +70,20 @@ concurrency:
   queue: max
 
 jobs:
+  # A release run is a run by hand or the merged release PR that verwalter opened.
+  gate:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      release: ${{ steps.verwalter.outputs.release }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - id: verwalter
+        uses: livekit/verwalter@3f40b4e107e10a378283c7399ca72323b2e78e1f # v0.33.1
+        with:
+          command: gate
+
   # ---------------------------------------------------------------- stage 1
 
   # Decides whether this run builds the livekit-ffi files. The version in
@@ -79,9 +93,8 @@ jobs:
   # a public release: a later commit must not replace the files of an older
   # version.
   plan:
-    # Only the release PR that verwalter opened. The branch prefix alone
-    # would let any pushed `release/*` branch start a publish.
-    if: github.event_name == 'workflow_dispatch' || (github.event.pull_request.merged == true && startsWith(github.event.pull_request.head.ref, 'release/') && github.event.pull_request.user.login == 'verwalter-release[bot]' && contains(github.event.pull_request.body, '<!-- verwalter release -->'))
+    needs: gate
+    if: needs.gate.outputs.release == 'true'
     runs-on: ubuntu-latest
     permissions:
       # Write, not read: a token with read access cannot see a draft release.

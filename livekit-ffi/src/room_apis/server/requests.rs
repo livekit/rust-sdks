@@ -1367,6 +1367,17 @@ fn on_local_data_track_is_published(
     Ok(proto::LocalDataTrackIsPublishedResponse { is_published })
 }
 
+fn on_local_data_track_has_subscribers(
+    server: &'static FfiServer,
+    request: proto::LocalDataTrackHasSubscribersRequest,
+) -> FfiResult<proto::LocalDataTrackHasSubscribersResponse> {
+    let track = server
+        .retrieve_handle::<Arc<data_track_ffi::LocalDataTrack>>(request.track_handle)?
+        .clone();
+    let has_subscribers = track.has_subscribers();
+    Ok(proto::LocalDataTrackHasSubscribersResponse { has_subscribers })
+}
+
 fn on_local_data_track_unpublish(
     server: &'static FfiServer,
     request: proto::LocalDataTrackUnpublishRequest,
@@ -1553,6 +1564,9 @@ pub fn handle_request(
         Request::PublishDataTrack(req) => on_publish_data_track(server, req)?.into(),
         Request::LocalDataTrackIsPublished(req) => {
             on_local_data_track_is_published(server, req)?.into()
+        }
+        Request::LocalDataTrackHasSubscribers(req) => {
+            on_local_data_track_has_subscribers(server, req)?.into()
         }
         Request::LocalDataTrackUnpublish(req) => on_local_data_track_unpublish(server, req)?.into(),
         Request::LocalDataTrackTryPush(req) => on_local_data_track_try_push(server, req)?.into(),
