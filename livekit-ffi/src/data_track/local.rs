@@ -51,6 +51,14 @@ impl LocalDataTrack {
         self.inner.is_published()
     }
 
+    /// Whether the track may have subscribers.
+    ///
+    /// Returns `false` only once the SFU has reported that no participant subscribes to the
+    /// track (data track dynacast); `try_push` then drops frames instead of sending them.
+    pub fn has_subscribers(&self) -> bool {
+        self.inner.has_subscribers()
+    }
+
     /// Waits asynchronously until the track is unpublished.
     ///
     /// Use this to trigger follow-up work once the track is no longer published.

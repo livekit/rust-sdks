@@ -17,7 +17,14 @@ use crate::{
     schema::{DataTrackFrameEncoding, DataTrackSchemaId},
     track::DataTrackInner,
 };
-use std::{fmt, marker::PhantomData, sync::Arc};
+use std::{
+    fmt,
+    marker::PhantomData,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+};
 use thiserror::Error;
 use tokio::sync::{mpsc, watch};
 
@@ -73,6 +80,12 @@ impl DataTrack<Local> {
     ///
     /// See [`DataTrackFrame`] for more ways to construct a frame and how to attach metadata.
     ///
+    /// # Dynacast
+    ///
+    /// With dynacast enabled in the room options, when the SFU reports that the track has no
+    /// subscribers, the frame is accepted and dropped instead of being sent. Use [`Self::has_subscribers`] to skip producing frames
+    /// nobody will receive.
+    ///
     /// # Errors
     ///
     /// Pushing a frame can fail for several reasons:
@@ -89,7 +102,21 @@ impl DataTrack<Local> {
             manager::PublishState::Unpublished => {
                 return Err(PushFrameError::new(frame, PushFrameErrorReason::TrackUnpublished))?;
             }
-            manager::PublishState::Published => {}
+            manager::PublishState::Published { has_subscribers: Some(false) } => {
+                // Dynacast: the SFU reported that no one subscribes, so there is no one to
+                // send the frame to.
+                self.log_dropped_frame();
+                return Ok(());
+            }
+            manager::PublishState::Published { .. } => {}
+        }
+        if self.inner().dropped_frames.load(Ordering::Relaxed) != 0 {
+            let dropped = self.inner().dropped_frames.swap(0, Ordering::Relaxed);
+            log::debug!(
+                "Track {} has subscribers again, sending frames ({} dropped)",
+                self.info.name(),
+                dropped
+            );
         }
         self.inner()
             .frame_tx
@@ -97,16 +124,49 @@ impl DataTrack<Local> {
             .map_err(|err| PushFrameError::new(err.into_inner(), PushFrameErrorReason::QueueFull))
     }
 
+    /// Whether the track may have subscribers.
+    ///
+    /// Returns `false` only once the SFU has reported that no participant subscribes to the
+    /// track, in which case [`Self::try_push`] drops frames instead of sending them. Until the
+    /// SFU reports, without dynacast enabled in the room options, and with a server that does
+    /// not support data track dynacast, this returns `true`.
+    pub fn has_subscribers(&self) -> bool {
+        !matches!(
+            self.inner().publish_state(),
+            manager::PublishState::Published { has_subscribers: Some(false) }
+        )
+    }
+
     /// Unpublishes the track.
     pub fn unpublish(&self) {
         self.inner().local_unpublish();
     }
+
+    /// Logs a frame dropped because the track has no subscribers: at debug level for the
+    /// first one and every [`DROPPED_FRAMES_LOG_INTERVAL`] after it, at trace level otherwise.
+    fn log_dropped_frame(&self) {
+        let dropped = self.inner().dropped_frames.fetch_add(1, Ordering::Relaxed) + 1;
+        if dropped == 1 || dropped.is_multiple_of(DROPPED_FRAMES_LOG_INTERVAL) {
+            log::debug!(
+                "Track {} has no subscribers, dropping frames ({} dropped)",
+                self.info.name(),
+                dropped
+            );
+        } else {
+            log::trace!("Track {} has no subscribers, dropping frame", self.info.name());
+        }
+    }
 }
+
+/// How many frames dropped for lack of subscribers between two debug logs.
+const DROPPED_FRAMES_LOG_INTERVAL: u64 = 1000;
 
 #[derive(Debug, Clone)]
 pub(crate) struct LocalTrackInner {
     pub frame_tx: mpsc::Sender<DataTrackFrame>,
     pub state_tx: watch::Sender<manager::PublishState>,
+    /// Frames dropped since the track last had subscribers.
+    pub dropped_frames: Arc<AtomicU64>,
 }
 
 impl LocalTrackInner {

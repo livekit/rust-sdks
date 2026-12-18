@@ -17,6 +17,9 @@ name: Tests
 on:
   workflow_call:
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
   RUST_LOG: debug
@@ -140,12 +143,16 @@ jobs:
             libglib2.0-dev
 
       - name: Run LiveKit dev server
-        uses: livekit/dev-server-action@61e2b4dcb170dd3591e0c9b0db3c3fe5db93b500
+        uses: livekit/dev-server-action@4db7c8a7a98cc5d600f65652bf1a45bbeb6440b2
         with:
           github-token: ${{ github.token }}
           config: |
             # TODO: Remove once this is enabled by default.
             enable_participant_data_blob: true
+            # Match LiveKit Cloud. Since v1.14.0 the server allows 20 data tracks per
+            # participant by default, and test_publish_many_tracks publishes 256.
+            limit:
+              max_data_tracks_per_participant: 300
       - name: Test
         env:
           RUST_LOG: info

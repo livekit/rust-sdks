@@ -222,9 +222,15 @@ pub enum SessionEvent {
         /// Cause reported to the server on the next resume, so it can attribute
         /// client reconnects. Distinct from `reason`, which is the disconnect
         /// reason used if recovery ultimately fails.
+        ///
+        /// The engine also uses it to decide whether a failure during a running reconnect
+        /// escalates to a full reconnect (see `concurrent_failure_escalates`).
         reconnect_reason: proto::ReconnectReason,
         action: proto::leave_request::Action,
         retry_now: bool,
+        /// For a closed signal link, which close this is, numbered as
+        /// [`SignalClient::closes_reported`] counts them. `None` for other failures.
+        signal_close: Option<u64>,
     },
     DataStreamHeader {
         header: proto::data_stream::Header,
@@ -471,7 +477,7 @@ struct SessionInner {
     sub_data_track_dc: Mutex<Option<DataChannel>>,
 
     /// Drop-oldest queue for handing data-track packets to the sender task.
-    dt_packet_tx: DataTrackSendQueue,
+    dt_packet_tx: DataTrackSendQueue<dt::local::TrackKey>,
 
     closed: AtomicBool,
     // Set on a terminal disconnect (server `Leave{Disconnect}`) so the publisher
@@ -1034,6 +1040,11 @@ impl RtcSession {
         self.inner.restart_publisher().await
     }
 
+    /// See [`SignalClient::closes_reported`].
+    pub fn signal_closes_reported(&self) -> u64 {
+        self.inner.signal_client.closes_reported()
+    }
+
     /// Ends the resume-time accumulation started by [`Self::restart`],
     /// returning the participant identities seen since. The post-resume
     /// snapshot arrived several round trips before the PeerConnections
@@ -1144,7 +1155,7 @@ impl RtcSession {
                     .send(proto::signal_request::Message::UnpublishDataTrackRequest(event.into()))
                     .await
             }
-            OutputEvent::PacketsAvailable(packets) => self.try_send_data_track_packets(packets),
+            OutputEvent::PacketsAvailable(event) => self.try_send_data_track_packets(event),
         }
     }
 
@@ -1165,13 +1176,14 @@ impl RtcSession {
     ///
     /// All packets belong to one application frame and are enqueued atomically
     /// so a partial frame is never queued or evicted; drop-oldest applies at
-    /// whole-frame granularity.
-    fn try_send_data_track_packets(&self, packets: Vec<Bytes>) {
+    /// whole-frame granularity per track.
+    fn try_send_data_track_packets(&self, event: dt::local::PacketsAvailable) {
+        let dt::local::PacketsAvailable { key, packets } = event;
         if packets.is_empty() {
             return;
         }
         let packet_count = packets.len();
-        if let Some(stale) = self.inner.dt_packet_tx.send(packets) {
+        if let Some(stale) = self.inner.dt_packet_tx.send(key, packets) {
             let stale_bytes: usize = stale.iter().map(|p| p.len()).sum();
             log::trace!(
                 "evicted oldest queued data-track frame ({} packets / {} total bytes) in favor of newer {}-packet frame",
@@ -1317,6 +1329,8 @@ impl SessionInner {
         mut signal_events: SignalEvents,
         mut close_rx: watch::Receiver<bool>,
     ) {
+        // Counts every `Close`, including ignored ones, so it matches `closes_reported`.
+        let mut closes_received = 0u64;
         loop {
             tokio::select! {
                 Some(signal) = signal_events.recv() => {
@@ -1343,6 +1357,7 @@ impl SessionInner {
                             task.await.expect("signal event handler panicked");
                         }
                         SignalEvent::Close(reason) => {
+                            closes_received += 1;
                             if !self.closed.load(Ordering::Acquire) {
                                 // SignalClient has been closed unexpectedly
                                 self.on_session_disconnected(
@@ -1351,6 +1366,7 @@ impl SessionInner {
                                     proto::ReconnectReason::RrSignalDisconnected,
                                     proto::leave_request::Action::Resume,
                                     false,
+                                    Some(closes_received),
                                 );
                             }
                         }
@@ -1655,6 +1671,7 @@ impl SessionInner {
                     proto::ReconnectReason::RrUnknown,
                     leave.action(),
                     true,
+                    None,
                 );
             }
             proto::signal_response::Message::Update(mut update) => {
@@ -1732,6 +1749,10 @@ impl SessionInner {
             }
             proto::signal_response::Message::UnpublishDataTrackResponse(unpublish_res) => {
                 let event: dt::local::SfuUnpublishResponse = unpublish_res.try_into()?;
+                _ = self.emitter.send(SessionEvent::LocalDataTrackInput(event.into()));
+            }
+            proto::signal_response::Message::DataTrackDemandUpdate(demand_update) => {
+                let event: dt::local::SfuDemandUpdate = demand_update.try_into()?;
                 _ = self.emitter.send(SessionEvent::LocalDataTrackInput(event.into()));
             }
             proto::signal_response::Message::DataTrackSubscriberHandles(subscriber_handles) => {
@@ -1848,6 +1869,7 @@ impl SessionInner {
                         },
                         proto::leave_request::Action::Resume,
                         false,
+                        None,
                     );
                 }
             }
@@ -2327,6 +2349,7 @@ impl SessionInner {
         reconnect_reason: proto::ReconnectReason,
         action: proto::leave_request::Action,
         retry_now: bool,
+        signal_close: Option<u64>,
     ) {
         // A terminal disconnect (e.g. room deleted) closes the publisher data channels
         // from the remote side; flag it so that close isn't logged as unexpected
@@ -2339,6 +2362,7 @@ impl SessionInner {
             reconnect_reason,
             action,
             retry_now,
+            signal_close,
         });
     }
 
@@ -2393,6 +2417,7 @@ impl SessionInner {
             proto::ReconnectReason::RrSignalDisconnected,
             proto::leave_request::Action::Resume,
             false,
+            None,
         );
     }
 
