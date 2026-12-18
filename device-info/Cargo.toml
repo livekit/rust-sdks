@@ -23,6 +23,7 @@ windows-sys = { version = "0.59", features = [
 ] }
 
 [target.'cfg(target_os = "android")'.dependencies]
+android_system_properties = "0.1.5"
 jni = "0.21"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
