@@ -785,7 +785,7 @@ impl RtcSession {
                     && !inner.disconnecting.load(Ordering::Acquire)
                     && inner.publisher_pc.is_connected()
                 {
-                    log::error!("publisher data channel '{}' closed unexpectedly", label);
+                    error!("publisher data channel '{}' closed unexpectedly", label);
                 }
             })));
         }
@@ -873,7 +873,7 @@ impl RtcSession {
         let (data_channels, offer, add_track_requests) = match prepared {
             Ok(prepared) => prepared,
             Err(err) => {
-                log::warn!("failed to prepare initial publisher offer: {:?}", err);
+                warn!("failed to prepare initial publisher offer: {:?}", err);
                 for (track, _) in publish_tracks {
                     track.set_transceiver(None);
                 }
@@ -1154,7 +1154,7 @@ impl RtcSession {
         match event {
             OutputEvent::SfuPublishRequest(event) => {
                 if let Err(err) = self.inner.ensure_data_track_publisher_connected().await {
-                    log::error!("Failed to open data track publish transport: {}", err);
+                    error!("Failed to open data track publish transport: {}", err);
                 }
                 self.signal_client()
                     .send(proto::signal_request::Message::PublishDataTrackRequest(event.into()))
@@ -1310,7 +1310,7 @@ impl SessionInner {
                     let (tx, rx) = oneshot::channel();
                     let task = tokio::spawn(async move {
                         if let Err(err) = inner.on_rtc_event(event).await {
-                            log::error!("failed to handle rtc event: {:?}", err);
+                            error!("failed to handle rtc event: {:?}", err);
                         }
                         let _ = tx.send(());
                     });
@@ -1319,7 +1319,7 @@ impl SessionInner {
                     tokio::select! {
                         _ = rx => {},
                         _ = tokio::time::sleep(Duration::from_secs(10)) => {
-                            log::error!("rtc_event is taking too much time: {}", debug);
+                            error!("rtc_event is taking too much time: {}", debug);
                         }
                     }
 
@@ -1351,7 +1351,7 @@ impl SessionInner {
                             let (tx, rx) = oneshot::channel();
                             let task = tokio::spawn(async move {
                                 if let Err(err) = inner.on_signal_event(*signal).await {
-                                    log::error!("failed to handle signal: {:?}", err);
+                                    error!("failed to handle signal: {:?}", err);
                                 }
                                 let _ = tx.send(());
                             });
@@ -1360,7 +1360,7 @@ impl SessionInner {
                             tokio::select! {
                                 _ = rx => {},
                                 _ = tokio::time::sleep(Duration::from_secs(10)) => {
-                                    log::error!("signal_event taking too much time: {}", debug);
+                                    error!("signal_event taking too much time: {}", debug);
                                 }
                             }
 
@@ -1429,7 +1429,7 @@ impl SessionInner {
                                     )
                                     .into(),
                                 );
-                                log::warn!("{}", err);
+                                warn!("{}", err);
                                 _ = request.completion_tx.send(Err(err));
                                 continue;
                             }
@@ -1442,7 +1442,7 @@ impl SessionInner {
                                 })
                             };
                             if let Err(err) = self.dc_emitter.send(ev) {
-                                log::error!("Failed to enqueue send data request: {}", err)
+                                error!("Failed to enqueue send data request: {}", err)
                             }
                         }
                         DataChannelEventDetail::PublishData(request) => {
@@ -1464,7 +1464,7 @@ impl SessionInner {
                                 DataPacketKind::Lossy => {
                                     if lossy_buffered_amount < sent {
                                         // I believe never reach here but adding logs just in case
-                                        log::error!("unexpected buffer size detected: lossy_buffered_amount={}, sent={}", lossy_buffered_amount, sent);
+                                        error!("unexpected buffer size detected: lossy_buffered_amount={}, sent={}", lossy_buffered_amount, sent);
                                         lossy_buffered_amount = 0;
                                     } else {
                                         lossy_buffered_amount -= sent;
@@ -1474,7 +1474,7 @@ impl SessionInner {
                                 }
                                 DataPacketKind::Reliable => {
                                     if reliable_buffered_amount < sent {
-                                        log::error!("unexpected buffer size detected: reliable_buffered_amount={}, sent={}", reliable_buffered_amount, sent);
+                                        error!("unexpected buffer size detected: reliable_buffered_amount={}, sent={}", reliable_buffered_amount, sent);
                                         reliable_buffered_amount = 0;
                                     } else {
                                         reliable_buffered_amount -= sent;
@@ -1539,7 +1539,7 @@ impl SessionInner {
     ) {
         if let Some(first) = retry_queue.peek() {
             if first.sequence > last_sequence + 1 {
-                log::warn!(
+                warn!(
                     "Wrong packet sequence while retrying: {} > {}, {} packets missing",
                     first.sequence,
                     last_sequence + 1,
@@ -1560,7 +1560,7 @@ impl SessionInner {
                 }),
             };
             if let Err(err) = self.dc_emitter.send(ev) {
-                log::error!("Failed to enqueue data for retry: {}", err);
+                error!("Failed to enqueue data for retry: {}", err);
             }
         }
     }
@@ -1576,7 +1576,7 @@ impl SessionInner {
             .get(&packet.participant_sid)
             .is_some_and(|&last_sequence| packet.sequence <= last_sequence)
         {
-            log::warn!("Ignoring duplicate/out-of-order reliable data message");
+            warn!("Ignoring duplicate/out-of-order reliable data message");
             return false;
         }
         rx_state.set(&packet.participant_sid, Some(packet.sequence));
@@ -1627,7 +1627,7 @@ impl SessionInner {
                 // In single PC mode, client always offers and server always answers,
                 // so we should never receive an offer from the server.
                 if self.single_pc_mode {
-                    log::warn!("received unexpected offer in single PC mode, ignoring");
+                    warn!("received unexpected offer in single PC mode, ignoring");
                     return Ok(());
                 }
 
@@ -1869,7 +1869,7 @@ impl SessionInner {
                 self.pc_state_notify.notify_waiters();
 
                 if state == PeerConnectionState::Failed {
-                    log::error!("{:?} pc state failed", target);
+                    error!("{:?} pc state failed", target);
                     self.on_session_disconnected(
                         "pc_state failed",
                         DisconnectReason::UnknownReason,
@@ -1961,7 +1961,7 @@ impl SessionInner {
                     detail: DataChannelEventDetail::BufferedAmountChange(sent),
                 };
                 if let Err(err) = self.dc_emitter.send(ev) {
-                    log::error!("failed to send dc_event buffer_amount_change: {:?}", err);
+                    error!("failed to send dc_event buffer_amount_change: {:?}", err);
                 }
             }
         }
@@ -2131,18 +2131,18 @@ impl SessionInner {
                                         );
                                         Ok(())
                                     } else {
-                                        log::warn!("Failed to decrypt encrypted payload");
+                                        warn!("Failed to decrypt encrypted payload");
                                         Ok(())
                                     }
                                 }
                                 Err(e) => {
-                                    log::warn!("Failed to decode decrypted payload: {}", e);
+                                    warn!("Failed to decode decrypted payload: {}", e);
                                     Ok(())
                                 }
                             }
                         }
                         None => {
-                            log::warn!(
+                            warn!(
                                 "Failed to decrypt data packet from {}",
                                 participant_identity_str
                             );
@@ -2150,14 +2150,14 @@ impl SessionInner {
                         }
                     }
                 } else {
-                    log::warn!("Received encrypted data packet but E2EE is not enabled");
+                    warn!("Received encrypted data packet but E2EE is not enabled");
                     Ok(()) // Don't emit the event if E2EE is not available
                 }
             }
             _ => Ok(()),
         };
         if let Err(err) = send_result {
-            log::error!("failed to emit incoming data packet: {:?}", err);
+            error!("failed to emit incoming data packet: {:?}", err);
         }
     }
 
@@ -2328,7 +2328,7 @@ impl SessionInner {
 
             matched.append(&mut partial_matched);
             if matched.is_empty() {
-                log::warn!(
+                warn!(
                     "no sender capability for {requested_mime_type}; offering the codecs this sender can produce"
                 );
                 matched = producible_codecs;
@@ -2391,7 +2391,7 @@ impl SessionInner {
         // would otherwise leave every local track attached to its sender.
         for sender in self.publisher_pc.peer_connection().senders() {
             if let Err(err) = self.remove_track(sender) {
-                log::warn!("failed to remove sender from publisher pc before close: {:?}", err);
+                warn!("failed to remove sender from publisher pc before close: {:?}", err);
             }
         }
         self.publisher_pc.close();
@@ -2646,7 +2646,7 @@ impl SessionInner {
             detail: DataChannelEventDetail::RetryFrom(reconnect_response.last_message_seq),
         };
         if let Err(err) = self.dc_emitter.send(ev) {
-            log::error!("Failed to request reliable retry: {:?}", err);
+            error!("Failed to request reliable retry: {:?}", err);
         }
 
         Ok(reconnect_response)
@@ -2889,7 +2889,7 @@ impl SessionInner {
 
             if let Err(err) = self.publisher_pc.create_and_send_offer(OfferOptions::default()).await
             {
-                log::error!("failed to negotiate the publisher: {:?}", err);
+                error!("failed to negotiate the publisher: {:?}", err);
                 self.negotiation_queue.waiting_for_answer.store(false, Ordering::Release);
             } else {
                 log::debug!("offer sent, waiting for answer...");
@@ -2942,7 +2942,7 @@ impl SessionInner {
                     session.publisher_pc.create_and_send_offer(OfferOptions::default()).await
                 };
                 if let Some(Err(err)) = cancel_on_close(&mut close_rx, negotiate).await {
-                    log::error!("failed to negotiate the publisher: {:?}", err);
+                    error!("failed to negotiate the publisher: {:?}", err);
                 }
             }));
         }
@@ -3000,7 +3000,7 @@ impl SessionInner {
             res = wait_connected => res,
             _ = sleep(ICE_CONNECT_TIMEOUT) => {
                 let err = EngineError::Connection("could not establish publisher connection: timeout".into());
-                log::error!("{}", err);
+                error!("{}", err);
                 Err(err)
             }
         };
@@ -3111,7 +3111,7 @@ async fn cancel_on_close<T>(
 pub fn handle_remote_dt_packets(dc: &DataChannel, emitter: WeakUnboundedSender<SessionEvent>) {
     let on_message: libwebrtc::data_channel::OnMessage = Box::new(move |buffer: DataBuffer| {
         if !buffer.binary {
-            log::error!("Received non-binary message");
+            error!("Received non-binary message");
             return;
         }
         let packet: Bytes = buffer.data.to_vec().into(); // TODO: avoid clone if possible

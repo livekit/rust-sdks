@@ -326,7 +326,7 @@ impl E2eeManager {
         match data_packet_cryptor.decrypt(participant_identity, &encrypted_packet) {
             Ok(decrypted_data) => Some(decrypted_data),
             Err(e) => {
-                log::warn!("handle_encrypted_data error: {}", e);
+                warn!("handle_encrypted_data error: {}", e);
                 None
             }
         }

@@ -24,6 +24,7 @@
 //!
 //! [`send`]: SignalSession::send
 
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -34,6 +35,7 @@ use prost::Message;
 use tokio_util::sync::CancellationToken;
 
 use crate::data_stream::common::ClientCapability;
+use crate::telemetry::TelemetryScope;
 
 // MARK: - Options
 
@@ -87,6 +89,29 @@ pub struct SignalOptions {
     /// [`ClientCapability::PacketTrailer`].
     #[uniffi(default = None)]
     pub client_capabilities: Option<Vec<ClientCapability>>,
+}
+
+/// The telemetry session that a signal connection reports under, and the server of that
+/// connection.
+#[derive(Clone)]
+struct Reporting {
+    telemetry: Arc<TelemetryScope>,
+    /// The server that the host connected to, as it gave it to the connect.
+    url: String,
+}
+
+/// `work` of a signal connection that holds `token` at this moment. With `reporting`, the signal
+/// client reports the warnings and errors of `work` under that session, while the session is
+/// the session of this server and this token. Without it, `work` as it is.
+async fn for_connection<F: Future>(
+    reporting: Option<Reporting>,
+    token: String,
+    work: F,
+) -> F::Output {
+    match reporting {
+        Some(Reporting { telemetry, url }) => telemetry.0.in_context_of(&url, &token, work).await,
+        None => work.await,
+    }
 }
 
 impl From<SignalOptions> for signaling::SignalOptions {
@@ -295,6 +320,8 @@ impl SignalEventQueue {
 pub struct SignalSession {
     client: Arc<signaling::SignalClient>,
     shutdown: CancellationToken,
+    /// What [`connect_signal_session_reporting`] received, for the resumes.
+    reporting: Option<Reporting>,
 }
 
 #[uniffi::export(async_runtime = "tokio")]
@@ -326,17 +353,24 @@ impl SignalSession {
     /// closed.
     pub async fn restart(&self, reason: ReconnectReason) -> Result<Bytes, SignalError> {
         let client = self.client.clone();
+        // The token of the connection at this moment, for the lines before the dial. The
+        // server can still refresh it before the resume dials, so the signal client names the
+        // token that the dial sends (`context::with_token`).
+        let (reporting, token) = (self.reporting.clone(), client.token());
         // Spawned for two reasons. `restart` spawns the replacement signal task, which must land
         // on this crate's runtime: uniffi polls this future through `async_compat`, whose
         // ambient runtime is not ours. And a host that cancels the call drops this future, but
         // not the spawned task, so a resume cut short never drops its new stream unclosed. A
         // close, however late, cancels the session's token, which the resume observes.
-        let response = crate::runtime::runtime()
-            .spawn(async move { client.restart(reason.into()).await })
-            .await
-            .map_err(|err| SignalError::Other {
-                reason: format!("restart task failed: {err}"),
-            })??;
+        let response =
+            crate::runtime::runtime()
+                .spawn(for_connection(reporting, token, async move {
+                    client.restart(reason.into()).await
+                }))
+                .await
+                .map_err(|err| SignalError::Other {
+                    reason: format!("restart task failed: {err}"),
+                })??;
         Ok(Bytes::from(response.encode_to_vec()))
     }
 
@@ -395,6 +429,9 @@ pub struct SignalSessionConnected {
 ///
 /// `publisher_offer` is an encoded `livekit.SessionDescription`, used by single peer connection
 /// mode. The host must have registered a transport with [`livekit_net::set_ws_client`].
+///
+/// The warnings and errors of this connection reach the log forwarder and are not reported to
+/// telemetry. See [`connect_signal_session_reporting`].
 #[uniffi::export(async_runtime = "tokio")]
 pub async fn connect_signal_session(
     url: String,
@@ -402,6 +439,47 @@ pub async fn connect_signal_session(
     options: SignalOptions,
     publisher_offer: Option<Vec<u8>>,
 ) -> Result<SignalSessionConnected, SignalError> {
+    connect(url, token, options, publisher_offer, None).await
+}
+
+/// Connects a signalling session like [`connect_signal_session`], and reports the warnings and
+/// errors that the core logs for this connection under `telemetry`, the telemetry session of
+/// the room: during this connect and during each [`SignalSession::restart`].
+///
+/// The core does not trust `telemetry` to belong to this connection. It reports a line only
+/// while the server and the token that `telemetry` last received in `set_server` are `url` and
+/// the token of this connection at that moment ([`SignalSession::token`]). So call `set_server`
+/// with `url` and `token` before this call, and again with every refreshed token. A session of
+/// another server, another project or another room reports nothing of this connection. The
+/// same holds from the moment a session changes its server, for example before a resume, and
+/// after its `disconnected`: a `set_server` that arrives later, such as a late token refresh,
+/// changes nothing until the session starts its next `lk.connect` span.
+///
+/// A `url` with no host names no server. A session that received it keeps the project that it
+/// had, and reports nothing of the connection to that `url`. A resume dials with the token
+/// that the connection holds when it dials, and reports under that token, also when the
+/// server refreshed the token while the resume began.
+///
+/// The session is released with the [`SignalSession`], or with a connect that fails.
+#[uniffi::export(async_runtime = "tokio")]
+pub async fn connect_signal_session_reporting(
+    url: String,
+    token: String,
+    options: SignalOptions,
+    publisher_offer: Option<Vec<u8>>,
+    telemetry: Arc<TelemetryScope>,
+) -> Result<SignalSessionConnected, SignalError> {
+    connect(url, token, options, publisher_offer, Some(telemetry)).await
+}
+
+async fn connect(
+    url: String,
+    token: String,
+    options: SignalOptions,
+    publisher_offer: Option<Vec<u8>>,
+    telemetry: Option<Arc<TelemetryScope>>,
+) -> Result<SignalSessionConnected, SignalError> {
+    let reporting = telemetry.map(|telemetry| Reporting { telemetry, url: url.clone() });
     let initial_publish = publisher_offer
         .map(|offer| proto::SessionDescription::decode(offer.as_slice()))
         .transpose()
@@ -418,22 +496,26 @@ pub async fn connect_signal_session(
     // runtime rather than whatever ambient one uniffi supplies. Spawning needs a `'static`
     // future, which is why `url` and `token` are owned rather than `&str`.
     let (client, join_response, events) = crate::runtime::runtime()
-        .spawn(async move {
+        .spawn(for_connection(reporting.clone(), token.clone(), async move {
             signaling::SignalClient::connect(&url, &token, options, initial_publish).await
-        })
+        }))
         .await
         .map_err(|err| SignalError::Other { reason: format!("connect task failed: {err}") })??;
     guard.disarm();
 
     Ok(SignalSessionConnected {
-        session: Arc::new(SignalSession { client: Arc::new(client), shutdown: shutdown.clone() }),
+        session: Arc::new(SignalSession {
+            client: Arc::new(client),
+            shutdown: shutdown.clone(),
+            reporting,
+        }),
         join_response: Bytes::from(join_response.encode_to_vec()),
         events: Arc::new(SignalEventQueue { events: tokio::sync::Mutex::new(events), shutdown }),
     })
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Mutex, Once};
 
@@ -457,6 +539,26 @@ mod tests {
     /// Stalls the transport's close, which holds a resume inside its own teardown step.
     static STALL_CLOSE: AtomicBool = AtomicBool::new(false);
 
+    /// The tokens whose upgrade the transport refuses, each with the status of its refusal. A
+    /// test gives each connection a status of its own, which then marks the lines of that
+    /// connection.
+    pub(crate) static REFUSALS: Mutex<Vec<(String, u16)>> = Mutex::new(Vec::new());
+    /// A message that the next resume receives before its `ReconnectResponse`. The signal
+    /// client drops such a message with a warning that names it, which marks that resume.
+    pub(crate) static BEFORE_RECONNECT: Mutex<Option<proto::signal_response::Message>> =
+        Mutex::new(None);
+    /// The server refreshes the token of the newest connection to `token`.
+    pub(crate) fn refresh_token(token: &str) {
+        let latest = LATEST_CONN.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let refresh = proto::signal_response::Message::RefreshToken(token.to_owned());
+        latest.as_ref().expect("a connection was opened").push(encode(refresh));
+    }
+
+    /// What every region endpoint answers, with a 500.
+    pub(crate) const SERVER_ANSWER: &str = "region service down (ServerAnswer-52d1)";
+    /// A self-hosted server that no connection reaches. The transport error names it.
+    pub(crate) const UNREACHABLE: &str = "sfu.internal.example.com";
+
     /// Clears the mock's state when a test ends, panic or not. A flag left set makes every
     /// later test hang until `JOIN_RESPONSE_TIMEOUT` and fail for an unrelated reason, which
     /// hides whichever assertion actually broke; a connection left in the slot is worse, since
@@ -469,6 +571,8 @@ mod tests {
             FAIL_CONNECT.store(false, Ordering::SeqCst);
             STALL_CLOSE.store(false, Ordering::SeqCst);
             *LATEST_CONN.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+            REFUSALS.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clear();
+            *BEFORE_RECONNECT.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
         }
     }
 
@@ -572,17 +676,29 @@ mod tests {
         async fn connect(
             &self,
             url: String,
-            _headers: Vec<Header>,
+            headers: Vec<Header>,
             _timeout_ms: u64,
         ) -> Result<WsConnectResult, TransportError> {
             if FAIL_CONNECT.load(Ordering::SeqCst) {
                 return Err(TransportError::Http { status: 503 });
+            }
+            let bearer = |token: &str| headers.iter().any(|h| h.value == format!("Bearer {token}"));
+            let refusals = REFUSALS.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
+            if let Some((_, status)) = refusals.iter().find(|(token, _)| bearer(token)) {
+                return Err(TransportError::Http { status: *status });
+            }
+            if url.contains(UNREACHABLE) {
+                return Err(TransportError::Connection(format!("no route to {UNREACHABLE}")));
             }
             let conn = Arc::new(MockConn::new());
             if !WITHHOLD_RESPONSE.load(Ordering::SeqCst) {
                 // A resume carries `reconnect=1` and waits for a `ReconnectResponse`; the
                 // initial connect waits for a `JoinResponse`.
                 conn.push(if url.contains("reconnect=1") {
+                    let early = BEFORE_RECONNECT.lock().unwrap_or_else(|e| e.into_inner()).take();
+                    if let Some(early) = early {
+                        conn.push(encode(early));
+                    }
                     encode(proto::signal_response::Message::Reconnect(reconnect_response()))
                 } else {
                     encode(proto::signal_response::Message::Join(join_response()))
@@ -600,11 +716,16 @@ mod tests {
         async fn request(
             &self,
             _method: livekit_net::HttpMethod,
-            _url: String,
+            url: String,
             _headers: Vec<Header>,
             _body: Option<Vec<u8>>,
         ) -> Result<livekit_net::HttpResponse, TransportError> {
-            Ok(livekit_net::HttpResponse { status: 200, headers: vec![], body: vec![] })
+            let (status, body) = if url.contains("/settings/regions") {
+                (500, SERVER_ANSWER.as_bytes().to_vec())
+            } else {
+                (200, vec![])
+            };
+            Ok(livekit_net::HttpResponse { status, headers: vec![], body })
         }
     }
 
@@ -641,7 +762,7 @@ mod tests {
         eventually(|| Arc::strong_count(&conn) == 1, "the transport outlived its session").await;
     }
 
-    fn options() -> SignalOptions {
+    pub(crate) fn options() -> SignalOptions {
         SignalOptions {
             auto_subscribe: true,
             adaptive_stream: false,
@@ -659,7 +780,7 @@ mod tests {
     }
 
     /// Run `test` on the global runtime, holding the lock the shared mock transport needs.
-    fn with_mock_transport<F>(test: F)
+    pub(crate) fn with_mock_transport<F>(test: F)
     where
         F: std::future::Future<Output = ()>,
     {

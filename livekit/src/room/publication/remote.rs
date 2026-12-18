@@ -303,7 +303,7 @@ impl RemoteTrackPublication {
     ///
     pub fn set_video_quality(&self, quality: VideoQuality) {
         if !self.simulcasted() {
-            log::warn!("Cannot set video quality for a track that is not simulcasted");
+            warn!("Cannot set video quality for a track that is not simulcasted");
             return;
         }
         self.remote.info.write().video_quality = Some(quality);
@@ -322,7 +322,7 @@ impl RemoteTrackPublication {
     /// [`FecProtection::DISABLED`], the default, stops the repairs.
     pub fn set_fec_protection(&self, protection: FecProtection) {
         if self.kind() != TrackKind::Video {
-            log::warn!("Cannot set FEC protection for a track that is not video");
+            warn!("Cannot set FEC protection for a track that is not video");
             return;
         }
         self.remote.info.write().fec_protection = Some(protection);

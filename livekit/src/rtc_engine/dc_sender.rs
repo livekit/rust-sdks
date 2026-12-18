@@ -213,15 +213,12 @@ impl DataChannelSender {
 
     fn dispatch(&mut self, payload: Bytes) {
         self.buffered_amount += payload.len() as u64;
-        _ = self
-            .dc
-            .send(&payload, true)
-            .inspect_err(|err| log::error!("Failed to send data: {}", err));
+        _ = self.dc.send(&payload, true).inspect_err(|err| error!("Failed to send data: {}", err));
     }
 
     fn handle_bytes_sent(&mut self, bytes_sent: u64) {
         if self.buffered_amount < bytes_sent {
-            log::error!("Unexpected buffer amount");
+            error!("Unexpected buffer amount");
             self.buffered_amount = 0;
             return;
         }

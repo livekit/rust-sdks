@@ -187,7 +187,7 @@ impl SignalStream {
                             }
                         }
                         Err(e) => {
-                            log::error!("failed to decode SignalResponse: {:?}", e);
+                            error!("failed to decode SignalResponse: {:?}", e);
                             // continue on decode error — don't tear down the connection
                         }
                     }
@@ -198,7 +198,7 @@ impl SignalStream {
                     break;
                 }
                 Err(e) => {
-                    log::error!("websocket recv error: {:?}", e);
+                    error!("websocket recv error: {:?}", e);
                     let _ = internal_tx.send(InternalMessage::Close).await;
                     break;
                 }

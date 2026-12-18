@@ -16,10 +16,11 @@
 //!
 //! What a platform calls, and when:
 //!
-//! - SDK init, first: `log_forward_bootstrap` (in `log_forward`), which installs the Rust logger.
-//!   Without it configure still succeeds, but the core's own warnings and errors are never copied
-//!   into telemetry. Do not pass the entries it forwards on to [`telemetry_log`]: the core has
-//!   copied them already.
+//! - SDK init, first: `log_forward_bootstrap` (in `log_forward`), which installs the Rust logger
+//!   for the console of the platform. Do not pass the entries it forwards on to
+//!   [`telemetry_log`]: an entry does not say which room logged it. The core reports its own
+//!   warnings and errors where it knows their room: the signal client under the session that
+//!   `connect_signal_session_reporting` receives.
 //! - SDK init, then: [`telemetry_configure`] (or [`telemetry_configure_pulled`] where foreign callbacks
 //!   are thread-bound) with storage and instruments. No endpoint, no headers: destinations come
 //!   from the rooms.
@@ -731,7 +732,7 @@ pub fn telemetry_emit(event: TelemetryEvent) {
 
 /// A captured log line; the core applies the per-source floor and builds the record. For the
 /// platform's own and WebRTC's lines only — never a Rust entry received through the log
-/// forwarder, which the core has already copied (`log_forward_bootstrap`). Credentials in the
+/// forwarder (`log_forward_bootstrap`), which does not say which room logged it. Credentials in the
 /// line (a compact JWT, the value after `Bearer` or a `token` key) are masked, as in the core's
 /// own copied lines. Only log bodies are masked: event bodies and attributes (`telemetry_emit`,
 /// `emit_custom`, `set_attribute`, span attributes) are exported as given. While telemetry is
@@ -744,7 +745,7 @@ pub fn telemetry_log(record: LogRecord) {
 /// `record` with its credentials masked: a token quoted in a platform error never leaves the
 /// device.
 fn masked(mut record: LogRecord) -> LogRecord {
-    record.body = crate::log_forward::mask_credentials(&record.body);
+    record.body = livekit_telemetry::mask_credentials(&record.body);
     record
 }
 
@@ -783,7 +784,7 @@ pub fn telemetry_diagnostics() -> String {
 
 /// One Room's telemetry session: its trace, attributes, spans, stats and destination.
 #[derive(uniffi::Object)]
-pub struct TelemetryScope(livekit_telemetry::Scope);
+pub struct TelemetryScope(pub(crate) livekit_telemetry::Scope);
 
 #[uniffi::export]
 impl TelemetryScope {

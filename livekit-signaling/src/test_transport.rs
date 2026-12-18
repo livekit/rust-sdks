@@ -41,6 +41,8 @@
 //!      (exercises the `error_with_chain` mapping in `fetch_from_endpoint`)
 //!    - URL contains the marker `badjson` → 200 + non-JSON body
 //!      (exercises the serde parse-error path)
+//!    - URL contains the marker `privatejson` → 200 + JSON with [`PRIVATE_REGION_VALUE`] where
+//!      the region list belongs (the parser quotes the value in its error)
 //!    - otherwise (validate or any other endpoint) → 200 + empty body
 
 use livekit_net::{
@@ -51,12 +53,18 @@ use prost::Message as _;
 use std::sync::{Arc, Mutex, Once};
 use tokio::sync::Mutex as AsyncMutex;
 
+/// A value that only the response of a `privatejson` URL carries.
+pub(crate) const PRIVATE_REGION_VALUE: &str = "PrivateRegionValue-41c9";
+
 /// Every URL the mock's HTTP client was asked for. Tests share it, so assert on a host unique
 /// to the test.
 pub static HTTP_REQUESTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 /// Every URL the mock's WebSocket client dialed. Shared like [`HTTP_REQUESTS`].
 pub static WS_CONNECTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Every URL in [`WS_CONNECTS`] with the `Authorization` header of its dial.
+pub static WS_DIALS: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
 
 // ---------------------------------------------------------------------------
 // MockConn: yields one canned Pong frame then None
@@ -162,10 +170,15 @@ impl WsClient for MockTransport {
     async fn connect(
         &self,
         url: String,
-        _headers: Vec<Header>,
+        headers: Vec<Header>,
         _timeout_ms: u64,
     ) -> Result<WsConnectResult, TransportError> {
         WS_CONNECTS.lock().unwrap().push(url.clone());
+        let credential = headers.into_iter().find(|h| h.name == "Authorization");
+        WS_DIALS
+            .lock()
+            .unwrap()
+            .push((url.clone(), credential.map(|h| h.value).unwrap_or_default()));
         if url.contains("silent") {
             return Ok(WsConnectResult { connection: Arc::new(SilentConn::new(url)) });
         }
@@ -242,6 +255,10 @@ impl livekit_net::HttpClient for MockTransport {
                 headers: vec![],
                 body: b"this is not json".to_vec(),
             });
+        }
+        if url.contains("privatejson") {
+            let body = format!(r#"{{"regions":"{PRIVATE_REGION_VALUE}"}}"#);
+            return Ok(HttpResponse { status: 200, headers: vec![], body: body.into_bytes() });
         }
         if url.contains("/settings/regions") {
             // Serve a canned RegionUrlResponse JSON for region discovery tests.
