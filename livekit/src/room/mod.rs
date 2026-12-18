@@ -441,6 +441,8 @@ impl RoomDataStreamOptions {
 pub struct RoomOptions {
     pub auto_subscribe: bool,
     pub adaptive_stream: bool,
+    /// Stops sending what no one subscribes to: simulcast video layers, and the frames of a
+    /// local data track that has no subscribers.
     pub dynacast: bool,
     // TODO: link to encryption docs in deprecation notice once available
     #[deprecated(note = "Use `encryption` field instead")]
@@ -1286,7 +1288,6 @@ impl RoomSession {
         loop {
             tokio::select! {
                 Some(event) = engine_events.recv() => {
-                    let debug = format!("{:?}", event);
                     let inner = self.clone();
                     let (tx, rx) = oneshot::channel();
                     let task = tokio::spawn(async move {
@@ -1300,7 +1301,7 @@ impl RoomSession {
                     tokio::select! {
                         _ = rx => {},
                         _ = tokio::time::sleep(Duration::from_secs(10)) => {
-                            log::error!("engine_event is taking too much time: {}", debug);
+                            log::error!("engine_event is taking too much time");
                         }
                     }
 
@@ -1440,6 +1441,12 @@ impl RoomSession {
                 }
             }
             EngineEvent::LocalDataTrackInput(event) => {
+                if !self.options.dynacast
+                    && matches!(event, dt::local::InputEvent::SfuDemandUpdate(_))
+                {
+                    // without dynacast, local data tracks keep sending whatever the demand
+                    return Ok(());
+                }
                 _ = self.local_dt_input.send(event);
             }
             EngineEvent::RemoteDataTrackInput(event) => {

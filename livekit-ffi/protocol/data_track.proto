@@ -160,6 +160,15 @@ message LocalDataTrackIsPublishedResponse {
   required bool is_published = 1;
 }
 
+// Checks if the track may have subscribers. False once the SFU has reported that no
+// participant subscribes to the track (data track dynacast): pushed frames are then dropped.
+message LocalDataTrackHasSubscribersRequest {
+  required uint64 track_handle = 1;
+}
+message LocalDataTrackHasSubscribersResponse {
+  required bool has_subscribers = 1;
+}
+
 // Unpublishes the track.
 message LocalDataTrackUnpublishRequest {
   required uint64 track_handle = 1;
