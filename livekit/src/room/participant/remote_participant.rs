@@ -22,7 +22,7 @@ use std::{
 use libwebrtc::prelude::*;
 use livekit_protocol as proto;
 use parking_lot::Mutex;
-use tokio::{sync::watch, time::timeout};
+use tokio::time::timeout;
 
 use super::{
     ClientCapability, ConnectionQuality, ParticipantInner, ParticipantKind, ParticipantKindDetail,
@@ -471,122 +471,46 @@ impl RemoteParticipant {
             }
         });
 
-        publication.on_enabled_status_changed({
-            let rtc_engine = self.inner.rtc_engine.clone();
-            move |publication, enabled| {
-                let rtc_engine = rtc_engine.clone();
-                tokio::spawn(async move {
-                    let tsid: String = publication.sid().into();
-                    let TrackDimension(width, height) = publication.dimension();
-                    let update_track_settings = proto::UpdateTrackSettings {
-                        track_sids: vec![tsid.clone()],
-                        disabled: !enabled,
-                        width,
-                        height,
-                        ..Default::default()
-                    };
-
-                    rtc_engine
-                        .send_request(proto::signal_request::Message::TrackSetting(
-                            update_track_settings,
-                        ))
-                        .await
-                });
-            }
-        });
-
-        publication.on_video_dimensions_changed({
-            let rtc_engine = self.inner.rtc_engine.clone();
-            move |publication, dimension| {
-                let rtc_engine = rtc_engine.clone();
-                tokio::spawn(async move {
-                    let tsid: String = publication.sid().into();
-                    let TrackDimension(width, height) = dimension;
-                    let enabled = publication.is_enabled();
-                    let update_track_settings = proto::UpdateTrackSettings {
-                        track_sids: vec![tsid.clone()],
-                        disabled: !enabled,
-                        width,
-                        height,
-                        ..Default::default()
-                    };
-
-                    rtc_engine
-                        .send_request(proto::signal_request::Message::TrackSetting(
-                            update_track_settings,
-                        ))
-                        .await
-                });
-            }
-        });
-
-        publication.on_video_quality_changed({
-            let rtc_engine = self.inner.rtc_engine.clone();
-            move |publication, quality| {
-                let rtc_engine = rtc_engine.clone();
-                tokio::spawn(async move {
-                    let tsid: String = publication.sid().into();
-                    let quality: i32 = proto::VideoQuality::from(quality).into();
-                    let update_track_settings = proto::UpdateTrackSettings {
-                        track_sids: vec![tsid.clone()],
-                        quality,
-                        ..Default::default()
-                    };
-
-                    log::info!(
-                        "subscriber: sending UpdateTrackSettings to SFU: track={}, quality={:?}",
-                        tsid,
-                        proto::VideoQuality::try_from(quality),
-                    );
-                    rtc_engine
-                        .send_request(proto::signal_request::Message::TrackSetting(
-                            update_track_settings,
-                        ))
-                        .await
-                });
-            }
-        });
-
-        publication.on_fec_protection_changed({
+        // Every settings update shares one serialization point. Read the publication only
+        // after acquiring it, so a queued FEC update cannot replay stale subscription state.
+        let settings_lock = Arc::new(tokio::sync::Mutex::new(()));
+        let send_settings = {
             let rtc_engine = self.inner.rtc_engine.clone();
             let adaptive_stream = self.remote.adaptive_stream;
-            // One task per publication sends the updates in order, always the latest one. It
-            // starts with the first update and ends when this callback, which owns the sender, is
-            // dropped.
-            let sender: Mutex<Option<watch::Sender<proto::UpdateTrackSettings>>> = Mutex::new(None);
-            move |publication, _| {
-                let Some(update) = fec_track_settings(&publication, adaptive_stream) else {
-                    return;
-                };
-                if !rtc_engine.flex_fec() {
-                    log::warn!(
-                        "ignoring FEC protection {:?} for track {}: FlexFEC is disabled in the room options",
-                        update.fec,
-                        publication.sid()
-                    );
-                    return;
-                }
-                let mut sender = sender.lock();
-                if let Some(sender) = sender.as_ref() {
-                    sender.send_replace(update);
-                    return;
-                }
-                let (tx, mut rx) = watch::channel(update);
-                *sender = Some(tx);
+            move |publication: RemoteTrackPublication, fec_only: bool| {
                 let rtc_engine = rtc_engine.clone();
+                let settings_lock = settings_lock.clone();
                 tokio::spawn(async move {
-                    loop {
-                        let update = rx.borrow_and_update().clone();
-                        let _ = rtc_engine
-                            .send_request(proto::signal_request::Message::TrackSetting(update))
-                            .await;
-                        if rx.changed().await.is_err() {
-                            break;
-                        }
-                    }
+                    send_track_settings(
+                        &settings_lock,
+                        &publication,
+                        adaptive_stream,
+                        rtc_engine.flex_fec(),
+                        fec_only,
+                        |update| async {
+                            let _ = rtc_engine
+                                .send_request(proto::signal_request::Message::TrackSetting(update))
+                                .await;
+                        },
+                    )
+                    .await;
                 });
             }
+        };
+        publication.on_enabled_status_changed({
+            let send = send_settings.clone();
+            move |publication, _| send(publication, false)
         });
+        publication.on_video_dimensions_changed({
+            let send = send_settings.clone();
+            move |publication, _| send(publication, false)
+        });
+        publication.on_video_quality_changed({
+            let send = send_settings.clone();
+            move |publication, _| send(publication, false)
+        });
+        publication
+            .on_fec_protection_changed(move |publication, _| send_settings(publication, true));
     }
 
     /// Removes callbacks while the caller holds the publication mutation lock.
@@ -720,6 +644,7 @@ impl RemoteParticipant {
 /// at all, so the SFU keeps its initial layer, and a request from the app leaves the quality at
 /// its default, the low layer adaptive stream starts on; with it off, it requests the high layer,
 /// as a subscription does by default.
+#[cfg(test)]
 fn fec_track_settings(
     publication: &RemoteTrackPublication,
     adaptive_stream: bool,
@@ -727,11 +652,45 @@ fn fec_track_settings(
     if adaptive_stream && publication.requested_fec_protection().is_none() {
         return None;
     }
-    let protection = publication.fec_protection()?;
+    publication.fec_protection()?;
+    Some(track_settings(publication, adaptive_stream, true))
+}
+
+/// Serializes sending and builds the update after any earlier send completes.
+async fn send_track_settings<F, Fut>(
+    lock: &tokio::sync::Mutex<()>,
+    publication: &RemoteTrackPublication,
+    adaptive_stream: bool,
+    flex_fec: bool,
+    fec_only: bool,
+    send: F,
+) where
+    F: FnOnce(proto::UpdateTrackSettings) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    let _guard = lock.lock().await;
+    if fec_only
+        && (!flex_fec || (adaptive_stream && publication.requested_fec_protection().is_none()))
+    {
+        return;
+    }
+    send(track_settings(publication, adaptive_stream, flex_fec)).await;
+}
+
+/// Reads current subscription state for every kind of settings update.
+fn track_settings(
+    publication: &RemoteTrackPublication,
+    adaptive_stream: bool,
+    flex_fec: bool,
+) -> proto::UpdateTrackSettings {
     let mut update = proto::UpdateTrackSettings {
         track_sids: vec![publication.sid().into()],
         disabled: !publication.is_enabled(),
-        fec: Some(protection.into()),
+        fec: if flex_fec && (!adaptive_stream || publication.requested_fec_protection().is_some()) {
+            publication.fec_protection().map(Into::into)
+        } else {
+            None
+        },
         ..Default::default()
     };
     if let Some(quality) = publication.requested_video_quality() {
@@ -742,7 +701,7 @@ fn fec_track_settings(
     } else if !adaptive_stream {
         update.quality = proto::VideoQuality::High.into();
     }
-    Some(update)
+    update
 }
 
 #[cfg(test)]
@@ -767,6 +726,47 @@ mod tests {
             ..Default::default()
         };
         RemoteTrackPublication::new(info, None, true)
+    }
+
+    /// A blocked FEC send must read a newer quality request when it gets its turn.
+    #[tokio::test]
+    async fn queued_fec_update_preserves_newer_quality() {
+        let publication = video_publication();
+        publication.set_default_fec_protection(FecProtection::adaptive());
+        let lock = tokio::sync::Mutex::new(());
+        let guard = lock.lock().await;
+        let pending = super::send_track_settings(
+            &lock,
+            &publication,
+            false,
+            true,
+            true,
+            |update| async move {
+                assert_eq!(update.quality, proto::VideoQuality::Medium as i32);
+                assert_eq!(update.fec, Some(FecProtection::adaptive().into()));
+            },
+        );
+        tokio::pin!(pending);
+        assert!(futures_util::poll!(&mut pending).is_pending());
+        publication.set_video_quality(VideoQuality::Medium);
+        drop(guard);
+        pending.await;
+    }
+
+    /// The serialization guard remains held until the signal send finishes.
+    #[tokio::test]
+    async fn settings_sends_do_not_overlap() {
+        let publication = video_publication();
+        let lock = tokio::sync::Mutex::new(());
+        super::send_track_settings(&lock, &publication, false, false, false, |update| {
+            let lock = &lock;
+            async move {
+                assert!(lock.try_lock().is_err());
+                assert!(update.fec.is_none());
+            }
+        })
+        .await;
+        assert!(lock.try_lock().is_ok());
     }
 
     #[test]
