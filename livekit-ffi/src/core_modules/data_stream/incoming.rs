@@ -301,8 +301,9 @@ impl TextStreamReader {
     /// [`DataStreamError::AlreadyClosed`], and `next_progress()` returns `None`. The incoming
     /// manager drops the stream at once, even if the sender sends nothing more, and reports it
     /// closed through `on_stream_closed` exactly once. Other streams, including a later one that
-    /// reuses this stream's id, are not affected. Returns at once, so it is safe to call from a
-    /// cancellation handler.
+    /// reuses this stream's id, are not affected. Returns at once, but wakes the pending reads
+    /// and waits. With UniFFI 0.31, do not call it from a Swift `onCancel` handler, because that
+    /// wake can deadlock in the handler. Call it from a detached task instead.
     pub fn close(&self) {
         close_reader(&self.inner, &self.closed, &self.closer);
     }

@@ -22,13 +22,16 @@ use std::{
 
 use livekit::prelude::*;
 use parking_lot::Mutex;
-use tokio::sync::mpsc::{self, UnboundedReceiver};
+use tokio::sync::{
+    mpsc::{self, UnboundedReceiver},
+    Semaphore,
+};
 use tokio_util::sync::CancellationToken;
 
 use super::{RoomEvent, RpcInvocation};
 use crate::data_track::remote::RemoteDataTrack;
 
-/// Most incoming RPC requests that wait for the consumer.
+/// Most incoming RPC requests that wait for the consumer or for its reply.
 const PENDING_RPC_REQUESTS: usize = 64;
 
 /// Pulls the events of one room in core order. [`connect_room`](super::connect_room) returns
@@ -43,6 +46,7 @@ pub struct RoomEvents {
     // dispatcher if a slow consumer shows in memory profiles.
     streams: tokio::sync::Mutex<(UnboundedReceiver<CoreRoomEvent>, mpsc::Receiver<RpcRequest>)>,
     rpc_requests: mpsc::Sender<RpcRequest>,
+    rpc_slots: Arc<Semaphore>,
     data_tracks: Mutex<HashMap<String, Arc<RemoteDataTrack>>>,
     cancelled: CancellationToken,
 }
@@ -77,8 +81,16 @@ impl RoomEvents {
     ///
     /// With UniFFI 0.31, do not call this from a Swift `onCancel` handler. The call wakes a
     /// pending future, and that can deadlock in the handler.
-    pub fn cancel(&self) {
+    pub fn cancel(self: Arc<Self>) {
         self.cancelled.cancel();
+        // Closes the receivers, so the core stops queueing for this stream, and drops what they
+        // hold. A parked `next` keeps the lock until it sees the cancel: wait for it off the caller.
+        crate::FFI_SERVER.async_runtime.spawn(async move {
+            let (core, rpc) = &mut *self.streams.lock().await;
+            core.close();
+            rpc.close();
+            while core.try_recv().is_ok() || rpc.try_recv().is_ok() {}
+        });
     }
 }
 
@@ -95,14 +107,22 @@ impl RoomEvents {
             room: Arc::downgrade(room),
             streams: tokio::sync::Mutex::new((events, rpc)),
             rpc_requests,
+            rpc_slots: Arc::new(Semaphore::new(PENDING_RPC_REQUESTS)),
             data_tracks: Mutex::default(),
             cancelled: CancellationToken::new(),
         })
     }
 
-    /// Where an RPC handler sends its requests, and the signal that no reply can come.
-    pub(super) fn rpc(&self) -> (mpsc::Sender<RpcRequest>, CancellationToken) {
-        (self.rpc_requests.clone(), self.cancelled.clone())
+    /// Where an RPC handler sends its requests, the slots of the requests that wait for a
+    /// reply, and the signal that no reply can come.
+    pub(super) fn rpc(&self) -> (mpsc::Sender<RpcRequest>, Arc<Semaphore>, CancellationToken) {
+        (self.rpc_requests.clone(), self.rpc_slots.clone(), self.cancelled.clone())
+    }
+
+    /// Whether `cancel` closed the core receiver. Waits for a parked `next` to end.
+    #[cfg(test)]
+    pub(super) async fn is_retired(&self) -> bool {
+        self.streams.lock().await.0.is_closed()
     }
 
     /// Converts one core event. Reads no membership: the consumer folds the events.

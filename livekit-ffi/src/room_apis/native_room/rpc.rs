@@ -20,7 +20,11 @@ use livekit::{
     participant::{RpcError as CoreRpcError, RpcErrorCode},
 };
 use parking_lot::Mutex;
-use std::{sync::Arc, time::Duration};
+use std::{
+    future::Future,
+    sync::{Arc, Weak},
+    time::Duration,
+};
 use tokio::sync::{mpsc::error::TrySendError, oneshot};
 
 fn rpc_room_error(error: RoomError) -> CoreRpcError {
@@ -96,7 +100,8 @@ impl RpcInvocation {
     pub fn data(&self) -> RpcInvocationData {
         self.data.clone()
     }
-    /// Replies successfully once, returning false after the deadline or a previous reply.
+    /// Replies successfully once. Returns false after the deadline, after a previous reply, or
+    /// after the room or its events ended.
     pub fn respond(&self, payload: String) -> bool {
         self.complete(Ok(payload))
     }
@@ -106,8 +111,23 @@ impl RpcInvocation {
     }
 }
 impl RpcInvocation {
+    /// Whether a reply can still reach the handler. Does not take the reply.
+    #[cfg(test)]
+    pub(super) fn is_answerable(&self) -> bool {
+        self.reply.lock().as_ref().is_some_and(|reply| !reply.is_closed())
+    }
+
     fn complete(&self, value: Result<String, CoreRpcError>) -> bool {
         self.reply.lock().take().is_some_and(|reply| reply.send(value).is_ok())
+    }
+}
+
+/// Ends when the room ended. Holds no strong reference to the room while it waits.
+fn room_ended(room: &Weak<Room>) -> impl Future<Output = ()> + Send + 'static {
+    let changes = room.upgrade().map(|room| room.changes());
+    async move {
+        let Some(mut changes) = changes else { return };
+        while changes.next().await {}
     }
 }
 
@@ -117,8 +137,9 @@ pub(crate) trait RoomRpc {
     /// Registers `method`. Its requests arrive on `events` as
     /// [`RoomEvent::RpcRequested`](super::RoomEvent::RpcRequested).
     ///
-    /// A request fails with `RecipientDisconnected` after `events` ended, so a missing consumer
-    /// does not look like a rejection by the application.
+    /// A request fails with `RecipientDisconnected` after `events` or the room ended, so a missing
+    /// consumer does not look like a rejection by the application. At most 64 requests wait for
+    /// the consumer or for its reply. More fail with `ApplicationError`.
     async fn register_rpc_method(
         self: Arc<Self>,
         method: String,
@@ -142,28 +163,37 @@ impl RoomRpc for Room {
         events: Arc<RoomEvents>,
     ) -> Result<(), RoomError> {
         let room = live(&self)?;
-        let (requests, ended) = events.rpc();
+        let weak = Arc::downgrade(&room);
+        let (requests, slots, ended) = events.rpc();
         let gone = || CoreRpcError::built_in(RpcErrorCode::RecipientDisconnected, None);
+        let busy = || {
+            CoreRpcError::built_in(
+                RpcErrorCode::ApplicationError,
+                Some("Too many pending RPC requests".into()),
+            )
+        };
         let _runtime = crate::FFI_SERVER.async_runtime.enter();
         room.local_participant().register_rpc_method(method.clone(), move |data| {
-            let (requests, ended, method) = (requests.clone(), ended.clone(), method.clone());
+            let (requests, slots, ended, method) =
+                (requests.clone(), slots.clone(), ended.clone(), method.clone());
+            let room_ended = room_ended(&weak);
             Box::pin(async move {
+                // Held until the reply: the cap counts the requests that wait for the consumer
+                // and the requests that wait for its reply.
+                let _slot = slots.try_acquire_owned().map_err(|_| busy())?;
                 let (reply, receive) = oneshot::channel();
                 let timeout = data.response_timeout;
                 let invocation =
                     Arc::new(RpcInvocation { method, data, reply: Mutex::new(Some(reply)) });
-                // ponytail: the bound counts the requests that wait for the consumer, not the
-                // handlers that run. Add a semaphore if foreign handlers pile up.
                 requests.try_send(invocation).map_err(|error| match error {
-                    TrySendError::Full(_) => CoreRpcError::built_in(
-                        RpcErrorCode::ApplicationError,
-                        Some("Too many pending RPC requests".into()),
-                    ),
+                    TrySendError::Full(_) => busy(),
                     TrySendError::Closed(_) => gone(),
                 })?;
-                // The core owns this future. The end of the events releases the reply wait.
+                // The core owns this future. The end of the events or of the room releases the
+                // reply wait, so a later reply returns false.
                 let result = tokio::select! {
                     () = ended.cancelled() => return Err(gone()),
+                    () = room_ended => return Err(gone()),
                     result = tokio::time::timeout(timeout, receive) => result,
                 };
                 match result {
