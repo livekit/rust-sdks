@@ -1032,24 +1032,6 @@ bool JetsonMmapiEncoder::DequeueCaptureBuffer(std::vector<uint8_t>* encoded,
                      "LK_DUMP_H264 not set; skipping H264 dump (MMAPI).\n");
         std::fflush(stderr);
       }
-    } else if (bytesused == 0) {
-      if (!logged_env.exchange(true)) {
-        // Create/truncate the file so it's obvious the env var was applied,
-        // even if the first dequeued buffers are empty.
-        if (livekit::WriteJetsonDumpFile(dump_path, nullptr, 0)) {
-          std::fprintf(
-              stderr,
-              "LK_DUMP_H264 set to %s but packet is empty (MMAPI); created "
-              "empty dump file\n",
-              dump_path);
-          std::fflush(stderr);
-        } else {
-          std::fprintf(stderr,
-                       "Failed to open LK_DUMP_H264 path (MMAPI): %s\n",
-                       dump_path);
-          std::fflush(stderr);
-        }
-      }
     } else {
       if (livekit::WriteJetsonDumpFile(dump_path, encoded->data(),
                                        encoded->size())) {
@@ -1062,7 +1044,7 @@ bool JetsonMmapiEncoder::DequeueCaptureBuffer(std::vector<uint8_t>* encoded,
         dumped.store(true, std::memory_order_relaxed);
       } else {
         std::fprintf(stderr,
-                     "Failed to open LK_DUMP_H264 path (MMAPI): %s\n",
+                     "Failed to write LK_DUMP_H264 dump file (MMAPI): %s\n",
                      dump_path);
         std::fflush(stderr);
       }

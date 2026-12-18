@@ -62,7 +62,7 @@ void DumpAv1PacketIfRequested(const std::vector<uint8_t>& packet,
 
   const char* dump_path = "lk_dump.av1";
   if (!livekit::WriteJetsonDumpFile(dump_path, packet.data(), packet.size())) {
-    std::fprintf(stderr, "[AV1] Failed to open LK_DUMP_AV1 path: %s\n",
+    std::fprintf(stderr, "[AV1] Failed to write LK_DUMP_AV1 dump file: %s\n",
                  dump_path);
     std::fflush(stderr);
     return;

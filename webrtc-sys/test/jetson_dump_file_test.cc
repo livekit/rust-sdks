@@ -135,10 +135,22 @@ void TestTruncatesExistingRegularFile() {
 
 void TestEmptyDumpCreatesEmptyFile() {
   InTempDir("empty dump", [](const char*) {
+    WriteFile("lk_dump.h264", "previous longer content");
     ExpectTrue(livekit::WriteJetsonDumpFile("lk_dump.h264", nullptr, 0),
                "empty dump succeeds");
+    ExpectTrue(::access("lk_dump.h264", F_OK) == 0,
+               "empty dump creates the file");
     ExpectTrue(ReadFile("lk_dump.h264").empty(),
-               "empty dump creates an empty file");
+               "empty dump truncates the file to empty");
+  });
+}
+
+void TestRefusesNullData() {
+  InTempDir("rejects null data", [](const char*) {
+    ExpectTrue(!livekit::WriteJetsonDumpFile("lk_dump.av1", nullptr, 1),
+               "null data with a non-zero size is refused");
+    ExpectTrue(::access("lk_dump.av1", F_OK) != 0,
+               "refused call does not create the file");
   });
 }
 
@@ -188,6 +200,7 @@ int main() {
   TestWritesRegularFile();
   TestTruncatesExistingRegularFile();
   TestEmptyDumpCreatesEmptyFile();
+  TestRefusesNullData();
   TestRefusesSymlink();
   TestRefusesHardLink();
   TestRefusesFifoWithoutBlocking();

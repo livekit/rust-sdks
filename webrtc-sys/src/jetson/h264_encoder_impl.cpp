@@ -285,16 +285,6 @@ int32_t JetsonH264EncoderImpl::ProcessEncodedFrame(
         RTC_LOG(LS_INFO)
             << "LK_DUMP_H264 not set; skipping H264 dump.";
       }
-    } else if (packet.empty()) {
-      if (!logged_env.exchange(true)) {
-        RTC_LOG(LS_WARNING)
-            << "LK_DUMP_H264 set to " << dump_path
-            << " but encoded packet is empty.";
-        std::fprintf(stderr,
-                     "LK_DUMP_H264 set to %s but packet is empty\n",
-                     dump_path);
-        std::fflush(stderr);
-      }
     } else {
       if (livekit::WriteJetsonDumpFile(dump_path, packet.data(),
                                        packet.size())) {
@@ -307,10 +297,10 @@ int32_t JetsonH264EncoderImpl::ProcessEncodedFrame(
         std::fflush(stderr);
         dumped.store(true, std::memory_order_relaxed);
       } else {
-        RTC_LOG(LS_WARNING) << "Failed to open LK_DUMP_H264 path: "
+        RTC_LOG(LS_WARNING) << "Failed to write LK_DUMP_H264 dump file: "
                             << dump_path;
         std::fprintf(stderr,
-                     "Failed to open LK_DUMP_H264 path: %s\n",
+                     "Failed to write LK_DUMP_H264 dump file: %s\n",
                      dump_path);
         std::fflush(stderr);
       }

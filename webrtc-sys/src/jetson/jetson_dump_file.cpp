@@ -14,6 +14,12 @@
  * limitations under the License.
  */
 
+// O_NOFOLLOW, O_NONBLOCK and O_CLOEXEC are GNU extensions on Linux, and the
+// build passes -std=c++20, so request them explicitly before any header.
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+
 #include "jetson_dump_file.h"
 
 #include <fcntl.h>

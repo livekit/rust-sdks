@@ -1134,8 +1134,8 @@ static void rffti1_ps(int n, float *wa, int *ifac)
       for (ii = 3; ii <= ido; ii += 2) {
         i += 2;
         fi += 1;
-        wa[i - 2] = cos((double)fi*argld);
-        wa[i - 1] = sin((double)fi*argld);
+        wa[i - 2] = (float)cos((float)((double)fi*argld));
+        wa[i - 1] = (float)sin((float)((double)fi*argld));
       }
       is += ido;
     }
@@ -1170,8 +1170,8 @@ void cffti1_ps(int n, float *wa, int *ifac)
       for (ii = 4; ii <= idot; ii += 2) {
         i += 2;
         fi += 1;
-        wa[i-1] = cos((double)fi*argld);
-        wa[i] = sin((double)fi*argld);
+        wa[i-1] = (float)cos((float)((double)fi*argld));
+        wa[i] = (float)sin((float)((double)fi*argld));
       }
       if (ip > 5) {
         wa[i1-1] = wa[i-1];
