@@ -5439,6 +5439,13 @@ pub struct UpdateJobStatus {
     /// set once the agent has connected to the room
     #[prost(message, optional, tag = "4")]
     pub join_timing: ::core::option::Option<JobJoinTiming>,
+    /// The agent thread (an AT_ id) and its channel, once the agent has resolved them; empty when
+    /// the job runs without a thread. Send them on an update that carries the job's actual status
+    /// (for example the JS_RUNNING update): every update sets the job's status.
+    #[prost(string, tag = "5")]
+    pub thread_id: ::prost::alloc::string::String,
+    #[prost(enumeration = "ThreadSessionChannel", tag = "6")]
+    pub thread_session_channel: i32,
 }
 /// Instants of one agent join on the worker host's monotonic clock, in microseconds. The
 /// clock origin is arbitrary, so only differences between these values carry meaning on
@@ -9492,7 +9499,7 @@ pub mod agent_db {
         pub struct ClientMessage {
             #[prost(uint32, tag = "1")]
             pub request_id: u32,
-            #[prost(oneof = "client_message::Message", tags = "2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12")]
+            #[prost(oneof = "client_message::Message", tags = "2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 12")]
             pub message: ::core::option::Option<client_message::Message>,
         }
         /// Nested message and enum types in `ClientMessage`.
@@ -9523,6 +9530,9 @@ pub mod agent_db {
                 Credit(super::Credit),
                 #[prost(message, tag = "11")]
                 Ping(super::Ping),
+                /// answers Done
+                #[prost(message, tag = "13")]
+                Watch(super::Watch),
                 /// A CompressedRequest: a zstd frame whose header records the
                 /// decompressed size. A reader checks that size against its limit
                 /// before allocating, decompresses, then parses the CompressedRequest.
@@ -9643,6 +9653,19 @@ pub mod agent_db {
         }
         #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
         pub struct Cancel {
+        }
+        /// Waits until the database's tip passes `after`, or until timeout_ms
+        /// passes (the server clamps it), then answers Done with the tip then: a
+        /// tip still at `after` means the wait timed out. Only a signal that
+        /// something changed: read to learn what. A wait ended early by a move
+        /// of the database answers its Error, and the client watches again on
+        /// its next socket from the last tip it saw, so nothing is missed.
+        #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+        pub struct Watch {
+            #[prost(int64, tag = "1")]
+            pub after: i64,
+            #[prost(uint32, tag = "2")]
+            pub timeout_ms: u32,
         }
         #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
         pub struct Credit {

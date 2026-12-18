@@ -3061,6 +3061,9 @@ impl serde::Serialize for agent_db::wire::ClientMessage {
                 agent_db::wire::client_message::Message::Ping(v) => {
                     struct_ser.serialize_field("ping", v)?;
                 }
+                agent_db::wire::client_message::Message::Watch(v) => {
+                    struct_ser.serialize_field("watch", v)?;
+                }
                 agent_db::wire::client_message::Message::Zstd(v) => {
                     #[allow(clippy::needless_borrow)]
                     #[allow(clippy::needless_borrows_for_generic_args)]
@@ -3090,6 +3093,7 @@ impl<'de> serde::Deserialize<'de> for agent_db::wire::ClientMessage {
             "cancel",
             "credit",
             "ping",
+            "watch",
             "zstd",
         ];
 
@@ -3106,6 +3110,7 @@ impl<'de> serde::Deserialize<'de> for agent_db::wire::ClientMessage {
             Cancel,
             Credit,
             Ping,
+            Watch,
             Zstd,
             __SkipField__,
         }
@@ -3140,6 +3145,7 @@ impl<'de> serde::Deserialize<'de> for agent_db::wire::ClientMessage {
                             "cancel" => Ok(GeneratedField::Cancel),
                             "credit" => Ok(GeneratedField::Credit),
                             "ping" => Ok(GeneratedField::Ping),
+                            "watch" => Ok(GeneratedField::Watch),
                             "zstd" => Ok(GeneratedField::Zstd),
                             _ => Ok(GeneratedField::__SkipField__),
                         }
@@ -3240,6 +3246,13 @@ impl<'de> serde::Deserialize<'de> for agent_db::wire::ClientMessage {
                                 return Err(serde::de::Error::duplicate_field("ping"));
                             }
                             message__ = map_.next_value::<::std::option::Option<_>>()?.map(agent_db::wire::client_message::Message::Ping)
+;
+                        }
+                        GeneratedField::Watch => {
+                            if message__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("watch"));
+                            }
+                            message__ = map_.next_value::<::std::option::Option<_>>()?.map(agent_db::wire::client_message::Message::Watch)
 ;
                         }
                         GeneratedField::Zstd => {
@@ -5751,6 +5764,125 @@ impl<'de> serde::Deserialize<'de> for agent_db::wire::ValueType {
             }
         }
         deserializer.deserialize_any(GeneratedVisitor)
+    }
+}
+impl serde::Serialize for agent_db::wire::Watch {
+    #[allow(deprecated)]
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+        let mut len = 0;
+        if self.after != 0 {
+            len += 1;
+        }
+        if self.timeout_ms != 0 {
+            len += 1;
+        }
+        let mut struct_ser = serializer.serialize_struct("livekit.AgentDB.Wire.Watch", len)?;
+        if self.after != 0 {
+            #[allow(clippy::needless_borrow)]
+            #[allow(clippy::needless_borrows_for_generic_args)]
+            struct_ser.serialize_field("after", ToString::to_string(&self.after).as_str())?;
+        }
+        if self.timeout_ms != 0 {
+            struct_ser.serialize_field("timeoutMs", &self.timeout_ms)?;
+        }
+        struct_ser.end()
+    }
+}
+impl<'de> serde::Deserialize<'de> for agent_db::wire::Watch {
+    #[allow(deprecated)]
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        const FIELDS: &[&str] = &[
+            "after",
+            "timeout_ms",
+            "timeoutMs",
+        ];
+
+        #[allow(clippy::enum_variant_names)]
+        enum GeneratedField {
+            After,
+            TimeoutMs,
+            __SkipField__,
+        }
+        impl<'de> serde::Deserialize<'de> for GeneratedField {
+            fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                struct GeneratedVisitor;
+
+                impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+                    type Value = GeneratedField;
+
+                    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        write!(formatter, "expected one of: {:?}", &FIELDS)
+                    }
+
+                    #[allow(unused_variables)]
+                    fn visit_str<E>(self, value: &str) -> std::result::Result<GeneratedField, E>
+                    where
+                        E: serde::de::Error,
+                    {
+                        match value {
+                            "after" => Ok(GeneratedField::After),
+                            "timeoutMs" | "timeout_ms" => Ok(GeneratedField::TimeoutMs),
+                            _ => Ok(GeneratedField::__SkipField__),
+                        }
+                    }
+                }
+                deserializer.deserialize_identifier(GeneratedVisitor)
+            }
+        }
+        struct GeneratedVisitor;
+        impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+            type Value = agent_db::wire::Watch;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("struct livekit.AgentDB.Wire.Watch")
+            }
+
+            fn visit_map<V>(self, mut map_: V) -> std::result::Result<agent_db::wire::Watch, V::Error>
+                where
+                    V: serde::de::MapAccess<'de>,
+            {
+                let mut after__ = None;
+                let mut timeout_ms__ = None;
+                while let Some(k) = map_.next_key()? {
+                    match k {
+                        GeneratedField::After => {
+                            if after__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("after"));
+                            }
+                            after__ =
+                                Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
+                            ;
+                        }
+                        GeneratedField::TimeoutMs => {
+                            if timeout_ms__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("timeoutMs"));
+                            }
+                            timeout_ms__ =
+                                Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
+                            ;
+                        }
+                        GeneratedField::__SkipField__ => {
+                            let _ = map_.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(agent_db::wire::Watch {
+                    after: after__.unwrap_or_default(),
+                    timeout_ms: timeout_ms__.unwrap_or_default(),
+                })
+            }
+        }
+        deserializer.deserialize_struct("livekit.AgentDB.Wire.Watch", FIELDS, GeneratedVisitor)
     }
 }
 impl serde::Serialize for AgentDeployment {
@@ -83759,6 +83891,12 @@ impl serde::Serialize for UpdateJobStatus {
         if self.join_timing.is_some() {
             len += 1;
         }
+        if !self.thread_id.is_empty() {
+            len += 1;
+        }
+        if self.thread_session_channel != 0 {
+            len += 1;
+        }
         let mut struct_ser = serializer.serialize_struct("livekit.UpdateJobStatus", len)?;
         if !self.job_id.is_empty() {
             struct_ser.serialize_field("jobId", &self.job_id)?;
@@ -83773,6 +83911,14 @@ impl serde::Serialize for UpdateJobStatus {
         }
         if let Some(v) = self.join_timing.as_ref() {
             struct_ser.serialize_field("joinTiming", v)?;
+        }
+        if !self.thread_id.is_empty() {
+            struct_ser.serialize_field("threadId", &self.thread_id)?;
+        }
+        if self.thread_session_channel != 0 {
+            let v = ThreadSessionChannel::try_from(self.thread_session_channel)
+                .map_err(|_| serde::ser::Error::custom(format!("Invalid variant {}", self.thread_session_channel)))?;
+            struct_ser.serialize_field("threadSessionChannel", &v)?;
         }
         struct_ser.end()
     }
@@ -83790,6 +83936,10 @@ impl<'de> serde::Deserialize<'de> for UpdateJobStatus {
             "error",
             "join_timing",
             "joinTiming",
+            "thread_id",
+            "threadId",
+            "thread_session_channel",
+            "threadSessionChannel",
         ];
 
         #[allow(clippy::enum_variant_names)]
@@ -83798,6 +83948,8 @@ impl<'de> serde::Deserialize<'de> for UpdateJobStatus {
             Status,
             Error,
             JoinTiming,
+            ThreadId,
+            ThreadSessionChannel,
             __SkipField__,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
@@ -83824,6 +83976,8 @@ impl<'de> serde::Deserialize<'de> for UpdateJobStatus {
                             "status" => Ok(GeneratedField::Status),
                             "error" => Ok(GeneratedField::Error),
                             "joinTiming" | "join_timing" => Ok(GeneratedField::JoinTiming),
+                            "threadId" | "thread_id" => Ok(GeneratedField::ThreadId),
+                            "threadSessionChannel" | "thread_session_channel" => Ok(GeneratedField::ThreadSessionChannel),
                             _ => Ok(GeneratedField::__SkipField__),
                         }
                     }
@@ -83847,6 +84001,8 @@ impl<'de> serde::Deserialize<'de> for UpdateJobStatus {
                 let mut status__ = None;
                 let mut error__ = None;
                 let mut join_timing__ = None;
+                let mut thread_id__ = None;
+                let mut thread_session_channel__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
                         GeneratedField::JobId => {
@@ -83873,6 +84029,18 @@ impl<'de> serde::Deserialize<'de> for UpdateJobStatus {
                             }
                             join_timing__ = map_.next_value()?;
                         }
+                        GeneratedField::ThreadId => {
+                            if thread_id__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("threadId"));
+                            }
+                            thread_id__ = Some(map_.next_value()?);
+                        }
+                        GeneratedField::ThreadSessionChannel => {
+                            if thread_session_channel__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("threadSessionChannel"));
+                            }
+                            thread_session_channel__ = Some(map_.next_value::<ThreadSessionChannel>()? as i32);
+                        }
                         GeneratedField::__SkipField__ => {
                             let _ = map_.next_value::<serde::de::IgnoredAny>()?;
                         }
@@ -83883,6 +84051,8 @@ impl<'de> serde::Deserialize<'de> for UpdateJobStatus {
                     status: status__.unwrap_or_default(),
                     error: error__.unwrap_or_default(),
                     join_timing: join_timing__,
+                    thread_id: thread_id__.unwrap_or_default(),
+                    thread_session_channel: thread_session_channel__.unwrap_or_default(),
                 })
             }
         }
