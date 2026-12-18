@@ -235,6 +235,7 @@ fn main() {
                     builder
                         .include(&jetson_mmapi_include)
                         .include("src/jetson")
+                        .file("src/jetson/jetson_dump_file.cpp")
                         .file("src/jetson/jetson_mmapi_encoder.cpp")
                         .file("src/jetson/jetson_plane_layout.cpp")
                         .file("src/jetson/jetson_runtime_loader.cpp")
