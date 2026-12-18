@@ -515,13 +515,15 @@ impl LocalParticipant {
         options: TrackPublishOptions,
     ) -> RoomResult<LocalTrackPublication> {
         // Without the feature there is no span, and no session lookup for one.
-        let span = cfg!(feature = "telemetry")
+        let telemetry = cfg!(feature = "telemetry")
             .then(|| self.session())
             .flatten()
-            .map(|session| session.telemetry.publish_span());
+            .map(|session| session.telemetry.clone());
+        let span = telemetry.as_ref().map(|telemetry| telemetry.publish_span());
         let published = self.publish_track_untraced(track, options).await;
-        if let Some(span) = span {
+        if let (Some(span), Some(telemetry)) = (span, telemetry) {
             span.published(&published);
+            telemetry.poll_stats_soon();
         }
         published
     }
@@ -786,6 +788,11 @@ impl LocalParticipant {
         let TrackPublication::Local(publication) = self.remove_publication(sid)? else {
             return None;
         };
+        // Only a track that this participant published ends here, never one of another
+        // participant with the same sid.
+        if let Some(session) = self.session() {
+            session.telemetry.track_ended(sid);
+        }
         let track = publication.track()?;
         Some((publication, track))
     }
