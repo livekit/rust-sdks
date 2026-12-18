@@ -86,7 +86,9 @@ where
                 };
                 // The waker runs outside `senders` too, so it can subscribe.
                 let senders = self.senders.lock().clone();
-                let closed = senders.iter().any(|sender| sender.send(msg.clone()).is_err());
+                // `filter` sends to every sender. `any` stops at the first closed one.
+                let closed =
+                    senders.iter().filter(|sender| sender.send(msg.clone()).is_err()).count() > 0;
                 if closed {
                     self.senders.lock().retain(|sender| !sender.is_closed());
                 }
@@ -190,5 +192,14 @@ mod tests {
 
         assert_eq!((events.try_recv(), events.try_recv()), (Ok(1), Ok(2)));
         assert_eq!(events.try_recv(), Err(mpsc::error::TryRecvError::Disconnected));
+    }
+
+    #[test]
+    fn a_closed_receiver_does_not_hide_the_event_from_later_ones() {
+        let dispatcher = Dispatcher::default();
+        drop(dispatcher.register());
+        let mut events = dispatcher.register();
+        dispatcher.dispatch(&1);
+        assert_eq!(events.try_recv(), Ok(1));
     }
 }
