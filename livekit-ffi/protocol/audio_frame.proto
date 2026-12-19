@@ -126,11 +126,38 @@ message RemixAndResampleResponse {
 // AEC
 
 
+enum ApmNoiseSuppressionLevel {
+  APM_NOISE_SUPPRESSION_LOW = 0;
+  APM_NOISE_SUPPRESSION_MODERATE = 1;
+  APM_NOISE_SUPPRESSION_HIGH = 2;
+  APM_NOISE_SUPPRESSION_VERY_HIGH = 3;
+}
+
+// Highest rate at which the APM processes audio internally. At 32 kHz, a
+// 48 kHz stream loses everything above about 14 kHz when the high-pass filter,
+// the noise suppressor or the echo canceller is enabled.
+enum ApmMaxProcessingRate {
+  APM_MAX_PROCESSING_RATE_32KHZ = 0;
+  APM_MAX_PROCESSING_RATE_48KHZ = 1;
+}
+
 message NewApmRequest {
   required bool echo_canceller_enabled = 1;
   required bool gain_controller_enabled = 2;
   required bool high_pass_filter_enabled = 3;
   required bool noise_suppression_enabled = 4;
+
+  // Each field below keeps the WebRTC default when unset.
+
+  // Adaptive digital gain controller, used when gain_controller_enabled is set.
+  optional float gain_controller_initial_gain_db = 5; // >= 0
+  optional float gain_controller_headroom_db = 6; // >= 0
+  optional float gain_controller_max_gain_db = 7; // > 0
+  optional float gain_controller_max_gain_change_db_per_second = 8; // > 0
+  optional float gain_controller_max_output_noise_level_dbfs = 9; // <= 0
+
+  optional ApmNoiseSuppressionLevel noise_suppression_level = 10;
+  optional ApmMaxProcessingRate max_processing_rate = 11;
 }
 message NewApmResponse {
   required OwnedApm apm = 1;

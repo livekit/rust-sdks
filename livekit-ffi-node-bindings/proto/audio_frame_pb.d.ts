@@ -23,6 +23,50 @@ import type { TrackSource } from "./track_pb.js";
 import type { FfiOwnedHandle } from "./handle_pb.js";
 
 /**
+ * @generated from enum livekit.proto.ApmNoiseSuppressionLevel
+ */
+export declare enum ApmNoiseSuppressionLevel {
+  /**
+   * @generated from enum value: APM_NOISE_SUPPRESSION_LOW = 0;
+   */
+  APM_NOISE_SUPPRESSION_LOW = 0,
+
+  /**
+   * @generated from enum value: APM_NOISE_SUPPRESSION_MODERATE = 1;
+   */
+  APM_NOISE_SUPPRESSION_MODERATE = 1,
+
+  /**
+   * @generated from enum value: APM_NOISE_SUPPRESSION_HIGH = 2;
+   */
+  APM_NOISE_SUPPRESSION_HIGH = 2,
+
+  /**
+   * @generated from enum value: APM_NOISE_SUPPRESSION_VERY_HIGH = 3;
+   */
+  APM_NOISE_SUPPRESSION_VERY_HIGH = 3,
+}
+
+/**
+ * Highest rate at which the APM processes audio internally. At 32 kHz, a
+ * 48 kHz stream loses everything above about 14 kHz when the high-pass filter,
+ * the noise suppressor or the echo canceller is enabled.
+ *
+ * @generated from enum livekit.proto.ApmMaxProcessingRate
+ */
+export declare enum ApmMaxProcessingRate {
+  /**
+   * @generated from enum value: APM_MAX_PROCESSING_RATE_32KHZ = 0;
+   */
+  APM_MAX_PROCESSING_RATE_32KHZ = 0,
+
+  /**
+   * @generated from enum value: APM_MAX_PROCESSING_RATE_48KHZ = 1;
+   */
+  APM_MAX_PROCESSING_RATE_48KHZ = 1,
+}
+
+/**
  * @generated from enum livekit.proto.SoxResamplerDataType
  */
 export declare enum SoxResamplerDataType {
@@ -699,6 +743,53 @@ export declare class NewApmRequest extends Message<NewApmRequest> {
    * @generated from field: required bool noise_suppression_enabled = 4;
    */
   noiseSuppressionEnabled?: boolean;
+
+  /**
+   * Adaptive digital gain controller, used when gain_controller_enabled is set.
+   *
+   * >= 0
+   *
+   * @generated from field: optional float gain_controller_initial_gain_db = 5;
+   */
+  gainControllerInitialGainDb?: number;
+
+  /**
+   * >= 0
+   *
+   * @generated from field: optional float gain_controller_headroom_db = 6;
+   */
+  gainControllerHeadroomDb?: number;
+
+  /**
+   * > 0
+   *
+   * @generated from field: optional float gain_controller_max_gain_db = 7;
+   */
+  gainControllerMaxGainDb?: number;
+
+  /**
+   * > 0
+   *
+   * @generated from field: optional float gain_controller_max_gain_change_db_per_second = 8;
+   */
+  gainControllerMaxGainChangeDbPerSecond?: number;
+
+  /**
+   * <= 0
+   *
+   * @generated from field: optional float gain_controller_max_output_noise_level_dbfs = 9;
+   */
+  gainControllerMaxOutputNoiseLevelDbfs?: number;
+
+  /**
+   * @generated from field: optional livekit.proto.ApmNoiseSuppressionLevel noise_suppression_level = 10;
+   */
+  noiseSuppressionLevel?: ApmNoiseSuppressionLevel;
+
+  /**
+   * @generated from field: optional livekit.proto.ApmMaxProcessingRate max_processing_rate = 11;
+   */
+  maxProcessingRate?: ApmMaxProcessingRate;
 
   constructor(data?: PartialMessage<NewApmRequest>);
 
