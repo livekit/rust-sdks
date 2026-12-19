@@ -24,7 +24,13 @@ use livekit_protocol::{self as proto, AudioTrackFeature, PacketTrailerFeature};
 use parking_lot::Mutex;
 
 use super::TrackPublicationInner;
-use crate::{e2ee::EncryptionType, options::TrackPublishOptions, prelude::*};
+use libwebrtc::{RtcError, RtcErrorType};
+
+use crate::{
+    e2ee::EncryptionType,
+    options::{FecProtection, TrackPublishOptions},
+    prelude::*,
+};
 
 #[derive(Default)]
 struct LocalInfo {
@@ -93,6 +99,39 @@ impl LocalTrackPublication {
 
     pub fn publish_options(&self) -> TrackPublishOptions {
         self.local.publish_options.lock().clone()
+    }
+
+    /// Changes the FlexFEC protection this published video track sends, without renegotiation.
+    ///
+    /// The protection is kept in [`Self::publish_options`], so a full reconnect republishes the
+    /// track with it. It has no effect on audio or simulcast tracks, which do not negotiate
+    /// `flexfec-03`, or when [`RoomOptions::flex_fec`](crate::RoomOptions::flex_fec) is disabled.
+    ///
+    /// Fails with [`RtcErrorType::InvalidState`] once the publication no longer has a track: after
+    /// it was unpublished, or replaced by a full reconnect. In that case use the publication from
+    /// [`RoomEvent::LocalTrackRepublished`](crate::RoomEvent::LocalTrackRepublished).
+    pub fn set_fec_protection(&self, protection: FecProtection) -> Result<(), RtcError> {
+        let Some(track) = self.track() else {
+            return Err(RtcError {
+                error_type: RtcErrorType::InvalidState,
+                message: format!(
+                    "track {} is no longer published; after a full reconnect, use the publication \
+                     from RoomEvent::LocalTrackRepublished",
+                    self.sid()
+                ),
+            });
+        };
+        self.local.publish_options.lock().fec = protection;
+        let LocalTrack::Video(track) = track else {
+            return Ok(());
+        };
+        let Some(transceiver) = track.transceiver() else {
+            return Ok(());
+        };
+        let sender = transceiver.sender();
+        let mut params = sender.parameters();
+        params.set_fec_protection(Some(protection.into()));
+        sender.set_parameters(params)
     }
 
     pub fn mute(&self) {
@@ -169,5 +208,55 @@ impl LocalTrackPublication {
 
     pub fn frame_metadata_features(&self) -> Vec<PacketTrailerFeature> {
         self.inner.info.read().frame_metadata_features.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use libwebrtc::{
+        prelude::{RtcVideoSource, VideoResolution},
+        video_source::native::NativeVideoSource,
+        RtcErrorType,
+    };
+    use livekit_protocol as proto;
+
+    use super::LocalTrackPublication;
+    use crate::{
+        options::{FecProtection, FecProtectionLevel},
+        prelude::*,
+    };
+
+    /// Must run inside a Tokio runtime: the native video source spawns a keepalive task.
+    fn video_publication() -> LocalTrackPublication {
+        let source = NativeVideoSource::new(VideoResolution { width: 64, height: 64 }, false);
+        let track = LocalVideoTrack::create_video_track("video", RtcVideoSource::Native(source));
+        let info = proto::TrackInfo {
+            sid: "TR_video".into(),
+            r#type: proto::TrackType::Video as i32,
+            ..Default::default()
+        };
+        LocalTrackPublication::new(info, LocalTrack::Video(track))
+    }
+
+    #[tokio::test]
+    async fn fec_protection_is_kept_in_the_publish_options() {
+        let publication = video_publication();
+        let protection = FecProtection::fixed(FecProtectionLevel::High);
+        publication.set_fec_protection(protection).unwrap();
+        assert_eq!(publication.publish_options().fec, protection);
+    }
+
+    /// Once unpublished or replaced by a full reconnect, no sender reads these options anymore.
+    #[tokio::test]
+    async fn fec_protection_fails_without_a_track() {
+        let publication = video_publication();
+        publication.set_track(None);
+        let before = publication.publish_options().fec;
+
+        let error = publication
+            .set_fec_protection(FecProtection::fixed(FecProtectionLevel::High))
+            .unwrap_err();
+        assert!(matches!(error.error_type, RtcErrorType::InvalidState));
+        assert_eq!(publication.publish_options().fec, before);
     }
 }

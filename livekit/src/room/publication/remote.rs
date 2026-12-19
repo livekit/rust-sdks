@@ -49,11 +49,20 @@ struct RemoteEvents {
 struct RemoteInfo {
     subscribed: bool,
     allowed: bool,
+    /// SFU forwarding preference, independent of local playback state.
+    forwarding_enabled: bool,
     /// Last protection requested through [`RemoteTrackPublication::set_fec_protection`].
     fec_protection: Option<FecProtection>,
+    /// Protection the room applies when the app has not requested one; never restored after a
+    /// full reconnect.
+    default_fec_protection: Option<FecProtection>,
     /// Last quality requested through [`RemoteTrackPublication::set_video_quality`], cleared when
     /// explicit dimensions are requested instead.
     video_quality: Option<VideoQuality>,
+    /// Last dimensions requested through [`RemoteTrackPublication::update_video_dimensions`],
+    /// cleared when a quality is requested instead. Unlike [`RemoteTrackPublication::dimension`],
+    /// never taken from the publisher's track info.
+    video_dimensions: Option<TrackDimension>,
 }
 
 struct RemoteInner {
@@ -96,8 +105,11 @@ impl RemoteTrackPublication {
                 info: RwLock::new(RemoteInfo {
                     subscribed: auto_subscribe,
                     allowed: true,
+                    forwarding_enabled: true,
                     fec_protection: None,
+                    default_fec_protection: None,
                     video_quality: None,
+                    video_dimensions: None,
                 }),
                 events: Default::default(),
             }),
@@ -131,8 +143,7 @@ impl RemoteTrackPublication {
             }
             // A protection requested before the track arrived, or kept from an earlier
             // subscription, is sent now that the subscription has a track.
-            let fec_protection = self.remote.info.read().fec_protection;
-            if let Some(protection) = fec_protection {
+            if let Some(protection) = self.fec_protection() {
                 self.emit_fec_protection_changed(protection);
             }
         }
@@ -306,7 +317,11 @@ impl RemoteTrackPublication {
             log::warn!("Cannot set video quality for a track that is not simulcasted");
             return;
         }
-        self.remote.info.write().video_quality = Some(quality);
+        {
+            let mut info = self.remote.info.write();
+            info.video_quality = Some(quality);
+            info.video_dimensions = None;
+        }
         if let Some(video_quality_changed) =
             self.remote.events.video_quality_changed.lock().as_ref()
         {
@@ -316,10 +331,12 @@ impl RemoteTrackPublication {
 
     /// Requests FlexFEC repair packets from the SFU for this video track.
     ///
-    /// The SFU only sends repairs when downstream FlexFEC is enabled on the server and
-    /// `flexfec-03` was negotiated for the subscription; otherwise the request has no effect.
-    /// The setting is kept across resubscriptions and changes without renegotiation.
-    /// [`FecProtection::DISABLED`], the default, stops the repairs.
+    /// With [`RoomOptions::flex_fec`](crate::RoomOptions::flex_fec) enabled, the default, every
+    /// subscribed video track requests adaptive repairs until this changes it, except with
+    /// [`RoomOptions::adaptive_stream`](crate::RoomOptions::adaptive_stream), where it requests
+    /// none until this is called; when disabled, the request is ignored. The SFU only sends
+    /// repairs when downstream FlexFEC is enabled on the server. The setting is kept across resubscriptions and full reconnects, and changes without
+    /// renegotiation. [`FecProtection::DISABLED`] stops the repairs.
     pub fn set_fec_protection(&self, protection: FecProtection) {
         if self.kind() != TrackKind::Video {
             log::warn!("Cannot set FEC protection for a track that is not video");
@@ -332,6 +349,25 @@ impl RemoteTrackPublication {
         }
     }
 
+    /// Sets the protection used while the app has not requested one through
+    /// [`Self::set_fec_protection`]. It is not reported by [`Self::requested_fec_protection`], so a
+    /// full reconnect does not restore it as if the app had asked for it.
+    pub(crate) fn set_default_fec_protection(&self, protection: FecProtection) {
+        if self.kind() != TrackKind::Video {
+            return;
+        }
+        self.remote.info.write().default_fec_protection = Some(protection);
+        if self.is_subscribed() && self.requested_fec_protection().is_none() {
+            self.emit_fec_protection_changed(protection);
+        }
+    }
+
+    /// Protection in effect: the one the app requested, else the room default.
+    pub(crate) fn fec_protection(&self) -> Option<FecProtection> {
+        let info = self.remote.info.read();
+        info.fec_protection.or(info.default_fec_protection)
+    }
+
     fn emit_fec_protection_changed(&self, protection: FecProtection) {
         if let Some(fec_protection_changed) =
             self.remote.events.fec_protection_changed.lock().as_ref()
@@ -340,21 +376,44 @@ impl RemoteTrackPublication {
         }
     }
 
+    /// Protection last requested through [`Self::set_fec_protection`], if any.
+    pub(crate) fn requested_fec_protection(&self) -> Option<FecProtection> {
+        self.remote.info.read().fec_protection
+    }
+
     /// Quality last requested through [`Self::set_video_quality`], if it is still in effect.
     pub(crate) fn requested_video_quality(&self) -> Option<VideoQuality> {
         self.remote.info.read().video_quality
     }
 
-    pub fn set_enabled(&self, enabled: bool) {
-        if self.is_subscribed() && enabled != self.is_enabled() {
-            let track = self.track().unwrap();
-            if self.is_enabled() {
-                track.disable();
-            } else {
-                track.enable();
-            }
+    /// Dimensions last requested through [`Self::update_video_dimensions`], if still in effect.
+    pub(crate) fn requested_video_dimensions(&self) -> Option<TrackDimension> {
+        self.remote.info.read().video_dimensions
+    }
 
-            // Request to send an update to the SFU
+    /// Whether the application wants the SFU to forward this publication.
+    pub(crate) fn forwarding_enabled(&self) -> bool {
+        self.remote.info.read().forwarding_enabled
+    }
+
+    pub fn set_enabled(&self, enabled: bool) {
+        if !self.is_subscribed() {
+            return;
+        }
+        let changed = {
+            let mut info = self.remote.info.write();
+            let changed = info.forwarding_enabled != enabled;
+            info.forwarding_enabled = enabled;
+            changed
+        };
+        if let Some(track) = self.track() {
+            if enabled {
+                track.enable();
+            } else {
+                track.disable();
+            }
+        }
+        if changed {
             if let Some(enabled_status_changed) =
                 self.remote.events.enabled_status_changed.lock().as_ref()
             {
@@ -365,7 +424,11 @@ impl RemoteTrackPublication {
 
     pub fn update_video_dimensions(&self, dimension: TrackDimension) {
         if self.is_subscribed() {
-            self.remote.info.write().video_quality = None;
+            {
+                let mut info = self.remote.info.write();
+                info.video_quality = None;
+                info.video_dimensions = Some(dimension);
+            }
             if dimension != self.dimension() {
                 let TrackDimension(width, height) = dimension;
                 let mut new_info = self.proto_info();
@@ -480,6 +543,7 @@ mod tests {
     use super::RemoteTrackPublication;
     use crate::{
         options::{FecProtection, FecProtectionLevel},
+        prelude::TrackDimension,
         track::VideoQuality,
     };
 
@@ -518,5 +582,40 @@ mod tests {
 
         publication.set_video_quality(VideoQuality::Low);
         assert_eq!(publication.requested_video_quality(), Some(VideoQuality::Low));
+    }
+
+    /// The publisher's dimensions from the track info are not a subscriber request.
+    #[test]
+    fn requested_video_dimensions_ignore_the_track_info() {
+        let info = proto::TrackInfo {
+            sid: "TR_video".into(),
+            r#type: proto::TrackType::Video as i32,
+            simulcast: true,
+            width: 1920,
+            height: 1080,
+            ..Default::default()
+        };
+        let publication = RemoteTrackPublication::new(info, None, true);
+        assert_eq!(publication.requested_video_dimensions(), None);
+
+        publication.remote.info.write().video_dimensions = Some(TrackDimension(640, 360));
+        publication.set_video_quality(VideoQuality::Medium);
+        assert_eq!(publication.requested_video_dimensions(), None);
+        assert_eq!(publication.requested_video_quality(), Some(VideoQuality::Medium));
+    }
+
+    /// The room default applies until the app requests a protection, and is not reported as a
+    /// request, so a full reconnect does not restore it.
+    #[test]
+    fn default_fec_protection_is_not_a_request() {
+        let publication = video_publication();
+        publication.set_default_fec_protection(FecProtection::adaptive());
+        assert_eq!(publication.requested_fec_protection(), None);
+        assert_eq!(publication.fec_protection(), Some(FecProtection::adaptive()));
+
+        let protection = FecProtection::fixed(FecProtectionLevel::High);
+        publication.set_fec_protection(protection);
+        assert_eq!(publication.requested_fec_protection(), Some(protection));
+        assert_eq!(publication.fec_protection(), Some(protection));
     }
 }
