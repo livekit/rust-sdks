@@ -47,7 +47,14 @@ namespace {
 // surfaces when Configure() fails at runtime ("FFmpeg H.264 decoder not
 // found"). Probe once so the SDP does not advertise decode support the
 // internal decoder cannot deliver.
+//
+// Apple platforms decode H.264 with VideoToolbox (the ObjC factory, asked
+// first), and their prebuilt FFmpeg has no H.264 decoder: the probe would only
+// fail and make libwebrtc log that failure at error level on every factory.
 bool IsInternalH264DecoderAvailable() {
+#ifdef __APPLE__
+  return false;
+#else
   if (!webrtc::H264Decoder::IsSupported()) {
     RTC_LOG(LS_WARNING) << "Internal H264 decoder not compiled in "
                            "(WEBRTC_USE_H264 off)";
@@ -66,6 +73,7 @@ bool IsInternalH264DecoderAvailable() {
     return false;
   }
   return true;
+#endif
 }
 }  // namespace
 
@@ -85,10 +93,12 @@ VideoDecoderFactory::VideoDecoderFactory()
   }
 #endif
 
+#ifndef __APPLE__
   if (!internal_h264_decoder_works_) {
     RTC_LOG(LS_WARNING) << "Internal H264 decoder is unavailable, "
                            "not advertising its formats";
   }
+#endif
 }
 
 std::vector<webrtc::SdpVideoFormat> VideoDecoderFactory::GetSupportedFormats()

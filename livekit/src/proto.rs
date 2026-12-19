@@ -217,25 +217,67 @@ impl From<RoomChatMessage> for ChatMessage {
 
 impl From<participant::ParticipantTrackPermission> for TrackPermission {
     fn from(perm: participant::ParticipantTrackPermission) -> Self {
+        let track_sids = perm.allowed_track_sids.iter().map(ToString::to_string);
+        let data_track_sids = perm.allowed_data_track_sids.iter().map(ToString::to_string);
         TrackPermission {
             participant_identity: perm.participant_identity.to_string(),
             participant_sid: String::new(),
             all_tracks: perm.allow_all,
-            track_sids: perm.allowed_track_sids.iter().map(|sid| sid.to_string()).collect(),
+            track_sids: track_sids.chain(data_track_sids).collect(),
         }
     }
 }
 
 impl From<TrackPermission> for participant::ParticipantTrackPermission {
     fn from(perm: TrackPermission) -> Self {
+        let mut allowed_track_sids = Vec::new();
+        let mut allowed_data_track_sids = Vec::new();
+        for sid in perm.track_sids {
+            match crate::id::TrackSid::try_from(sid) {
+                Ok(sid) => allowed_track_sids.push(sid),
+                Err(sid) => {
+                    allowed_data_track_sids.push(sid.try_into().expect("Invalid track SID"))
+                }
+            }
+        }
         participant::ParticipantTrackPermission {
             participant_identity: perm.participant_identity.into(),
             allow_all: perm.all_tracks,
-            allowed_track_sids: perm
-                .track_sids
-                .into_iter()
-                .map(|sid| sid.try_into().unwrap())
-                .collect(),
+            allowed_track_sids,
+            allowed_data_track_sids,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use livekit_datatrack::api::DataTrackSid;
+
+    use super::*;
+    use crate::id::TrackSid;
+
+    fn permission() -> participant::ParticipantTrackPermission {
+        participant::ParticipantTrackPermission {
+            participant_identity: "viewer".to_string().into(),
+            allow_all: false,
+            allowed_track_sids: vec![TrackSid::try_from("TR_camera".to_string()).unwrap()],
+            allowed_data_track_sids: vec![DataTrackSid::try_from("DTR_state".to_string()).unwrap()],
+        }
+    }
+
+    #[test]
+    fn track_permission_carries_media_and_data_track_sids() {
+        let proto = TrackPermission::from(permission());
+        assert_eq!(proto.participant_identity, "viewer");
+        assert!(!proto.all_tracks);
+        assert_eq!(proto.track_sids, ["TR_camera", "DTR_state"]);
+    }
+
+    #[test]
+    fn track_permission_sids_are_split_by_kind() {
+        let perm =
+            participant::ParticipantTrackPermission::from(TrackPermission::from(permission()));
+        assert_eq!(perm.allowed_track_sids, permission().allowed_track_sids);
+        assert_eq!(perm.allowed_data_track_sids, permission().allowed_data_track_sids);
     }
 }
