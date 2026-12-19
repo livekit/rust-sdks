@@ -46,6 +46,7 @@ struct TransportInner {
     // Whether an offer carrying `x-google-start-bitrate` has been accepted locally. The
     // hint is written once per peer connection; see `compute_start_bitrate_kbps`.
     start_bitrate_applied: bool,
+    publisher_bitrate: Option<crate::PublisherBitrate>,
     pending_initial_offer: Option<MungedOffer>,
 }
 
@@ -94,11 +95,36 @@ impl PeerTransport {
                 max_send_bitrate_is_screen_share: false,
                 connection_setup_time: None,
                 start_bitrate_applied: false,
+                publisher_bitrate: None,
                 pending_initial_offer: None,
             })),
             connected_generation: AtomicU32::new(0),
             disconnect_generation: AtomicU32::new(0),
         }
+    }
+
+    /// Called once on a newly constructed publisher, before data channels/offers.
+    pub(crate) async fn configure_publisher_bitrate(
+        &self,
+        config: Option<crate::PublisherBitrate>,
+    ) -> EngineResult<()> {
+        if let Some(config) = config {
+            config.validate()?;
+            let mut inner = self.inner.lock().await;
+            if self.signal_target != proto::SignalTarget::Publisher
+                || inner.publisher_bitrate.is_some()
+                || inner.start_bitrate_applied
+            {
+                return Err(super::EngineError::Internal(
+                    "publisher bitrate already initialized".into(),
+                ));
+            }
+            self.peer_connection.set_bitrate(config.settings())?;
+            inner.publisher_bitrate = Some(config);
+            log::info!("Publisher bitrate initialized before offer: start_bps={:?} min_bps={:?} max_bps={:?}",
+                config.start_bitrate_bps, config.min_bitrate_bps, config.max_bitrate_bps);
+        }
+        Ok(())
     }
 
     pub fn is_connected(&self) -> bool {
@@ -605,11 +631,17 @@ impl PeerTransport {
             || sdp.contains(" H264/90000")
             || sdp.contains(" H265/90000");
         if has_video && !inner.start_bitrate_applied {
-            if let Some(start_kbps) = Self::compute_start_bitrate_kbps(
-                inner.max_send_bitrate_bps,
-                inner.max_send_bitrate_is_screen_share,
-                inner.connection_setup_time,
-            ) {
+            let explicit_start = inner
+                .publisher_bitrate
+                .and_then(|c| c.start_bitrate_bps)
+                .map(|bps| (bps / 1000) as u32);
+            if let Some(start_kbps) = explicit_start.or_else(|| {
+                Self::compute_start_bitrate_kbps(
+                    inner.max_send_bitrate_bps,
+                    inner.max_send_bitrate_is_screen_share,
+                    inner.connection_setup_time,
+                )
+            }) {
                 log::info!(
                     "Applying x-google-start-bitrate={} kbps (target_bps={:?}, connection_setup_ms={:?})",
                     start_kbps,
@@ -1537,6 +1569,170 @@ a=rtpmap:0 PCMU/8000\r\n"
 
             transport.close();
             remote.close();
+        }
+    }
+}
+
+#[cfg(test)]
+mod publisher_peer_tests {
+    use super::*;
+    use crate::PublisherBitrate;
+    use std::sync::{Arc, Mutex};
+
+    async fn check_seed(config: Option<PublisherBitrate>, kbps: u32) {
+        let factory = PeerConnectionFactory::default();
+        let publisher = PeerTransport::new(
+            factory.create_peer_connection(RtcConfiguration::default()).unwrap(),
+            proto::SignalTarget::Publisher,
+            false,
+        );
+        publisher.configure_publisher_bitrate(config).await.unwrap();
+        publisher.set_max_send_bitrate_bps(Some(16_000_000), false).await;
+        publisher
+            .peer_connection()
+            .add_transceiver_for_media(
+                MediaType::Video,
+                RtpTransceiverInit {
+                    direction: RtpTransceiverDirection::SendOnly,
+                    stream_ids: Vec::new(),
+                    send_encodings: Vec::new(),
+                },
+            )
+            .unwrap();
+        let offers = Arc::new(Mutex::new(Vec::new()));
+        let sink = offers.clone();
+        publisher.on_offer(Some(Box::new(move |offer| sink.lock().unwrap().push(offer))));
+        publisher.create_and_send_offer(OfferOptions::default()).await.unwrap();
+        let first = offers.lock().unwrap()[0].clone();
+        let hint = format!("x-google-start-bitrate={kbps}");
+        assert!(first.to_string().contains(&hint));
+        assert!(publisher.inner.lock().await.start_bitrate_applied);
+        let answerer = factory.create_peer_connection(RtcConfiguration::default()).unwrap();
+        answerer.set_remote_description(first).await.unwrap();
+        let answer = answerer.create_answer(AnswerOptions::default()).await.unwrap();
+        answerer.set_local_description(answer.clone()).await.unwrap();
+        publisher.set_remote_description(answer).await.unwrap();
+
+        // Compare against a real libwebrtc renegotiation offer. It may retain
+        // the original fmtp, but the transport must not write another seed.
+        let native =
+            publisher.peer_connection().create_offer(OfferOptions::default()).await.unwrap();
+        let native_sdp = native.to_string();
+        let munged = PeerTransport::munge_offer(&*publisher.inner.lock().await, native);
+        assert!(!munged.has_start_bitrate);
+        assert_eq!(munged.offer.to_string(), native_sdp);
+        publisher.create_and_send_offer(OfferOptions::default()).await.unwrap();
+        assert_eq!(offers.lock().unwrap().len(), 2);
+        assert_eq!(
+            offers.lock().unwrap()[1].to_string().matches(&hint).count(),
+            native_sdp.matches(&hint).count()
+        );
+        assert!(publisher
+            .configure_publisher_bitrate(Some(PublisherBitrate {
+                start_bitrate_bps: Some(5_000_000),
+                ..Default::default()
+            }))
+            .await
+            .is_err());
+        let inner = Arc::downgrade(&publisher.inner);
+        publisher.close();
+        answerer.close();
+        drop(publisher);
+        assert!(inner.upgrade().is_none());
+    }
+
+    #[tokio::test]
+    async fn publisher_seed_allows_adding_video_tracks_after_negotiation() {
+        let factory = PeerConnectionFactory::default();
+        for config in [
+            None,
+            Some(PublisherBitrate { start_bitrate_bps: Some(7_500_000), ..Default::default() }),
+        ] {
+            let publisher = PeerTransport::new(
+                factory.create_peer_connection(RtcConfiguration::default()).unwrap(),
+                proto::SignalTarget::Publisher,
+                false,
+            );
+            publisher.configure_publisher_bitrate(config).await.unwrap();
+            publisher.set_max_send_bitrate_bps(Some(16_000_000), false).await;
+            let answerer = factory.create_peer_connection(RtcConfiguration::default()).unwrap();
+            let offers = Arc::new(Mutex::new(Vec::new()));
+            let sink = offers.clone();
+            publisher.on_offer(Some(Box::new(move |offer| sink.lock().unwrap().push(offer))));
+            for track_count in 1..=3 {
+                publisher
+                    .peer_connection()
+                    .add_transceiver_for_media(
+                        MediaType::Video,
+                        RtpTransceiverInit {
+                            direction: RtpTransceiverDirection::SendOnly,
+                            stream_ids: Vec::new(),
+                            send_encodings: Vec::new(),
+                        },
+                    )
+                    .unwrap();
+                publisher.create_and_send_offer(OfferOptions::default()).await.unwrap();
+                let offer = offers.lock().unwrap().last().unwrap().clone();
+                assert_eq!(offer.to_string().matches("m=video ").count(), track_count);
+                answerer.set_remote_description(offer).await.unwrap();
+                let answer = answerer.create_answer(AnswerOptions::default()).await.unwrap();
+                answerer.set_local_description(answer.clone()).await.unwrap();
+                publisher.set_remote_description(answer).await.unwrap();
+            }
+            publisher.close();
+            answerer.close();
+        }
+    }
+
+    #[tokio::test]
+    async fn replacement_publisher_gets_an_independent_seed() {
+        for bps in [10_000_000, 7_500_000].into_iter().cycle().take(20) {
+            check_seed(
+                Some(PublisherBitrate {
+                    start_bitrate_bps: Some(bps),
+                    max_bitrate_bps: Some(16_000_000),
+                    ..Default::default()
+                }),
+                (bps / 1000) as u32,
+            )
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn absent_and_cap_only_keep_the_upstream_start_policy() {
+        check_seed(None, 1000).await;
+        check_seed(
+            Some(PublisherBitrate { max_bitrate_bps: Some(16_000_000), ..Default::default() }),
+            1000,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn invalid_and_subscriber_configuration_are_rejected() {
+        let factory = PeerConnectionFactory::default();
+        for target in [proto::SignalTarget::Publisher, proto::SignalTarget::Subscriber] {
+            let transport = PeerTransport::new(
+                factory.create_peer_connection(RtcConfiguration::default()).unwrap(),
+                target,
+                false,
+            );
+            assert!(transport
+                .configure_publisher_bitrate(Some(PublisherBitrate::default()))
+                .await
+                .is_err());
+            assert!(transport.inner.lock().await.publisher_bitrate.is_none());
+            if target == proto::SignalTarget::Subscriber {
+                assert!(transport
+                    .configure_publisher_bitrate(Some(PublisherBitrate {
+                        start_bitrate_bps: Some(10_000_000),
+                        ..Default::default()
+                    }))
+                    .await
+                    .is_err());
+            }
+            transport.close();
         }
     }
 }

@@ -16,7 +16,9 @@
 
 mod plugin;
 pub mod proto;
+mod publisher_bitrate;
 mod room;
+pub use publisher_bitrate::PublisherBitrate;
 pub mod rtc_engine;
 
 pub mod webrtc {
