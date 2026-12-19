@@ -119,6 +119,7 @@ KeyProvider::KeyProvider(KeyProviderOptions options) {
   rtc_options.key_derivation_algorithm =
       KeyDerivationAlgorithmToFrameCryptorKeyDerivationAlgorithm(
           options.key_derivation_algorithm);
+  rtc_options.key_size = options.key_size;
   impl_ =
       new webrtc::RefCountedObject<webrtc::DefaultKeyProviderImpl>(rtc_options);
 }
