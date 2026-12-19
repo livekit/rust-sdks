@@ -595,3 +595,56 @@ mod worker_threads {
         }
     }
 }
+
+mod log_registration {
+    use std::{
+        sync::{mpsc, Arc},
+        time::Duration,
+    };
+
+    use crate::{proto, server::FfiConfig, FFI_SERVER};
+
+    /// A record queued for one client must not be delivered to the next one.
+    ///
+    /// Forwarding batches, so a partial batch outlives the client that produced it, and
+    /// the flush that follows asks the server for whichever callback is registered by
+    /// then. A warning from one embedder arriving at another — one that may have asked for
+    /// no logs at all — is a leak across a boundary the client cannot see.
+    #[test]
+    fn a_partial_batch_does_not_cross_to_the_next_client() {
+        let (first_tx, first_rx) = mpsc::channel();
+        FFI_SERVER.setup(FfiConfig {
+            callback_fn: Arc::new(move |event: proto::FfiEvent| {
+                if let Some(proto::ffi_event::Message::Logs(batch)) = event.message {
+                    let _ = first_tx.send(batch.records.len());
+                }
+            }),
+            capture_logs: true,
+            sdk: "first".into(),
+            sdk_version: "0".into(),
+        });
+
+        // Short of BATCH_SIZE, so it stays queued rather than flushing on its own.
+        log::warn!(target: "test", "a record the first client never collected");
+
+        FFI_SERVER.async_runtime.block_on(FFI_SERVER.dispose());
+
+        let (second_tx, second_rx) = mpsc::channel();
+        FFI_SERVER.setup(FfiConfig {
+            callback_fn: Arc::new(move |event: proto::FfiEvent| {
+                if let Some(proto::ffi_event::Message::Logs(batch)) = event.message {
+                    let _ = second_tx.send(batch.records.len());
+                }
+            }),
+            capture_logs: false, // this client asked for no logs at all
+            sdk: "second".into(),
+            sdk_version: "0".into(),
+        });
+
+        // Longer than the flush interval, so a batch held for the first client has had
+        // every chance to reach the second.
+        let leaked = second_rx.recv_timeout(crate::server::logger::FLUSH_INTERVAL * 2);
+        assert!(leaked.is_err(), "a record from the first client reached the second: {leaked:?}");
+        drop(first_rx);
+    }
+}

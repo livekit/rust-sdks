@@ -678,16 +678,20 @@ impl PeerTransport {
             inner.start_bitrate_applied = true;
         }
 
-        // The one place an offer actually leaves: both early returns above set
-        // `renegotiate` and send nothing, so a caller cannot tell from the `Ok(())` alone
-        // whether the track it just added is on its way to the server or waiting for an
-        // answer that has not arrived.
-        log::debug!(
-            "{:?}: sending offer with {} m-sections",
-            self.signal_target,
-            offer.to_string().matches("\r\nm=").count()
-                + usize::from(offer.to_string().starts_with("m=")),
-        );
+        // The one place an offer is handed on: both early returns above set `renegotiate`
+        // and produce nothing, so a caller cannot tell from the `Ok(())` alone whether the
+        // track it just added is on its way or waiting behind an answer. Queued, not sent:
+        // the handler puts it on the session's event channel and the signalling send
+        // happens from there, which is a separate wait this does not cover.
+        //
+        // Stringified once, and only when something will read it. The FFI logger leaves
+        // the global maximum permissive so that it can filter per client, so these
+        // arguments are otherwise evaluated for every offer whatever the level.
+        if log::log_enabled!(log::Level::Debug) {
+            let sdp = offer.to_string();
+            let sections = sdp.matches("\r\nm=").count() + usize::from(sdp.starts_with("m="));
+            log::debug!("{:?}: offer queued with {sections} m-sections", self.signal_target);
+        }
         if let Some(handler) = self.on_offer_handler.lock().as_mut() {
             handler(offer);
         }

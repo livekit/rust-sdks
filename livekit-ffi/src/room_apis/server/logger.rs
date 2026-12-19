@@ -32,13 +32,21 @@ pub const FLUSH_INTERVAL: Duration = Duration::from_secs(1);
 /// Records per forwarded batch. Also the cap: the batch is flushed on reaching it, so a
 /// burst cannot accumulate into one event that holds the client busy for a long time.
 pub const BATCH_SIZE: usize = 32;
-/// Records allowed to be waiting at once before the chatty ones start being dropped.
+/// Records allowed to be waiting at once.
 ///
 /// Forwarding blocks on the client's callback, so a client that stops consuming leaves
 /// records accumulating with nothing to bound them. Roughly a second of a noisy libwebrtc
 /// burst, which is enough to ride out a slow callback without holding a burst that is no
 /// longer worth delivering.
 pub const MAX_BACKLOG: usize = 4096;
+
+/// The tail of [`MAX_BACKLOG`] that only warnings and errors may occupy.
+///
+/// Keeping every warning and bounding memory cannot both hold once the consumer stops:
+/// a failing peer can emit warnings without end. Reserving part of the budget for them
+/// means a flood of debug records cannot crowd them out, while a flood of warnings is
+/// still bounded — and counted, so the gap is visible rather than silent.
+const WARN_RESERVE: usize = 512;
 
 /// Sets the level forwarded to the client, overriding the default of everything.
 pub const LOG_LEVEL_ENV: &str = "LIVEKIT_FFI_LOG_LEVEL";
@@ -56,11 +64,15 @@ pub struct FfiLogger {
     backlog: Arc<AtomicUsize>,
     /// Records dropped for exceeding [`MAX_BACKLOG`], ever.
     dropped: AtomicU64,
+    /// Which client registration the queued records belong to. A record outlives the
+    /// client that produced it only if it is still queued when the next one registers.
+    generation: Arc<AtomicU64>,
     env_logger: env_logger::Logger,
 }
 
 enum LogMsg {
-    Log(proto::LogRecord),
+    /// The record, and the client registration it was produced under.
+    Log(proto::LogRecord, u64),
     Flush(oneshot::Sender<()>),
 }
 
@@ -86,7 +98,8 @@ impl FfiLogger {
     pub fn new(async_runtime: tokio::runtime::Handle) -> Self {
         let (log_tx, log_rx) = mpsc::unbounded_channel();
         let backlog = Arc::new(AtomicUsize::new(0));
-        async_runtime.spawn(log_forward_task(log_rx, backlog.clone()));
+        let generation = Arc::new(AtomicU64::new(0));
+        async_runtime.spawn(log_forward_task(log_rx, backlog.clone(), generation.clone()));
 
         let env_logger = env_logger::Builder::from_default_env().build();
         FfiLogger {
@@ -99,6 +112,7 @@ impl FfiLogger {
             ) as usize),
             backlog,
             dropped: AtomicU64::new(0),
+            generation,
             env_logger,
         }
     }
@@ -111,6 +125,31 @@ impl FfiLogger {
 
     pub fn set_capture_logs(&self, capture: bool) {
         self.capture_logs.store(capture, Ordering::Release);
+    }
+
+    /// Ends the current client registration, so that whatever is still queued for it is
+    /// discarded rather than delivered to whoever registers next.
+    ///
+    /// Draining instead would mean sending the records to a callback that is being torn
+    /// down, and a synchronous flush from an async disposal would deadlock on the runtime
+    /// it is running on. Records produced for a client that is gone are not worth either.
+    pub fn end_registration(&self) {
+        self.generation.fetch_add(1, Ordering::Release);
+    }
+
+    /// Takes a slot in the backlog for `level`, or reports that there is none.
+    ///
+    /// The reservation is the increment, so concurrent callers cannot both see room and
+    /// both take it. Warnings and errors may use the whole budget; everything else stops
+    /// short of the reserve, which is what keeps a flood of debug records from crowding
+    /// out the warnings that explain it.
+    fn reserve(&self, level: Level) -> bool {
+        let limit = if level <= Level::Warn { MAX_BACKLOG } else { MAX_BACKLOG - WARN_RESERVE };
+        self.backlog
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |queued| {
+                (queued < limit).then_some(queued + 1)
+            })
+            .is_ok()
     }
 
     /// The level forwarded to the client.
@@ -166,15 +205,12 @@ impl Log for FfiLogger {
         if !self.forwards(record.level()) {
             return;
         }
-        // A warning or an error is never dropped. Those are what a client needs when the
-        // forwarding path is backed up, and they are far too rare to be what backed it up.
-        if record.level() > Level::Warn && self.backlog.load(Ordering::Relaxed) >= MAX_BACKLOG {
+        if !self.reserve(record.level()) {
             self.dropped.fetch_add(1, Ordering::Relaxed);
             return;
         }
-
-        self.backlog.fetch_add(1, Ordering::Relaxed);
-        if self.log_tx.send(LogMsg::Log(record.into())).is_err() {
+        let generation = self.generation.load(Ordering::Acquire);
+        if self.log_tx.send(LogMsg::Log(record.into(), generation)).is_err() {
             self.backlog.fetch_sub(1, Ordering::Relaxed);
         }
     }
@@ -192,7 +228,11 @@ impl Log for FfiLogger {
     }
 }
 
-async fn log_forward_task(mut rx: mpsc::UnboundedReceiver<LogMsg>, backlog: Arc<AtomicUsize>) {
+async fn log_forward_task(
+    mut rx: mpsc::UnboundedReceiver<LogMsg>,
+    backlog: Arc<AtomicUsize>,
+    generation: Arc<AtomicU64>,
+) {
     async fn flush(batch: &mut Vec<proto::LogRecord>) {
         if batch.is_empty() {
             return;
@@ -204,14 +244,25 @@ async fn log_forward_task(mut rx: mpsc::UnboundedReceiver<LogMsg>, backlog: Arc<
 
     let mut batch = Vec::with_capacity(BATCH_SIZE);
     let mut interval = tokio::time::interval(FLUSH_INTERVAL);
+    // The registration the batch belongs to. A partial batch outlives the client that
+    // produced it, and `send_event` would hand it to whoever is registered when it
+    // flushes, so it is dropped instead of crossing between them.
+    let mut batch_generation = generation.load(Ordering::Acquire);
 
     loop {
         tokio::select! {
             msg = rx.recv() => {
                 let Some(msg) = msg else { break };
                 match msg {
-                    LogMsg::Log(record) => {
+                    LogMsg::Log(record, record_generation) => {
                         backlog.fetch_sub(1, Ordering::Relaxed);
+                        if record_generation != batch_generation {
+                            batch.clear();
+                            batch_generation = record_generation;
+                        }
+                        if record_generation != generation.load(Ordering::Acquire) {
+                            continue; // its client is already gone
+                        }
                         batch.push(record);
                         // Size is the trigger, not just the capacity it used to be: without
                         // it a burst waits for the interval and arrives as one oversized
@@ -222,18 +273,24 @@ async fn log_forward_task(mut rx: mpsc::UnboundedReceiver<LogMsg>, backlog: Arc<
                         }
                     }
                     LogMsg::Flush(tx) => {
-                        flush(&mut batch).await;
+                        if batch_generation == generation.load(Ordering::Acquire) {
+                            flush(&mut batch).await;
+                        } else {
+                            batch.clear();
+                        }
                         let _ = tx.send(());
                     }
                 }
             },
             _ = interval.tick() => {
-                flush(&mut batch).await;
+                if batch_generation == generation.load(Ordering::Acquire) {
+                    flush(&mut batch).await;
+                } else {
+                    batch.clear();
+                }
             }
         }
     }
-
-    flush(&mut batch).await;
 }
 
 impl From<&log::Record<'_>> for proto::LogRecord {
@@ -312,24 +369,53 @@ mod tests {
         assert_eq!(logger.stats().backlog, before + 1, "the warning was queued");
     }
 
-    /// Past the backlog limit the chatty levels are dropped and counted, while warnings
-    /// and errors — what a client needs most when delivery is backed up — still go.
+    /// Both ends of the budget are bounded. The chatty levels stop at the reserve, so a
+    /// flood of them cannot crowd out the warnings that would explain it; warnings stop at
+    /// the whole budget, because keeping every one of them and bounding memory cannot both
+    /// hold once the client stops consuming.
     #[test]
-    fn a_full_backlog_drops_only_the_chatty_levels() {
+    fn every_level_is_bounded_and_warnings_outlast_the_rest() {
         let logger = logger();
         logger.set_forward_level(LevelFilter::Trace);
+        let record = |level| log::Record::builder().level(level).args(format_args!("x")).build();
+
+        // Filled to where the chatty levels give up: they are refused, warnings are not.
+        logger.backlog.store(MAX_BACKLOG - WARN_RESERVE, Ordering::Relaxed);
+        logger.log(&record(Level::Debug));
+        assert_eq!(logger.stats().backlog, MAX_BACKLOG - WARN_RESERVE, "debug was refused");
+        assert_eq!(logger.stats().dropped, 1);
+        logger.log(&record(Level::Warn));
+        assert_eq!(logger.stats().backlog, MAX_BACKLOG - WARN_RESERVE + 1, "the warning went");
+
+        // Filled to the top: a warning is refused too, rather than queued without limit.
         logger.backlog.store(MAX_BACKLOG, Ordering::Relaxed);
+        logger.log(&record(Level::Error));
+        assert_eq!(logger.stats().backlog, MAX_BACKLOG, "the error was refused");
+        assert_eq!(logger.stats().dropped, 2, "and counted, so the gap is visible");
+    }
 
-        for level in [Level::Debug, Level::Info, Level::Trace] {
-            logger.log(&log::Record::builder().level(level).args(format_args!("x")).build());
-        }
-        assert_eq!(logger.stats().backlog, MAX_BACKLOG, "none were queued");
-        assert_eq!(logger.stats().dropped, 3, "each was counted");
+    /// Reserving is the increment, so two threads cannot both see the last slot and both
+    /// take it. Overshooting the bound is what it exists to prevent.
+    #[test]
+    fn concurrent_reservations_cannot_overshoot() {
+        let logger = Arc::new(logger());
+        logger.set_forward_level(LevelFilter::Trace);
+        logger.backlog.store(MAX_BACKLOG - 1, Ordering::Relaxed);
 
-        for level in [Level::Warn, Level::Error] {
-            logger.log(&log::Record::builder().level(level).args(format_args!("x")).build());
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                let logger = logger.clone();
+                std::thread::spawn(move || {
+                    logger.log(
+                        &log::Record::builder().level(Level::Error).args(format_args!("x")).build(),
+                    )
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().expect("the thread finishes");
         }
-        assert_eq!(logger.stats().backlog, MAX_BACKLOG + 2, "both were queued");
-        assert_eq!(logger.stats().dropped, 3, "neither was dropped");
+        assert_eq!(logger.stats().backlog, MAX_BACKLOG, "exactly one took the last slot");
+        assert_eq!(logger.stats().dropped, 7);
     }
 }

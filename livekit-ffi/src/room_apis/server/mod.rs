@@ -336,6 +336,8 @@ impl FfiServer {
         }
 
         self.logger.set_capture_logs(false);
+        // Anything still queued belongs to the client going away, not to the next one.
+        self.logger.end_registration();
 
         // Wait for each prepare to finish (its region fetch times out), so that none starts a
         // refresh after this, then stop the refreshes they started. Aborting would not stop
