@@ -81,6 +81,35 @@ pub enum StreamError {
     InvalidFileName,
 }
 
+impl StreamError {
+    /// A copy of this error, for delivering one error to every reader of a stream. Not `Clone`
+    /// because the I/O and UTF-8 sources aren't; those are rebuilt from what they carry.
+    pub(crate) fn duplicate(&self) -> Self {
+        match self {
+            Self::AlreadyClosed => Self::AlreadyClosed,
+            Self::AbnormalEnd(reason) => Self::AbnormalEnd(reason.clone()),
+            Self::Utf8(error) => match String::from_utf8(error.as_bytes().to_vec()) {
+                Err(error) => Self::Utf8(error),
+                Ok(_) => Self::Internal,
+            },
+            Self::InvalidHeader => Self::InvalidHeader,
+            Self::MissedChunk => Self::MissedChunk,
+            Self::LengthExceeded => Self::LengthExceeded,
+            Self::Incomplete => Self::Incomplete,
+            Self::SendFailed => Self::SendFailed,
+            Self::Io(error) => Self::Io(std::io::Error::new(error.kind(), error.to_string())),
+            Self::Internal => Self::Internal,
+            Self::EncryptionTypeMismatch { expected, received } => {
+                Self::EncryptionTypeMismatch { expected: *expected, received: *received }
+            }
+            Self::HeaderTooLarge => Self::HeaderTooLarge,
+            Self::PayloadTooLarge => Self::PayloadTooLarge,
+            Self::Decompression => Self::Decompression,
+            Self::InvalidFileName => Self::InvalidFileName,
+        }
+    }
+}
+
 /// Progress of a data stream.
 #[derive(Clone, Copy, Default, Debug, Hash, Eq, PartialEq)]
 pub struct StreamProgress {

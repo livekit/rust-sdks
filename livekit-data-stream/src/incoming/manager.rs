@@ -16,7 +16,15 @@ use bytes::Bytes;
 use futures_util::{stream::FuturesUnordered, StreamExt};
 use livekit_common::{EncryptionType, ParticipantIdentity};
 use parking_lot::RwLock;
-use std::{collections::HashMap, future::Future, pin::Pin, sync::Arc};
+use std::{
+    collections::HashMap,
+    future::Future,
+    pin::Pin,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+};
 use tokio::sync::{
     mpsc::{self, UnboundedReceiver, UnboundedSender},
     watch,
@@ -32,7 +40,7 @@ use crate::{
 use super::{
     events::{
         ChunkReceived, InputEvent, OutputEvent, PacketReceived, StreamClosed, StreamOpened,
-        TrailerReceived,
+        TrailerReceived, TranscriptionStreamArrived, TRANSCRIPTION_TOPIC,
     },
     stream_reader::{AnyStreamReader, StreamCloser},
 };
@@ -40,14 +48,41 @@ use super::{
 /// Max data stream payload size, defaults to 5gb
 const DEFAULT_MAX_PAYLOAD_BYTE_LENGTH: usize = (5e9) as usize;
 
-struct Descriptor {
-    /// The token its [`StreamCloser`] cancels. Dropping the descriptor cancels it too, which ends
-    /// the stream's future in the manager's `closes`.
+/// One reader's feed of a stream.
+///
+/// A stream can have several readers, each fed the same content through its own sink. Everything
+/// that describes the *stream* (its info, progress, and sender) is held once in its [`Descriptor`]
+/// rather than copied per reader, so readers cannot disagree about it.
+struct Sink {
+    /// The token this reader's [`StreamCloser`] cancels. Dropping the sink cancels it too, which
+    /// ends the sink's future in the manager's `closes`.
     close_guard: DropGuard,
-    progress: StreamProgress,
     chunk_tx: UnboundedSender<StreamResult<Bytes>>,
-    /// Publishes `progress` updates to the reader's `progress()` stream.
+    /// Publishes progress updates to the reader's `progress()` stream.
     progress_tx: watch::Sender<StreamProgress>,
+}
+
+impl Sink {
+    /// Creates a reader for the stream described by `info`, and the sink that feeds it.
+    fn new(info: AnyStreamInfo) -> (AnyStreamReader, Self) {
+        let token = CancellationToken::new();
+        let closer = StreamCloser { token: token.clone() };
+        let (reader, chunk_tx, progress_tx) = AnyStreamReader::from(info, closer);
+        (reader, Self { close_guard: token.drop_guard(), chunk_tx, progress_tx })
+    }
+}
+
+/// Delivers `error` to every sink, ending each reader.
+fn send_error(sinks: &[Sink], error: StreamError) {
+    for sink in sinks {
+        let _ = sink.chunk_tx.send(Err(error.duplicate()));
+    }
+}
+
+struct Descriptor {
+    /// The readers of this stream. The stream stays open while any of them remains.
+    sinks: Vec<Sink>,
+    progress: StreamProgress,
     encryption_type: EncryptionType,
     /// Identity of the participant sending this stream; used to abort the stream
     /// if that participant disconnects mid-send.
@@ -188,6 +223,29 @@ impl ManagerInput {
     }
 }
 
+/// Receives the [`OutputEvent`]s the manager's run loop emits, and decides which optional events
+/// it emits at all.
+pub struct ManagerOutput {
+    output_rx: UnboundedReceiver<OutputEvent>,
+    /// Shared with the run loop, which reads it on every header.
+    transcription_events: Arc<AtomicBool>,
+}
+
+impl ManagerOutput {
+    /// Receives the next event, or `None` once the run loop has stopped.
+    pub async fn recv(&mut self) -> Option<OutputEvent> {
+        self.output_rx.recv().await
+    }
+
+    /// Whether the manager emits [`OutputEvent::TranscriptionStreamArrived`]. Off by default, so
+    /// no extra reader is allocated for a transcription stream until something downstream wants
+    /// one.
+    pub fn with_transcription_events(self, enabled: bool) -> Self {
+        self.transcription_events.store(enabled, Ordering::Relaxed);
+        self
+    }
+}
+
 /// Actor that owns all incoming-stream state and processes [`InputEvent`]s on a single task
 /// (see [`Self::run`]). Because it owns its state directly (no shared `Mutex`), its handlers can
 /// `.await` decompression on the run-loop task.
@@ -201,6 +259,9 @@ pub struct Manager {
 
     /// Max number of bytes that a data stream can contain before it is deemed to be malicious
     max_payload_byte_length: usize,
+
+    /// See [`ManagerOutput::with_transcription_events`].
+    transcription_events: Arc<AtomicBool>,
 }
 
 struct ManagerInner {
@@ -209,13 +270,12 @@ struct ManagerInner {
 }
 
 impl Manager {
-    pub fn new(
-        max_payload_byte_length: Option<usize>,
-    ) -> (Self, ManagerInput, UnboundedReceiver<OutputEvent>) {
+    pub fn new(max_payload_byte_length: Option<usize>) -> (Self, ManagerInput, ManagerOutput) {
         // Unbounded: inbound wire packets must never be dropped (a dropped chunk is an
         // unrecoverable `MissedChunk`) and must not head-of-line-block the engine event loop.
         let (input_tx, input_rx) = mpsc::unbounded_channel();
         let (output_tx, output_rx) = mpsc::unbounded_channel();
+        let transcription_events = Arc::new(AtomicBool::new(false));
         let manager = Self {
             inner: ManagerInner { open_streams: HashMap::new(), output_tx },
             input_rx,
@@ -223,8 +283,10 @@ impl Manager {
 
             max_payload_byte_length: max_payload_byte_length
                 .unwrap_or(DEFAULT_MAX_PAYLOAD_BYTE_LENGTH),
+            transcription_events: transcription_events.clone(),
         };
-        (manager, ManagerInput::new(input_tx), output_rx)
+        let output = ManagerOutput { output_rx, transcription_events };
+        (manager, ManagerInput::new(input_tx), output)
     }
 
     /// Runs the manager's event loop until the input channel closes (all
@@ -317,16 +379,42 @@ impl Manager {
             return;
         }
 
-        let token = CancellationToken::new();
-        let closer = StreamCloser { token: token.clone() };
-        let (stream_reader, chunk_tx, progress_tx) = AnyStreamReader::from(info, closer);
+        // The transcription tap reads alongside the application, through its own reader, so the
+        // SDK can rebuild transcription events without taking the reserved topic away from an
+        // application that reads it too. It is only allocated when someone downstream wants it.
+        let transcription_info = match &info {
+            AnyStreamInfo::Text(info)
+                if topic == TRANSCRIPTION_TOPIC
+                    && self.transcription_events.load(Ordering::Relaxed) =>
+            {
+                Some(AnyStreamInfo::Text(info.clone()))
+            }
+            _ => None,
+        };
+
+        let (stream_reader, sink) = Sink::new(info);
+        let mut sinks = vec![sink];
         let _ = self.inner.output_tx.send(
             StreamOpened { stream_reader, participant_identity: participant_identity.clone() }
                 .into(),
         );
 
+        if let Some(info) = transcription_info {
+            let (AnyStreamReader::Text(reader), sink) = Sink::new(info) else {
+                unreachable!("a text stream's info always makes a text reader");
+            };
+            sinks.push(sink);
+            let _ = self.inner.output_tx.send(
+                TranscriptionStreamArrived {
+                    reader,
+                    participant_identity: participant_identity.clone(),
+                }
+                .into(),
+            );
+        }
+
         if bytes_total.is_some_and(|total| total > self.max_payload_byte_length as u64) {
-            let _ = chunk_tx.send(Err(StreamError::PayloadTooLarge));
+            send_error(&sinks, StreamError::PayloadTooLarge);
             self.inner.emit_stream_closed(&id, participant_identity, topic);
             return;
         }
@@ -341,14 +429,14 @@ impl Manager {
                     Err(error) => {
                         // Defensive: a conforming sender never sends a compressed stream we
                         // can't read, but drop gracefully if it happens.
-                        let _ = chunk_tx.send(Err(error));
+                        send_error(&sinks, error);
                         self.inner.emit_stream_closed(&id, participant_identity, topic);
                         return;
                     }
                 }
             } else {
                 if content.len() > self.max_payload_byte_length {
-                    let _ = chunk_tx.send(Err(StreamError::PayloadTooLarge));
+                    send_error(&sinks, StreamError::PayloadTooLarge);
                     self.inner.emit_stream_closed(&id, participant_identity, topic);
                     return;
                 }
@@ -361,36 +449,40 @@ impl Manager {
                 _ => None,
             };
             if let Some(error) = length_error {
-                let _ = chunk_tx.send(Err(error));
+                send_error(&sinks, error);
                 self.inner.emit_stream_closed(&id, participant_identity, topic);
                 return;
             }
             // The whole payload arrives at once, so publish a single completed progress update.
-            let _ = progress_tx.send(StreamProgress {
+            let progress = StreamProgress {
                 chunk_index: 0,
                 bytes_processed: content.len() as u64,
                 bytes_total,
-            });
+            };
             // The full payload is complete and (for text) valid UTF-8, so deliver it as one chunk.
-            if !content.is_empty() {
-                let _ = chunk_tx.send(Ok(Bytes::from(content)));
+            let content = Bytes::from(content);
+            for sink in &sinks {
+                let _ = sink.progress_tx.send(progress);
+                if !content.is_empty() {
+                    let _ = sink.chunk_tx.send(Ok(content.clone()));
+                }
             }
-            // Dropping `chunk_tx` closes the reader.
+            // Dropping the sinks closes the readers.
             self.inner.emit_stream_closed(&id, participant_identity, topic);
             return;
         }
 
-        let closed = token.clone().cancelled_owned();
-        let closed_id = id.clone();
-        self.closes.push(Box::pin(async move {
-            closed.await;
-            closed_id
-        }));
+        for sink in &sinks {
+            let closed = sink.close_guard.token().clone().cancelled_owned();
+            let closed_id = id.clone();
+            self.closes.push(Box::pin(async move {
+                closed.await;
+                closed_id
+            }));
+        }
         let descriptor = Descriptor {
-            close_guard: token.drop_guard(),
+            sinks,
             progress: StreamProgress { bytes_total, ..Default::default() },
-            chunk_tx,
-            progress_tx,
             encryption_type: stream_encryption_type,
             sender_identity: participant_identity,
             topic,
@@ -619,8 +711,9 @@ impl ManagerInner {
         let Some(descriptor) = self.open_streams.get_mut(id) else {
             return;
         };
-        if descriptor.chunk_tx.send(Ok(chunk)).is_err() {
-            // Reader has been dropped, close the stream.
+        // Drop the sinks whose reader has been dropped; close the stream once none are left.
+        descriptor.sinks.retain(|sink| sink.chunk_tx.send(Ok(chunk.clone())).is_ok());
+        if descriptor.sinks.is_empty() {
             self.close_stream(id);
         }
     }
@@ -630,7 +723,9 @@ impl ManagerInner {
         if let Some(descriptor) = self.open_streams.get(id) {
             // `StreamProgress` is `Copy`; a send error just means the reader was dropped, which the
             // chunk channel already handles, so ignore it.
-            let _ = descriptor.progress_tx.send(descriptor.progress);
+            for sink in &descriptor.sinks {
+                let _ = sink.progress_tx.send(descriptor.progress);
+            }
         }
     }
 
@@ -641,17 +736,28 @@ impl ManagerInner {
         }
     }
 
-    /// Ends a stream on behalf of its reader (see [`StreamCloser`]), unless the stream ended
-    /// already or its id now belongs to a later stream, whose own token is not cancelled.
+    /// Ends a stream for the readers that closed it (see [`StreamCloser`]), and ends the stream
+    /// itself once no readers remain. Does nothing if the stream ended already or its id now
+    /// belongs to a later stream, whose own tokens are not cancelled.
     fn close_from_reader(&mut self, id: &StreamId) {
-        if self.open_streams.get(id).is_some_and(|d| d.close_guard.token().is_cancelled()) {
-            self.close_stream_with_error(id, StreamError::AlreadyClosed);
+        let Some(descriptor) = self.open_streams.get_mut(id) else {
+            return;
+        };
+        descriptor.sinks.retain(|sink| {
+            if !sink.close_guard.token().is_cancelled() {
+                return true;
+            }
+            let _ = sink.chunk_tx.send(Err(StreamError::AlreadyClosed));
+            false
+        });
+        if descriptor.sinks.is_empty() {
+            self.close_stream(id);
         }
     }
 
     fn close_stream_with_error(&mut self, id: &StreamId, error: StreamError) {
         if let Some(descriptor) = self.open_streams.remove(id) {
-            let _ = descriptor.chunk_tx.send(Err(error));
+            send_error(&descriptor.sinks, error);
             self.emit_stream_closed(id, descriptor.sender_identity, descriptor.topic);
         }
     }
@@ -664,7 +770,7 @@ impl ManagerInner {
         open_streams.retain(|id, descriptor| match checker(id, descriptor) {
             Ok(_) => true,
             Err(error) => {
-                let _ = descriptor.chunk_tx.send(Err(error));
+                send_error(&descriptor.sinks, error);
                 let _ = output_tx.send(OutputEvent::StreamClosed(StreamClosed {
                     stream_id: id.clone(),
                     participant_identity: descriptor.sender_identity.clone(),
@@ -689,7 +795,7 @@ impl ManagerInner {
 mod tests {
     use super::*;
     use crate::{
-        incoming::StreamReader,
+        incoming::{StreamReader, TextStreamReader},
         info::TextStreamInfo,
         test_utils::pseudo_random_text,
         types::{ByteHeader, StreamId, TextHeader},
@@ -789,7 +895,7 @@ mod tests {
     /// `send_*` helpers to feed events, and `next_opened` to await the reader for a new stream.
     struct Harness {
         input: ManagerInput,
-        output_rx: UnboundedReceiver<OutputEvent>,
+        output: ManagerOutput,
     }
 
     impl Harness {
@@ -797,10 +903,17 @@ mod tests {
             Self::new_with_max_payload_length(None)
         }
 
-        fn new_with_max_payload_length(max_payload_byte_length: Option<usize>) -> Self {
-            let (manager, input, output_rx) = Manager::new(max_payload_byte_length);
+        /// A harness whose manager emits [`OutputEvent::TranscriptionStreamArrived`].
+        fn new_with_transcription_events() -> Self {
+            let (manager, input, output) = Manager::new(None);
             tokio::spawn(manager.run());
-            Self { input, output_rx }
+            Self { input, output: output.with_transcription_events(true) }
+        }
+
+        fn new_with_max_payload_length(max_payload_byte_length: Option<usize>) -> Self {
+            let (manager, input, output) = Manager::new(max_payload_byte_length);
+            tokio::spawn(manager.run());
+            Self { input, output }
         }
 
         fn send_packet(&self, packet: Packet) {
@@ -829,7 +942,7 @@ mod tests {
         /// Awaits the next opened stream's reader (skipping back-compat chunk/trailer outputs).
         async fn next_opened(&mut self) -> (AnyStreamReader, ParticipantIdentity) {
             loop {
-                match self.output_rx.recv().await.expect("a stream should be opened") {
+                match self.output.recv().await.expect("a stream should be opened") {
                     OutputEvent::StreamOpened(StreamOpened {
                         stream_reader,
                         participant_identity,
@@ -841,11 +954,25 @@ mod tests {
             }
         }
 
+        /// Awaits the next transcription tap reader (skipping every other output, so await the
+        /// stream's [`Self::next_opened`] reader first; the tap's event follows it).
+        async fn next_transcription(&mut self) -> (TextStreamReader, ParticipantIdentity) {
+            loop {
+                match self.output.recv().await.expect("a transcription stream should arrive") {
+                    OutputEvent::TranscriptionStreamArrived(TranscriptionStreamArrived {
+                        reader,
+                        participant_identity,
+                    }) => return (reader, participant_identity),
+                    _ => continue,
+                }
+            }
+        }
+
         /// Drains the outputs emitted so far and returns the ids of the streams they closed. Call it
         /// after [`Self::open_stream_count`], which waits until the earlier events are handled.
         fn drain_closed_ids(&mut self) -> Vec<String> {
             let mut ids = Vec::new();
-            while let Ok(event) = self.output_rx.try_recv() {
+            while let Ok(event) = self.output.output_rx.try_recv() {
                 if let OutputEvent::StreamClosed(closed) = event {
                     ids.push(closed.stream_id.to_string());
                 }
@@ -856,7 +983,7 @@ mod tests {
         /// Awaits the next closed stream, returning its id, sender identity, and topic.
         async fn next_closed(&mut self) -> (String, String, String) {
             loop {
-                match self.output_rx.recv().await.expect("a stream should be closed") {
+                match self.output.recv().await.expect("a stream should be closed") {
                     OutputEvent::StreamClosed(StreamClosed {
                         stream_id,
                         participant_identity,
@@ -1863,14 +1990,14 @@ mod tests {
         #[tokio::test]
         async fn closer_after_shutdown_does_nothing() {
             // A manager whose run loop the test owns, with one open text stream.
-            let (manager, input, mut output_rx) = Manager::new(None);
+            let (manager, input, mut output) = Manager::new(None);
             let run = tokio::spawn(manager.run());
             let header = text_header("s1", Some(10), HashMap::new(), None, CompressionType::None);
             let packet = Packet::Header { header, encryption_type: EncryptionType::None };
             let identity = ParticipantIdentity::from(SENDER);
             input.send(PacketReceived::new(packet, identity).into()).unwrap();
             let reader = loop {
-                let event = output_rx.recv().await.expect("the stream should open");
+                let event = output.recv().await.expect("the stream should open");
                 if let OutputEvent::StreamOpened(StreamOpened {
                     stream_reader: AnyStreamReader::Text(reader),
                     ..
@@ -1896,7 +2023,7 @@ mod tests {
 
             // The output ends once the stopped manager is dropped, so this sees every event.
             let mut closes = 0;
-            while let Some(event) = output_rx.recv().await {
+            while let Some(event) = output.recv().await {
                 closes += usize::from(matches!(event, OutputEvent::StreamClosed(_)));
             }
             assert_eq!(closes, 1, "only the shutdown abort");
@@ -2096,7 +2223,7 @@ mod tests {
 
         #[tokio::test]
         async fn dropping_all_inputs_errors_open_streams() {
-            let Harness { input, mut output_rx } = Harness::new();
+            let Harness { input, mut output } = Harness::new();
             input
                 .send(InputEvent::PacketReceived(PacketReceived {
                     packet: Packet::Header {
@@ -2114,7 +2241,7 @@ mod tests {
                 .unwrap();
             let reader = loop {
                 if let OutputEvent::StreamOpened(StreamOpened { stream_reader, .. }) =
-                    output_rx.recv().await.expect("a stream should be opened")
+                    output.recv().await.expect("a stream should be opened")
                 {
                     break stream_reader;
                 }
@@ -2338,7 +2465,7 @@ mod tests {
         /// Awaits the next chunk/trailer output, returning the topic it reported.
         async fn next_raw_topic(h: &mut Harness) -> Option<String> {
             loop {
-                match h.output_rx.recv().await.expect("an output event should be emitted") {
+                match h.output.recv().await.expect("an output event should be emitted") {
                     OutputEvent::ChunkReceived(ChunkReceived { topic, .. })
                     | OutputEvent::TrailerReceived(TrailerReceived { topic, .. }) => {
                         return topic;
@@ -2385,6 +2512,223 @@ mod tests {
                 encryption_type: EncryptionType::None,
             });
             assert_eq!(next_raw_topic(&mut h).await, None);
+        }
+    }
+
+    // --- transcription tap ---------------------------------------------------------------
+
+    mod transcription_tap {
+        use super::*;
+
+        fn transcription_header(
+            id: &str,
+            text: &str,
+            attributes: HashMap<String, String>,
+            inline: bool,
+        ) -> Header {
+            Header {
+                topic: TRANSCRIPTION_TOPIC.to_string(),
+                ..text_header(
+                    id,
+                    Some(text.len() as u64),
+                    attributes,
+                    inline.then(|| text.as_bytes().to_vec()),
+                    CompressionType::None,
+                )
+            }
+        }
+
+        /// Sends the chunk and trailer completing a single-chunk stream carrying `text`.
+        fn finish(h: &Harness, id: &str, text: &str, attributes: HashMap<String, String>) {
+            h.send_packet(Packet::Chunk {
+                chunk: chunk(id, 0, text.as_bytes().to_vec()),
+                encryption_type: EncryptionType::None,
+            });
+            h.send_packet(Packet::Trailer {
+                trailer: trailer_with_attrs(id, attributes),
+                encryption_type: EncryptionType::None,
+            });
+        }
+
+        #[tokio::test]
+        async fn arrives_alongside_the_application_reader() {
+            let mut h = Harness::new_with_transcription_events();
+            let text = "hello world";
+            h.send_packet(Packet::Header {
+                header: transcription_header("s1", text, HashMap::new(), false),
+                encryption_type: EncryptionType::None,
+            });
+            finish(&h, "s1", text, HashMap::new());
+
+            let (app_reader, _) = h.next_opened().await;
+            let (tap_reader, identity) = h.next_transcription().await;
+            assert_eq!(identity.as_str(), SENDER);
+            assert_eq!(tap_reader.read_all().await.unwrap(), text);
+            // The application got its own, independent reader of the same stream.
+            assert_eq!(read_text(app_reader).await.unwrap(), text);
+        }
+
+        #[tokio::test]
+        async fn arrives_for_an_inline_single_packet_stream() {
+            let mut h = Harness::new_with_transcription_events();
+            let text = "inline hello";
+            h.send_packet(Packet::Header {
+                header: transcription_header("s1", text, HashMap::new(), true),
+                encryption_type: EncryptionType::None,
+            });
+
+            let (app_reader, _) = h.next_opened().await;
+            let (tap_reader, _) = h.next_transcription().await;
+            assert_eq!(tap_reader.read_all().await.unwrap(), text);
+            assert_eq!(read_text(app_reader).await.unwrap(), text);
+        }
+
+        #[tokio::test]
+        async fn trailer_attributes_reach_every_reader() {
+            let mut h = Harness::new_with_transcription_events();
+            let text = "hi";
+            h.send_packet(Packet::Header {
+                header: transcription_header(
+                    "s1",
+                    text,
+                    attrs(&[("lk.transcription_final", "false")]),
+                    false,
+                ),
+                encryption_type: EncryptionType::None,
+            });
+            finish(&h, "s1", text, attrs(&[("lk.transcription_final", "true")]));
+
+            let (app_reader, _) = h.next_opened().await;
+            let (tap_reader, _) = h.next_transcription().await;
+            let app_info = text_info(&app_reader).clone();
+            let tap_info = tap_reader.info().clone();
+            tap_reader.read_all().await.unwrap();
+            read_text(app_reader).await.unwrap();
+            // Both readers share one stream's attributes, so the trailer's finality flip reaches
+            // both.
+            let is_final =
+                |info: &TextStreamInfo| info.attributes().get("lk.transcription_final").cloned();
+            assert_eq!(is_final(&tap_info).as_deref(), Some("true"));
+            assert_eq!(is_final(&app_info).as_deref(), Some("true"));
+        }
+
+        #[tokio::test]
+        async fn closing_one_reader_leaves_the_other_open() {
+            let mut h = Harness::new_with_transcription_events();
+            let text = "hello world";
+            h.send_packet(Packet::Header {
+                header: transcription_header("s1", text, HashMap::new(), false),
+                encryption_type: EncryptionType::None,
+            });
+            let (app_reader, _) = h.next_opened().await;
+            let (tap_reader, _) = h.next_transcription().await;
+
+            match &app_reader {
+                AnyStreamReader::Text(reader) => reader.closer().close(),
+                _ => panic!("expected a text reader"),
+            }
+            finish(&h, "s1", text, HashMap::new());
+
+            assert_eq!(tap_reader.read_all().await.unwrap(), text);
+            assert!(matches!(read_text(app_reader).await, Err(StreamError::AlreadyClosed)));
+        }
+
+        #[tokio::test]
+        async fn reports_the_stream_closed_once() {
+            let mut h = Harness::new_with_transcription_events();
+            let text = "hello world";
+            h.send_packet(Packet::Header {
+                header: transcription_header("s1", text, HashMap::new(), false),
+                encryption_type: EncryptionType::None,
+            });
+            let (app_reader, _) = h.next_opened().await;
+            let (tap_reader, _) = h.next_transcription().await;
+            finish(&h, "s1", text, HashMap::new());
+
+            assert_eq!(tap_reader.read_all().await.unwrap(), text);
+            assert_eq!(read_text(app_reader).await.unwrap(), text);
+            assert_eq!(h.open_stream_count().await, 0);
+            assert_eq!(h.drain_closed_ids(), vec!["s1".to_string()]);
+        }
+
+        /// Waits until the manager handled everything sent so far, then reports whether it emitted
+        /// a transcription tap reader.
+        async fn emitted_a_transcription_stream(h: &mut Harness) -> bool {
+            h.open_stream_count().await;
+            let mut emitted = false;
+            while let Ok(event) = h.output.output_rx.try_recv() {
+                emitted |= matches!(event, OutputEvent::TranscriptionStreamArrived(_));
+            }
+            emitted
+        }
+
+        #[tokio::test]
+        async fn arrives_when_the_application_drops_its_reader() {
+            let mut h = Harness::new_with_transcription_events();
+            let text = "hello world";
+            h.send_packet(Packet::Header {
+                header: transcription_header("s1", text, HashMap::new(), false),
+                encryption_type: EncryptionType::None,
+            });
+            // Nothing in the application wants the stream.
+            drop(h.next_opened().await);
+            let (tap_reader, _) = h.next_transcription().await;
+            finish(&h, "s1", text, HashMap::new());
+
+            assert_eq!(tap_reader.read_all().await.unwrap(), text);
+        }
+
+        #[tokio::test]
+        async fn does_not_arrive_for_any_other_topic() {
+            let mut h = Harness::new_with_transcription_events();
+            let text = "hi";
+            h.send_packet(Packet::Header {
+                header: text_header(
+                    "s1",
+                    Some(text.len() as u64),
+                    HashMap::new(),
+                    None,
+                    CompressionType::None,
+                ),
+                encryption_type: EncryptionType::None,
+            });
+            let (app_reader, _) = h.next_opened().await;
+            finish(&h, "s1", text, HashMap::new());
+
+            assert_eq!(read_text(app_reader).await.unwrap(), text);
+            assert!(!emitted_a_transcription_stream(&mut h).await);
+        }
+
+        #[tokio::test]
+        async fn does_not_arrive_when_transcription_events_are_off() {
+            let mut h = Harness::new();
+            let text = "hi";
+            h.send_packet(Packet::Header {
+                header: transcription_header("s1", text, HashMap::new(), false),
+                encryption_type: EncryptionType::None,
+            });
+            let (app_reader, _) = h.next_opened().await;
+            finish(&h, "s1", text, HashMap::new());
+
+            // The application still gets the stream; only the tap is gated.
+            assert_eq!(read_text(app_reader).await.unwrap(), text);
+            assert!(!emitted_a_transcription_stream(&mut h).await);
+        }
+
+        #[tokio::test]
+        async fn every_reader_settles_when_all_streams_are_aborted() {
+            let mut h = Harness::new_with_transcription_events();
+            h.send_packet(Packet::Header {
+                header: transcription_header("s1", "hello world", HashMap::new(), false),
+                encryption_type: EncryptionType::None,
+            });
+            let (app_reader, _) = h.next_opened().await;
+            let (tap_reader, _) = h.next_transcription().await;
+
+            h.input.send(InputEvent::AbortAllStreams).unwrap();
+
+            assert!(matches!(tap_reader.read_all().await, Err(StreamError::AbnormalEnd(_))));
+            assert!(matches!(read_text(app_reader).await, Err(StreamError::AbnormalEnd(_))));
         }
     }
 }

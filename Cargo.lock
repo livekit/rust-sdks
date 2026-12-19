@@ -3938,6 +3938,7 @@ dependencies = [
  "parking_lot",
  "prost 0.14.4",
  "rand 0.9.5",
+ "serde_json",
  "thiserror 2.0.19",
  "tokio",
  "tokio-stream",

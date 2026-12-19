@@ -69,7 +69,7 @@ use crate::{
         ttl_map::TtlMap,
         tx_queue::{TxQueue, TxQueueItem},
     },
-    ChatMessage, TranscriptionSegment,
+    ChatMessage,
 };
 
 /// Connection-state transition counts per transport, sampled before a resume begins.
@@ -168,11 +168,6 @@ pub enum SessionEvent {
     ChatMessage {
         participant_identity: ParticipantIdentity,
         message: ChatMessage,
-    },
-    Transcription {
-        participant_identity: ParticipantIdentity,
-        track_sid: String,
-        segments: Vec<TranscriptionSegment>,
     },
     SipDTMF {
         // None when the data comes from the ServerSDK (So no real participant)
@@ -1990,26 +1985,13 @@ impl SessionInner {
                 digit: (!dtmf.digit.is_empty()).then_some(dtmf.digit),
                 code: dtmf.code,
             }),
-            proto::data_packet::Value::Transcription(transcription) => {
-                let segments = transcription
-                    .segments
-                    .into_iter()
-                    .map(|s| TranscriptionSegment {
-                        id: s.id,
-                        start_time: s.start_time,
-                        end_time: s.end_time,
-                        text: s.text,
-                        language: s.language,
-                        r#final: s.r#final,
-                    })
-                    .collect();
-                let participant_identity = transcription.transcribed_participant_identity.into();
-
-                self.emitter.send(SessionEvent::Transcription {
-                    participant_identity,
-                    track_sid: transcription.track_id,
-                    segments,
-                })
+            proto::data_packet::Value::Transcription(_) => {
+                // Legacy `Transcription` packets are ignored: transcription events are rebuilt
+                // from the `lk.transcription` data stream channel instead (see
+                // `TranscriptionStreamConverter`), which this client advertises support for via
+                // client protocol 3.
+                log::debug!("ignoring legacy transcription data packet");
+                Ok(())
             }
             proto::data_packet::Value::RpcRequest(rpc_request) => {
                 let caller_identity = participant_identity;

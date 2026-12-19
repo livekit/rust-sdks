@@ -33,7 +33,7 @@ use livekit_rpc::backend::{
 };
 use livekit_signaling::{
     RegionUrlProvider, SignalOptions, SignalSdkOptions, CLIENT_PROTOCOL_DEFAULT,
-    SIGNAL_CONNECT_TIMEOUT,
+    CLIENT_PROTOCOL_TRANSCRIPTION_STREAMS, SIGNAL_CONNECT_TIMEOUT,
 };
 use parking_lot::{Mutex, RwLock};
 pub use proto::DisconnectReason;
@@ -48,11 +48,7 @@ use std::{
     time::Duration,
 };
 use thiserror::Error;
-use tokio::sync::{
-    broadcast,
-    mpsc::{self, UnboundedReceiver},
-    oneshot, Mutex as AsyncMutex,
-};
+use tokio::sync::{broadcast, mpsc, oneshot, Mutex as AsyncMutex};
 use tokio::task::JoinHandle;
 
 pub use self::{
@@ -85,6 +81,8 @@ pub mod publication;
 mod rpc_transport;
 use rpc_transport::SessionTransport;
 pub mod track;
+mod transcription;
+use transcription::{SessionTranscriptionHost, TranscriptionConverter};
 
 pub const SDK_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -108,6 +106,7 @@ pub enum RoomError {
 
 #[derive(Clone, Debug)]
 #[non_exhaustive]
+#[allow(deprecated)]
 pub enum RoomEvent {
     /// Remote participant joined the room.
     ///
@@ -214,6 +213,9 @@ pub enum RoomEvent {
         kind: DataPacketKind,
         participant: Option<RemoteParticipant>,
     },
+    #[deprecated(
+        note = "Register a text stream handler for the `lk.transcription` topic instead (`RoomEvent::TextStreamOpened`)"
+    )]
     TranscriptionReceived {
         participant: Option<Participant>,
         track_publication: Option<TrackPublication>,
@@ -323,13 +325,20 @@ impl Default for DataPacket {
     }
 }
 
+#[deprecated(
+    note = "Register a text stream handler for the `lk.transcription` topic instead (`RoomEvent::TextStreamOpened`)"
+)]
 #[derive(Default, Debug, Clone)]
+#[allow(deprecated)]
 pub struct Transcription {
     pub participant_identity: String,
     pub track_id: String,
     pub segments: Vec<TranscriptionSegment>,
 }
 
+#[deprecated(
+    note = "Register a text stream handler for the `lk.transcription` topic instead (`RoomEvent::TextStreamOpened`)"
+)]
 #[derive(Default, Debug, Clone)]
 pub struct TranscriptionSegment {
     pub id: String,
@@ -691,6 +700,9 @@ impl Room {
         signal_options.adaptive_stream = options.adaptive_stream;
         signal_options.single_peer_connection = options.single_peer_connection;
         signal_options.connect_timeout = options.connect_timeout;
+        // The room rebuilds transcription events from `lk.transcription` streams (see
+        // `with_transcription_events` below), so agents may stop sending it legacy packets.
+        signal_options.client_protocol = CLIENT_PROTOCOL_TRANSCRIPTION_STREAMS;
 
         let encryption_type = e2ee_manager.encryption_type();
         let mut publish_tracks = std::mem::take(&mut options.publish_tracks);
@@ -857,6 +869,9 @@ impl Room {
 
         let (incoming_stream_manager, incoming_data_stream_input, incoming_output) =
             ds::incoming::Manager::new(options.data_stream.max_payload_byte_length);
+        // Transcription events are rebuilt from `lk.transcription` streams, and anyone may be
+        // listening for them, so the tap is always on.
+        let incoming_output = incoming_output.with_transcription_events(true);
         let (outgoing_stream_manager, packet_rx) = ds::outgoing::Manager::new();
 
         let room_info = join_response.room.unwrap();
@@ -1323,9 +1338,6 @@ impl RoomSession {
             }
             EngineEvent::ChatMessage { participant_identity, message } => {
                 self.handle_chat_message(participant_identity, message);
-            }
-            EngineEvent::Transcription { participant_identity, track_sid, segments } => {
-                self.handle_transcription(participant_identity, track_sid, segments);
             }
             EngineEvent::SipDTMF { code, digit, participant_identity } => {
                 self.handle_dtmf(code, digit, participant_identity);
@@ -2210,6 +2222,7 @@ impl RoomSession {
         self.dispatcher.dispatch(&RoomEvent::SipDTMFReceived { code, digit, participant });
     }
 
+    #[allow(deprecated)]
     fn handle_transcription(
         &self,
         participant_identity: ParticipantIdentity,
@@ -2217,18 +2230,17 @@ impl RoomSession {
         segments: Vec<TranscriptionSegment>,
     ) {
         let participant = self.get_local_or_remote_participant(&participant_identity);
-        let Ok(track_sid) = TrackSid::try_from(track_sid) else {
-            log::warn!("dropping transcription with an invalid track sid");
-            return;
-        };
-        let track_publication: Option<TrackPublication> = match &participant {
-            Some(Participant::Local(ref participant)) => {
-                participant.get_track_publication(&track_sid).map(TrackPublication::Local)
+        // A transcription rebuilt from a stream may resolve no track at all; it is still surfaced,
+        // just without a publication.
+        let track_sid = TrackSid::try_from(track_sid).ok();
+        let track_publication: Option<TrackPublication> = match (&participant, &track_sid) {
+            (Some(Participant::Local(ref participant)), Some(track_sid)) => {
+                participant.get_track_publication(track_sid).map(TrackPublication::Local)
             }
-            Some(Participant::Remote(ref participant)) => {
-                participant.get_track_publication(&track_sid).map(TrackPublication::Remote)
+            (Some(Participant::Remote(ref participant)), Some(track_sid)) => {
+                participant.get_track_publication(track_sid).map(TrackPublication::Remote)
             }
-            None => None,
+            _ => None,
         };
 
         self.dispatcher.dispatch(&RoomEvent::TranscriptionReceived {
@@ -2728,11 +2740,13 @@ impl livekit_common::RemoteParticipantRegistry for RoomSession {
 /// forwards the back-compat raw chunk/trailer notifications the actor emits for non-internal
 /// streams.
 async fn incoming_data_stream_task(
-    mut output: UnboundedReceiver<ds::incoming::OutputEvent>,
+    mut output: ds::incoming::ManagerOutput,
     dispatcher: Dispatcher<RoomEvent>,
     mut close_rx: broadcast::Receiver<()>,
     session: Arc<RoomSession>,
 ) {
+    let transcription_converter =
+        Arc::new(TranscriptionConverter::new(SessionTranscriptionHost(Arc::downgrade(&session))));
     loop {
         tokio::select! {
             Some(event) = output.recv() => match event {
@@ -2792,6 +2806,16 @@ async fn incoming_data_stream_task(
                     if !topic.as_deref().is_some_and(is_internal_topic) {
                         dispatcher.dispatch(&RoomEvent::StreamTrailerReceived { trailer: trailer.into(), participant_identity: participant_identity.into() });
                     }
+                }
+                // The SDK's own reader of an `lk.transcription` stream, independent of the one the
+                // application gets through `TextStreamOpened`.
+                ds::incoming::OutputEvent::TranscriptionStreamArrived(
+                    ds::incoming::TranscriptionStreamArrived { reader, participant_identity }
+                ) => {
+                    let converter = transcription_converter.clone();
+                    tokio::spawn(async move {
+                        converter.handle_text_stream(reader, participant_identity).await;
+                    });
                 }
                 // The Rust SDK observes completion through the reader itself; the explicit
                 // closed signal exists for FFI hosts sequencing handlers on ordered topics.

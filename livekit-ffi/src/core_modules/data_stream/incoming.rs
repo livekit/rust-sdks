@@ -17,7 +17,6 @@ use std::sync::Arc;
 use bytes::{Bytes, BytesMut};
 use futures_util::stream::{BoxStream, StreamExt};
 use livekit_data_stream::{api as ds_api, backend as ds};
-use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::Mutex;
 use tokio_util::sync::{CancellationToken, DropGuard};
 
@@ -348,7 +347,7 @@ fn close_reader<R: Send + 'static>(
 
 /// Forwards manager output events to the foreign [`IncomingDataStreamManagerDelegate`].
 struct DelegateForwardTask {
-    output: UnboundedReceiver<ds::incoming::OutputEvent>,
+    output: ds::incoming::ManagerOutput,
     delegate: Arc<dyn IncomingDataStreamManagerDelegate>,
     token: CancellationToken,
 }
@@ -395,6 +394,8 @@ impl DelegateForwardTask {
             // Deprecated v1 raw chunk/trailer notifications are not surfaced over the FFI boundary.
             ds::incoming::OutputEvent::ChunkReceived(_)
             | ds::incoming::OutputEvent::TrailerReceived(_) => {}
+            // Never enabled on this surface (see `ManagerOutput::with_transcription_events`).
+            ds::incoming::OutputEvent::TranscriptionStreamArrived(_) => {}
             _ => log::debug!("ignoring an unknown incoming data stream event"),
         }
     }

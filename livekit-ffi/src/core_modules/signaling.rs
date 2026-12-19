@@ -87,6 +87,12 @@ pub struct SignalOptions {
     /// [`ClientCapability::PacketTrailer`].
     #[uniffi(default = None)]
     pub client_capabilities: Option<Vec<ClientCapability>>,
+    /// Client protocol advertised to other participants. `None` uses the crate default.
+    ///
+    /// Pass 3 once the host rebuilds transcription events from `lk.transcription` text streams:
+    /// agents then stop sending this client the legacy `Transcription` data packet.
+    #[uniffi(default = None)]
+    pub client_protocol: Option<i32>,
 }
 
 impl From<SignalOptions> for signaling::SignalOptions {
@@ -104,6 +110,9 @@ impl From<SignalOptions> for signaling::SignalOptions {
         }
         if let Some(capabilities) = options.client_capabilities {
             out.client_capabilities = capabilities.into_iter().map(Into::into).collect();
+        }
+        if let Some(client_protocol) = options.client_protocol {
+            out.client_protocol = client_protocol;
         }
         if let Some(connect_timeout) = options.connect_timeout {
             out.connect_timeout = connect_timeout;
@@ -655,6 +664,7 @@ mod tests {
             region_failover: true,
             protocol_version: None,
             client_capabilities: None,
+            client_protocol: None,
         }
     }
 
@@ -673,6 +683,19 @@ mod tests {
         connect_signal_session(URL.to_string(), TOKEN.to_string(), options(), None)
             .await
             .expect("the mock transport answers with a JoinResponse")
+    }
+
+    #[test]
+    fn client_protocol_defaults_to_the_crate_default_and_is_overridable() {
+        let default: signaling::SignalOptions = options().into();
+        assert_eq!(default.client_protocol, signaling::CLIENT_PROTOCOL_DATA_STREAM_V2);
+
+        let opted_in: signaling::SignalOptions = SignalOptions {
+            client_protocol: Some(signaling::CLIENT_PROTOCOL_TRANSCRIPTION_STREAMS),
+            ..options()
+        }
+        .into();
+        assert_eq!(opted_in.client_protocol, signaling::CLIENT_PROTOCOL_TRANSCRIPTION_STREAMS);
     }
 
     #[test]

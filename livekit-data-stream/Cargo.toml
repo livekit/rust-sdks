@@ -27,6 +27,7 @@ tokio-stream = { workspace = true, features = ["sync"] }
 tokio-util = { workspace = true }
 futures-util = { workspace = true, default-features = false, features = ["sink", "io"] }
 prost = { workspace = true }
+serde_json = { workspace = true }
 chrono = { workspace = true }
 bmrng = "0.5.2"
 uuid = { version = "1", features = ["v4"] }

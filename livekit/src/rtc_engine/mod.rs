@@ -43,7 +43,7 @@ use crate::{
     },
     DataPacketKind,
 };
-use crate::{ChatMessage, E2eeManager, TranscriptionSegment};
+use crate::{ChatMessage, E2eeManager};
 
 mod dc_sender;
 pub mod lk_runtime;
@@ -164,11 +164,6 @@ pub enum EngineEvent {
     ChatMessage {
         participant_identity: ParticipantIdentity,
         message: ChatMessage,
-    },
-    Transcription {
-        participant_identity: ParticipantIdentity,
-        track_sid: String,
-        segments: Vec<TranscriptionSegment>,
     },
     SipDTMF {
         participant_identity: Option<ParticipantIdentity>,
@@ -898,13 +893,6 @@ impl EngineInner {
             SessionEvent::SipDTMF { participant_identity, code, digit } => {
                 let _ =
                     self.engine_tx.send(EngineEvent::SipDTMF { participant_identity, code, digit });
-            }
-            SessionEvent::Transcription { participant_identity, track_sid, segments } => {
-                let _ = self.engine_tx.send(EngineEvent::Transcription {
-                    participant_identity,
-                    track_sid,
-                    segments,
-                });
             }
             SessionEvent::SipDTMF { participant_identity, code, digit } => {
                 let _ =

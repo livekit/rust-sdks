@@ -15,6 +15,7 @@
 pub use livekit_protocol::{AudioTrackFeature, PacketTrailerFeature};
 pub use livekit_rpc::api::{PerformRpcData, RpcError, RpcErrorCode, RpcInvocationData};
 
+#[allow(deprecated)]
 pub use crate::{
     data_track::{
         DataTrackFrame, DataTrackInfo, DataTrackOptions, DataTrackSid, DataTrackStream,

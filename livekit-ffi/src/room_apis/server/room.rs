@@ -981,6 +981,7 @@ async fn data_task(
 }
 
 // Task used to publish transcriptions without blocking the client thread
+#[allow(deprecated)]
 async fn transcription_task(
     server: &'static FfiServer,
     inner: Arc<RoomInner>,
@@ -1456,6 +1457,7 @@ async fn forward_event(
                 .into(),
             );
         }
+        #[allow(deprecated)]
         RoomEvent::TranscriptionReceived { participant, track_publication, segments } => {
             let segments = segments
                 .into_iter()

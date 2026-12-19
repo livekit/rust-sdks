@@ -19,6 +19,7 @@ mod info;
 mod outgoing;
 #[cfg(any(test, feature = "test-utils"))]
 mod test_utils;
+mod transcription;
 mod types;
 mod utf8_chunk;
 mod utils;
@@ -53,6 +54,11 @@ pub mod backend {
     /// Outgoing data streams.
     pub mod outgoing {
         pub use crate::outgoing::manager::*;
+    }
+
+    /// Rebuilding transcriptions from `lk.transcription` text streams.
+    pub mod transcription {
+        pub use crate::transcription::*;
     }
 
     #[cfg(any(test, feature = "test-utils"))]
