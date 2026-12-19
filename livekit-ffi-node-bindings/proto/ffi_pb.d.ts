@@ -670,6 +670,14 @@ export declare class FfiRequest extends Message<FfiRequest> {
      */
     value: SetRemoteTrackPublicationFecProtectionRequest;
     case: "setRemoteTrackPublicationFecProtection";
+  } | {
+    /**
+     * Shared native WebRTC runtime configuration
+     *
+     * @generated from field: livekit.proto.EnableZeroPlayoutDelayRequest enable_zero_playout_delay = 96;
+     */
+    value: EnableZeroPlayoutDelayRequest;
+    case: "enableZeroPlayoutDelay";
   } | { case: undefined; value?: undefined };
 
   constructor(data?: PartialMessage<FfiRequest>);
@@ -1290,6 +1298,14 @@ export declare class FfiResponse extends Message<FfiResponse> {
      */
     value: SetRemoteTrackPublicationFecProtectionResponse;
     case: "setRemoteTrackPublicationFecProtection";
+  } | {
+    /**
+     * Shared native WebRTC runtime configuration
+     *
+     * @generated from field: livekit.proto.EnableZeroPlayoutDelayResponse enable_zero_playout_delay = 96;
+     */
+    value: EnableZeroPlayoutDelayResponse;
+    case: "enableZeroPlayoutDelay";
   } | { case: undefined; value?: undefined };
 
   constructor(data?: PartialMessage<FfiResponse>);
@@ -1633,6 +1649,59 @@ export declare class FfiEvent extends Message<FfiEvent> {
   static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): FfiEvent;
 
   static equals(a: FfiEvent | PlainMessage<FfiEvent> | undefined, b: FfiEvent | PlainMessage<FfiEvent> | undefined): boolean;
+}
+
+/**
+ * Enable zero playout delay for video receivers using the shared native runtime.
+ * Send after FFI initialization, before creating local tracks or connecting rooms.
+ * Repeated calls succeed if the active runtime already uses this mode. Enabling
+ * while a default runtime is active returns an error without changing its policy.
+ * The setting applies across rooms and persists through FFI disposal/reinitialization.
+ * There is no disable request; omitting this request preserves the default policy.
+ * Lower receiver buffering may reduce frame continuity, not end-to-end delay to zero.
+ *
+ * @generated from message livekit.proto.EnableZeroPlayoutDelayRequest
+ */
+export declare class EnableZeroPlayoutDelayRequest extends Message<EnableZeroPlayoutDelayRequest> {
+  constructor(data?: PartialMessage<EnableZeroPlayoutDelayRequest>);
+
+  static readonly runtime: typeof proto2;
+  static readonly typeName = "livekit.proto.EnableZeroPlayoutDelayRequest";
+  static readonly fields: FieldList;
+
+  static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): EnableZeroPlayoutDelayRequest;
+
+  static fromJson(jsonValue: JsonValue, options?: Partial<JsonReadOptions>): EnableZeroPlayoutDelayRequest;
+
+  static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): EnableZeroPlayoutDelayRequest;
+
+  static equals(a: EnableZeroPlayoutDelayRequest | PlainMessage<EnableZeroPlayoutDelayRequest> | undefined, b: EnableZeroPlayoutDelayRequest | PlainMessage<EnableZeroPlayoutDelayRequest> | undefined): boolean;
+}
+
+/**
+ * @generated from message livekit.proto.EnableZeroPlayoutDelayResponse
+ */
+export declare class EnableZeroPlayoutDelayResponse extends Message<EnableZeroPlayoutDelayResponse> {
+  /**
+   * Absent on success; present when the default WebRTC runtime is already active.
+   *
+   * @generated from field: optional string error = 1;
+   */
+  error?: string;
+
+  constructor(data?: PartialMessage<EnableZeroPlayoutDelayResponse>);
+
+  static readonly runtime: typeof proto2;
+  static readonly typeName = "livekit.proto.EnableZeroPlayoutDelayResponse";
+  static readonly fields: FieldList;
+
+  static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): EnableZeroPlayoutDelayResponse;
+
+  static fromJson(jsonValue: JsonValue, options?: Partial<JsonReadOptions>): EnableZeroPlayoutDelayResponse;
+
+  static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): EnableZeroPlayoutDelayResponse;
+
+  static equals(a: EnableZeroPlayoutDelayResponse | PlainMessage<EnableZeroPlayoutDelayResponse> | undefined, b: EnableZeroPlayoutDelayResponse | PlainMessage<EnableZeroPlayoutDelayResponse> | undefined): boolean;
 }
 
 /**

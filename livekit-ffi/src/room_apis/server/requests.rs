@@ -1462,6 +1462,12 @@ pub fn handle_request(
 
     use proto::ffi_request::Message as Request;
     res.message = Some(match request {
+        Request::EnableZeroPlayoutDelay(_) => proto::EnableZeroPlayoutDelayResponse {
+            error: livekit::webrtc::enable_zero_playout_delay()
+                .err()
+                .map(|error| error.to_string()),
+        }
+        .into(),
         Request::Dispose(req) => on_dispose(server, req)?.into(),
         Request::Connect(req) => on_connect(server, req)?.into(),
         Request::Disconnect(req) => on_disconnect(server, req)?.into(),
