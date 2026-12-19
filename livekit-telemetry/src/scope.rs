@@ -655,6 +655,16 @@ impl Scope {
         !shared.revoked() && shared.exporter_alive.has_changed().is_ok()
     }
 
+    /// Resolves once the exporter of the pipeline of this session stopped: a shutdown, its
+    /// handle dropped, or an opt-out, which turns [`is_live`](Self::is_live) `false` first.
+    /// A platform waits on this to stop work that only feeds the session, such as a sleeping
+    /// `getStats()` poll or one in flight.
+    pub async fn stopped(&self) {
+        let mut alive = self.telemetry.shared.exporter_alive.clone();
+        // Nothing is ever sent on it: it only closes.
+        while alive.changed().await.is_ok() {}
+    }
+
     /// No media within this long ends `lk.subscribe` with `error.type = timed_out`.
     pub const SUBSCRIBE_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -1460,20 +1470,43 @@ mod tests {
         assert_eq!(parents, [(b.state.trace_id, None), (b.state.trace_id, Some(own))]);
     }
 
-    #[test]
-    fn a_session_is_live_until_its_pipeline_stops() {
+    #[tokio::test]
+    async fn a_session_is_live_until_its_pipeline_stops() {
+        // A timeout polls its future once before it looks at the clock.
+        async fn stopped(room: &Scope) -> bool {
+            tokio::time::timeout(Duration::ZERO, room.stopped()).await.is_ok()
+        }
+
         let (telemetry, exporter) = pipeline();
         let room = telemetry.begin_scope();
-        assert!(room.is_live());
+        assert!(room.is_live() && !stopped(&room).await);
         drop(exporter);
         assert!(!room.is_live(), "a stopped exporter retires the session");
+        assert!(stopped(&room).await, "and wakes a waiting caller");
         let (_next, _next_exporter) = pipeline();
         assert!(!room.is_live(), "a new pipeline does not revive it");
+        assert!(stopped(&room).await);
+
+        let (telemetry, exporter) = pipeline();
+        let room = telemetry.begin_scope();
+        let exporter = tokio::spawn(exporter.run());
+        let waiting = tokio::spawn({
+            let room = room.clone();
+            async move { room.stopped().await }
+        });
+        telemetry.shutdown().await;
+        let joined = tokio::time::timeout(Duration::from_secs(5), async {
+            exporter.await.expect("exporter");
+            waiting.await.expect("waiting caller");
+        });
+        joined.await.expect("a shutdown did not wake a caller waiting on stopped");
+        assert!(!room.is_live(), "shut down");
 
         let (telemetry, _exporter) = pipeline();
         let room = telemetry.begin_scope();
         telemetry.shared.revoke();
         assert!(!room.is_live(), "an opt-out retires the session");
+        assert!(!stopped(&room).await, "before its exporter stops");
     }
 
     /// A refresh past its early check commits under the opt-out's barrier: while an opt-out
