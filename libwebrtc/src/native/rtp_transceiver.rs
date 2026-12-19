@@ -78,6 +78,10 @@ impl RtpTransceiver {
         self.sys_handle.direction().into()
     }
 
+    pub fn stopping(&self) -> bool {
+        self.sys_handle.stopping()
+    }
+
     pub fn sender(&self) -> rtp_sender::RtpSender {
         rtp_sender::RtpSender { handle: RtpSender { sys_handle: self.sys_handle.sender() } }
     }

@@ -1142,6 +1142,13 @@ impl Room {
         self.inner.rtc_engine.session().publisher_senders()
     }
 
+    /// Test-only: the publisher's RTP transceivers. Unpublishing a track must stop the
+    /// transceiver it used, not only detach its sender.
+    #[cfg(feature = "__lk-e2e-test")]
+    pub fn publisher_transceivers(&self) -> Vec<libwebrtc::rtp_transceiver::RtpTransceiver> {
+        self.inner.rtc_engine.session().publisher_transceivers()
+    }
+
     /// Test-only: returns a probe that reports whether the room session has been dropped.
     #[cfg(feature = "__lk-e2e-test")]
     pub fn drop_probe(&self) -> impl Fn() -> bool + Send + Sync + 'static {

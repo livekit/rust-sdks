@@ -56,6 +56,11 @@ impl RtpTransceiver {
         self.handle.direction()
     }
 
+    /// Whether [`stop`](Self::stop) has been called, which is true from that call onward.
+    pub fn stopping(&self) -> bool {
+        self.handle.stopping()
+    }
+
     pub fn sender(&self) -> RtpSender {
         self.handle.sender()
     }
