@@ -18,16 +18,24 @@
 
 #include "api/audio/builtin_audio_processing_builder.h"
 #include "api/environment/environment_factory.h"
+#include "livekit/rtc_error.h"
 
 #include <iostream>
 #include <memory>
+#include <utility>
 
 namespace livekit_ffi {
 
 AudioProcessingModule::AudioProcessingModule(
-    const AudioProcessingConfig& config) {
-  apm_ = webrtc::BuiltinAudioProcessingBuilder()
-             .Build(webrtc::CreateEnvironment());
+    const AudioProcessingConfig& config,
+    std::unique_ptr<webrtc::NeuralResidualEchoEstimator>
+        neural_residual_echo_estimator) {
+  webrtc::BuiltinAudioProcessingBuilder builder;
+  if (neural_residual_echo_estimator) {
+    builder.SetNeuralResidualEchoEstimator(
+        std::move(neural_residual_echo_estimator));
+  }
+  apm_ = builder.Build(webrtc::CreateEnvironment());
 
   apm_->ApplyConfig(config.ToWebrtcConfig());
   apm_->Initialize();
@@ -68,6 +76,29 @@ std::unique_ptr<AudioProcessingModule> create_apm(
   config.high_pass_filter_enabled = high_pass_filter_enabled;
   config.noise_suppression_enabled = noise_suppression_enabled;
   return std::make_unique<AudioProcessingModule>(config);
+}
+
+std::unique_ptr<AudioProcessingModule>
+create_apm_with_neural_residual_echo_model(
+    bool echo_canceller_enabled,
+    bool gain_controller_enabled,
+    bool high_pass_filter_enabled,
+    bool noise_suppression_enabled,
+    const NeuralResidualEchoModel& model) {
+  std::unique_ptr<webrtc::NeuralResidualEchoEstimator> estimator =
+      model.create_estimator();
+  if (!estimator) {
+    RtcError error{RtcErrorType::InternalError,
+                   "unable to create a neural residual echo estimator",
+                   RtcErrorDetailType::None, false, 0};
+    throw BridgeException(serialize_error(error));
+  }
+  AudioProcessingConfig config;
+  config.echo_canceller_enabled = echo_canceller_enabled;
+  config.gain_controller_enabled = gain_controller_enabled;
+  config.high_pass_filter_enabled = high_pass_filter_enabled;
+  config.noise_suppression_enabled = noise_suppression_enabled;
+  return std::make_unique<AudioProcessingModule>(config, std::move(estimator));
 }
 
 }  // namespace livekit_ffi

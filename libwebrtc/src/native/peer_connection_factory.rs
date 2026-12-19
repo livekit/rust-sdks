@@ -22,7 +22,10 @@ use webrtc_sys::{peer_connection_factory as sys_pcf, rtc_error as sys_err, webrt
 use crate::{
     audio_source::native::NativeAudioSource,
     audio_track::RtcAudioTrack,
-    imp::{audio_track as imp_at, peer_connection as imp_pc, video_track as imp_vt},
+    imp::{
+        audio_track as imp_at, neural_residual_echo_model::NeuralResidualEchoModel,
+        peer_connection as imp_pc, video_track as imp_vt,
+    },
     peer_connection::PeerConnection,
     peer_connection_factory::RtcConfiguration,
     rtp_parameters::RtpCapabilities,
@@ -102,6 +105,29 @@ impl PeerConnectionFactory {
             enable_warp,
         );
         Self { sys_handle }
+    }
+
+    /// Same as [`PeerConnectionFactory::with_options`], with an echo canceller
+    /// that runs `model` to estimate the echo left after linear cancellation.
+    ///
+    /// The model only has an effect while software echo cancellation runs.
+    /// Fails if an estimator can't be created from the model.
+    pub fn with_neural_residual_echo_model(
+        zero_playout_delay: bool,
+        enable_warp: bool,
+        model: &NeuralResidualEchoModel,
+    ) -> Result<Self, RtcError> {
+        ensure_log_sink();
+        sys_pcf::ffi::create_peer_connection_factory_with_neural_residual_echo_model(
+            zero_playout_delay,
+            enable_warp,
+            &model.sys_handle,
+        )
+        .map(|sys_handle| Self { sys_handle })
+        .map_err(
+            // SAFETY: `from` has no caller invariants and falls back for malformed input.
+            |e| unsafe { sys_err::ffi::RtcError::from(e.what()).into() },
+        )
     }
 
     #[cfg(test)]
