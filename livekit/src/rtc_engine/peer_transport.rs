@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::{
+    collections::HashMap,
     fmt::{Debug, Formatter},
     sync::{
         atomic::{AtomicU32, Ordering},
@@ -177,6 +178,12 @@ impl PeerTransport {
             }
         }
 
+        let remote_description = match remote_description.sdp_type() {
+            SdpType::Answer if inner.single_pc_mode => {
+                self.conform_placeholder_fmtp(remote_description)
+            }
+            _ => remote_description,
+        };
         self.peer_connection.set_remote_description(remote_description).await?;
 
         // Apply every queued candidate, even if one fails. A candidate can be rejected on its
@@ -453,6 +460,22 @@ impl PeerTransport {
         })
     }
 
+    /// Gives every placeholder section of `answer` the codec parameters of the sections that
+    /// send, see [`conform_placeholder_fmtp`]. Needs the local description, since a
+    /// transceiver has no mid before it.
+    fn conform_placeholder_fmtp(&self, answer: SessionDescription) -> SessionDescription {
+        let placeholder_mids: Vec<String> = self
+            .peer_connection
+            .transceivers()
+            .into_iter()
+            .filter(|transceiver| transceiver.sender().track().is_none())
+            .filter_map(|transceiver| transceiver.mid())
+            .collect();
+        conform_placeholder_fmtp(&answer.to_string(), &placeholder_mids)
+            .and_then(|munged| Self::parse_munged(&munged, answer.sdp_type()))
+            .unwrap_or(answer)
+    }
+
     /// Check if a codec string represents a video codec that should get start bitrate hint.
     fn is_video_codec(codec: &str) -> bool {
         codec.starts_with("VP8/90000")
@@ -709,6 +732,13 @@ impl<'s, 'a> SdpSection<'s, 'a> {
         self.lines.first().is_some_and(|line| line.starts_with("m=audio "))
     }
 
+    /// Whether this m-section is rejected, with port 0 on its `m=` line.
+    fn is_rejected(self) -> bool {
+        self.lines.first().is_some_and(|line| {
+            line.starts_with("m=") && line.split_whitespace().nth(1) == Some("0")
+        })
+    }
+
     /// The value of the `a=mid` line.
     fn mid(self) -> Option<&'a str> {
         self.attributes().find_map(|attribute| attribute.strip_prefix("mid:"))
@@ -731,6 +761,68 @@ impl<'s, 'a> SdpSection<'s, 'a> {
             },
         )
     }
+}
+
+/// Gives every placeholder m-section the `a=fmtp` line that the sending sections have for the
+/// same payload type, so each payload type reads the same in every bundled section. Returns
+/// `None` if nothing changes.
+///
+/// A placeholder is a section whose transceiver sends no track: one added up front to receive
+/// on, or one left behind by an unpublish. In single PC mode the server's answer sets per-track
+/// parameters, such as Opus `usedtx` and `stereo`, only on the sections of published tracks
+/// and echoes the offer on the rest. A payload type must mean the same codec with the same
+/// parameters across a bundle, so libwebrtc reports the difference as a bundled payload type
+/// collision, and rejects the answer where that check is enforced.
+///
+/// The remote parameters of a section only set up what this side sends on it, since decoders
+/// follow the local description. A placeholder sends nothing, so the rewrite changes no media.
+/// Sending sections are never rewritten, and two of them that disagree stay a collision. A
+/// payload type no sending section declares takes the first placeholder's line, so
+/// placeholders also agree among themselves. Only existing `a=fmtp` lines are rewritten,
+/// which covers Opus, and rejected sections are left alone, since they are outside the bundle.
+fn conform_placeholder_fmtp(sdp: &str, placeholder_mids: &[String]) -> Option<String> {
+    let lines: Vec<&str> = sdp.split_inclusive('\n').collect();
+    let is_placeholder = |section: SdpSection| {
+        section
+            .mid()
+            .is_some_and(|mid| placeholder_mids.iter().any(|placeholder| placeholder == mid))
+    };
+    let (placeholders, senders): (Vec<SdpSection>, Vec<SdpSection>) = SdpSection::split(&lines)
+        .skip(1)
+        .filter(|section| !section.is_rejected())
+        .partition(|section| is_placeholder(*section));
+
+    // The first line for each payload type wins, and sending sections come first.
+    let mut canonical: HashMap<&str, &str> = HashMap::new();
+    for line in senders.iter().chain(&placeholders).flat_map(|section| section.lines) {
+        let line = line.trim_end();
+        if let Some(pt) = fmtp_pt(line) {
+            canonical.entry(pt).or_insert(line);
+        }
+    }
+
+    let mut munged = String::with_capacity(sdp.len());
+    let mut changed = false;
+    for section in SdpSection::split(&lines) {
+        let conform = is_placeholder(section) && !section.is_rejected();
+        for line in section.lines {
+            let content = line.trim_end();
+            match fmtp_pt(content).and_then(|pt| canonical.get(pt)) {
+                Some(&wanted) if conform && wanted != content => {
+                    munged.extend([wanted, &line[content.len()..]]);
+                    changed = true;
+                }
+                _ => munged.push_str(line),
+            }
+        }
+    }
+
+    changed.then_some(munged)
+}
+
+/// Returns the payload type of an `a=fmtp` line.
+fn fmtp_pt(line: &str) -> Option<&str> {
+    line.strip_prefix("a=fmtp:")?.split_once(' ').map(|(pt, _)| pt)
 }
 
 /// Returns the payload type of an `a=rtpmap` line for Opus, matching the name in any case.
@@ -1538,5 +1630,110 @@ a=rtpmap:0 PCMU/8000\r\n"
             transport.close();
             remote.close();
         }
+    }
+
+    /// An Opus m-section with the given `a=fmtp` parameters.
+    fn opus(mid: &str, direction: &str, params: &str) -> String {
+        audio_section(mid, direction, "").replace("minptime=10;useinbandfec=1", params)
+    }
+
+    /// The Opus `a=fmtp` parameters of each m-section, in order.
+    fn opus_params(sdp: &str) -> Vec<&str> {
+        sdp.lines().filter_map(|line| line.strip_prefix("a=fmtp:111 ")).collect()
+    }
+
+    fn mids(mids: &[&str]) -> Vec<String> {
+        mids.iter().map(|mid| mid.to_string()).collect()
+    }
+
+    const ECHOED: &str = "minptime=10;stereo=1;useinbandfec=1";
+    const MONO_DTX: &str = "minptime=10;useinbandfec=1;usedtx=1";
+
+    /// The single PC answer seen with a mono microphone: the server echoes the offer on the
+    /// placeholders and sets the track's own parameters on the microphone's section.
+    #[test]
+    fn placeholders_take_the_published_parameters() {
+        let answer = sdp(&[
+            opus("0", "sendonly", ECHOED),
+            opus("1", "sendonly", ECHOED),
+            opus("7", "recvonly", MONO_DTX),
+        ]);
+        let conformed = super::conform_placeholder_fmtp(&answer, &mids(&["0", "1"])).unwrap();
+        assert_eq!(conformed, answer.replace(ECHOED, MONO_DTX));
+
+        let lf = answer.replace("\r\n", "\n");
+        let conformed_lf = conformed.replace("\r\n", "\n");
+        assert_eq!(super::conform_placeholder_fmtp(&lf, &mids(&["0", "1"])), Some(conformed_lf));
+    }
+
+    /// With nothing published, placeholders that differ, such as one carrying a subscribed
+    /// stereo track, take the first placeholder's parameters.
+    #[test]
+    fn placeholders_agree_among_themselves() {
+        let stereo = "minptime=10;stereo=1;useinbandfec=1;sprop-stereo=1";
+        let answer = sdp(&[opus("0", "sendonly", ECHOED), opus("1", "sendonly", stereo)]);
+        let conformed = super::conform_placeholder_fmtp(&answer, &mids(&["0", "1"])).unwrap();
+        assert_eq!(opus_params(&conformed), [ECHOED; 2]);
+    }
+
+    /// A rejected section is outside the bundle: it neither sets nor takes parameters.
+    #[test]
+    fn rejected_sections_are_left_alone() {
+        let rejected = |params| opus("5", "recvonly", params).replacen("m=audio 9", "m=audio 0", 1);
+        let answer = sdp(&[rejected(MONO_DTX), opus("0", "sendonly", ECHOED)]);
+        assert_eq!(super::conform_placeholder_fmtp(&answer, &mids(&["0"])), None);
+        let answer = sdp(&[rejected(ECHOED), opus("7", "recvonly", MONO_DTX)]);
+        assert_eq!(super::conform_placeholder_fmtp(&answer, &mids(&["5"])), None);
+    }
+
+    #[test]
+    fn nothing_to_conform() {
+        let same = sdp(&[opus("0", "sendonly", MONO_DTX), opus("7", "recvonly", MONO_DTX)]);
+        assert_eq!(super::conform_placeholder_fmtp(&same, &mids(&["0"])), None);
+        let differ = sdp(&[opus("0", "sendonly", ECHOED), opus("7", "recvonly", MONO_DTX)]);
+        assert_eq!(super::conform_placeholder_fmtp(&differ, &[]), None, "no placeholders");
+    }
+
+    /// A transport that publishes on one transceiver and receives on another conforms the
+    /// answer it is given, and libwebrtc accepts the result.
+    #[tokio::test]
+    async fn answer_is_conformed_before_it_is_applied() {
+        use libwebrtc::{
+            audio_source::{native::NativeAudioSource, AudioSourceOptions},
+            peer_connection_factory::native::PeerConnectionFactoryExt,
+            prelude::*,
+        };
+        use livekit_protocol as proto;
+
+        let factory = PeerConnectionFactory::default();
+        // The placeholder comes first, so only the published track can set the parameters.
+        let directions = [RtpTransceiverDirection::RecvOnly, RtpTransceiverDirection::SendOnly];
+        let pc = pc_with_audio(&factory, &directions);
+        let source = NativeAudioSource::new(AudioSourceOptions::default(), 48_000, 1, 100);
+        let track = factory.create_audio_track("mic", source);
+        pc.transceivers()[1].sender().set_track(Some(track.into())).unwrap();
+        let transport =
+            PeerTransport::new(pc, proto::SignalTarget::Publisher, /* single_pc_mode= */ true);
+
+        let offer = transport.create_initial_offer().await.unwrap().expect("no initial offer");
+        let remote = factory.create_peer_connection(RtcConfiguration::default()).unwrap();
+        remote.set_remote_description(offer).await.unwrap();
+        let answer = remote.create_answer(AnswerOptions::default()).await.unwrap();
+
+        // Set the track's own parameters on its section, as the server does.
+        let sdp = answer.to_string();
+        let (first, rest) = sdp.split_at(sdp.find("a=mid:1").unwrap());
+        let rest = rest.replacen("useinbandfec=1", "useinbandfec=1;usedtx=1", 1);
+        let answer = SessionDescription::parse(&format!("{first}{rest}"), SdpType::Answer).unwrap();
+        let sdp = answer.to_string();
+        let params = opus_params(&sdp);
+        assert!(params[1].contains("usedtx=1") && !params[0].contains("usedtx=1"));
+
+        transport.set_remote_description(answer).await.unwrap();
+        let applied = transport.peer_connection().current_remote_description().unwrap();
+        assert_eq!(opus_params(&applied.to_string()), [params[1]; 2]);
+
+        transport.close();
+        remote.close();
     }
 }
