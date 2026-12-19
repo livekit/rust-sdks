@@ -63,3 +63,48 @@ pub fn initialize_android_context(vm: &jni::JavaVM, context: &JObject) -> bool {
         )
     }
 }
+
+/// A retained Java `livekit.org.webrtc.EglBase.Context` used by one decoder factory.
+///
+/// Use with [`crate::peer_connection_factory::PeerConnectionFactory::with_android_egl_context`].
+/// This owns the Java reference, not the underlying EGL context. Keep the EGL
+/// share group alive until the factory, its tracks, and received buffers have
+/// been released. Registering a context does not change the default factory.
+#[derive(Clone)]
+pub struct AndroidEglContext {
+    pub(crate) handle: cxx::SharedPtr<sys_android::AndroidEglContext>,
+}
+
+/// An Android JNI/texture bridge operation could not be completed.
+#[derive(Debug, thiserror::Error)]
+#[error("Android video: {0}")]
+pub struct AndroidVideoError(String);
+
+impl From<cxx::Exception> for AndroidVideoError {
+    fn from(error: cxx::Exception) -> Self {
+        Self(error.what().to_owned())
+    }
+}
+
+impl AndroidEglContext {
+    /// Retains a non-null `EglBase.Context` after Android WebRTC initialization.
+    ///
+    /// `env` must belong to the current thread and `context` must be a valid JNI
+    /// reference on it. The object is type-checked before a global reference is
+    /// created. An exception pending on entry is left for the caller. Exceptions
+    /// raised by the bridge are cleared and returned as errors.
+    pub fn new(
+        env: &mut jni::JNIEnv<'_>,
+        context: &JObject<'_>,
+    ) -> Result<Self, AndroidVideoError> {
+        // SAFETY: JObject is live on the caller's attached JNI thread. Native
+        // code validates its type and retains a global reference synchronously.
+        let handle = unsafe {
+            sys_android::create_android_egl_context(
+                env.get_raw() as usize,
+                context.as_raw() as usize,
+            )
+        }?;
+        Ok(Self { handle })
+    }
+}
