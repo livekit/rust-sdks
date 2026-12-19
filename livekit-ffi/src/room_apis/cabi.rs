@@ -264,9 +264,13 @@ pub unsafe extern "C" fn livekit_ffi_runtime_stats(buf: *mut u8, cap: usize) -> 
         })
         .collect::<Vec<_>>()
         .join(",");
+    let (room_workers, media_workers, capture_workers) = FFI_SERVER.worker_threads();
     let json = format!(
-        "{{\"worker_threads\":{},\"in_flight\":{},\"log_backlog\":{},\"log_dropped\":{},{}}}",
-        FFI_SERVER.worker_threads(),
+        "{{\"worker_threads\":{},\"media_worker_threads\":{},\"capture_worker_threads\":{},\
+         \"in_flight\":{},\"log_backlog\":{},\"log_dropped\":{},{}}}",
+        room_workers,
+        media_workers,
+        capture_workers,
         callbacks.in_flight,
         logs.backlog,
         logs.dropped,

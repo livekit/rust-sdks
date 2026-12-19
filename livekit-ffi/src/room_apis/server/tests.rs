@@ -597,40 +597,137 @@ mod worker_threads {
 }
 
 mod media_runtime {
-    use std::ffi::OsStr;
+    use std::{
+        ffi::OsStr,
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            mpsc, Arc, Barrier,
+        },
+        time::Duration,
+    };
 
-    use crate::server::{media_worker_threads, MEDIA_WORKER_THREADS};
+    use crate::{
+        proto,
+        server::{media_worker_threads, FfiConfig, MEDIA_WORKER_THREADS},
+        FFI_SERVER,
+    };
 
-    /// The override is honoured, and anything unusable leaves the default rather than
-    /// collapsing the lane to a single worker — which is the shape that starves streams.
+    /// The override is honoured, and a value that cannot be used is reported rather than
+    /// silently becoming the default — which would hide a count someone asked for.
     #[test]
-    fn the_override_falls_back_to_the_default() {
-        assert_eq!(media_worker_threads(Some(OsStr::new("6"))), 6);
-        assert_eq!(media_worker_threads(Some(OsStr::new(" 2 "))), 2);
-        for raw in [Some("0"), Some("-1"), Some("lots"), Some(""), Some("  "), None] {
-            assert_eq!(
-                media_worker_threads(raw.map(OsStr::new)),
-                MEDIA_WORKER_THREADS,
-                "{raw:?} must leave the default"
-            );
+    fn the_override_is_honoured_or_reported() {
+        assert_eq!(media_worker_threads(Some(OsStr::new("6"))), (6, None));
+        assert_eq!(media_worker_threads(Some(OsStr::new(" 2 "))), (2, None));
+        // Unset and blank are the normal case, not a misconfiguration.
+        for raw in [None, Some(""), Some("   ")] {
+            assert_eq!(media_worker_threads(raw.map(OsStr::new)), (MEDIA_WORKER_THREADS, None));
+        }
+        for raw in ["0", "-1", "lots"] {
+            let (count, warning) = media_worker_threads(Some(OsStr::new(raw)));
+            assert_eq!(count, MEDIA_WORKER_THREADS, "{raw:?} must not be honoured");
+            assert!(warning.is_some_and(|w| w.contains(raw)), "{raw:?} must be reported");
         }
     }
 
-    /// Frames are delivered away from the runtime the room runs on, which is the whole
-    /// point: a slow callback must cost the stream it belongs to, not signalling.
+    /// A media callback that never returns must not stop the room from delivering its own
+    /// events.
+    ///
+    /// More media callbacks are blocked than the room has workers, which is the situation
+    /// that stalled publishing: were they sharing a runtime there would be nothing left to
+    /// run the room's own event, and the receive below would time out. Both counts are
+    /// pinned through the environment, so the test does not depend on what this host
+    /// reports — which is why it runs in a child process.
     #[test]
-    fn media_does_not_share_the_room_runtime() {
-        let server = &*crate::FFI_SERVER;
-        assert_eq!(server.media_runtime.metrics().num_workers(), MEDIA_WORKER_THREADS);
-        assert_ne!(
-            server.media_runtime.handle().id(),
-            server.async_runtime.handle().id(),
-            "the media tasks would be back on the room's runtime"
+    fn blocked_media_callbacks_do_not_stop_room_events() {
+        let mut child = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([CHILD_ISOLATION, "--exact", "--ignored", "--nocapture", "--test-threads=1"])
+            .env(crate::server::WORKER_THREADS_ENV, "2")
+            .env(crate::server::MEDIA_WORKER_THREADS_ENV, "4")
+            .env_remove("TOKIO_WORKER_THREADS")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("the child runs");
+
+        // Killed rather than waited on, because sharing a runtime does not fail the child
+        // cleanly: with fewer room workers than blocked callbacks there is nothing left to
+        // run the barrier the child is waiting at either, so it hangs instead of
+        // returning. A test that hangs on regression is one nobody can read the result of.
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        let status = loop {
+            if let Some(status) = child.try_wait().expect("the child is waitable") {
+                break Some(status);
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+
+        assert!(
+            status.is_some_and(|status| status.success()),
+            "a room event did not reach the client while media callbacks were blocked; \
+             media is sharing the room's runtime again"
         );
-        assert_ne!(
-            server.media_runtime.handle().id(),
-            server.audio_runtime.handle().id(),
-            "capture is paced by real time and must not share with delivery"
-        );
+    }
+
+    const CHILD_ISOLATION: &str =
+        "room_apis::server::tests::media_runtime::child_room_events_survive_blocked_media";
+
+    #[test]
+    #[ignore = "spawned by blocked_media_callbacks_do_not_stop_room_events"]
+    fn child_room_events_survive_blocked_media() {
+        let (room_workers, media_workers, _) = FFI_SERVER.worker_threads();
+        assert_eq!((room_workers, media_workers), (2, 4), "the child's environment applied");
+        // One more than the room has workers, and no more than the media runtime can have
+        // in flight, so every one of them is genuinely inside the client at once.
+        let blocked = room_workers + 1;
+        assert!(blocked <= media_workers);
+
+        let entered = Arc::new(Barrier::new(blocked + 1));
+        let release = Arc::new(Barrier::new(blocked + 1));
+        let (control_tx, control_rx) = mpsc::channel();
+        let gate_open = Arc::new(AtomicBool::new(true));
+
+        let (cb_entered, cb_release, cb_open) =
+            (entered.clone(), release.clone(), gate_open.clone());
+        FFI_SERVER.setup(FfiConfig {
+            callback_fn: Arc::new(move |event: proto::FfiEvent| match event.message {
+                // Blocking here is the point: it is what a client doing slow work in the
+                // callback does to the worker that delivered the frame.
+                Some(proto::ffi_event::Message::AudioStreamEvent(_))
+                    if cb_open.load(Ordering::Acquire) =>
+                {
+                    cb_entered.wait();
+                    cb_release.wait();
+                }
+                Some(proto::ffi_event::Message::Logs(_)) => {
+                    let _ = control_tx.send(());
+                }
+                _ => {}
+            }),
+            capture_logs: false,
+            sdk: "test".into(),
+            sdk_version: "0".into(),
+        });
+
+        for _ in 0..blocked {
+            FFI_SERVER.media_runtime.spawn(async {
+                let _ = FFI_SERVER
+                    .send_event(proto::AudioStreamEvent { stream_handle: 0, message: None }.into());
+            });
+        }
+        entered.wait(); // every media callback is now inside the client, and staying there
+
+        FFI_SERVER.async_runtime.spawn(async {
+            let _ = FFI_SERVER.send_event(proto::LogBatch { records: Vec::new() }.into());
+        });
+        let delivered = control_rx.recv_timeout(Duration::from_secs(10));
+
+        gate_open.store(false, Ordering::Release);
+        release.wait();
+        delivered.expect("the room event never arrived");
     }
 }

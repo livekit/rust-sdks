@@ -99,9 +99,15 @@ pub struct FfiServer {
     /// Frames are the overwhelming majority of what crosses to the client — 3,000 of the
     /// 3,085 callbacks in a six-second session with five `AudioStream`s — and
     /// [`Self::send_event`] runs the client's callback inline, so on a shared runtime they
-    /// are what the room's own tasks end up queued behind. Here a slow callback costs the
-    /// stream it belongs to and the other streams, never signalling or negotiation.
-    pub media_runtime: tokio::runtime::Runtime,
+    /// are what the room's own tasks end up queued behind.
+    ///
+    /// What this removes is that direct competition: delivering a frame no longer occupies
+    /// a worker the room needs. It does not make the room independent of a slow client. A
+    /// media callback holding the GIL, or any other lock the host serializes on, still
+    /// delays a control callback that wants the same thing — measurably so, since
+    /// delivery sat at 49% whatever this runtime was sized to once the client stopped
+    /// releasing the GIL. Separate runtimes end the queueing, not the contention.
+    pub(crate) media_runtime: tokio::runtime::Runtime,
 
     next_id: AtomicU64,
     config: Mutex<Option<FfiConfig>>,
@@ -112,13 +118,15 @@ pub struct FfiServer {
     prepared_connections: Mutex<Vec<(String, JoinHandle<()>)>>,
     /// How [`Self::async_runtime`] was sized, reported by [`Self::setup`].
     workers: WorkerThreads,
+    /// A media worker override that could not be used, reported by [`Self::setup`].
+    media_warning: Option<String>,
 }
 
 /// Overrides the worker count of the general-purpose runtime.
 pub const WORKER_THREADS_ENV: &str = "LIVEKIT_FFI_WORKER_THREADS";
 
 /// Overrides the worker count of the media runtime.
-pub const MEDIA_WORKER_THREADS_ENV: &str = "LIVEKIT_FFI_MEDIA_WORKER_THREADS";
+pub(crate) const MEDIA_WORKER_THREADS_ENV: &str = "LIVEKIT_FFI_MEDIA_WORKER_THREADS";
 
 /// Workers delivering incoming frames.
 ///
@@ -254,12 +262,25 @@ fn build_general_runtime() -> (tokio::runtime::Runtime, WorkerThreads) {
 /// The media runtime's worker count, from [`MEDIA_WORKER_THREADS_ENV`]. A value that is
 /// not a positive integer leaves the default in place; unlike the general runtime's
 /// count, nothing downstream validates this one, so there is nothing to defer to.
-fn media_worker_threads(raw: Option<&OsStr>) -> usize {
-    raw.and_then(OsStr::to_str)
-        .map(str::trim)
-        .and_then(|text| text.parse::<usize>().ok())
-        .filter(|count| *count > 0)
-        .unwrap_or(MEDIA_WORKER_THREADS)
+fn media_worker_threads(raw: Option<&OsStr>) -> (usize, Option<String>) {
+    let Some(raw) = raw else { return (MEDIA_WORKER_THREADS, None) };
+    let text = raw.to_str().map(str::trim);
+    if text.is_some_and(str::is_empty) {
+        // Blank is how deployment tooling spells "unset".
+        return (MEDIA_WORKER_THREADS, None);
+    }
+    match text.and_then(|text| text.parse::<usize>().ok()).filter(|count| *count > 0) {
+        Some(count) => (count, None),
+        // Reported rather than silently defaulted, for the same reason the room runtime's
+        // override is: a count that was asked for and not applied must not be invisible.
+        None => (
+            MEDIA_WORKER_THREADS,
+            Some(format!(
+                "{MEDIA_WORKER_THREADS_ENV}={raw:?} is ignored: it must be an integer \
+                 greater than 0. Using {MEDIA_WORKER_THREADS} workers."
+            )),
+        ),
+    }
 }
 
 impl Default for FfiServer {
@@ -275,10 +296,10 @@ impl Default for FfiServer {
             .build()
             .unwrap();
 
+        let (media_workers, media_warning) =
+            media_worker_threads(std::env::var_os(MEDIA_WORKER_THREADS_ENV).as_deref());
         let media_runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(media_worker_threads(
-                std::env::var_os(MEDIA_WORKER_THREADS_ENV).as_deref(),
-            ))
+            .worker_threads(media_workers)
             .thread_name("livekit-media")
             .enable_all()
             .build()
@@ -319,6 +340,7 @@ impl Default for FfiServer {
             handle_dropped_txs: Default::default(),
             prepared_connections: Default::default(),
             workers,
+            media_warning,
         }
     }
 }
@@ -338,12 +360,12 @@ impl FfiServer {
         // back from the runtime, which is right even when tokio was the one to choose it.
         static DESCRIBED: std::sync::Once = std::sync::Once::new();
         DESCRIBED.call_once(|| {
-            if let Some(warning) = &self.workers.warning {
+            for warning in [&self.workers.warning, &self.media_warning].into_iter().flatten() {
                 log::warn!("{warning}");
             }
+            let (room, media, capture) = self.worker_threads();
             log::info!(
-                "ffi runtime: {} worker threads (from {})",
-                self.async_runtime.metrics().num_workers(),
+                "ffi runtime: {room} room worker threads (from {}), {media} media, {capture} capture",
                 self.workers.source,
             );
         });
@@ -422,9 +444,14 @@ impl FfiServer {
         Ok(())
     }
 
-    /// The worker count of [`Self::async_runtime`], for the stats snapshot.
-    pub fn worker_threads(&self) -> usize {
-        self.async_runtime.metrics().num_workers()
+    /// The worker count of each runtime, for the stats snapshot. Callback durations cover
+    /// all of them, so reporting only the room's would describe the wrong pool.
+    pub fn worker_threads(&self) -> (usize, usize, usize) {
+        (
+            self.async_runtime.metrics().num_workers(),
+            self.media_runtime.metrics().num_workers(),
+            self.audio_runtime.metrics().num_workers(),
+        )
     }
 
     /// Sets the lowest level forwarded to the client.
