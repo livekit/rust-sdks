@@ -172,6 +172,7 @@ jobs:
           # The https redirect test needs a TLS backend; native alone has none.
           cargo test --verbose --target ${{ matrix.target }} -p livekit-net --features native,rustls-tls-webpki-roots
           cargo test --verbose --target ${{ matrix.target }} -p livekit-signaling --features native
+          cargo test --verbose --target ${{ matrix.target }} -p livekit-signaling --features native,telemetry
 
       # `telemetry` is not a default feature of livekit, so the workspace-wide
       # `cargo test` does not reach these.
@@ -182,6 +183,8 @@ jobs:
           cargo test --verbose --target ${{ matrix.target }} -p livekit --features telemetry --doc telemetry
           # Its live test joins the dev server that this job started.
           cargo test --verbose --target ${{ matrix.target }} -p livekit --features telemetry,__lk-e2e-test --test telemetry_collector_test
+          # The workspace-wide run above covers this test without the feature.
+          cargo test --verbose --target ${{ matrix.target }} -p livekit --features telemetry,__lk-e2e-test --test engine_lifecycle_test test_caller_connect_span
 
       # These live behind livekit-ffi's non-default `core-modules` feature, so a
       # workspace-wide `cargo test` does not reach them. Before the
