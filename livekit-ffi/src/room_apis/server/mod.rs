@@ -82,7 +82,7 @@ impl FfiHandle for FfiDataBuffer {}
 impl FfiHandle for Arc<Mutex<AudioResampler>> {}
 impl FfiHandle for Arc<Mutex<AudioProcessingModule>> {}
 impl FfiHandle for Arc<Mutex<resampler::SoxResampler>> {}
-impl FfiHandle for AudioFrame<'static> {}
+impl FfiHandle for Arc<AudioFrame<'static>> {}
 impl FfiHandle for BoxVideoBuffer {}
 impl FfiHandle for Arc<colorcvt::FrameBuffer> {}
 impl FfiHandle for () {}

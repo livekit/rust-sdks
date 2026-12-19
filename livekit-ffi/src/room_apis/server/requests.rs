@@ -731,7 +731,10 @@ fn remix_and_resample(
 
     let handle_id = server.next_id();
     let buffer_info = proto::AudioFrameBufferInfo::from(&audio_frame);
-    server.store_handle(handle_id, audio_frame);
+    // Handles own their samples through an `Arc` so that stream delivery can keep a
+    // second reference alive across the client's callback; this path answers a request
+    // and has no callback to outlive, but the handle type is shared.
+    server.store_handle(handle_id, std::sync::Arc::new(audio_frame));
 
     Ok(proto::RemixAndResampleResponse {
         buffer: proto::OwnedAudioFrameBuffer {

@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::borrow::Cow;
+use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::StreamExt;
@@ -459,7 +460,12 @@ impl FfiAudioStream {
                             };
                             let handle_id = server.next_id();
                             let buffer_info = proto::AudioFrameBufferInfo::from(&new_frame);
-                            server.store_handle(handle_id, new_frame);
+                            // The handle co-owns the samples. `buffer_info` carries a raw
+                            // pointer into them and the client reads it inside the
+                            // callback below, so this reference is what keeps them alive
+                            // if a disposal clears the handle map while it is reading.
+                            let new_frame = Arc::new(new_frame);
+                            server.store_handle(handle_id, new_frame.clone());
                             if let Err(err) = server.send_event(
                                 proto::AudioStreamEvent {
                                     stream_handle: stream_handle_id,
@@ -477,11 +483,14 @@ impl FfiAudioStream {
                                 server.drop_handle(handle_id);
                                 log::warn!("failed to send audio frame: {}", err);
                             }
+                            drop(new_frame); // not before the callback has returned
                         }
                     } else {
                         let handle_id = server.next_id();
                         let buffer_info = proto::AudioFrameBufferInfo::from(&frame);
-                        server.store_handle(handle_id, frame);
+                        // Co-owned for the duration of the callback; see above.
+                        let frame = Arc::new(frame);
+                        server.store_handle(handle_id, frame.clone());
                         if let Err(err) = server.send_event(
                             proto::AudioStreamEvent {
                                 stream_handle: stream_handle_id,
@@ -500,6 +509,7 @@ impl FfiAudioStream {
                             server.drop_handle(handle_id);
                             log::warn!("failed to send audio frame: {}", err);
                         }
+                        drop(frame); // not before the callback has returned
                     }
 
                 }
@@ -537,5 +547,106 @@ impl AudioFilterInfo {
             return true;
         }
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            mpsc, Arc, Barrier,
+        },
+        time::Duration,
+    };
+
+    use livekit::webrtc::audio_frame::AudioFrame;
+
+    use crate::{proto, server::FfiConfig, FFI_SERVER};
+
+    /// The samples a delivered frame points at must outlive the callback reading them,
+    /// even if the server is disposed while it reads.
+    ///
+    /// `AudioFrameBufferInfo` carries a raw pointer into the frame, and the handle map
+    /// held its only owner, so clearing that map during disposal freed the samples a
+    /// client was still copying. The handle co-owns them now, and delivery keeps a second
+    /// reference for exactly as long as the callback runs.
+    ///
+    /// Reading the samples inside the callback is what makes this a test rather than an
+    /// assertion about reference counts: under miri or a sanitizer the read itself is the
+    /// failure, and without the second reference the values are read from freed memory.
+    #[test]
+    fn samples_outlive_a_disposal_during_the_callback() {
+        const SAMPLES: usize = 480;
+        let entered = Arc::new(Barrier::new(2));
+        let disposed = Arc::new(AtomicBool::new(false));
+        let (read_tx, read_rx) = mpsc::channel();
+
+        let (cb_entered, cb_disposed) = (entered.clone(), disposed.clone());
+        FFI_SERVER.setup(FfiConfig {
+            callback_fn: Arc::new(move |event: proto::FfiEvent| {
+                let Some(proto::ffi_event::Message::AudioStreamEvent(event)) = event.message else {
+                    return;
+                };
+                let Some(proto::audio_stream_event::Message::FrameReceived(frame)) = event.message
+                else {
+                    return;
+                };
+                let info = frame.frame.info;
+                cb_entered.wait(); // let the disposal run while this callback is inside
+                while !cb_disposed.load(Ordering::Acquire) {
+                    std::thread::yield_now();
+                }
+                // The disposal has cleared the handle map by now. These samples must
+                // still be the ones that were sent.
+                let samples = unsafe {
+                    std::slice::from_raw_parts(
+                        info.data_ptr as *const i16,
+                        info.samples_per_channel as usize * info.num_channels as usize,
+                    )
+                };
+                let _ = read_tx.send(samples.iter().all(|sample| *sample == 0x5A5A));
+            }),
+            capture_logs: false,
+            sdk: "test".into(),
+            sdk_version: "0".into(),
+        });
+
+        let delivering = std::thread::spawn(|| {
+            let frame = AudioFrame {
+                data: vec![0x5A5Ai16; SAMPLES].into(),
+                sample_rate: 48000,
+                num_channels: 1,
+                samples_per_channel: SAMPLES as u32,
+            };
+            let handle_id = FFI_SERVER.next_id();
+            let buffer_info = proto::AudioFrameBufferInfo::from(&frame);
+            let frame = Arc::new(frame);
+            FFI_SERVER.store_handle(handle_id, frame.clone());
+            let _ = FFI_SERVER.send_event(
+                proto::AudioStreamEvent {
+                    stream_handle: 0,
+                    message: Some(
+                        proto::AudioFrameReceived {
+                            frame: proto::OwnedAudioFrameBuffer {
+                                handle: proto::FfiOwnedHandle { id: handle_id },
+                                info: buffer_info,
+                            },
+                        }
+                        .into(),
+                    ),
+                }
+                .into(),
+            );
+            drop(frame); // not before the callback has returned
+        });
+
+        entered.wait(); // the callback is inside the client, holding the pointer
+        FFI_SERVER.async_runtime.block_on(FFI_SERVER.dispose());
+        disposed.store(true, Ordering::Release);
+
+        let intact = read_rx.recv_timeout(Duration::from_secs(10)).expect("the callback read");
+        delivering.join().expect("delivery finished");
+        assert!(intact, "the samples were freed while the callback was reading them");
     }
 }

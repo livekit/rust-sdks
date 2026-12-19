@@ -639,13 +639,18 @@ mod media_runtime {
     /// reports — which is why it runs in a child process.
     #[test]
     fn blocked_media_callbacks_do_not_stop_room_events() {
+        let log =
+            std::env::temp_dir().join(format!("livekit-ffi-isolation-{}.log", std::process::id()));
+        let output = std::fs::File::create(&log).expect("the log is creatable");
         let mut child = std::process::Command::new(std::env::current_exe().expect("test binary"))
             .args([CHILD_ISOLATION, "--exact", "--ignored", "--nocapture", "--test-threads=1"])
             .env(crate::server::WORKER_THREADS_ENV, "2")
             .env(crate::server::MEDIA_WORKER_THREADS_ENV, "4")
             .env_remove("TOKIO_WORKER_THREADS")
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
+            // To a file rather than a pipe: a pipe nothing is draining fills and blocks
+            // the child, which would look exactly like the regression being tested for.
+            .stdout(output.try_clone().expect("the log is cloneable"))
+            .stderr(output.try_clone().expect("the log is cloneable"))
             .spawn()
             .expect("the child runs");
 
@@ -666,10 +671,19 @@ mod media_runtime {
             std::thread::sleep(Duration::from_millis(50));
         };
 
-        assert!(
-            status.is_some_and(|status| status.success()),
-            "a room event did not reach the client while media callbacks were blocked; \
-             media is sharing the room's runtime again"
+        // The child's own output says whether it failed for the reason being tested or
+        // panicked on the way there; without it every failure reads as the former.
+        let said = std::fs::read_to_string(&log).unwrap_or_default();
+        let _ = std::fs::remove_file(&log);
+        let outcome = match status {
+            Some(status) if status.success() => return,
+            Some(status) => format!("the child exited with {status}"),
+            None => "the child was still running after 60s".to_owned(),
+        };
+        panic!(
+            "{outcome}. A room event may not have reached the client while media \
+             callbacks were blocked, which is media sharing the room's runtime again — \
+             but read the child's own output first:\n{said}"
         );
     }
 
@@ -679,27 +693,37 @@ mod media_runtime {
     #[test]
     #[ignore = "spawned by blocked_media_callbacks_do_not_stop_room_events"]
     fn child_room_events_survive_blocked_media() {
+        use livekit::webrtc::{
+            audio_source::native::NativeAudioSource, audio_source::AudioSourceOptions,
+            prelude::AudioFrame,
+        };
+
         let (room_workers, media_workers, _) = FFI_SERVER.worker_threads();
         assert_eq!((room_workers, media_workers), (2, 4), "the child's environment applied");
-        // One more than the room has workers, and no more than the media runtime can have
-        // in flight, so every one of them is genuinely inside the client at once.
-        let blocked = room_workers + 1;
-        assert!(blocked <= media_workers);
+        // One stream more than the room has workers, and no more than the media runtime
+        // can run at once, so every delivery is genuinely inside the client together.
+        let streams = room_workers + 1;
+        assert!(streams <= media_workers);
 
-        let entered = Arc::new(Barrier::new(blocked + 1));
-        let release = Arc::new(Barrier::new(blocked + 1));
+        let entered = Arc::new(Barrier::new(streams + 1));
+        let release = Arc::new(Barrier::new(streams + 1));
         let (control_tx, control_rx) = mpsc::channel();
-        let gate_open = Arc::new(AtomicBool::new(true));
+        let blocking = Arc::new(AtomicBool::new(true));
 
-        let (cb_entered, cb_release, cb_open) =
-            (entered.clone(), release.clone(), gate_open.clone());
+        let (cb_entered, cb_release, cb_blocking) =
+            (entered.clone(), release.clone(), blocking.clone());
+        let seen = Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
+        let cb_seen = seen.clone();
         FFI_SERVER.setup(FfiConfig {
             callback_fn: Arc::new(move |event: proto::FfiEvent| match event.message {
-                // Blocking here is the point: it is what a client doing slow work in the
-                // callback does to the worker that delivered the frame.
-                Some(proto::ffi_event::Message::AudioStreamEvent(_))
-                    if cb_open.load(Ordering::Acquire) =>
-                {
+                Some(proto::ffi_event::Message::AudioStreamEvent(event)) => {
+                    // One callback per stream is held; the rest return, since the barrier
+                    // only has a party for each stream.
+                    if !cb_blocking.load(Ordering::Acquire)
+                        || !cb_seen.lock().expect("seen").insert(event.stream_handle)
+                    {
+                        return;
+                    }
                     cb_entered.wait();
                     cb_release.wait();
                 }
@@ -713,21 +737,62 @@ mod media_runtime {
             sdk_version: "0".into(),
         });
 
-        for _ in 0..blocked {
-            FFI_SERVER.media_runtime.spawn(async {
-                let _ = FFI_SERVER
-                    .send_event(proto::AudioStreamEvent { stream_handle: 0, message: None }.into());
-            });
+        // A local track needs no room, and `FfiAudioStream::from_track` is the production
+        // entry point: whichever runtime it spawns its delivery task on is the one under
+        // test here, which a synthetic `send_event` would not have exercised.
+        let source = NativeAudioSource::new(AudioSourceOptions::default(), 48000, 1, 1000);
+        let track = livekit::track::LocalAudioTrack::create_audio_track(
+            "isolation",
+            livekit::webrtc::audio_source::RtcAudioSource::Native(source.clone()),
+        );
+        let track_handle = FFI_SERVER.next_id();
+        FFI_SERVER.store_handle(
+            track_handle,
+            crate::server::room::FfiTrack {
+                handle: track_handle,
+                track: livekit::track::Track::LocalAudio(track),
+                room_handle: None,
+            },
+        );
+        for _ in 0..streams {
+            crate::server::audio_stream::FfiAudioStream::from_track(
+                &FFI_SERVER,
+                proto::NewAudioStreamRequest {
+                    track_handle,
+                    r#type: proto::AudioStreamType::AudioStreamNative as i32,
+                    sample_rate: Some(48000),
+                    num_channels: Some(1),
+                    ..Default::default()
+                },
+            )
+            .expect("the stream opens");
         }
-        entered.wait(); // every media callback is now inside the client, and staying there
+
+        // Feed the track until every stream has a delivery parked in the client.
+        let capturing = std::thread::spawn(move || {
+            let frame = AudioFrame {
+                data: vec![0i16; 480].into(),
+                sample_rate: 48000,
+                num_channels: 1,
+                samples_per_channel: 480,
+            };
+            let runtime =
+                tokio::runtime::Builder::new_current_thread().enable_all().build().expect("rt");
+            for _ in 0..200 {
+                runtime.block_on(source.capture_frame(&frame)).expect("captured");
+            }
+        });
+
+        entered.wait(); // every stream's delivery is inside the client, and staying there
 
         FFI_SERVER.async_runtime.spawn(async {
             let _ = FFI_SERVER.send_event(proto::LogBatch { records: Vec::new() }.into());
         });
         let delivered = control_rx.recv_timeout(Duration::from_secs(10));
 
-        gate_open.store(false, Ordering::Release);
+        blocking.store(false, Ordering::Release);
         release.wait();
+        let _ = capturing.join();
         delivered.expect("the room event never arrived");
     }
 }
