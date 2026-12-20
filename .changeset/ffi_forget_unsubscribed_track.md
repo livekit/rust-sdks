@@ -2,4 +2,4 @@
 livekit-ffi: patch
 ---
 
-Stop a room from dropping remote track handles again on disconnect after the tracks were unsubscribed, which logged "Attempted to drop unknown FFI handle" when the client had already released them.
+Stop a room from logging "Attempted to drop unknown FFI handle" on disconnect for remote track handles the client already released after the tracks were unsubscribed. Handles the client still holds are dropped on disconnect as before, which ends their audio and video streams.

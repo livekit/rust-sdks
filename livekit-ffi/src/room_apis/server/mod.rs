@@ -295,11 +295,17 @@ impl FfiServer {
     }
 
     pub fn drop_handle(&self, id: FfiHandleId) -> bool {
-        let existed = self.ffi_handles.remove(&id).is_some();
-        self.handle_dropped_txs.remove(&id);
+        let existed = self.drop_handle_if_present(id);
         if !existed && self.is_setup() {
             log::warn!("Attempted to drop unknown FFI handle: {id}");
         }
+        existed
+    }
+
+    /// Like [`Self::drop_handle`], but a handle that is already gone is not an error.
+    pub(crate) fn drop_handle_if_present(&self, id: FfiHandleId) -> bool {
+        let existed = self.ffi_handles.remove(&id).is_some();
+        self.handle_dropped_txs.remove(&id);
         existed
     }
 
