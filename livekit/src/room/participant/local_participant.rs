@@ -29,7 +29,7 @@ use super::{
 use crate::{
     data_stream::api::{
         ByteStreamInfo, ByteStreamWriter, SendByteOptions, SendTextOptions, StreamByteOptions,
-        StreamResult, StreamTextOptions, TextStreamInfo, TextStreamWriter,
+        StreamError, StreamResult, StreamTextOptions, TextStreamInfo, TextStreamWriter,
     },
     data_track::{self, DataTrack, DataTrackOptions, DataTrackSchemaId, Local},
     e2ee::EncryptionType,
@@ -1063,7 +1063,7 @@ impl LocalParticipant {
         text: &str,
         options: SendTextOptions,
     ) -> StreamResult<TextStreamInfo> {
-        let session = self.session().unwrap();
+        let session = self.session().ok_or(StreamError::SendFailed)?;
         session.outgoing_stream_manager.send_text(text, options, session.as_ref()).await
     }
 
@@ -1086,7 +1086,7 @@ impl LocalParticipant {
         path: impl AsRef<Path>,
         options: SendByteOptions,
     ) -> StreamResult<ByteStreamInfo> {
-        let session = self.session().unwrap();
+        let session = self.session().ok_or(StreamError::SendFailed)?;
         session.outgoing_stream_manager.send_file(path, options, session.as_ref()).await
     }
 
@@ -1105,7 +1105,7 @@ impl LocalParticipant {
         data: impl AsRef<[u8]>,
         options: SendByteOptions,
     ) -> StreamResult<ByteStreamInfo> {
-        let session = self.session().unwrap();
+        let session = self.session().ok_or(StreamError::SendFailed)?;
         session.outgoing_stream_manager.send_bytes(data, options, session.as_ref()).await
     }
 
@@ -1121,7 +1121,8 @@ impl LocalParticipant {
     ///   destination participants.
     ///
     pub async fn stream_text(&self, options: StreamTextOptions) -> StreamResult<TextStreamWriter> {
-        self.session().unwrap().outgoing_stream_manager.stream_text(options).await
+        let session = self.session().ok_or(StreamError::SendFailed)?;
+        session.outgoing_stream_manager.stream_text(options).await
     }
 
     /// Stream bytes incrementally to participants in the room.
@@ -1136,7 +1137,8 @@ impl LocalParticipant {
     ///   destination participants.
     ///
     pub async fn stream_bytes(&self, options: StreamByteOptions) -> StreamResult<ByteStreamWriter> {
-        self.session().unwrap().outgoing_stream_manager.stream_bytes(options).await
+        let session = self.session().ok_or(StreamError::SendFailed)?;
+        session.outgoing_stream_manager.stream_bytes(options).await
     }
 
     pub fn is_encrypted(&self) -> bool {
