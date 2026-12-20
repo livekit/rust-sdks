@@ -1307,7 +1307,11 @@ async fn forward_event(
 
             let track_info = proto::TrackInfo::from(&ffi_track);
             server.store_handle(ffi_track.handle, ffi_track);
-            inner.track_handle_lookup.lock().insert(track_sid, handle_id);
+            if let Some(previous) = inner.track_handle_lookup.lock().insert(track_sid, handle_id) {
+                // The client was already given `previous` and owns it, so it is not
+                // dropped here; only the lookup entry used by `close` is replaced.
+                log::debug!("track resubscribed, replacing lookup of handle {previous}");
+            }
 
             let _ = send_event(
                 proto::TrackSubscribed {
@@ -1321,6 +1325,9 @@ async fn forward_event(
             );
         }
         RoomEvent::TrackUnsubscribed { track, publication: _, participant } => {
+            // From here on the client alone decides when to drop the track handle, and it
+            // may already have done so. Forget it so `close` does not drop it a second time.
+            inner.track_handle_lookup.lock().remove(&track.sid());
             let _ = send_event(
                 proto::TrackUnsubscribed {
                     participant_identity: participant.identity().to_string(),
@@ -1796,5 +1803,124 @@ mod tests {
         .expect("closed room event channel should end the event stream");
 
         assert!(event.is_none());
+    }
+
+    /// Remote-track bookkeeping checked against a LiveKit server
+    /// (`livekit-server --dev`), like the `livekit` crate's e2e tests.
+    #[cfg(feature = "__lk-e2e-test")]
+    mod e2e {
+        use super::FfiRoom;
+        use crate::migration_tests::{
+            data_track::{connect, disconnect, events, next_event},
+            request,
+        };
+        use crate::{proto, FfiHandleId, FFI_SERVER};
+
+        /// Track handles the room would drop when it closes.
+        fn tracked_handles(room_handle: FfiHandleId) -> Vec<FfiHandleId> {
+            let room = FFI_SERVER.retrieve_handle::<FfiRoom>(room_handle).expect("room handle");
+            let handles = room.inner.track_handle_lookup.lock().values().copied().collect();
+            handles
+        }
+
+        /// A remote track handle the client drops after unsubscribe is no longer
+        /// tracked by the room, so closing the room does not drop it a second time.
+        #[serial_test::serial]
+        #[tokio::test]
+        async fn unsubscribed_track_is_not_dropped_on_close() {
+            let participants = connect(2).await;
+            let (publisher, subscriber) = (&participants[0], &participants[1]);
+            let mut events = events();
+
+            let source_handle = match request(proto::NewAudioSourceRequest {
+                r#type: proto::AudioSourceType::AudioSourceNative as i32,
+                sample_rate: Some(48000),
+                num_channels: Some(1),
+                ..Default::default()
+            }) {
+                proto::ffi_response::Message::NewAudioSource(res) => res.source.handle.id,
+                _ => panic!("expected a NewAudioSource response"),
+            };
+            let local_track_handle = match request(proto::CreateAudioTrackRequest {
+                name: "unsubscribe-track".into(),
+                source_handle,
+            }) {
+                proto::ffi_response::Message::CreateAudioTrack(res) => res.track.handle.id,
+                _ => panic!("expected a CreateAudioTrack response"),
+            };
+
+            let async_id = match request(proto::PublishTrackRequest {
+                local_participant_handle: publisher.local_participant_handle,
+                track_handle: local_track_handle,
+                options: proto::TrackPublishOptions {
+                    source: Some(proto::TrackSource::SourceMicrophone as i32),
+                    ..Default::default()
+                },
+                request_async_id: None,
+            }) {
+                proto::ffi_response::Message::PublishTrack(res) => res.async_id,
+                _ => panic!("expected a PublishTrack response"),
+            };
+            let published = next_event(&mut events, |event| match event {
+                proto::ffi_event::Message::PublishTrack(cb) if cb.async_id == async_id => {
+                    cb.message
+                }
+                _ => None,
+            })
+            .await;
+            let track_sid = match published {
+                proto::publish_track_callback::Message::Publication(publication) => {
+                    publication.info.sid
+                }
+                proto::publish_track_callback::Message::Error(error) => {
+                    panic!("publish failed: {error}")
+                }
+            };
+
+            let remote_track_handle = next_event(&mut events, |event| match event {
+                proto::ffi_event::Message::RoomEvent(proto::RoomEvent {
+                    room_handle,
+                    message: Some(proto::room_event::Message::TrackSubscribed(event)),
+                }) if room_handle == subscriber.room_handle
+                    && event.track.info.sid == track_sid =>
+                {
+                    Some(event.track.handle.id)
+                }
+                _ => None,
+            })
+            .await;
+            assert_eq!(tracked_handles(subscriber.room_handle), [remote_track_handle]);
+
+            // The client releases its remote track object, then the track goes away.
+            assert!(FFI_SERVER.drop_handle(remote_track_handle));
+            match request(proto::UnpublishTrackRequest {
+                local_participant_handle: publisher.local_participant_handle,
+                track_sid: track_sid.clone(),
+                stop_on_unpublish: true,
+                request_async_id: None,
+            }) {
+                proto::ffi_response::Message::UnpublishTrack(_) => {}
+                _ => panic!("expected an UnpublishTrack response"),
+            }
+            next_event(&mut events, |event| match event {
+                proto::ffi_event::Message::RoomEvent(proto::RoomEvent {
+                    room_handle,
+                    message: Some(proto::room_event::Message::TrackUnsubscribed(event)),
+                }) if room_handle == subscriber.room_handle && event.track_sid == track_sid => {
+                    Some(())
+                }
+                _ => None,
+            })
+            .await;
+
+            assert!(
+                tracked_handles(subscriber.room_handle).is_empty(),
+                "an unsubscribed track is still tracked, so close would drop its handle again"
+            );
+
+            disconnect(participants).await;
+            FFI_SERVER.drop_handle(local_track_handle);
+            FFI_SERVER.drop_handle(source_handle);
+        }
     }
 }
