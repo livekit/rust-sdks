@@ -109,7 +109,9 @@ impl LocalTrackPublication {
     ///
     /// Fails with [`RtcErrorType::InvalidState`] once the publication no longer has a track: after
     /// it was unpublished, or replaced by a full reconnect. In that case use the publication from
-    /// [`RoomEvent::LocalTrackRepublished`](crate::RoomEvent::LocalTrackRepublished).
+    /// [`RoomEvent::LocalTrackRepublished`](crate::RoomEvent::LocalTrackRepublished). When the
+    /// sender rejects the change, for example because it was already stopped, the publish options
+    /// keep their previous protection.
     pub fn set_fec_protection(&self, protection: FecProtection) -> Result<(), RtcError> {
         let Some(track) = self.track() else {
             return Err(RtcError {
@@ -121,17 +123,20 @@ impl LocalTrackPublication {
                 ),
             });
         };
-        self.local.publish_options.lock().fec = protection;
-        let LocalTrack::Video(track) = track else {
-            return Ok(());
-        };
-        let Some(transceiver) = track.transceiver() else {
-            return Ok(());
-        };
-        let sender = transceiver.sender();
-        let mut params = sender.parameters();
-        params.set_fec_protection(Some(protection.into()));
-        sender.set_parameters(params)
+        // Holding the options lock serializes concurrent calls, and the cached protection changes
+        // only once the sender accepted it, so a republish never reads a rejected value.
+        let mut options = self.local.publish_options.lock();
+        if let Some(transceiver) = match &track {
+            LocalTrack::Video(track) => track.transceiver(),
+            LocalTrack::Audio(_) => None,
+        } {
+            let sender = transceiver.sender();
+            let mut params = sender.parameters();
+            params.set_fec_protection(Some(protection.into()));
+            sender.set_parameters(params)?;
+        }
+        options.fec = protection;
+        Ok(())
     }
 
     pub fn mute(&self) {
@@ -258,5 +263,42 @@ mod tests {
             .unwrap_err();
         assert!(matches!(error.error_type, RtcErrorType::InvalidState));
         assert_eq!(publication.publish_options().fec, before);
+    }
+
+    /// During a full reconnect the old sender is stopped while the publication still has its
+    /// track. A rejected change must not reach the options the republish reads.
+    #[tokio::test]
+    async fn rejected_fec_protection_keeps_the_publish_options() {
+        use libwebrtc::prelude::{
+            MediaType, PeerConnectionFactory, RtcConfiguration, RtpTransceiverDirection,
+            RtpTransceiverInit,
+        };
+
+        let publication = video_publication();
+        let factory = PeerConnectionFactory::default();
+        let pc = factory.create_peer_connection(RtcConfiguration::default()).unwrap();
+        let transceiver = pc
+            .add_transceiver_for_media(
+                MediaType::Video,
+                RtpTransceiverInit {
+                    direction: RtpTransceiverDirection::SendOnly,
+                    stream_ids: vec![],
+                    send_encodings: vec![],
+                },
+            )
+            .unwrap();
+        let Some(LocalTrack::Video(track)) = publication.track() else {
+            panic!("expected a video track");
+        };
+        track.set_transceiver(Some(transceiver.clone()));
+        transceiver.stop().unwrap();
+        let before = publication.publish_options().fec;
+
+        let result = publication.set_fec_protection(FecProtection::fixed(FecProtectionLevel::High));
+        assert!(result.is_err(), "a stopped sender accepts no parameters");
+        assert_eq!(publication.publish_options().fec, before);
+
+        track.set_transceiver(None);
+        pc.close();
     }
 }

@@ -3224,8 +3224,13 @@ fn is_retained_auxiliary_codec(mime_type: &str, is_simulcast: bool, flex_fec: bo
     }
 }
 
-/// Keeps `flexfec-03` out of what a video receiver negotiates, for rooms without FlexFEC.
-pub(crate) fn exclude_flexfec_from_receiver(transceiver: &RtpTransceiver) {
+/// Keeps `flexfec-03` out of the recvonly video section a single PC offer adds, for rooms without
+/// FlexFEC.
+///
+/// Such a transceiver has no earlier preferences or negotiation, so the factory order is the order
+/// its offer would use anyway. Answers drop FlexFEC from the SDP instead (see
+/// `PeerTransport::create_anwser`), which keeps the order negotiated from the offer.
+fn exclude_flexfec_from_receiver(transceiver: &RtpTransceiver) {
     let codecs = LkRuntime::instance()
         .pc_factory()
         .get_rtp_receiver_capabilities(MediaType::Video)

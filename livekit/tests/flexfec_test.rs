@@ -14,12 +14,14 @@
 
 //! FlexFEC end to end: the room switch, per-track protection and full reconnects.
 //!
-//! Tests that measure repair packets need a server with `rtc.flexfec.upstream_enabled` and
-//! `rtc.flexfec.downstream_enabled`, and return early when the server sends or accepts none:
+//! Tests that measure repair packets need a server with `rtc.flexfec.upstream_enabled`,
+//! `rtc.flexfec.downstream_enabled` and Prometheus metrics, and `LIVEKIT_FLEXFEC_SERVER=1` to say
+//! the server runs that way. With it set, missing repairs, metrics or FlexFEC negotiation fail the
+//! tests; without it, those tests are skipped and only the cases that need no server support run:
 //!
 //! ```sh
-//! cargo test -p livekit --features "__lk-e2e-test,native-tls" --test flexfec_test \
-//!   -- --nocapture --test-threads=1
+//! LIVEKIT_FLEXFEC_SERVER=1 cargo test -p livekit --features "__lk-e2e-test,native-tls" \
+//!   --test flexfec_test -- --nocapture --test-threads=1
 //! ```
 //!
 //! `subscriber_adaptive_under_loss` also needs packet loss on the path to the subscriber, set up
@@ -192,6 +194,24 @@ async fn received_width(track: &RemoteVideoTrack) -> Result<u32> {
     bail!("no inbound-rtp stats")
 }
 
+/// Whether `LIVEKIT_FLEXFEC_SERVER=1` says the server sends and accepts FlexFEC and serves its
+/// Prometheus metrics. Eligibility comes from this configuration, never from repair counts, so an
+/// SDK that stops requesting repairs fails instead of looking like an unsupported server.
+#[cfg(feature = "__lk-e2e-test")]
+fn flexfec_server() -> bool {
+    std::env::var("LIVEKIT_FLEXFEC_SERVER").as_deref() == Ok("1")
+}
+
+/// Whether a test that needs a FlexFEC server runs; logs the skip otherwise.
+#[cfg(feature = "__lk-e2e-test")]
+fn requires_flexfec_server(test: &str) -> bool {
+    let supported = flexfec_server();
+    if !supported {
+        log::warn!("skipping {test}: LIVEKIT_FLEXFEC_SERVER=1 is not set");
+    }
+    supported
+}
+
 /// Total FlexFEC packets the server received from publishers, from its Prometheus metrics at
 /// `LIVEKIT_PROMETHEUS_ADDR` (default `127.0.0.1:6789`); `None` when they are not served.
 #[cfg(feature = "__lk-e2e-test")]
@@ -214,11 +234,11 @@ async fn server_fec_received() -> Option<u64> {
         .map(|value| value as u64)
 }
 
-/// FlexFEC packets the server received per media packet `track` sent, over [`MEASURE`].
-/// `None` when the server does not serve its metrics. Measured at the server, so RTCP and other
-/// traffic on the publisher's transport do not count.
+/// FlexFEC packets the server received per media packet `track` sent, over [`MEASURE`]. Fails
+/// when the server does not serve its metrics. Measured at the server, so RTCP and other traffic
+/// on the publisher's transport do not count.
 #[cfg(feature = "__lk-e2e-test")]
-async fn upstream_fec_ratio(label: &str, track: &LocalVideoTrack) -> Result<Option<f64>> {
+async fn upstream_fec_ratio(label: &str, track: &LocalVideoTrack) -> Result<f64> {
     async fn media_sent(track: &LocalVideoTrack) -> Result<u64> {
         for stats in track.get_stats().await? {
             if let RtcStats::OutboundRtp(s) = stats {
@@ -227,21 +247,22 @@ async fn upstream_fec_ratio(label: &str, track: &LocalVideoTrack) -> Result<Opti
         }
         bail!("no outbound-rtp stats")
     }
+    async fn fec_received(label: &str) -> Result<u64> {
+        server_fec_received()
+            .await
+            .ok_or_else(|| anyhow!("{label}: the server serves no livekit_fec_total metrics"))
+    }
     time::sleep(SETTLE).await;
-    let (Some(fec0), media0) = (server_fec_received().await, media_sent(track).await?) else {
-        return Ok(None);
-    };
+    let (fec0, media0) = (fec_received(label).await?, media_sent(track).await?);
     time::sleep(MEASURE).await;
-    let (Some(fec1), media1) = (server_fec_received().await, media_sent(track).await?) else {
-        return Ok(None);
-    };
+    let (fec1, media1) = (fec_received(label).await?, media_sent(track).await?);
     let (media, fec) = (media1 - media0, fec1 - fec0);
     if media == 0 {
         bail!("{label}: no media sent");
     }
     let ratio = fec as f64 / media as f64;
     log::info!("{label}: media={media} fec={fec} ratio={ratio:.3}");
-    Ok(Some(ratio))
+    Ok(ratio)
 }
 
 #[cfg(feature = "__lk-e2e-test")]
@@ -272,6 +293,12 @@ fn adaptive_stream_options(flex_fec: bool) -> TestRoomOptions {
 async fn room_switch_controls_negotiation() -> Result<()> {
     for single_peer_connection in [false, true] {
         for flex_fec in [true, false] {
+            let label =
+                format!("single_peer_connection={single_peer_connection} flex_fec={flex_fec}");
+            // Without the switch nothing may negotiate FlexFEC, whatever the server supports.
+            if flex_fec && !requires_flexfec_server(&label) {
+                continue;
+            }
             let mut rooms = test_rooms_with_options([
                 room_options(flex_fec, single_peer_connection),
                 room_options(flex_fec, single_peer_connection),
@@ -283,20 +310,13 @@ async fn room_switch_controls_negotiation() -> Result<()> {
             let _noise = publish_noise(&pub_room, false, None).await?;
             let (track, publication) = wait_subscribed(&mut sub_events).await?;
             publication.set_fec_protection(FecProtection::fixed(FecProtectionLevel::High));
-            let ratio = inbound_fec_ratio(
-                &format!("single_pc={single_peer_connection} flex_fec={flex_fec}"),
-                &track,
-            )
-            .await?;
+            let ratio = inbound_fec_ratio(&label, &track).await?;
 
-            let label = format!("single_peer_connection={single_peer_connection}");
-            if flex_fec && !negotiates_flexfec(&pub_room) && !negotiates_flexfec(&sub_room) {
-                log::warn!("skipping: the server negotiates no FlexFEC");
-                return Ok(());
-            }
             assert_eq!(negotiates_flexfec(&pub_room), flex_fec, "{label}: publisher SDP");
             assert_eq!(negotiates_flexfec(&sub_room), flex_fec, "{label}: subscriber SDP");
-            if !flex_fec {
+            if flex_fec {
+                assert!(ratio > 0.0, "{label}: fixed HIGH sends repairs");
+            } else {
                 assert_eq!(ratio, 0.0, "{label}: no repairs without FlexFEC");
             }
         }
@@ -309,6 +329,9 @@ async fn room_switch_controls_negotiation() -> Result<()> {
 #[cfg(feature = "__lk-e2e-test")]
 #[test_log::test(tokio::test)]
 async fn subscriber_switches_modes() -> Result<()> {
+    if !requires_flexfec_server("subscriber_switches_modes") {
+        return Ok(());
+    }
     let mut rooms = test_rooms(2).await?;
     let (_sub_room, mut sub_events) = rooms.pop().unwrap();
     let (pub_room, _pub_events) = rooms.pop().unwrap();
@@ -320,10 +343,6 @@ async fn subscriber_switches_modes() -> Result<()> {
     let adaptive = inbound_fec_ratio("subscriber, default adaptive", &track).await?;
     publication.set_fec_protection(FecProtection::fixed(FecProtectionLevel::High));
     let fixed = inbound_fec_ratio("subscriber, fixed HIGH", &track).await?;
-    if fixed == 0.0 {
-        log::warn!("skipping: the server sends no downstream FlexFEC");
-        return Ok(());
-    }
     publication.set_fec_protection(FecProtection::DISABLED);
     let disabled = inbound_fec_ratio("subscriber, disabled", &track).await?;
     publication.set_fec_protection(FecProtection::minimum(FecProtectionLevel::Medium));
@@ -343,6 +362,9 @@ async fn subscriber_switches_modes() -> Result<()> {
 #[cfg(feature = "__lk-e2e-test")]
 #[test_log::test(tokio::test)]
 async fn publisher_switches_modes() -> Result<()> {
+    if !requires_flexfec_server("publisher_switches_modes") {
+        return Ok(());
+    }
     let mut rooms = test_rooms(2).await?;
     let (_sub_room, mut sub_events) = rooms.pop().unwrap();
     let (pub_room, _pub_events) = rooms.pop().unwrap();
@@ -350,24 +372,16 @@ async fn publisher_switches_modes() -> Result<()> {
     let noise = publish_noise(&pub_room, false, Some(FecProtection::DISABLED)).await?;
     // Keep the track subscribed so dynacast does not pause it.
     wait_subscribed(&mut sub_events).await?;
-    let Some(disabled) = upstream_fec_ratio("publisher, disabled", &noise.track).await? else {
-        log::warn!("skipping: the server serves no Prometheus metrics");
-        return Ok(());
-    };
+    let disabled = upstream_fec_ratio("publisher, disabled", &noise.track).await?;
 
     noise.publication.set_fec_protection(FecProtection::fixed(FecProtectionLevel::High))?;
-    let fixed = upstream_fec_ratio("publisher, fixed HIGH", &noise.track).await?.unwrap_or(0.0);
-    if fixed == 0.0 {
-        log::warn!("skipping: the server negotiates no upstream FlexFEC");
-        return Ok(());
-    }
+    let fixed = upstream_fec_ratio("publisher, fixed HIGH", &noise.track).await?;
     noise.publication.set_fec_protection(FecProtection::minimum(FecProtectionLevel::Low))?;
-    let minimum = upstream_fec_ratio("publisher, minimum LOW", &noise.track).await?.unwrap_or(0.0);
+    let minimum = upstream_fec_ratio("publisher, minimum LOW", &noise.track).await?;
     noise.publication.set_fec_protection(FecProtection::adaptive())?;
-    let adaptive = upstream_fec_ratio("publisher, adaptive", &noise.track).await?.unwrap_or(0.0);
+    let adaptive = upstream_fec_ratio("publisher, adaptive", &noise.track).await?;
     noise.publication.set_fec_protection(FecProtection::DISABLED)?;
-    let disabled_again =
-        upstream_fec_ratio("publisher, disabled again", &noise.track).await?.unwrap_or(0.0);
+    let disabled_again = upstream_fec_ratio("publisher, disabled again", &noise.track).await?;
 
     assert_eq!(disabled, 0.0, "no repairs while disabled");
     assert!(fixed >= 0.2, "fixed HIGH sends repairs");
@@ -383,6 +397,9 @@ async fn publisher_switches_modes() -> Result<()> {
 #[cfg(feature = "__lk-e2e-test")]
 #[test_log::test(tokio::test)]
 async fn subscriber_fec_after_full_reconnect() -> Result<()> {
+    if !requires_flexfec_server("subscriber_fec_after_full_reconnect") {
+        return Ok(());
+    }
     let mut rooms = test_rooms(2).await?;
     let (sub_room, mut sub_events) = rooms.pop().unwrap();
     let (pub_room, _pub_events) = rooms.pop().unwrap();
@@ -394,10 +411,6 @@ async fn subscriber_fec_after_full_reconnect() -> Result<()> {
     // Repairs only reach their full rate once the subscription has warmed up.
     inbound_fec_ratio("subscriber, fixed HIGH (warm-up)", &track).await?;
     let requested = inbound_fec_ratio("subscriber, fixed HIGH", &track).await?;
-    if requested == 0.0 {
-        log::warn!("skipping: the server sends no downstream FlexFEC");
-        return Ok(());
-    }
     assert!(requested >= 0.2, "fixed HIGH sends repairs");
 
     full_reconnect(&sub_room, &mut sub_events).await?;
@@ -412,6 +425,9 @@ async fn subscriber_fec_after_full_reconnect() -> Result<()> {
 #[cfg(feature = "__lk-e2e-test")]
 #[test_log::test(tokio::test)]
 async fn publisher_fec_after_full_reconnect() -> Result<()> {
+    if !requires_flexfec_server("publisher_fec_after_full_reconnect") {
+        return Ok(());
+    }
     let mut rooms = test_rooms(2).await?;
     let (_sub_room, mut sub_events) = rooms.pop().unwrap();
     let (pub_room, mut pub_events) = rooms.pop().unwrap();
@@ -419,19 +435,11 @@ async fn publisher_fec_after_full_reconnect() -> Result<()> {
     let noise = publish_noise(&pub_room, false, Some(FecProtection::DISABLED)).await?;
     wait_subscribed(&mut sub_events).await?;
     noise.publication.set_fec_protection(FecProtection::fixed(FecProtectionLevel::High))?;
-    let Some(fixed) = upstream_fec_ratio("publisher, fixed HIGH", &noise.track).await? else {
-        log::warn!("skipping: the server serves no Prometheus metrics");
-        return Ok(());
-    };
-    if fixed == 0.0 {
-        log::warn!("skipping: the server negotiates no upstream FlexFEC");
-        return Ok(());
-    }
+    let fixed = upstream_fec_ratio("publisher, fixed HIGH", &noise.track).await?;
     assert!(fixed >= 0.2, "fixed HIGH sends repairs");
 
     let republished = full_reconnect(&pub_room, &mut pub_events).await?;
-    let after =
-        upstream_fec_ratio("publisher, after full reconnect", &noise.track).await?.unwrap_or(0.0);
+    let after = upstream_fec_ratio("publisher, after full reconnect", &noise.track).await?;
     assert!(after >= 0.2, "repairs continue after a full reconnect");
 
     // The publication from before the reconnect no longer drives a sender; its replacement does.
@@ -443,8 +451,7 @@ async fn publisher_fec_after_full_reconnect() -> Result<()> {
         bail!("expected one republished track, got {}", republished.len());
     };
     publication.set_fec_protection(FecProtection::DISABLED)?;
-    let disabled =
-        upstream_fec_ratio("publisher, republished, disabled", &noise.track).await?.unwrap_or(0.0);
+    let disabled = upstream_fec_ratio("publisher, republished, disabled", &noise.track).await?;
     assert_eq!(disabled, 0.0, "the republished publication changes the protection");
     Ok(())
 }
@@ -453,6 +460,9 @@ async fn publisher_fec_after_full_reconnect() -> Result<()> {
 #[cfg(feature = "__lk-e2e-test")]
 #[test_log::test(tokio::test(flavor = "multi_thread", worker_threads = 4))]
 async fn subscriber_latest_protection_wins() -> Result<()> {
+    if !requires_flexfec_server("subscriber_latest_protection_wins") {
+        return Ok(());
+    }
     let mut rooms = test_rooms(2).await?;
     let (_sub_room, mut sub_events) = rooms.pop().unwrap();
     let (pub_room, _pub_events) = rooms.pop().unwrap();
@@ -465,10 +475,6 @@ async fn subscriber_latest_protection_wins() -> Result<()> {
         publication.set_fec_protection(protection);
     }
     let fixed = inbound_fec_ratio("subscriber, last request fixed HIGH", &track).await?;
-    if fixed == 0.0 {
-        log::warn!("skipping: the server sends no downstream FlexFEC");
-        return Ok(());
-    }
     assert!(fixed >= 0.2, "the last request, fixed HIGH, is in effect");
 
     for protection in [high, FecProtection::DISABLED, high, FecProtection::DISABLED] {
@@ -510,6 +516,9 @@ async fn default_fec_keeps_the_adaptive_stream_layer() -> Result<()> {
 async fn subscriber_adaptive_under_loss() -> Result<()> {
     if std::env::var("LIVEKIT_FEC_LOSS_TEST").as_deref() != Ok("1") {
         log::warn!("skipping: LIVEKIT_FEC_LOSS_TEST=1 is not set, so no loss is simulated");
+        return Ok(());
+    }
+    if !requires_flexfec_server("subscriber_adaptive_under_loss") {
         return Ok(());
     }
     let mut rooms = test_rooms(2).await?;

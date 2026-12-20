@@ -12,7 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::{fmt::Debug, sync::Arc};
+use std::{
+    fmt::Debug,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+};
 
 use livekit_protocol::{self as proto, AudioTrackFeature, PacketTrailerFeature};
 use parking_lot::{Mutex, RwLock};
@@ -68,6 +74,11 @@ struct RemoteInfo {
 struct RemoteInner {
     info: RwLock<RemoteInfo>,
     events: RemoteEvents,
+    /// Serializes the track settings sent for this publication. It lives with the publication, so
+    /// registering its callbacks again keeps the same order.
+    settings_lock: tokio::sync::Mutex<()>,
+    /// Set once the publication is removed or replaced, so queued settings are not sent anymore.
+    retired: AtomicBool,
 }
 
 #[derive(Clone)]
@@ -112,8 +123,32 @@ impl RemoteTrackPublication {
                     video_dimensions: None,
                 }),
                 events: Default::default(),
+                settings_lock: tokio::sync::Mutex::new(()),
+                retired: AtomicBool::new(false),
             }),
         }
+    }
+
+    /// Lock that every track settings update for this publication takes while it is built and
+    /// sent.
+    pub(crate) fn settings_lock(&self) -> &tokio::sync::Mutex<()> {
+        &self.remote.settings_lock
+    }
+
+    /// Marks the publication as removed or replaced and clears its settings handlers, so neither
+    /// queued nor later settings changes reach the SFU for it.
+    pub(crate) fn retire(&self) {
+        self.remote.retired.store(true, Ordering::Release);
+        let events = &self.remote.events;
+        *events.enabled_status_changed.lock() = None;
+        *events.video_dimensions_changed.lock() = None;
+        *events.video_quality_changed.lock() = None;
+        *events.fec_protection_changed.lock() = None;
+    }
+
+    /// Whether [`Self::retire`] was called.
+    pub(crate) fn is_retired(&self) -> bool {
+        self.remote.retired.load(Ordering::Acquire)
     }
 
     /// This is called by the RemoteParticipant when it successfully subscribe to the track or when

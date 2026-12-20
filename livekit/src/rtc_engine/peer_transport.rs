@@ -221,19 +221,26 @@ impl PeerTransport {
     ) -> EngineResult<SessionDescription> {
         let offer_sdp = offer.to_string();
         self.set_remote_description(offer).await?;
+        let answer = self.peer_connection().create_answer(options).await?;
+        let mut sdp = answer.to_string();
+        let mut munged = false;
+        if let Some(with_nack) = Self::munge_opus_nack_for_answer(&sdp, &offer_sdp) {
+            sdp = with_nack;
+            munged = true;
+        }
+        // Removing the payload from the answer, rather than setting receive codec preferences,
+        // keeps the order of the remaining codecs as negotiated from the offer.
         if !flex_fec {
-            for transceiver in self.peer_connection().transceivers() {
-                let receives_video =
-                    matches!(transceiver.receiver().track(), Some(MediaStreamTrack::Video(_)));
-                if receives_video && transceiver.direction() == RtpTransceiverDirection::RecvOnly {
-                    super::rtc_session::exclude_flexfec_from_receiver(&transceiver);
-                }
+            if let Some(without_fec) = Self::munge_remove_recv_flexfec(&sdp) {
+                sdp = without_fec;
+                munged = true;
             }
         }
-        let answer = self.peer_connection().create_answer(options).await?;
-        let answer = Self::munge_opus_nack_for_answer(&answer.to_string(), &offer_sdp)
-            .and_then(|munged| Self::parse_munged(&munged, answer.sdp_type()))
-            .unwrap_or(answer);
+        let answer = if munged {
+            Self::parse_munged(&sdp, answer.sdp_type()).unwrap_or(answer)
+        } else {
+            answer
+        };
         self.peer_connection().set_local_description(answer.clone()).await?;
 
         Ok(answer)
@@ -462,6 +469,54 @@ impl PeerTransport {
         Self::munge_opus_nack(answer, |section| {
             section.mid().is_some_and(|mid| nack_mids.contains(&mid))
         })
+    }
+
+    /// Removes `flexfec-03` from each `recvonly` video section, leaving the other codecs and
+    /// their order untouched. Returns `None` if no section offers it.
+    fn munge_remove_recv_flexfec(sdp: &str) -> Option<String> {
+        let eol = if sdp.contains("\r\n") { "\r\n" } else { "\n" };
+        let lines: Vec<&str> = sdp.split_inclusive('\n').collect();
+        let mut munged = String::with_capacity(sdp.len());
+        let mut changed = false;
+
+        for section in SdpSection::split(&lines) {
+            let fec_pts: Vec<&str> = if section.is_video() && section.is_recv_only() {
+                section.flexfec_pts().collect()
+            } else {
+                Vec::new()
+            };
+            if fec_pts.is_empty() {
+                section.lines.iter().for_each(|line| munged.push_str(line));
+                continue;
+            }
+            changed = true;
+            for line in section.lines {
+                let trimmed = line.trim_end();
+                if trimmed.starts_with("m=") {
+                    // `m=video <port> <proto> <pt>...`: keep the first three fields.
+                    let fields: Vec<&str> = trimmed
+                        .split(' ')
+                        .enumerate()
+                        .filter(|(i, field)| *i < 3 || !fec_pts.contains(field))
+                        .map(|(_, field)| field)
+                        .collect();
+                    munged.push_str(&fields.join(" "));
+                    munged.push_str(eol);
+                    continue;
+                }
+                let names_fec_pt = ["a=rtpmap:", "a=fmtp:", "a=rtcp-fb:"].iter().any(|prefix| {
+                    trimmed
+                        .strip_prefix(prefix)
+                        .and_then(|rest| rest.split_whitespace().next())
+                        .is_some_and(|pt| fec_pts.contains(&pt))
+                });
+                if !names_fec_pt {
+                    munged.push_str(line);
+                }
+            }
+        }
+
+        changed.then_some(munged)
     }
 
     /// Check if a codec string represents a video codec that should get start bitrate hint.
@@ -718,6 +773,25 @@ impl<'s, 'a> SdpSection<'s, 'a> {
     /// Whether this is an audio m-section.
     fn is_audio(self) -> bool {
         self.lines.first().is_some_and(|line| line.starts_with("m=audio "))
+    }
+
+    /// Whether this is a video m-section.
+    fn is_video(self) -> bool {
+        self.lines.first().is_some_and(|line| line.starts_with("m=video "))
+    }
+
+    /// Whether this section's direction is `recvonly`.
+    fn is_recv_only(self) -> bool {
+        self.attributes().any(|attribute| attribute == "recvonly")
+    }
+
+    /// The `flexfec-03` payload types, from the `a=rtpmap` lines.
+    fn flexfec_pts(self) -> impl Iterator<Item = &'a str> + use<'s, 'a> {
+        self.attributes().filter_map(|attribute| {
+            let mut fields = attribute.strip_prefix("rtpmap:")?.split_whitespace();
+            let pt = fields.next()?;
+            fields.next()?.split('/').next()?.eq_ignore_ascii_case("flexfec-03").then_some(pt)
+        })
     }
 
     /// The value of the `a=mid` line.
@@ -1550,5 +1624,112 @@ a=rtpmap:0 PCMU/8000\r\n"
             transport.close();
             remote.close();
         }
+    }
+
+    /// The codec names of each video section's `m=` line, in order.
+    fn video_codecs(sdp: &str) -> Vec<Vec<String>> {
+        sdp.split("\nm=")
+            .filter(|section| section.starts_with("video "))
+            .map(|section| {
+                let pts: Vec<&str> =
+                    section.lines().next().unwrap().split(' ').skip(3).map(str::trim).collect();
+                pts.iter()
+                    .filter_map(|pt| {
+                        section.lines().find_map(|line| {
+                            let (line_pt, codec) =
+                                line.strip_prefix("a=rtpmap:")?.split_once(' ')?;
+                            (line_pt == *pt).then(|| codec.split('/').next().unwrap().to_owned())
+                        })
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn remove_recv_flexfec_keeps_other_codecs_in_order() {
+        let sdp = "v=0\r\n\
+                   m=video 9 UDP/TLS/RTP/SAVPF 98 96 35 97\r\n\
+                   a=mid:0\r\n\
+                   a=recvonly\r\n\
+                   a=rtpmap:98 VP9/90000\r\n\
+                   a=rtcp-fb:98 nack\r\n\
+                   a=rtpmap:96 VP8/90000\r\n\
+                   a=rtpmap:35 flexfec-03/90000\r\n\
+                   a=rtcp-fb:35 transport-cc\r\n\
+                   a=fmtp:35 repair-window=10000000\r\n\
+                   a=rtpmap:97 rtx/90000\r\n\
+                   a=fmtp:97 apt=96\r\n\
+                   m=video 9 UDP/TLS/RTP/SAVPF 96 35\r\n\
+                   a=mid:1\r\n\
+                   a=sendonly\r\n\
+                   a=rtpmap:96 VP8/90000\r\n\
+                   a=rtpmap:35 flexfec-03/90000\r\n";
+        let munged = PeerTransport::munge_remove_recv_flexfec(sdp).unwrap();
+        assert_eq!(
+            video_codecs(&munged),
+            [vec!["VP9", "VP8", "rtx"], vec!["VP8", "flexfec-03"]],
+            "only the recvonly section loses flexfec-03"
+        );
+        assert!(!munged.contains("a=fmtp:35 repair-window"));
+        assert!(!munged.contains("a=rtcp-fb:35 "));
+        assert!(munged.contains("a=rtcp-fb:98 nack\r\n"));
+        assert!(PeerTransport::munge_remove_recv_flexfec(&munged).is_none());
+    }
+
+    /// Turning FlexFEC off removes it from a dual PC answer without reordering the other video
+    /// codecs, which keep the order of the offer.
+    #[tokio::test]
+    async fn dual_pc_answer_without_flexfec_keeps_codec_order() {
+        use libwebrtc::prelude::*;
+        use livekit_protocol as proto;
+
+        let factory = PeerConnectionFactory::default();
+        let mut answers = Vec::new();
+        for flex_fec in [true, false] {
+            let remote = factory.create_peer_connection(RtcConfiguration::default()).unwrap();
+            let transceiver = remote
+                .add_transceiver_for_media(
+                    MediaType::Video,
+                    RtpTransceiverInit {
+                        direction: RtpTransceiverDirection::SendOnly,
+                        stream_ids: vec![],
+                        send_encodings: vec![],
+                    },
+                )
+                .unwrap();
+            // Put VP9 first, unlike the factory order.
+            let mut codecs = factory.get_rtp_sender_capabilities(MediaType::Video).codecs;
+            codecs.sort_by_key(|codec| !codec.mime_type.eq_ignore_ascii_case("video/VP9"));
+            transceiver.set_codec_preferences(codecs).unwrap();
+            let offer = remote.create_offer(OfferOptions::default()).await.unwrap();
+            remote.set_local_description(offer.clone()).await.unwrap();
+
+            let transport = PeerTransport::new(
+                factory.create_peer_connection(RtcConfiguration::default()).unwrap(),
+                proto::SignalTarget::Subscriber,
+                /* single_pc_mode= */ false,
+            );
+            let answer =
+                transport.create_anwser(offer, AnswerOptions::default(), flex_fec).await.unwrap();
+            let local = transport.peer_connection().current_local_description().unwrap();
+            assert_eq!(video_codecs(&local.to_string()), video_codecs(&answer.to_string()));
+            remote.set_remote_description(answer.clone()).await.unwrap();
+            answers.push(video_codecs(&answer.to_string()));
+
+            transport.close();
+            remote.close();
+        }
+
+        let [with_fec, without_fec] = <[_; 2]>::try_from(answers).unwrap();
+        assert_eq!(with_fec[0].first().map(String::as_str), Some("VP9"));
+        assert!(without_fec[0].iter().all(|codec| !codec.eq_ignore_ascii_case("flexfec-03")));
+        let expected: Vec<Vec<String>> = with_fec
+            .iter()
+            .map(|codecs| {
+                codecs.iter().filter(|c| !c.eq_ignore_ascii_case("flexfec-03")).cloned().collect()
+            })
+            .collect();
+        assert_eq!(without_fec, expected);
     }
 }

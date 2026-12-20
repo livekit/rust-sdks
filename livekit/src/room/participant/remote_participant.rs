@@ -471,18 +471,16 @@ impl RemoteParticipant {
             }
         });
 
-        // Every settings update shares one serialization point. Read the publication only
-        // after acquiring it, so a queued FEC update cannot replay stale subscription state.
-        let settings_lock = Arc::new(tokio::sync::Mutex::new(()));
+        // Every settings update takes the publication's settings lock, which outlives this
+        // registration. Read the publication only after acquiring it, so a queued FEC update
+        // cannot replay stale subscription state.
         let send_settings = {
             let rtc_engine = self.inner.rtc_engine.clone();
             let adaptive_stream = self.remote.adaptive_stream;
             move |publication: RemoteTrackPublication, fec_only: bool| {
                 let rtc_engine = rtc_engine.clone();
-                let settings_lock = settings_lock.clone();
                 tokio::spawn(async move {
                     send_track_settings(
-                        &settings_lock,
                         &publication,
                         adaptive_stream,
                         rtc_engine.flex_fec(),
@@ -526,7 +524,9 @@ impl RemoteParticipant {
             publication.on_subscription_update_needed(|_, _| {});
             publication.on_subscribed(|_, _| {});
             publication.on_unsubscribed(|_, _| {});
-            publication.on_fec_protection_changed(|_, _| {});
+            // Clears the settings handlers and drops settings still queued for this publication,
+            // so they cannot overwrite those of a replacement with the same SID.
+            publication.retire();
         }
 
         publication
@@ -635,30 +635,15 @@ impl RemoteParticipant {
     }
 }
 
-/// Builds the track settings that carry the publication's FEC protection, or `None` when the room
-/// default would be sent with adaptive stream on.
+/// Sends the publication's current track settings once earlier sends for it have completed.
 ///
-/// The SFU replaces every setting but FEC on each update, so the update repeats the current state:
+/// The SFU replaces every setting but FEC on each update, so an update repeats the current state:
 /// the quality or dimensions the app requested. Without either it never sends the publisher's
-/// dimensions, which would raise the layer: with adaptive stream on, the room default is not sent
-/// at all, so the SFU keeps its initial layer, and a request from the app leaves the quality at
-/// its default, the low layer adaptive stream starts on; with it off, it requests the high layer,
-/// as a subscription does by default.
-#[cfg(test)]
-fn fec_track_settings(
-    publication: &RemoteTrackPublication,
-    adaptive_stream: bool,
-) -> Option<proto::UpdateTrackSettings> {
-    if adaptive_stream && publication.requested_fec_protection().is_none() {
-        return None;
-    }
-    publication.fec_protection()?;
-    Some(track_settings(publication, adaptive_stream, true))
-}
-
-/// Serializes sending and builds the update after any earlier send completes.
+/// dimensions, which would raise the layer: with adaptive stream on, an FEC-only update for the
+/// room default is not sent at all, so the SFU keeps its initial layer; with it off, the update
+/// requests the high layer, as a subscription does by default. Nothing is sent for a retired
+/// publication, or for an FEC-only update without FlexFEC or without protection.
 async fn send_track_settings<F, Fut>(
-    lock: &tokio::sync::Mutex<()>,
     publication: &RemoteTrackPublication,
     adaptive_stream: bool,
     flex_fec: bool,
@@ -668,9 +653,14 @@ async fn send_track_settings<F, Fut>(
     F: FnOnce(proto::UpdateTrackSettings) -> Fut,
     Fut: std::future::Future<Output = ()>,
 {
-    let _guard = lock.lock().await;
+    let _guard = publication.settings_lock().lock().await;
+    if publication.is_retired() {
+        return;
+    }
     if fec_only
-        && (!flex_fec || (adaptive_stream && publication.requested_fec_protection().is_none()))
+        && (!flex_fec
+            || publication.fec_protection().is_none()
+            || (adaptive_stream && publication.requested_fec_protection().is_none()))
     {
         return;
     }
@@ -708,7 +698,8 @@ fn track_settings(
 mod tests {
     use livekit_protocol as proto;
 
-    use super::fec_track_settings;
+    use parking_lot::Mutex;
+
     use crate::{
         options::{FecProtection, FecProtectionLevel},
         prelude::*,
@@ -767,88 +758,201 @@ mod tests {
         assert!(!super::track_settings(&publication, false, true).disabled);
     }
 
+    /// Runs the production send path and returns the update it sent, if any.
+    async fn sent(
+        publication: &RemoteTrackPublication,
+        adaptive_stream: bool,
+        flex_fec: bool,
+        fec_only: bool,
+    ) -> Option<proto::UpdateTrackSettings> {
+        let sent = Mutex::new(Vec::new());
+        super::send_track_settings(publication, adaptive_stream, flex_fec, fec_only, |update| {
+            sent.lock().push(update);
+            async {}
+        })
+        .await;
+        let mut sent = sent.into_inner();
+        assert!(sent.len() <= 1, "one call sends at most one update");
+        sent.pop()
+    }
+
     /// A blocked FEC send must read a newer quality request when it gets its turn.
     #[tokio::test]
     async fn queued_fec_update_preserves_newer_quality() {
         let publication = video_publication();
         publication.set_default_fec_protection(FecProtection::adaptive());
-        let lock = tokio::sync::Mutex::new(());
-        let guard = lock.lock().await;
-        let pending = super::send_track_settings(
-            &lock,
-            &publication,
-            false,
-            true,
-            true,
-            |update| async move {
-                assert_eq!(update.quality, proto::VideoQuality::Medium as i32);
-                assert_eq!(update.fec, Some(FecProtection::adaptive().into()));
-            },
-        );
+        let guard = publication.settings_lock().lock().await;
+        let pending = sent(&publication, false, true, true);
         tokio::pin!(pending);
         assert!(futures_util::poll!(&mut pending).is_pending());
         publication.set_video_quality(VideoQuality::Medium);
         drop(guard);
-        pending.await;
+        let update = pending.await.expect("the queued update is sent");
+        assert_eq!(update.quality, proto::VideoQuality::Medium as i32);
+        assert_eq!(update.fec, Some(FecProtection::adaptive().into()));
     }
 
     /// The serialization guard remains held until the signal send finishes.
     #[tokio::test]
     async fn settings_sends_do_not_overlap() {
         let publication = video_publication();
-        let lock = tokio::sync::Mutex::new(());
-        super::send_track_settings(&lock, &publication, false, false, false, |update| {
-            let lock = &lock;
+        super::send_track_settings(&publication, false, false, false, |update| {
+            let publication = &publication;
             async move {
-                assert!(lock.try_lock().is_err());
+                assert!(publication.settings_lock().try_lock().is_err());
                 assert!(update.fec.is_none());
             }
         })
         .await;
-        assert!(lock.try_lock().is_ok());
+        assert!(publication.settings_lock().try_lock().is_ok());
     }
 
+    /// Callbacks registered again for the same publication receive clones of it, which must
+    /// share one serializer rather than get a new one per registration.
+    #[tokio::test]
+    async fn re_registered_callbacks_share_the_serializer() {
+        let publication = video_publication();
+        publication.set_fec_protection(FecProtection::fixed(FecProtectionLevel::High));
+        let first_registration = publication.clone();
+        let second_registration = publication.clone();
+        let guard = first_registration.settings_lock().lock().await;
+        let pending = sent(&second_registration, false, true, true);
+        tokio::pin!(pending);
+        assert!(futures_util::poll!(&mut pending).is_pending());
+        drop(guard);
+        assert!(pending.await.is_some());
+    }
+
+    /// A send queued for a publication that a full reconnect or unpublish replaced must not
+    /// overwrite the settings of its replacement.
+    #[tokio::test]
+    async fn queued_send_of_a_retired_publication_is_dropped() {
+        let retired = video_publication();
+        retired.set_fec_protection(FecProtection::fixed(FecProtectionLevel::High));
+        let replacement = video_publication();
+        replacement.set_fec_protection(FecProtection::DISABLED);
+
+        let records = Mutex::new(Vec::new());
+        {
+            let guard = retired.settings_lock().lock().await;
+            let pending = super::send_track_settings(&retired, false, true, true, |update| {
+                records.lock().push(("retired", update.fec));
+                async {}
+            });
+            tokio::pin!(pending);
+            assert!(futures_util::poll!(&mut pending).is_pending());
+
+            super::send_track_settings(&replacement, false, true, true, |update| {
+                records.lock().push(("replacement", update.fec));
+                async {}
+            })
+            .await;
+            retired.retire();
+            drop(guard);
+            pending.await;
+        }
+
+        let records = records.into_inner();
+        assert_eq!(records.len(), 1, "only the replacement sends");
+        assert_eq!(records[0].0, "replacement");
+        assert_eq!(records[0].1, Some(FecProtection::DISABLED.into()));
+    }
+
+    /// A removed publication no longer reports settings changes, even with a quality request
+    /// made without an attached track.
     #[test]
-    fn default_fec_requests_the_high_layer_without_adaptive_stream() {
+    fn retired_publication_clears_settings_handlers() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        let publication = video_publication();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = |calls: &Arc<AtomicUsize>| {
+            let calls = calls.clone();
+            move || {
+                calls.fetch_add(1, Ordering::Relaxed);
+            }
+        };
+        let count = counter(&calls);
+        publication.on_video_quality_changed(move |_, _| count());
+        let count = counter(&calls);
+        publication.on_video_dimensions_changed(move |_, _| count());
+        let count = counter(&calls);
+        publication.on_fec_protection_changed(move |_, _| count());
+
+        publication.set_video_quality(VideoQuality::Medium);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+        publication.retire();
+        publication.set_video_quality(VideoQuality::High);
+        publication.update_video_dimensions(TrackDimension(640, 360));
+        publication.set_fec_protection(FecProtection::DISABLED);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn default_fec_requests_the_high_layer_without_adaptive_stream() {
         let publication = video_publication();
         publication.set_default_fec_protection(FecProtection::adaptive());
 
-        let update = fec_track_settings(&publication, false).unwrap();
+        let update = sent(&publication, false, true, true).await.unwrap();
         assert_eq!(update.fec, Some(FecProtection::adaptive().into()));
         assert_eq!(update.quality, proto::VideoQuality::High as i32);
         assert_eq!((update.width, update.height), (0, 0));
     }
 
     /// With adaptive stream the SFU starts on a low layer; the default must not raise it.
-    #[test]
-    fn default_fec_is_not_sent_with_adaptive_stream() {
+    #[tokio::test]
+    async fn default_fec_is_not_sent_with_adaptive_stream() {
         let publication = video_publication();
         publication.set_default_fec_protection(FecProtection::adaptive());
-        assert!(fec_track_settings(&publication, true).is_none());
+        assert!(sent(&publication, true, true, true).await.is_none());
+        // Other settings changes still go out, without the default protection.
+        let update = sent(&publication, true, true, false).await.unwrap();
+        assert!(update.fec.is_none());
 
         let protection = FecProtection::fixed(FecProtectionLevel::High);
         publication.set_fec_protection(protection);
-        let update = fec_track_settings(&publication, true).unwrap();
+        let update = sent(&publication, true, true, true).await.unwrap();
         assert_eq!(update.fec, Some(protection.into()));
         assert_eq!(update.quality, proto::VideoQuality::Low as i32);
         assert_eq!((update.width, update.height), (0, 0));
     }
 
-    #[test]
-    fn fec_repeats_the_requested_quality() {
+    #[tokio::test]
+    async fn fec_repeats_the_requested_quality() {
         let publication = video_publication();
         publication.set_fec_protection(FecProtection::adaptive());
         publication.set_video_quality(VideoQuality::Medium);
 
         for adaptive_stream in [false, true] {
-            let update = fec_track_settings(&publication, adaptive_stream).unwrap();
+            let update = sent(&publication, adaptive_stream, true, true).await.unwrap();
             assert_eq!(update.quality, proto::VideoQuality::Medium as i32);
             assert_eq!((update.width, update.height), (0, 0));
         }
     }
 
-    #[test]
-    fn fec_without_protection_sends_nothing() {
-        assert!(fec_track_settings(&video_publication(), false).is_none());
+    #[tokio::test]
+    async fn fec_without_protection_sends_nothing() {
+        let publication = video_publication();
+        assert!(sent(&publication, false, true, true).await.is_none());
+        let update = sent(&publication, false, true, false).await.unwrap();
+        assert!(update.fec.is_none());
+    }
+
+    /// Without FlexFEC in the room, FEC-only updates are not sent and other updates carry none.
+    #[tokio::test]
+    async fn flex_fec_disabled_sends_no_protection() {
+        let publication = video_publication();
+        publication.set_default_fec_protection(FecProtection::adaptive());
+        publication.set_fec_protection(FecProtection::fixed(FecProtectionLevel::High));
+
+        for adaptive_stream in [false, true] {
+            assert!(sent(&publication, adaptive_stream, false, true).await.is_none());
+            let update = sent(&publication, adaptive_stream, false, false).await.unwrap();
+            assert!(update.fec.is_none());
+        }
     }
 }
