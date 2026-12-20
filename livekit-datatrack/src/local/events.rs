@@ -31,6 +31,7 @@ pub enum InputEvent {
     UnpublishRequest(UnpublishRequest),
     SfuPublishResponse(SfuPublishResponse),
     SfuUnpublishResponse(SfuUnpublishResponse),
+    SfuDemandUpdate(SfuDemandUpdate),
     /// Republish all tracks.
     ///
     /// This must be sent after a full reconnect in order for existing publications
@@ -47,8 +48,7 @@ pub enum InputEvent {
 pub enum OutputEvent {
     SfuPublishRequest(SfuPublishRequest),
     SfuUnpublishRequest(SfuUnpublishRequest),
-    /// Serialized packets are ready to be sent over the transport.
-    PacketsAvailable(Vec<Bytes>),
+    PacketsAvailable(PacketsAvailable),
 }
 
 // MARK: - Input events
@@ -115,6 +115,18 @@ pub struct SfuUnpublishResponse {
     pub handle: Handle,
 }
 
+/// SFU notification that a track's demand has changed (for dynacast).
+///
+/// Protocol equivalent: [`livekit_protocol::DataTrackDemandUpdate`].
+///
+#[derive(Debug)]
+pub struct SfuDemandUpdate {
+    /// Publisher handle of the track for which demand changed.
+    pub handle: Handle,
+    /// Whether or not the track currently has any subscribers.
+    pub has_subscribers: bool,
+}
+
 // MARK: - Output events
 
 /// Request sent to the SFU to publish a track.
@@ -129,6 +141,18 @@ pub struct SfuPublishRequest {
     pub schema: Option<DataTrackSchemaId>,
     pub frame_encoding: Option<DataTrackFrameEncoding>,
 }
+
+/// Serialized packets for a single frame are ready to be sent over the transport.
+#[derive(Debug)]
+pub struct PacketsAvailable {
+    /// Identifies the track the frame belongs to.
+    pub key: TrackKey,
+    pub packets: Vec<Bytes>,
+}
+
+/// Opaque identifier distinguishing the local tracks packets belong to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TrackKey(pub(super) Handle);
 
 /// Request sent to the SFU to unpublish a track.
 ///

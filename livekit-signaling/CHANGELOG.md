@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.4.2
+
+### Patch Changes
+
+- fix: resume instead of full reconnect when the server moves a participant - [#1820](https://github.com/livekit/rust-sdks/pull/1820) ([@jtestard](https://github.com/jtestard))
+- `Room::prepare_connection` now opens the TCP and TLS connection that the signal WebSocket uses, to the region or URL that the next connect dials. That connect sends its WebSocket upgrade on it at once. One connection is kept per process, for at most 30 s from the prepare. It is not used once the server closed it or sent anything on it, when the connect runs on another Tokio runtime, when the process installed another default crypto provider since, or when a proxy is set. `Room::cancel_prepared_connection` keeps a connection from being kept. A `wss` URL is prepared only when `rustls-tls-native-roots` is the only TLS feature of `livekit-net` and no crate in the build enables the `native-tls` feature of `tokio-tungstenite`. Otherwise the prepare skips a `wss` URL, and the connect is unchanged. The prepared connection uses the SDK's rustls with the platform's native roots (`rustls-native-certs`, which reads `SSL_CERT_FILE`). A connect without a prepared connection is unchanged. `livekit_net::begin_ws_preparation` and `livekit_net::cancel_prepared_ws_connection` are the new entry points in the transport. - [#1815](https://github.com/livekit/rust-sdks/pull/1815) ([@pblazej](https://github.com/pblazej))
+- Send the server time of the last pong on a signal resume, so the server can replay the participant disconnects that the client missed while offline. - [#1804](https://github.com/livekit/rust-sdks/pull/1804) ([@lukasIO](https://github.com/lukasIO))
+- Updated dependencies: livekit-common@0.2.3, livekit-net@0.2.1, livekit-protocol@0.12.0, livekit-token@0.6.2
+
 ## 0.4.1
 
 ### Patch Changes

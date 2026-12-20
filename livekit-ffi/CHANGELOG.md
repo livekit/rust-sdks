@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.19.0
+
+### Minor Changes
+
+- Data track dynacast: with `dynacast` enabled in the room options, when the SFU reports that a local data track has no subscribers, `try_push` drops frames instead of sending them, and the new `has_subscribers` returns false - [#1696](https://github.com/livekit/rust-sdks/pull/1696) ([@ladvoc](https://github.com/ladvoc))
+
+### Patch Changes
+
+- Fix the Dart bindings crashing on 32-bit Android (armeabi-v7a) by passing UniFFI handles as 64-bit integers, which the native library expects. - [#1812](https://github.com/livekit/rust-sdks/pull/1812) ([@hiroshihorie](https://github.com/hiroshihorie))
+- The core-modules `RoomAgentDispatch` record carries the dispatch's `thread_session_channel`. - [#1790](https://github.com/livekit/rust-sdks/pull/1790) ([@theomonnom](https://github.com/theomonnom))
+- fix: resume instead of full reconnect when the server moves a participant - [#1820](https://github.com/livekit/rust-sdks/pull/1820) ([@jtestard](https://github.com/jtestard))
+- Updated dependencies: livekit@0.14.0, livekit-capture@0.3.4, livekit-common@0.2.3, livekit-data-stream@0.3.3, livekit-datatrack@0.4.0, livekit-net@0.2.1, livekit-protocol@0.12.0, livekit-signaling@0.4.2, livekit-telemetry@0.3.3, livekit-token@0.6.2, webrtc-sys@0.4.1
+
 ## 0.18.0
 
 ### Minor Changes

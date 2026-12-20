@@ -271,6 +271,29 @@ const LocalDataTrackIsPublishedResponse = /*@__PURE__*/ proto2.makeMessageType(
 );
 
 /**
+ * Checks if the track may have subscribers. False once the SFU has reported that no
+ * participant subscribes to the track (data track dynacast): pushed frames are then dropped.
+ *
+ * @generated from message livekit.proto.LocalDataTrackHasSubscribersRequest
+ */
+const LocalDataTrackHasSubscribersRequest = /*@__PURE__*/ proto2.makeMessageType(
+  "livekit.proto.LocalDataTrackHasSubscribersRequest",
+  () => [
+    { no: 1, name: "track_handle", kind: "scalar", T: 4 /* ScalarType.UINT64 */, req: true },
+  ],
+);
+
+/**
+ * @generated from message livekit.proto.LocalDataTrackHasSubscribersResponse
+ */
+const LocalDataTrackHasSubscribersResponse = /*@__PURE__*/ proto2.makeMessageType(
+  "livekit.proto.LocalDataTrackHasSubscribersResponse",
+  () => [
+    { no: 1, name: "has_subscribers", kind: "scalar", T: 8 /* ScalarType.BOOL */, req: true },
+  ],
+);
+
+/**
  * Unpublishes the track.
  *
  * @generated from message livekit.proto.LocalDataTrackUnpublishRequest
@@ -640,6 +663,8 @@ exports.LocalDataTrackTryPushRequest = LocalDataTrackTryPushRequest;
 exports.LocalDataTrackTryPushResponse = LocalDataTrackTryPushResponse;
 exports.LocalDataTrackIsPublishedRequest = LocalDataTrackIsPublishedRequest;
 exports.LocalDataTrackIsPublishedResponse = LocalDataTrackIsPublishedResponse;
+exports.LocalDataTrackHasSubscribersRequest = LocalDataTrackHasSubscribersRequest;
+exports.LocalDataTrackHasSubscribersResponse = LocalDataTrackHasSubscribersResponse;
 exports.LocalDataTrackUnpublishRequest = LocalDataTrackUnpublishRequest;
 exports.LocalDataTrackUnpublishResponse = LocalDataTrackUnpublishResponse;
 exports.OwnedRemoteDataTrack = OwnedRemoteDataTrack;

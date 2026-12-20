@@ -924,6 +924,48 @@ pub struct DataPacket {
     /// Set by LiveKit services only. LiveKit Cloud drops packets from other participants that set it.
     #[prost(map = "string, bytes", tag = "19")]
     pub metadata: ::std::collections::HashMap<::prost::alloc::string::String, ::prost::alloc::vec::Vec<u8>>,
+    /// Set exclusively by the SFU when an agent sends a packet "on behalf" of another participant, a
+    /// concept (as of late 2026) exclusively used with data streams / encrypted packets which may contain
+    /// data streams. These fields make it possible to validate (on the client end) that every packet in a
+    /// data stream is being sent consistently by the same participant.
+    ///
+    /// In server protocol versions <= 19:
+    /// - The SFU doesn't know about `data_stream_on_behalf_of_identity` or `data_stream_actual_sender_identity`,
+    ///    so it forwards whatever a client put in them. Receivers must ignore their contents by convention.
+    /// - For a text stream header sent on behalf of another participant, the SFU leaves `participant_identity`
+    ///    as that participant (instead of overwriting it with the agent's identity) and sets `generated` in the
+    ///    data stream header to signify this. Note that a data stream's chunks and trailer still are tagged with
+    ///    the agent's identity by the client.
+    /// - For an encrypted packet, the SFU can't see inside the payload, so `participant_identity` is always
+    ///    overwritten with the agent's identity.
+    ///
+    /// In server protocol versions >= 20:
+    /// - The SFU clears both `data_stream_*` fields on every packet it forwards, replacing anything a
+    ///    client sent, so they're empty unless the packet was sent on behalf of another participant.
+    /// - An agent names the participant it is sending on behalf of in `participant_identity`, or (if
+    ///    `participant_identity` is empty) in `data_stream_on_behalf_of_identity`. Either way the SFU
+    ///    validates it the same way and recomputes both `data_stream_*` fields; if both are set,
+    ///    `participant_identity` wins.
+    /// - If an agent sends a text stream header or encrypted packet on behalf of another participant:
+    ///    - For backwards compatibility, `participant_identity` keeps the same meaning as in protocol <= 19
+    ///      (the other participant for header, the agent for encrypted packets).
+    ///    - The participant it was sent on behalf of is written into `data_stream_on_behalf_of_identity`.
+    ///    - The agent that actually sent it is written into `data_stream_actual_sender_identity` ("" if the
+    ///      agent is hidden).
+    /// - Receivers that read these `data_stream_*` fields should ignore `participant_identity` whenever
+    ///    `data_stream_on_behalf_of_identity` is set, and should:
+    ///    - Check that a stream's chunks and trailer come from the same actual sender as its header.
+    ///    - For encrypted packets, only accept `data_stream_on_behalf_of_identity` after decrypting and
+    ///      confirming the payload is a data stream packet.
+    ///    - Only start relying on these fields once every server node is on protocol >= 20, since they're
+    ///      set on the publisher's node.
+    ///
+    /// The participant this packet was sent on behalf of.
+    #[prost(string, tag = "20")]
+    pub data_stream_on_behalf_of_identity: ::prost::alloc::string::String,
+    /// The participant that actually sent this packet ("" if it is hidden).
+    #[prost(string, tag = "21")]
+    pub data_stream_actual_sender_identity: ::prost::alloc::string::String,
     #[prost(oneof = "data_packet::Value", tags = "2, 3, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 18")]
     pub value: ::core::option::Option<data_packet::Value>,
 }
@@ -5168,6 +5210,9 @@ pub struct Job {
     /// call reads and writes. Empty means the call keeps no durable thread.
     #[prost(string, tag = "15")]
     pub thread_id: ::prost::alloc::string::String,
+    /// The channel of the thread session the dispatched job's call runs on.
+    #[prost(enumeration = "ThreadSessionChannel", tag = "16")]
+    pub thread_session_channel: i32,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct JobState {
@@ -5394,6 +5439,13 @@ pub struct UpdateJobStatus {
     /// set once the agent has connected to the room
     #[prost(message, optional, tag = "4")]
     pub join_timing: ::core::option::Option<JobJoinTiming>,
+    /// The agent thread (an AT_ id) and its channel, once the agent has resolved them; empty when
+    /// the job runs without a thread. Send them on an update that carries the job's actual status
+    /// (for example the JS_RUNNING update): every update sets the job's status.
+    #[prost(string, tag = "5")]
+    pub thread_id: ::prost::alloc::string::String,
+    #[prost(enumeration = "ThreadSessionChannel", tag = "6")]
+    pub thread_session_channel: i32,
 }
 /// Instants of one agent join on the worker host's monotonic clock, in microseconds. The
 /// clock origin is arbitrary, so only differences between these values carry meaning on
@@ -5762,6 +5814,50 @@ impl JobStatus {
         }
     }
 }
+/// The channel a thread session runs on. Servers reject values they don't know, except that JSON
+/// decoding (Twirp, token room configuration) drops an unknown name, which arrives as
+/// TSC_UNSPECIFIED.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum ThreadSessionChannel {
+    TscUnspecified = 0,
+    TscVoice = 1,
+    TscChat = 2,
+    TscPhone = 3,
+    TscSms = 4,
+    TscEmail = 5,
+    TscA2a = 6,
+}
+impl ThreadSessionChannel {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::TscUnspecified => "TSC_UNSPECIFIED",
+            Self::TscVoice => "TSC_VOICE",
+            Self::TscChat => "TSC_CHAT",
+            Self::TscPhone => "TSC_PHONE",
+            Self::TscSms => "TSC_SMS",
+            Self::TscEmail => "TSC_EMAIL",
+            Self::TscA2a => "TSC_A2A",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "TSC_UNSPECIFIED" => Some(Self::TscUnspecified),
+            "TSC_VOICE" => Some(Self::TscVoice),
+            "TSC_CHAT" => Some(Self::TscChat),
+            "TSC_PHONE" => Some(Self::TscPhone),
+            "TSC_SMS" => Some(Self::TscSms),
+            "TSC_EMAIL" => Some(Self::TscEmail),
+            "TSC_A2A" => Some(Self::TscA2a),
+            _ => None,
+        }
+    }
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
 #[repr(i32)]
 pub enum JobStateReason {
@@ -5820,6 +5916,9 @@ pub struct CreateAgentDispatchRequest {
     /// call reads and writes. Empty means the call keeps no durable thread.
     #[prost(string, tag = "7")]
     pub thread_id: ::prost::alloc::string::String,
+    /// The channel of the thread session the dispatched job's call runs on.
+    #[prost(enumeration = "ThreadSessionChannel", tag = "8")]
+    pub thread_session_channel: i32,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct RoomAgentDispatch {
@@ -5838,6 +5937,9 @@ pub struct RoomAgentDispatch {
     /// call reads and writes. Empty means the call keeps no durable thread.
     #[prost(string, tag = "6")]
     pub thread_id: ::prost::alloc::string::String,
+    /// The channel of the thread session the dispatched job's call runs on.
+    #[prost(enumeration = "ThreadSessionChannel", tag = "7")]
+    pub thread_session_channel: i32,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct DeleteAgentDispatchRequest {
@@ -5883,6 +5985,9 @@ pub struct AgentDispatch {
     /// call reads and writes. Empty means the call keeps no durable thread.
     #[prost(string, tag = "9")]
     pub thread_id: ::prost::alloc::string::String,
+    /// The channel of the thread session the dispatched job's call runs on.
+    #[prost(enumeration = "ThreadSessionChannel", tag = "10")]
+    pub thread_session_channel: i32,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct AgentDispatchState {
@@ -7658,6 +7763,10 @@ pub struct SipCallInfo {
     pub provider_info: ::core::option::Option<ProviderInfo>,
     #[prost(string, tag = "28")]
     pub sip_call_id: ::prost::alloc::string::String,
+    /// ID of the agent thread that the call belongs to. The room server reports it
+    /// while the call is active, so it can be empty or change during the call.
+    #[prost(string, tag = "29")]
+    pub thread_id: ::prost::alloc::string::String,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct SipTransferInfo {
@@ -9378,6 +9487,13 @@ pub mod agent_db {
     /// by a client-chosen request_id. Result batches are paced by Credit, so the
     /// server never sends more un-consumed batches than granted. A frame is at
     /// most 16 MiB, both ways.
+    ///
+    /// Compression: an exec, query or batch, or a column batch, whose
+    /// serialization is 1 KiB or more may be sent as `zstd` (CompressedRequest,
+    /// CompressedAnswer), beside its request_id. Decompressed, it is at most
+    /// 16 MiB too. Nothing else is ever compressed. The Hello never is: it
+    /// carries the token, and a compressed secret beside data an attacker
+    /// influences leaks through the frame's length (CRIME).
     #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
     pub struct Wire {
     }
@@ -9387,7 +9503,7 @@ pub mod agent_db {
         pub struct ClientMessage {
             #[prost(uint32, tag = "1")]
             pub request_id: u32,
-            #[prost(oneof = "client_message::Message", tags = "2, 3, 4, 5, 6, 7, 8, 9, 10, 11")]
+            #[prost(oneof = "client_message::Message", tags = "2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 12")]
             pub message: ::core::option::Option<client_message::Message>,
         }
         /// Nested message and enum types in `ClientMessage`.
@@ -9418,13 +9534,21 @@ pub mod agent_db {
                 Credit(super::Credit),
                 #[prost(message, tag = "11")]
                 Ping(super::Ping),
+                /// answers Done
+                #[prost(message, tag = "13")]
+                Watch(super::Watch),
+                /// A CompressedRequest: a zstd frame whose header records the
+                /// decompressed size. A reader checks that size against its limit
+                /// before allocating, decompresses, then parses the CompressedRequest.
+                #[prost(bytes, tag = "12")]
+                Zstd(::prost::alloc::vec::Vec<u8>),
             }
         }
         #[derive(Clone, PartialEq, ::prost::Message)]
         pub struct ServerMessage {
             #[prost(uint32, tag = "1")]
             pub request_id: u32,
-            #[prost(oneof = "server_message::Message", tags = "2, 3, 4, 5, 6, 7, 8")]
+            #[prost(oneof = "server_message::Message", tags = "2, 3, 4, 5, 6, 7, 8, 10")]
             pub message: ::core::option::Option<server_message::Message>,
         }
         /// Nested message and enum types in `ServerMessage`.
@@ -9445,7 +9569,36 @@ pub mod agent_db {
                 Error(super::Error),
                 #[prost(message, tag = "8")]
                 Pong(super::Pong),
+                /// A CompressedAnswer: a zstd frame whose header records the
+                /// decompressed size. A reader checks that size against its limit
+                /// before allocating, decompresses, then parses the CompressedAnswer.
+                #[prost(bytes, tag = "10")]
+                Zstd(::prost::alloc::vec::Vec<u8>),
             }
+        }
+        /// What ClientMessage.zstd decompresses to.
+        #[derive(Clone, PartialEq, ::prost::Message)]
+        pub struct CompressedRequest {
+            #[prost(oneof = "compressed_request::Message", tags = "1, 2, 3")]
+            pub message: ::core::option::Option<compressed_request::Message>,
+        }
+        /// Nested message and enum types in `CompressedRequest`.
+        pub mod compressed_request {
+            #[derive(Clone, PartialEq, ::prost::Oneof)]
+            pub enum Message {
+                #[prost(message, tag = "1")]
+                Exec(super::Statement),
+                #[prost(message, tag = "2")]
+                Query(super::Statement),
+                #[prost(message, tag = "3")]
+                Batch(super::Batch),
+            }
+        }
+        /// What ServerMessage.zstd decompresses to.
+        #[derive(Clone, PartialEq, ::prost::Message)]
+        pub struct CompressedAnswer {
+            #[prost(message, optional, tag = "1")]
+            pub column_batch: ::core::option::Option<ColumnBatch>,
         }
         /// SQLite's five storage classes.
         #[derive(Clone, PartialEq, ::prost::Message)]
@@ -9504,6 +9657,19 @@ pub mod agent_db {
         }
         #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
         pub struct Cancel {
+        }
+        /// Waits until the database's tip passes `after`, or until timeout_ms
+        /// passes (the server clamps it), then answers Done with the tip then: a
+        /// tip still at `after` means the wait timed out. Only a signal that
+        /// something changed: read to learn what. A wait ended early by a move
+        /// of the database answers its Error, and the client watches again on
+        /// its next socket from the last tip it saw, so nothing is missed.
+        #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+        pub struct Watch {
+            #[prost(int64, tag = "1")]
+            pub after: i64,
+            #[prost(uint32, tag = "2")]
+            pub timeout_ms: u32,
         }
         #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
         pub struct Credit {
