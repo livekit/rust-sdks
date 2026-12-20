@@ -87,6 +87,22 @@ pub struct RemoteTrackPublication {
     remote: Arc<RemoteInner>,
 }
 
+/// Non-owning handle to a [`RemoteTrackPublication`], for tasks that must not keep it alive.
+#[derive(Clone)]
+pub(crate) struct WeakRemoteTrackPublication {
+    inner: std::sync::Weak<TrackPublicationInner>,
+    remote: std::sync::Weak<RemoteInner>,
+}
+
+impl WeakRemoteTrackPublication {
+    pub(crate) fn upgrade(&self) -> Option<RemoteTrackPublication> {
+        Some(RemoteTrackPublication {
+            inner: self.inner.upgrade()?,
+            remote: self.remote.upgrade()?,
+        })
+    }
+}
+
 impl Debug for RemoteTrackPublication {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RemoteTrackPublication")
@@ -126,6 +142,13 @@ impl RemoteTrackPublication {
                 settings_lock: tokio::sync::Mutex::new(()),
                 retired: AtomicBool::new(false),
             }),
+        }
+    }
+
+    pub(crate) fn downgrade(&self) -> WeakRemoteTrackPublication {
+        WeakRemoteTrackPublication {
+            inner: Arc::downgrade(&self.inner),
+            remote: Arc::downgrade(&self.remote),
         }
     }
 

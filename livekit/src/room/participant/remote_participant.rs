@@ -471,15 +471,24 @@ impl RemoteParticipant {
             }
         });
 
-        // Every settings update takes the publication's settings lock, which outlives this
-        // registration. Read the publication only after acquiring it, so a queued FEC update
-        // cannot replay stale subscription state.
+        // One task per registration sends the settings of this publication, so updates go out in
+        // order and always carry the latest state. Changes only bump a counter in a `watch`
+        // channel: several quick changes collapse into one send, and an update that only changes
+        // FEC stays FEC-only unless a full update was requested as well. The task holds the
+        // publication weakly and exits when the handlers, which own the sender, are cleared by
+        // `retire`, or when the publication is dropped.
         let send_settings = {
             let rtc_engine = self.inner.rtc_engine.clone();
             let adaptive_stream = self.remote.adaptive_stream;
-            move |publication: RemoteTrackPublication, fec_only: bool| {
-                let rtc_engine = rtc_engine.clone();
-                tokio::spawn(async move {
+            let (changes, mut changed) = tokio::sync::watch::channel((0u64, 0u64));
+            let weak = publication.downgrade();
+            tokio::spawn(async move {
+                let mut handled_full = 0;
+                while changed.changed().await.is_ok() {
+                    let (full, _) = *changed.borrow_and_update();
+                    let fec_only = full == handled_full;
+                    handled_full = full;
+                    let Some(publication) = weak.upgrade() else { return };
                     send_track_settings(
                         &publication,
                         adaptive_stream,
@@ -492,6 +501,16 @@ impl RemoteParticipant {
                         },
                     )
                     .await;
+                }
+            });
+            let changes = Arc::new(changes);
+            move |_: RemoteTrackPublication, fec_only: bool| {
+                changes.send_modify(|(full, fec)| {
+                    if fec_only {
+                        *fec += 1;
+                    } else {
+                        *full += 1;
+                    }
                 });
             }
         };

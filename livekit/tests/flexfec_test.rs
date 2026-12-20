@@ -470,18 +470,21 @@ async fn subscriber_latest_protection_wins() -> Result<()> {
     let _noise = publish_noise(&pub_room, false, Some(FecProtection::DISABLED)).await?;
     let (track, publication) = wait_subscribed(&mut sub_events).await?;
 
+    // Repairs only reach their full rate once the subscription has warmed up.
+    inbound_fec_ratio("subscriber, default adaptive (warm-up)", &track).await?;
+
     let high = FecProtection::fixed(FecProtectionLevel::High);
     for protection in [FecProtection::DISABLED, high, FecProtection::DISABLED, high] {
         publication.set_fec_protection(protection);
     }
     let fixed = inbound_fec_ratio("subscriber, last request fixed HIGH", &track).await?;
-    assert!(fixed >= 0.2, "the last request, fixed HIGH, is in effect");
+    assert!(fixed >= 0.2, "the last request, fixed HIGH, is in effect (ratio {fixed:.3})");
 
     for protection in [high, FecProtection::DISABLED, high, FecProtection::DISABLED] {
         publication.set_fec_protection(protection);
     }
     let disabled = inbound_fec_ratio("subscriber, last request disabled", &track).await?;
-    assert_eq!(disabled, 0.0, "the last request, disabled, is in effect");
+    assert_eq!(disabled, 0.0, "the last request, disabled, is in effect (ratio {disabled:.3})");
     Ok(())
 }
 
