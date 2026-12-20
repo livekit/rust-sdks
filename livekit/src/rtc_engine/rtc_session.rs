@@ -46,7 +46,7 @@ use super::{rtc_events, EngineError, EngineOptions, EngineResult, SimulateScenar
 use crate::{
     e2ee::EncryptionType,
     id::ParticipantSid,
-    options::TrackPublishOptions,
+    options::{FecProtection, TrackPublishOptions},
     prelude::TrackKind,
     room::{
         e2ee::manager::E2eeManager,
@@ -587,6 +587,7 @@ impl RtcSession {
         let early_publisher = if use_single_pc {
             Self::create_early_publisher(
                 &options.rtc_config,
+                options.flex_fec,
                 &emitter,
                 e2ee_manager.as_ref().map_or(EncryptionType::None, |e2ee| e2ee.encryption_type()),
                 publish_tracks,
@@ -827,6 +828,7 @@ impl RtcSession {
     /// negotiates normally after joining.
     async fn create_early_publisher(
         rtc_config: &RtcConfiguration,
+        flex_fec: bool,
         emitter: &mpsc::UnboundedSender<SessionEvent>,
         encryption_type: EncryptionType,
         publish_tracks: &[(LocalTrack, TrackPublishOptions)],
@@ -841,14 +843,15 @@ impl RtcSession {
             // Negotiated channels are replaced after joining if the server turns out not to
             // support them.
             let data_channels = Self::create_data_channels(&pc, emitter, true)?;
-            Self::add_recv_media_sections(&pc.peer_connection(), 3, 3)?;
+            Self::add_recv_media_sections(&pc.peer_connection(), 3, 3, flex_fec)?;
 
             // The offer must carry a media section for every track sent with the join.
             let mut add_track_requests = Vec::with_capacity(publish_tracks.len());
             for (track, options) in publish_tracks {
                 let (request, encodings) = prepare_publish(track, options, encryption_type, None);
                 let transceiver =
-                    SessionInner::create_sender_for_pc(&pc, track, options, encodings).await?;
+                    SessionInner::create_sender_for_pc(&pc, track, options, encodings, flex_fec)
+                        .await?;
                 track.set_transceiver(Some(transceiver));
                 add_track_requests.push(request);
             }
@@ -927,6 +930,7 @@ impl RtcSession {
         pc: &PeerConnection,
         audio_count: u32,
         video_count: u32,
+        flex_fec: bool,
     ) -> EngineResult<()> {
         let recvonly_init = RtpTransceiverInit {
             direction: RtpTransceiverDirection::RecvOnly,
@@ -938,7 +942,11 @@ impl RtcSession {
             pc.add_transceiver_for_media(MediaType::Audio, recvonly_init.clone())?;
         }
         for _ in 0..video_count {
-            pc.add_transceiver_for_media(MediaType::Video, recvonly_init.clone())?;
+            let transceiver =
+                pc.add_transceiver_for_media(MediaType::Video, recvonly_init.clone())?;
+            if !flex_fec {
+                exclude_flexfec_from_receiver(&transceiver);
+            }
         }
         Ok(())
     }
@@ -1630,7 +1638,7 @@ impl SessionInner {
                     .subscriber_pc
                     .as_ref()
                     .unwrap()
-                    .create_anwser(offer_sdp, AnswerOptions::default())
+                    .create_anwser(offer_sdp, AnswerOptions::default(), self.options.flex_fec)
                     .await?;
 
                 self.signal_client
@@ -1816,6 +1824,7 @@ impl SessionInner {
             &self.publisher_pc.peer_connection(),
             req.num_audios,
             req.num_videos,
+            self.options.flex_fec,
         )?;
 
         // Trigger renegotiation
@@ -2244,7 +2253,14 @@ impl SessionInner {
         options: TrackPublishOptions,
         encodings: Vec<RtpEncodingParameters>,
     ) -> EngineResult<RtpTransceiver> {
-        Self::create_sender_for_pc(&self.publisher_pc, &track, &options, encodings).await
+        Self::create_sender_for_pc(
+            &self.publisher_pc,
+            &track,
+            &options,
+            encodings,
+            self.options.flex_fec,
+        )
+        .await
     }
 
     /// Also used before the session exists, to add join-time tracks to the initial offer.
@@ -2253,6 +2269,7 @@ impl SessionInner {
         track: &LocalTrack,
         options: &TrackPublishOptions,
         encodings: Vec<RtpEncodingParameters>,
+        flex_fec: bool,
     ) -> EngineResult<RtpTransceiver> {
         // If video track, derive "ultimate" bitrate from encodings and stash it for offer munging.
         // Must be done before encodings is moved into RtpTransceiverInit.
@@ -2309,7 +2326,7 @@ impl SessionInner {
                         }
                     }
                     partial_matched.push(codec);
-                } else if is_retained_auxiliary_codec(&mime_type, is_simulcast) {
+                } else if is_retained_auxiliary_codec(&mime_type, is_simulcast, flex_fec) {
                     retained_codecs.push(codec);
                 } else if is_producible(&mime_type) {
                     producible_codecs.push(codec);
@@ -2326,16 +2343,21 @@ impl SessionInner {
 
             // libwebrtc's codec preference matching drops any codec missing
             // from the list and never re-adds flexfec. Retain rtx and, for
-            // single-layer senders, flexfec-03 so retransmissions and FEC
-            // negotiate. How much FEC is sent is set per track through
-            // RtpParameters::fec_protection.
+            // single-layer senders of a room with FlexFEC, flexfec-03 so
+            // retransmissions and FEC negotiate. How much FEC is sent is set
+            // per track through RtpParameters::fec_protection.
             matched.append(&mut retained_codecs);
 
             transceiver.set_codec_preferences(matched)?;
         }
 
         // Before the transceiver can be negotiated, so no frame is sent without these settings.
-        configure_sender(track, options, &transceiver.sender());
+        if flex_fec {
+            configure_sender(track, options, &transceiver.sender());
+        } else {
+            let options = TrackPublishOptions { fec: FecProtection::DISABLED, ..options.clone() };
+            configure_sender(track, &options, &transceiver.sender());
+        }
 
         Ok(transceiver)
     }
@@ -3190,14 +3212,34 @@ fn uses_negotiated_data_channels(
 
 /// Whether a non-media video codec (lowercase MIME type) stays in a sender's codec preferences.
 ///
-/// `rtx` is always kept. `flexfec-03` is kept only for single-layer senders: libwebrtc allocates
-/// no FlexFEC SSRC for simulcast, and builds without the fix for livekit/libwebrtc#351 abort on
-/// an RTCP stats lookup when such a sender negotiates FlexFEC.
-fn is_retained_auxiliary_codec(mime_type: &str, is_simulcast: bool) -> bool {
+/// `rtx` is always kept. `flexfec-03` is kept only when the room enables FlexFEC and only for
+/// single-layer senders: libwebrtc allocates no FlexFEC SSRC for simulcast, and builds without the
+/// fix for livekit/libwebrtc#351 abort on an RTCP stats lookup when such a sender negotiates
+/// FlexFEC.
+fn is_retained_auxiliary_codec(mime_type: &str, is_simulcast: bool, flex_fec: bool) -> bool {
     match mime_type {
         "video/rtx" => true,
-        "video/flexfec-03" => !is_simulcast,
+        "video/flexfec-03" => flex_fec && !is_simulcast,
         _ => false,
+    }
+}
+
+/// Keeps `flexfec-03` out of the recvonly video section a single PC offer adds, for rooms without
+/// FlexFEC.
+///
+/// Such a transceiver has no earlier preferences or negotiation, so the factory order is the order
+/// its offer would use anyway. Answers drop FlexFEC from the SDP instead (see
+/// `PeerTransport::create_anwser`), which keeps the order negotiated from the offer.
+fn exclude_flexfec_from_receiver(transceiver: &RtpTransceiver) {
+    let codecs = LkRuntime::instance()
+        .pc_factory()
+        .get_rtp_receiver_capabilities(MediaType::Video)
+        .codecs
+        .into_iter()
+        .filter(|codec| !codec.mime_type.eq_ignore_ascii_case("video/flexfec-03"))
+        .collect();
+    if let Err(err) = transceiver.set_codec_preferences(codecs) {
+        log::warn!("failed to exclude flexfec-03 from a video receiver: {err:?}");
     }
 }
 
@@ -3217,11 +3259,12 @@ mod tests {
 
     #[test]
     fn simulcast_senders_do_not_offer_flexfec() {
-        assert!(is_retained_auxiliary_codec("video/flexfec-03", false));
-        assert!(!is_retained_auxiliary_codec("video/flexfec-03", true));
-        assert!(is_retained_auxiliary_codec("video/rtx", false));
-        assert!(is_retained_auxiliary_codec("video/rtx", true));
-        assert!(!is_retained_auxiliary_codec("video/red", false));
+        assert!(is_retained_auxiliary_codec("video/flexfec-03", false, true));
+        assert!(!is_retained_auxiliary_codec("video/flexfec-03", true, true));
+        assert!(!is_retained_auxiliary_codec("video/flexfec-03", false, false));
+        assert!(is_retained_auxiliary_codec("video/rtx", false, true));
+        assert!(is_retained_auxiliary_codec("video/rtx", true, true));
+        assert!(!is_retained_auxiliary_codec("video/red", false, true));
     }
 
     /// The server picks negotiated data channels from the protocol the client advertised, so a

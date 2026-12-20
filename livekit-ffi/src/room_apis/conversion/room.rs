@@ -325,6 +325,7 @@ impl From<proto::RoomOptions> for RoomOptions {
         options.connect_timeout =
             value.connect_timeout_ms.map(Duration::from_millis).unwrap_or(options.connect_timeout);
         options.sdk_options.other_sdks = value.other_sdks;
+        options.flex_fec = value.flex_fec.unwrap_or(options.flex_fec);
         if let Some(data_stream) = value.data_stream {
             let mut data_stream_options = RoomDataStreamOptions::default();
             if let Some(max_payload_byte_length) = data_stream.max_payload_byte_length {
@@ -454,6 +455,14 @@ mod tests {
     }
 
     #[test]
+    fn flex_fec_defaults_to_enabled() {
+        assert!(RoomOptions::from(proto::RoomOptions::default()).flex_fec);
+        let disabled =
+            RoomOptions::from(proto::RoomOptions { flex_fec: Some(false), ..Default::default() });
+        assert!(!disabled.flex_fec);
+    }
+
+    #[test]
     fn video_encoder_defaults_to_auto() {
         let options = TrackPublishOptions::from(proto::TrackPublishOptions::default());
 
@@ -481,9 +490,9 @@ mod tests {
     }
 
     #[test]
-    fn fec_defaults_to_disabled() {
+    fn fec_defaults_to_adaptive() {
         let options = TrackPublishOptions::from(proto::TrackPublishOptions::default());
-        assert_eq!(options.fec, FecProtection::DISABLED);
+        assert_eq!(options.fec, FecProtection::adaptive());
 
         let empty = FecProtection::from(proto::FecProtection::default());
         assert_eq!(empty, FecProtection::DISABLED);
