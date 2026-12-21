@@ -196,11 +196,17 @@ static EXPORTING: AtomicBool = AtomicBool::new(false);
 
 /// Lets the rooms go when the upload task ends, also when it is aborted or its runtime shuts
 /// down: no record leaves after that.
-struct TaskEnd(Weak<Started>);
+struct TaskEnd {
+    started: Weak<Started>,
+    /// Keeps the commands of the exporter open while the task runs. A drop of the handle stops
+    /// the task and then lets the last other handle go: an exporter that saw the second first,
+    /// in the middle of a poll, would drain, with a last upload.
+    _pipeline: Telemetry,
+}
 
 impl Drop for TaskEnd {
     fn drop(&mut self) {
-        if let Some(started) = self.0.upgrade() {
+        if let Some(started) = self.started.upgrade() {
             started.rooms.release();
         }
     }
@@ -296,7 +302,8 @@ fn start_with(
     let started = Arc::new(Started { telemetry, rooms });
     // The thread waits for this, so the send fails only if the thread is gone: then the
     // exporter and the guard drop here, and the pipeline retires as at the end of its task.
-    let _ = deliver.send((exporter, TaskEnd(Arc::downgrade(&started))));
+    let ended = TaskEnd { started: Arc::downgrade(&started), _pipeline: started.telemetry.clone() };
+    let _ = deliver.send((exporter, ended));
     *STARTED.lock().unwrap_or_else(|e| e.into_inner()) = Some(started.clone());
     Ok(TelemetryHandle {
         started,
@@ -361,8 +368,10 @@ impl Runner {
             let ended = runtime.block_on(async move {
                 let (exporter, ended) = delivered.await.ok()?;
                 tokio::select! {
-                    () = exporter.run() => {}
+                    // A stop wins over an upload that is due at the same time.
+                    biased;
                     _ = stopping => {}
+                    () = exporter.run() => {}
                 }
                 Some(ended)
             });
@@ -774,6 +783,16 @@ pub(crate) mod tests {
         }
     }
 
+    /// A token that grants uploads, so that the records of its room leave.
+    fn uploading_token() -> String {
+        let mut grants = livekit_token::ObservabilityGrants::default();
+        grants.write = true;
+        livekit_token::AccessToken::with_api_key("key", "secret")
+            .with_observability_grants(grants)
+            .to_jwt()
+            .expect("token")
+    }
+
     /// Whether every thread that telemetry started ended: a keeper ends after the threads that
     /// it owns.
     fn threads_ended() -> bool {
@@ -1026,14 +1045,7 @@ pub(crate) mod tests {
             let telemetry = start_with(TelemetryOptions::default(), config).expect("start");
             let exporter = telemetry.transport_probe.clone();
             let bound = telemetry.started.telemetry.shutdown_bound() + JOIN_GRACE;
-            // A token that grants the upload, so the record leaves.
-            let mut grants = livekit_token::ObservabilityGrants::default();
-            grants.write = true;
-            let token = livekit_token::AccessToken::with_api_key("key", "secret")
-                .with_observability_grants(grants)
-                .to_jwt()
-                .expect("token");
-            RoomTelemetry::new("wss://a.livekit.cloud", &token)
+            RoomTelemetry::new("wss://a.livekit.cloud", &uploading_token())
                 .disconnected(proto::DisconnectReason::ClientInitiated);
 
             let began = std::time::Instant::now();
@@ -1054,6 +1066,46 @@ pub(crate) mod tests {
             assert!(exporter.upgrade().is_none(), "the thread dropped the exporter");
             let restarted = start(TelemetryOptions::default()).expect("start once the poll ended");
             block_on(restarted.shutdown());
+        });
+
+        // A dropped handle stops its task without the last upload, and so does a shutdown that
+        // gets no thread for its wait. An open connect holds every upload but that of a drain,
+        // so a request reaches the transport only from a drain: a shutdown sends the record that
+        // waits, and the other two stops do not. Their keepers join the threads by themselves.
+        // A drain after those two needs an exporter in the middle of a poll, so they repeat.
+        on_a_thread("the last upload of each stop", || {
+            let token = uploading_token();
+            let stops = [("shutdown", 1), ("drop", 25), ("shutdown without a thread", 25)];
+            for stop in
+                stops.into_iter().flat_map(|(stop, rounds)| std::iter::repeat_n(stop, rounds))
+            {
+                wait_until("the threads of the earlier pipelines did not end", threads_ended);
+                let (entered, polled) = std::sync::mpsc::channel();
+                let (release, released) = std::sync::mpsc::channel();
+                // A poll returns at once.
+                drop(release);
+                let quick =
+                    Blocking { entered: Mutex::new(entered), released: Mutex::new(released) };
+                TRANSPORT.set(Some(Arc::new(quick)));
+                let config = TelemetryConfig { export_timeout_ms: 1000, ..Default::default() };
+                let telemetry = start_with(TelemetryOptions::default(), config).expect("start");
+                let connecting = RoomTelemetry::new("wss://a.livekit.cloud", &token);
+                let connect = connecting.connect_span();
+                RoomTelemetry::new("wss://a.livekit.cloud", &token)
+                    .disconnected(proto::DisconnectReason::ClientInitiated);
+                match stop {
+                    "shutdown" => block_on(telemetry.shutdown()),
+                    "drop" => drop(telemetry),
+                    _ => {
+                        THREADS_LEFT.set(Some(0));
+                        block_on(telemetry.shutdown());
+                        THREADS_LEFT.set(None);
+                    }
+                }
+                wait_until("the keeper joined the thread of the stopped task", threads_ended);
+                assert_eq!(polled.try_recv().is_ok(), stop == "shutdown", "uploaded at {stop}");
+                drop(connect);
+            }
         });
 
         // An opt-out that another caller makes through the core, while the runtime of `start`
