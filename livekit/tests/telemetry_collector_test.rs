@@ -69,6 +69,8 @@ const REFUSING: &str = "collector-refusing.livekit.cloud";
 const SILENT: &str = "collector-silent.livekit.cloud";
 /// A LiveKit Cloud project whose signal server is unavailable: every join fails with a 503.
 const UNAVAILABLE: &str = "collector-unavailable.livekit.cloud";
+/// Like [`UNAVAILABLE`] for the first join, and like [`SILENT`] from then on.
+const HALTING: &str = "collector-halting.livekit.cloud";
 /// Like [`REFUSING`], but its collector never answers an upload.
 const STALLING: &str = "collector-stalling.livekit.cloud";
 /// A LiveKit Cloud project that the LiveKit server of the end-to-end tests stands in for.
@@ -123,11 +125,13 @@ impl Upload {
 #[derive(Default)]
 struct Servers {
     uploads: Mutex<Vec<Upload>>,
-    /// A join reached the signal server of [`SILENT`].
+    /// A join reached a signal server that never answers.
     dialed: tokio::sync::Notify,
     /// The joins that reached the signal server of [`FLAKY`].
     #[cfg(feature = "__lk-e2e-test")]
     flaky_dials: AtomicUsize,
+    /// The joins that reached the signal server of [`HALTING`].
+    halting_dials: AtomicUsize,
     /// An upload reached the collector of [`STALLING`].
     stalled: tokio::sync::Notify,
     /// The uploads that reached the collector of [`STALLING`], and those that were dropped.
@@ -141,6 +145,9 @@ impl Servers {
         #[cfg(feature = "__lk-e2e-test")]
         if url.contains(FLAKY) {
             return self.flaky_dials.load(Ordering::SeqCst) < 2;
+        }
+        if url.contains(HALTING) {
+            return self.halting_dials.load(Ordering::SeqCst) < 2;
         }
         url.contains(UNAVAILABLE)
     }
@@ -219,7 +226,9 @@ impl WsClient for Servers {
         headers: Vec<Header>,
         timeout_ms: u64,
     ) -> Result<WsConnectResult, TransportError> {
-        if url.starts_with(&format!("wss://{SILENT}/")) {
+        let halting = url.starts_with(&format!("wss://{HALTING}/"))
+            && self.halting_dials.fetch_add(1, Ordering::SeqCst) > 0;
+        if halting || url.starts_with(&format!("wss://{SILENT}/")) {
             self.dialed.notify_one();
             return std::future::pending().await;
         }
@@ -526,6 +535,37 @@ async fn each_attempt_of_a_join_that_retries_reports_a_span_of_its_own() {
     assert_unavailable(first, 1);
     assert_unavailable(second, 2);
     assert_ne!(first.span_id, second.span_id);
+    assert_eq!(first.trace_id, second.trace_id, "one room, one trace");
+    assert!(first.end_time_unix_nano <= second.start_time_unix_nano, "one after the other");
+}
+
+/// A join whose retry is dropped while it waits for the server. The first attempt keeps its
+/// error, and the second ends `cancelled`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_join_dropped_in_its_retry_keeps_the_error_of_the_first_attempt() {
+    let _pipeline = PIPELINE.lock().await;
+    let servers = servers();
+    let telemetry = telemetry::start(TelemetryOptions::default()).expect("start");
+    let halting = token("key", "secret", "room", "halting");
+
+    let mut options = RoomOptions::default();
+    options.join_retries = 1;
+    let url = format!("wss://{HALTING}");
+    tokio::select! {
+        joined = Room::connect(&url, &halting, options) => {
+            panic!("the retry got an answer: {:?}", joined.err())
+        }
+        // The application gives up on the join, which the select drops.
+        () = bounded("the dial of the retry", servers.dialed.notified()) => {}
+    }
+
+    let uploads = collected(telemetry).await;
+    assert_destinations(&uploads, &[(HALTING, &halting)], &[MARKER]);
+    let spans = spans(&uploads, HALTING);
+    let [first, second] = connects(&spans)[..] else { panic!("one span per attempt") };
+    assert_unavailable(first, 1);
+    assert_eq!(int(&second.attributes, "lk.connect.attempt"), Some(2));
+    assert_cancelled(second);
     assert_eq!(first.trace_id, second.trace_id, "one room, one trace");
     assert!(first.end_time_unix_nano <= second.start_time_unix_nano, "one after the other");
 }
