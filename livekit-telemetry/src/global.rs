@@ -267,22 +267,48 @@ fn erase_refused_storage(storage_dir: Option<&str>) {
 /// erasure stays registered for the next opt-out. This bridge helper keeps admission outside
 /// cache construction and uses the same configured-directory policy as [`install`].
 ///
-/// An admitted `storage_dir` is registered for later opt-outs, as [`install`] registers it, so
-/// one that comes after the configuration failed still erases it. The slot is read under the
-/// lifecycle lock: while another pipeline is installed, the configuration never owned the
-/// directory, and nothing is registered.
+/// [`admit_failed_configuration`] also tells an admitted configuration from one that found
+/// another pipeline installed.
 #[doc(hidden)]
 pub fn refuse_configuration(storage_dir: Option<&str>) -> bool {
+    admit_failed_configuration(storage_dir) == FailedConfiguration::Disabled
+}
+
+/// What [`admit_failed_configuration`] did with the storage directory of a configuration that
+/// failed before it built a pipeline.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailedConfiguration {
+    /// The process is opted out. The directory is erased now. What could not be erased stays
+    /// registered, and the next [`disable`] erases it.
+    Disabled,
+    /// No pipeline is installed. The directory is registered, as [`install`] registers it, so
+    /// a later [`disable`] erases it.
+    Admitted,
+    /// Another pipeline is installed. The configuration never owned the directory, and nothing
+    /// is registered.
+    Occupied,
+}
+
+/// Handle a configuration that failed before it built a pipeline, for example without an HTTP
+/// client, and say which of the three cases of [`FailedConfiguration`] applied. The opt-out and
+/// the slot are read under the lifecycle lock, so a pipeline that another caller installs at
+/// the same time is either seen here or installed after the directory was registered.
+#[doc(hidden)]
+pub fn admit_failed_configuration(storage_dir: Option<&str>) -> FailedConfiguration {
     let lifecycle = lifecycle();
     if !is_disabled() {
-        if let Some(dir) = storage_dir.filter(|_| current().is_none()) {
+        if current().is_some() {
+            return FailedConfiguration::Occupied;
+        }
+        if let Some(dir) = storage_dir {
             GENERATIONS.lock().unwrap_or_else(|e| e.into_inner()).stored.insert(PathBuf::from(dir));
         }
-        return false;
+        return FailedConfiguration::Admitted;
     }
     drop(lifecycle);
     erase_refused_storage(storage_dir);
-    true
+    FailedConfiguration::Disabled
 }
 
 /// Stop the instruments and remove the process pipeline; the caller shuts it down. With
@@ -880,7 +906,8 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let batch = dir.join("00000000000000000001-000001-1-l.otlp");
         fs::write(&batch, b"from an earlier launch").unwrap();
-        assert!(!refuse_configuration(Some(&dir.to_string_lossy())), "admitted");
+        let admitted = admit_failed_configuration(Some(&dir.to_string_lossy()));
+        assert_eq!(admitted, FailedConfiguration::Admitted);
         let erased = disable().await;
         let left = batch.exists();
         reset_for_test();
@@ -900,6 +927,8 @@ mod tests {
         fs::write(&kept, b"not telemetry").unwrap();
         let (owner, owner_exporter) = Telemetry::new(test_config(), FakeTransport::scripted([]));
         assert!(install(owner, Vec::new()).is_none());
+        let occupied = admit_failed_configuration(Some(&dir.to_string_lossy()));
+        assert_eq!(occupied, FailedConfiguration::Occupied);
         assert!(!refuse_configuration(Some(&dir.to_string_lossy())), "not opted out");
         // The opt-out would wait for an exporter that is held but never runs.
         drop(owner_exporter);

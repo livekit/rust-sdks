@@ -72,7 +72,7 @@ use std::{
 };
 
 use livekit_telemetry::{
-    global::{self, NotInstalled, TelemetryInstrument},
+    global::{self, FailedConfiguration, NotInstalled, TelemetryInstrument},
     Exporter, NetTransport, Sdk, Telemetry, TelemetryConfig, TelemetryResource, TelemetryTransport,
 };
 use thiserror::Error;
@@ -89,13 +89,17 @@ pub struct TelemetryOptions {
     /// telemetry deletes the files in it that are not its batches, and [`disable`] deletes
     /// every file in it.
     ///
-    /// A start owns the directory from the moment it finds no other pipeline running, also if
-    /// it fails after that. A start that fails with [`StartError::NoHttpClient`] or
-    /// [`StartError::NoRuntime`] does not open the directory, but a later [`disable`] in this
-    /// process still deletes its files. A start that fails with
-    /// [`StartError::AlreadyStarted`] found the slot occupied, by another pipeline or by the
-    /// upload task of the previous one, and never owns the directory. After [`disable`], a start
-    /// deletes the files at once and fails with [`StartError::Disabled`].
+    /// A start owns the directory once it finds no other pipeline installed, also if it fails
+    /// after that:
+    ///
+    /// - A start that fails with [`StartError::NoHttpClient`] or [`StartError::NoRuntime`] does
+    ///   not open the directory, but a later [`disable`] in this process deletes its files.
+    /// - A start that fails with [`StartError::AlreadyStarted`] found the slot occupied, by
+    ///   another pipeline or by the upload task of the previous one. It never owns the
+    ///   directory, and no later [`disable`] deletes its files. That includes a start that
+    ///   lacked a prerequisite while another pipeline took the slot.
+    /// - After [`disable`], a start deletes the files and fails with [`StartError::Disabled`].
+    ///   A file that it could not delete stays known, and the next [`disable`] deletes it.
     ///
     /// Defaults to `None`: such batches stay in memory and end with the process.
     pub storage_dir: Option<String>,
@@ -106,7 +110,8 @@ pub struct TelemetryOptions {
 #[non_exhaustive]
 pub enum StartError {
     /// Telemetry already runs in this process, or the upload task of the previous
-    /// [`TelemetryHandle`] has not stopped yet.
+    /// [`TelemetryHandle`] has not stopped yet. Also reported when a prerequisite was missing
+    /// and another pipeline took the slot meanwhile.
     #[error("telemetry is already started")]
     AlreadyStarted,
     /// [`disable`] opted this process out.
@@ -237,13 +242,11 @@ fn start_with(
     // A start that fails from here on still names a directory that an earlier launch can have
     // left batches in. The core reads the slot again under its lock: an opt-out that came
     // meanwhile erases the directory now, a vacant slot keeps it known to the next opt-out, and
-    // a pipeline that took the slot meanwhile keeps it out.
-    let unstartable = |error: StartError| {
-        if global::refuse_configuration(storage_dir) {
-            StartError::Disabled
-        } else {
-            error
-        }
+    // a pipeline that took the slot meanwhile keeps it out, as for any start that it rejects.
+    let unstartable = |error: StartError| match global::admit_failed_configuration(storage_dir) {
+        FailedConfiguration::Disabled => StartError::Disabled,
+        FailedConfiguration::Admitted => error,
+        FailedConfiguration::Occupied => StartError::AlreadyStarted,
     };
     let transport =
         NetTransport::from_registry().ok_or_else(|| unstartable(StartError::NoHttpClient))?;
@@ -821,6 +824,30 @@ mod tests {
         assert!(global::uninstall_if_current(&rival).is_some(), "the rival stays installed");
         drop(rival_exporter);
 
+        // No thread starts for the upload task, and a pipeline that another caller installs
+        // meanwhile wins the slot. The start reports the occupied slot, not the missing thread,
+        // and the file survives the opt-out further down.
+        let (occupied, occupied_kept) = dir_with_a_file("occupied");
+        let transport = NetTransport::from_registry().expect("an HTTP client");
+        let (rival, rival_exporter) = Telemetry::new(Default::default(), Arc::new(transport));
+        let installing = rival.clone();
+        *AFTER_THE_VACANCY_CHECK.lock().expect("lock") = Some(Box::new(move || {
+            assert!(global::install(installing, Vec::new()).is_none(), "the slot was vacant");
+        }));
+        NO_THREADS.set(true);
+        let lost = start(TelemetryOptions { storage_dir: Some(occupied.clone()) });
+        assert!(already_started(lost), "the slot that another pipeline took");
+        assert!(global::uninstall_if_current(&rival).is_some(), "the rival stays installed");
+        drop(rival_exporter);
+        // Without that rival, the start owns its directory: the opt-out further down deletes
+        // the file.
+        let (owned, owned_deleted) = dir_with_a_file("no-runtime");
+        let failed = start(TelemetryOptions { storage_dir: Some(owned.clone()) });
+        assert!(matches!(failed, Err(StartError::NoRuntime)), "{failed:?}");
+        NO_THREADS.set(false);
+        assert!(occupied_kept.exists() && owned_deleted.exists(), "no start opened them");
+        assert!(!global::is_installed() && !EXPORTING.load(Ordering::SeqCst));
+
         // Started inside a current-thread runtime that nothing drives afterwards. The upload
         // task runs on its own thread, so a shutdown that another thread awaits destroys it,
         // and telemetry starts again at once, while that runtime stays parked.
@@ -985,7 +1012,9 @@ mod tests {
         });
         assert!(kept.exists(), "the opt-out left the directory of the rejected starts alone");
         assert!(raced_kept.exists(), "the opt-out left the directory of the lost slot alone");
-        for dir in [&unowned, &raced] {
+        assert!(occupied_kept.exists(), "the opt-out left the directory of the taken slot alone");
+        assert!(!owned_deleted.exists(), "the opt-out deleted the file of the failed start");
+        for dir in [&unowned, &raced, &occupied, &owned] {
             let _ = std::fs::remove_dir_all(dir);
         }
 
