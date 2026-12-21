@@ -190,6 +190,8 @@ jobs:
         run: |
           cargo test --verbose --target ${{ matrix.target }} -p livekit --features telemetry --lib telemetry
           cargo test --verbose --target ${{ matrix.target }} -p livekit --features telemetry --doc telemetry
+          # Without `native`, the host registers the HTTP client, as the example shows.
+          cargo test --verbose --target ${{ matrix.target }} -p livekit --no-default-features --features telemetry --doc telemetry
           # Its live test joins the dev server that this job started.
           cargo test --verbose --target ${{ matrix.target }} -p livekit --features telemetry,__lk-e2e-test --test telemetry_collector_test
 

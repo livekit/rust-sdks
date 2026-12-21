@@ -21,9 +21,33 @@
 //! Records go to the LiveKit Cloud project of each room, authorized by the room's token. A room
 //! on a self-hosted server sends nothing.
 //!
+//! Uploads use the process-wide HTTP client of the `livekit-net` crate. With the `native`
+//! feature, that is its built-in client. Without it, the host registers its own client with
+//! `livekit_net::set_http_client` before it calls [`start`]. Until then, [`start`] fails with
+//! [`StartError::NoHttpClient`].
+//!
 //! ```
 //! # #[tokio::main]
 //! # async fn main() -> Result<(), livekit::telemetry::StartError> {
+//! # // Without `native`, a client of the host that is offline stands in.
+//! # #[cfg(not(feature = "native"))]
+//! # {
+//! #     use livekit_net::{Header, HttpMethod, HttpResponse, TransportError};
+//! #     struct Host;
+//! #     #[async_trait::async_trait]
+//! #     impl livekit_net::HttpClient for Host {
+//! #         async fn request(
+//! #             &self,
+//! #             _: HttpMethod,
+//! #             _: String,
+//! #             _: Vec<Header>,
+//! #             _: Option<Vec<u8>>,
+//! #         ) -> Result<HttpResponse, TransportError> {
+//! #             Err(TransportError::Other("offline".into()))
+//! #         }
+//! #     }
+//! #     livekit_net::set_http_client(std::sync::Arc::new(Host));
+//! # }
 //! let telemetry = livekit::telemetry::start(Default::default())?;
 //! // Connect and use rooms here.
 //! telemetry.shutdown().await;
@@ -74,7 +98,8 @@ pub enum StartError {
     /// No thread, or no runtime on it, could be started for the upload task.
     #[error("no runtime is available for the telemetry upload task")]
     NoRuntime,
-    /// `livekit-net` has no HTTP client: build with the `native` feature, or register one.
+    /// `livekit-net` has no HTTP client: build with the `native` feature, or register the client
+    /// of the host with `livekit_net::set_http_client` first.
     #[error("no HTTP client is available for telemetry uploads")]
     NoHttpClient,
 }
