@@ -390,9 +390,9 @@ async fn wait_for_encoding_rids(
 
 /// Verifies that dynacast pauses and resumes the individual streams of a VP9 simulcast track.
 ///
-/// Unlike VP9 SVC, each quality is an encoder of its own, so pausing a layer must stop that
-/// stream alone. The last step leaves only the first send encoding active, the state in which
-/// libwebrtc configures the sender as a single stream.
+/// Each quality has its own encoder, so pausing a layer must stop only that stream. The last
+/// step leaves only the first send encoding active, which libwebrtc configures as a single
+/// stream.
 #[cfg(feature = "__lk-e2e-test")]
 #[test_log::test(tokio::test)]
 async fn test_dynacast_vp9_simulcast() -> Result<()> {

@@ -111,8 +111,7 @@ pub(crate) fn prepare_publish(
                     .map(|m| options::spatial_layers_from_scalability_mode(m) > 1)
                     .unwrap_or(false);
             if (options.simulcast && encodings.len() > 1) || is_svc_multilayer {
-                // The server assumes SVC for VP9/AV1 unless told that each layer is a
-                // stream of its own.
+                // Without an explicit mode the server assumes VP9/AV1 is SVC.
                 let video_layer_mode = if options::is_svc_simulcast(options) {
                     proto::video_layer::Mode::OneSpatialLayerPerStream
                 } else {

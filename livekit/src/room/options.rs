@@ -293,16 +293,13 @@ pub struct TrackPublishOptions {
     ///
     /// Ignored when [`RoomOptions::flex_fec`](crate::RoomOptions::flex_fec) is disabled.
     pub fec: FecProtection,
-    /// RTP scalability mode (e.g. "L3T3_KEY"), forwarded to libwebrtc.
+    /// RTP scalability mode for VP9 and AV1, forwarded to libwebrtc.
     ///
-    /// A single RTP encoding is produced, which enables true SVC for VP9/AV1, unless the
-    /// track is published as SVC codec simulcast: VP9 or AV1 with [`Self::simulcast`]
-    /// enabled and a single spatial layer mode such as "L1T3". Each simulcast layer is then
-    /// an independent stream carrying this mode, with its own bitrate taken from
-    /// [`Self::simulcast_layers`] or the default presets.
-    ///
-    /// SVC codec simulcast needs a server newer than 1.13.6; on an older server a single
-    /// encoding is published.
+    /// - A mode with several spatial layers, such as "L3T3_KEY", publishes one SVC stream.
+    /// - A mode with one spatial layer, such as "L1T3", publishes simulcast when
+    ///   [`Self::simulcast`] is enabled: one stream per layer, each with its own bitrate
+    ///   from [`Self::simulcast_layers`] or the default presets. This requires server
+    ///   1.13.7 or newer; an older server gets a single stream.
     pub scalability_mode: Option<String>,
     /// Controls how the encoder trades off between resolution and framerate
     /// when bandwidth is constrained.
@@ -501,9 +498,8 @@ pub fn compute_video_encodings(
         into_rtp_encodings(width, height, &[initial_preset])
     };
 
-    // libwebrtc only treats several VP9/AV1 encodings as simulcast when they carry a
-    // scalability mode next to their scale factor. Without one it collapses them into a
-    // single SVC stream.
+    // libwebrtc treats several VP9/AV1 encodings as simulcast only when each has a
+    // scalability mode. Otherwise it merges them into one SVC stream.
     if svc_simulcast {
         for encoding in &mut encodings {
             encoding.scalability_mode = options.scalability_mode.clone();
@@ -513,8 +509,8 @@ pub fn compute_video_encodings(
     encodings
 }
 
-/// Whether `options` publish an SVC capable codec (VP9/AV1) as simulcast, one independent
-/// single spatial layer stream per quality, rather than as one SVC stream.
+/// Whether `options` publish VP9 or AV1 as simulcast: one stream per quality, each with a
+/// single spatial layer.
 pub(crate) fn is_svc_simulcast(options: &TrackPublishOptions) -> bool {
     options.simulcast
         && options.video_codec.is_svc()
@@ -524,20 +520,20 @@ pub(crate) fn is_svc_simulcast(options: &TrackPublishOptions) -> bool {
             .is_some_and(|mode| spatial_layers_from_scalability_mode(mode) == 1)
 }
 
-/// Oldest server that forwards VP9/AV1 simulcast correctly.
+/// First server version that forwards VP9/AV1 simulcast. Older servers stall when a
+/// subscriber switches layers.
 const MIN_SVC_SIMULCAST_SERVER_VERSION: Version = Version::new(1, 13, 7);
 
-/// Whether a server reporting `version` supports SVC codec simulcast. A missing or
-/// unparseable version counts as unsupported, since an old server stalls on the first
-/// layer switch.
+/// Whether a server reporting `version` supports VP9/AV1 simulcast. A missing or
+/// unparseable version counts as unsupported.
 fn server_supports_svc_simulcast(version: Option<&str>) -> bool {
     version
         .and_then(|version| Version::parse(version).ok())
         .is_some_and(|version| version >= MIN_SVC_SIMULCAST_SERVER_VERSION)
 }
 
-/// Turns simulcast off when `options` ask for SVC codec simulcast and the server reporting
-/// `server_version` cannot forward it, so the track is published as a single encoding.
+/// Disables simulcast on a VP9/AV1 simulcast track when the server is too old to forward
+/// it.
 pub(crate) fn disable_unsupported_svc_simulcast(
     options: &mut TrackPublishOptions,
     server_version: Option<&str>,

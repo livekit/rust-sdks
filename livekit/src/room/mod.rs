@@ -461,11 +461,11 @@ pub struct RoomOptions {
     /// Tracks to publish while connecting, with their publish options.
     ///
     /// With `single_peer_connection`, they are sent with the join request, saving the round
-    /// trips of publishing after [`Room::connect`] returns. Otherwise, with end-to-end
-    /// encryption enabled, or if the server does not support it, they are published normally
-    /// before `connect` returns, as are VP9/AV1 simulcast tracks (see
-    /// [`TrackPublishOptions::scalability_mode`]). If any of them fails to publish, the room is closed and
-    /// `connect` returns the error. Each track may be listed only once.
+    /// trips of publishing after [`Room::connect`] returns. Tracks that cannot be sent that
+    /// way are published normally before `connect` returns: every track when end-to-end
+    /// encryption is enabled or the server does not support it, and VP9/AV1 simulcast tracks
+    /// always. If any of them fails to publish, the room is closed and `connect` returns the
+    /// error. Each track may be listed only once.
     pub publish_tracks: Vec<(LocalTrack, TrackPublishOptions)>,
     /// Negotiate FlexFEC for video, `true` by default.
     ///
@@ -725,10 +725,11 @@ impl Room {
         }
 
         let restore_on_failure = RestoreOnDrop::new(&publish_tracks);
-        // A join-time sender can send media as soon as the connection is up, before the E2EE
-        // frame cryptor (which needs the identity from the join response) is attached. Encrypted
-        // rooms therefore publish these tracks normally instead. So do SVC codec simulcast
-        // tracks, whose encodings depend on the server version in the join response.
+        // Tracks that need the join response are published normally instead of with the join
+        // request. In an encrypted room that is every track: a join-time sender can send media
+        // as soon as the connection is up, before the E2EE frame cryptor (which needs the
+        // identity from the join response) is attached. For VP9/AV1 simulcast tracks, the
+        // encodings depend on the server version.
         let join_publish_tracks: Vec<(LocalTrack, TrackPublishOptions)> = match encryption_type {
             EncryptionType::None => publish_tracks
                 .iter()

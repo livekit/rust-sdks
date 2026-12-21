@@ -138,10 +138,11 @@ async fn test_video_with(params: VideoTestParams) -> Result<()> {
     Ok(())
 }
 
-/// Tests that VP9 with simulcast and a single spatial layer mode is published as simulcast.
+/// Tests publishing VP9 as simulcast.
 ///
-/// Verifies that every layer is encoded as a stream of its own with the requested mode and
-/// bitrate cap, and that the server registers the track as one spatial layer per stream.
+/// Verifies that each layer is encoded as its own stream with the requested mode and bitrate
+/// cap, that the server registers one spatial layer per stream, and that a subscriber
+/// receives video.
 #[cfg(feature = "__lk-e2e-test")]
 #[test_log::test(tokio::test)]
 async fn test_vp9_simulcast() -> Result<()> {
@@ -180,7 +181,7 @@ async fn test_vp9_simulcast() -> Result<()> {
         Err(anyhow!("Expected a local video track"))?
     };
 
-    // Each simulcast layer is an outbound RTP stream of its own, keyed here by frame height.
+    // One outbound RTP stream per simulcast layer, keyed by frame height.
     let wait_for_streams = async {
         loop {
             let streams: BTreeMap<u32, _> = track
