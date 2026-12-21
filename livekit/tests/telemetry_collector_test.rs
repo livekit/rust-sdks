@@ -85,6 +85,8 @@ struct Upload {
     url: String,
     headers: Vec<Header>,
     body: Vec<u8>,
+    /// The thread that called the registered HTTP client.
+    thread: Option<String>,
 }
 
 impl Upload {
@@ -122,7 +124,8 @@ impl HttpClient for Servers {
         body: Option<Vec<u8>>,
     ) -> Result<HttpResponse, TransportError> {
         if url.contains("/observability/") {
-            let upload = Upload { url, headers, body: body.unwrap_or_default() };
+            let thread = std::thread::current().name().map(str::to_owned);
+            let upload = Upload { url, headers, body: body.unwrap_or_default(), thread };
             self.uploads.lock().expect("lock").push(upload);
             return Ok(HttpResponse { status: 200, headers: Vec::new(), body: Vec::new() });
         }
@@ -230,6 +233,11 @@ async fn collected(telemetry: TelemetryHandle) -> Vec<Upload> {
     bounded("the shutdown", telemetry.shutdown()).await;
     let uploads = std::mem::take(&mut *servers().uploads.lock().expect("lock"));
     assert!(!uploads.is_empty(), "the shutdown uploads what is pending");
+    // The registered client works from the thread and runtime that telemetry owns, whatever
+    // runtime the test runs on.
+    for upload in &uploads {
+        assert_eq!(upload.thread.as_deref(), Some("livekit-telemetry"), "{}", upload.url);
+    }
     uploads
 }
 
