@@ -545,9 +545,23 @@ impl Default for DataChannelOptions {
     }
 }
 
+/// Test-only: where [`Room::hold_next_reconnected`] holds the next reconnect that reports the
+/// room connected.
+#[cfg(feature = "__lk-e2e-test")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HoldReconnected {
+    /// Under the lock of the reconnects, right after the state change, before the room queues
+    /// its `Reconnected` event. A disconnect waits for the release.
+    StateChanged,
+    /// After the span of the reconnect ended, before the events of the room go out. A
+    /// disconnect does not wait, and its events go out after `Reconnected`.
+    SpanEnded,
+}
+
 /// Test-only: see [`Room::hold_next_reconnected`].
 #[cfg(feature = "__lk-e2e-test")]
-struct ReconnectedHold {
+struct HeldReconnect {
+    at: HoldReconnected,
     waiting: oneshot::Sender<()>,
     released: std::sync::mpsc::Receiver<()>,
 }
@@ -592,10 +606,10 @@ pub(crate) struct RoomSession {
     /// the release, and reports that it finished. See [`Room::hold_next_republish`].
     #[cfg(feature = "__lk-e2e-test")]
     republish_hold: Mutex<Option<RepublishHold>>,
-    /// Test-only: the next reconnect that reports the room connected waits before its event.
-    /// See [`Room::hold_next_reconnected`].
+    /// Test-only: the next reconnect that reports the room connected waits before its event
+    /// goes out. See [`Room::hold_next_reconnected`].
     #[cfg(feature = "__lk-e2e-test")]
-    reconnected_hold: Mutex<Option<ReconnectedHold>>,
+    reconnected_hold: Mutex<Option<HeldReconnect>>,
     /// FEC protection the application requested for remote video tracks before a full
     /// reconnect, keyed by track SID. The SFU forgets subscription settings with the old
     /// session, so each entry is restored when the same track is published again.
@@ -1256,15 +1270,18 @@ impl Room {
         (republish_waits, release, republish_finished)
     }
 
-    /// Test-only: the next reconnect that reports the room connected waits, between that state
-    /// change and its `Reconnected` event, until the returned sender is used or dropped. The
+    /// Test-only: the next reconnect that reports the room connected waits `at` the given point,
+    /// before its `Reconnected` event goes out, until the returned sender is used or dropped. The
     /// receiver resolves once it waits. It waits on a thread of a multi-thread runtime, which it
     /// hands its other tasks first.
     #[cfg(feature = "__lk-e2e-test")]
-    pub fn hold_next_reconnected(&self) -> (oneshot::Receiver<()>, std::sync::mpsc::Sender<()>) {
+    pub fn hold_next_reconnected(
+        &self,
+        at: HoldReconnected,
+    ) -> (oneshot::Receiver<()>, std::sync::mpsc::Sender<()>) {
         let (waiting, waits) = oneshot::channel();
         let (release, released) = std::sync::mpsc::channel();
-        *self.inner.reconnected_hold.lock() = Some(ReconnectedHold { waiting, released });
+        *self.inner.reconnected_hold.lock() = Some(HeldReconnect { at, waiting, released });
         (waits, release)
     }
 
@@ -2134,28 +2151,40 @@ impl RoomSession {
 
     /// The room recovered from reconnect `number`: unless a newer reconnect began meanwhile, it
     /// reports itself connected again and the span of that reconnect ends.
+    ///
+    /// The span ends before an observer can see the room connected again, so the end comes
+    /// first on any clock that the observer reads. It ends outside the lock of the reconnects,
+    /// since that end reaches the host logger. The events of the room wait for it meanwhile,
+    /// and a disconnect or a newer reconnect that comes in between reports after them.
     fn finish_reconnect(&self, number: u64) {
         let finished = self.reconnects.finish(number, || {
-            let connected = self.update_connection_state(ConnectionState::Connected);
-            if connected {
-                #[cfg(feature = "__lk-e2e-test")]
-                self.hold_reconnected();
-                self.dispatcher.dispatch(&RoomEvent::Reconnected);
+            let paused = self.dispatcher.pause();
+            if !self.update_connection_state(ConnectionState::Connected) {
+                return None;
             }
-            connected
+            #[cfg(feature = "__lk-e2e-test")]
+            self.hold_reconnected(HoldReconnected::StateChanged);
+            self.dispatcher.dispatch(&RoomEvent::Reconnected);
+            Some(paused)
         });
-        if let Some(span) = finished {
-            span.ok();
-        }
+        let Some((span, paused)) = finished else { return };
+        span.ok();
+        #[cfg(feature = "__lk-e2e-test")]
+        self.hold_reconnected(HoldReconnected::SpanEnded);
+        drop(paused);
     }
 
     /// Test-only: see [`Room::hold_next_reconnected`].
     #[cfg(feature = "__lk-e2e-test")]
-    fn hold_reconnected(&self) {
-        let Some(ReconnectedHold { waiting, released }) = self.reconnected_hold.lock().take()
-        else {
-            return;
+    fn hold_reconnected(&self, here: HoldReconnected) {
+        let held = {
+            let mut hold = self.reconnected_hold.lock();
+            if !matches!(hold.as_ref(), Some(held) if held.at == here) {
+                return;
+            }
+            hold.take()
         };
+        let Some(HeldReconnect { waiting, released, .. }) = held else { return };
         let _ = waiting.send(());
         tokio::task::block_in_place(move || {
             let _ = released.recv();

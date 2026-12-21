@@ -39,14 +39,14 @@ use std::{
     time::Duration,
 };
 
-#[cfg(feature = "__lk-e2e-test")]
-use livekit::SimulateScenario;
 use livekit::{
     options::TrackPublishOptions,
     prelude::*,
     telemetry::{self, TelemetryHandle, TelemetryOptions},
     webrtc::{audio_source::native::NativeAudioSource, prelude::RtcAudioSource},
 };
+#[cfg(feature = "__lk-e2e-test")]
+use livekit::{HoldReconnected, SimulateScenario};
 use livekit_net::{
     Header, HttpClient, HttpMethod, HttpResponse, TransportError, WsClient, WsConnectResult,
 };
@@ -885,6 +885,36 @@ async fn a_quick_reconnect_during_a_held_republish_supersedes_it() {
     assert_eq!(text(&b.attributes, "lk.outcome"), Some("ok"));
     assert!(a.end_time_unix_nano <= b.end_time_unix_nano, "B superseded A");
     assert!(b.end_time_unix_nano <= released, "B ended before the republish of A");
+}
+
+/// Quick reconnect B ended its span, and the room holds its events back. A clock that an
+/// observer reads now reads after the end of that span, and the observer sees the room
+/// connected again only after the release.
+#[cfg(feature = "__lk-e2e-test")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reconnect_ends_its_span_before_the_room_reports_it() {
+    let _pipeline = PIPELINE.lock().await;
+    servers();
+    let telemetry = telemetry::start(TelemetryOptions::default()).expect("start");
+    let (room, mut events, token) = live_room("span-before-event", 0).await;
+
+    let (waits, release) = room.hold_next_reconnected(HoldReconnected::SpanEnded);
+    room.simulate_scenario(SimulateScenario::SignalReconnect).await.expect("the scenario starts");
+    bounded("the held reconnect", waits).await.expect("the reconnect waits");
+    let held = now();
+    assert_eq!(room.connection_state(), ConnectionState::Connected, "B reported the state");
+    let early: Vec<_> = pending(&mut events).into_iter().filter(is_recovery).collect();
+    assert!(matches!(early.as_slice(), [RoomEvent::Reconnecting]), "{early:?}");
+    let _ = release.send(());
+    reconnected(&mut events).await;
+    bounded("the close", room.close()).await.expect("close");
+
+    let uploads = collected(telemetry).await;
+    assert_destinations(&uploads, &[(LIVE, &token)], &[]);
+    let spans = spans(&uploads, LIVE);
+    let [b] = reconnects(&spans)[..] else { panic!("one reconnect") };
+    assert_eq!(text(&b.attributes, "lk.outcome"), Some("ok"));
+    assert!(b.end_time_unix_nano <= held, "B ended before the room reported it");
 }
 
 /// Full reconnects A and B each recover with a republish that waits. The republish of A ends

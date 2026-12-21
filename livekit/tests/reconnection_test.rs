@@ -50,7 +50,8 @@ use {
     livekit::{
         options::TrackPublishOptions,
         track::{LocalTrack, LocalVideoTrack},
-        ConnectionState, HoldSignalCloses, Room, RoomEvent, RoomOptions, SimulateScenario,
+        ConnectionState, HoldReconnected, HoldSignalCloses, Room, RoomEvent, RoomOptions,
+        SimulateScenario,
     },
     livekit_api::services::room::RoomClient,
     livekit_token::{AccessToken, VideoGrants},
@@ -215,6 +216,26 @@ async fn test_close_during_republish_stays_disconnected() -> Result<()> {
     Ok(())
 }
 
+/// The label of a lifecycle event of the room, for the order tests below.
+#[cfg(feature = "__lk-e2e-test")]
+fn lifecycle(event: &RoomEvent) -> Option<String> {
+    Some(match event {
+        RoomEvent::ConnectionStateChanged(state) => format!("state {state:?}"),
+        RoomEvent::Reconnecting => "Reconnecting".to_owned(),
+        RoomEvent::Reconnected => "Reconnected".to_owned(),
+        RoomEvent::Disconnected { .. } => "Disconnected".to_owned(),
+        _ => return None,
+    })
+}
+
+/// What `lifecycle` holds after the last `Reconnecting`.
+#[cfg(feature = "__lk-e2e-test")]
+fn after_the_last_reconnecting(lifecycle: &[String]) -> Result<&[String]> {
+    let reconnecting = lifecycle.iter().rposition(|event| event == "Reconnecting");
+    let reconnecting = reconnecting.ok_or_else(|| anyhow!("no reconnect: {lifecycle:?}"))?;
+    Ok(&lifecycle[reconnecting + 1..])
+}
+
 /// A full reconnect reports the room connected, and the application closes the room before
 /// the room reports `Reconnected`. The close waits for that event, so the room reports
 /// `Reconnected` and then `Disconnected`, and nothing about the reconnect after the disconnect.
@@ -222,7 +243,7 @@ async fn test_close_during_republish_stays_disconnected() -> Result<()> {
 #[test_log::test(tokio::test(flavor = "multi_thread", worker_threads = 4))]
 async fn test_close_while_the_room_reports_reconnected_comes_after_it() -> Result<()> {
     let (room, mut events) = test_rooms(1).await?.pop().unwrap();
-    let (waits, release) = room.hold_next_reconnected();
+    let (waits, release) = room.hold_next_reconnected(HoldReconnected::StateChanged);
     room.simulate_scenario(SimulateScenario::FullReconnect)
         .await
         .map_err(|e| anyhow!("simulate_scenario failed: {e:?}"))?;
@@ -242,24 +263,50 @@ async fn test_close_while_the_room_reports_reconnected_comes_after_it() -> Resul
     let close = tokio::spawn(async move { room.close().await });
     let mut lifecycle = Vec::new();
     while let Some(event) = timeout(Duration::from_secs(30), events.recv()).await? {
-        lifecycle.push(match event {
-            RoomEvent::ConnectionStateChanged(state) => format!("state {state:?}"),
-            RoomEvent::Reconnecting => "Reconnecting".to_owned(),
-            RoomEvent::Reconnected => "Reconnected".to_owned(),
-            RoomEvent::Disconnected { .. } => {
-                let _ = disconnected.send(());
-                "Disconnected".to_owned()
-            }
-            _ => continue,
-        });
+        if matches!(event, RoomEvent::Disconnected { .. }) {
+            let _ = disconnected.send(());
+        }
+        lifecycle.extend(self::lifecycle(&event));
     }
     close.await??;
     releaser.join().map_err(|_| anyhow!("the releasing thread panicked"))?;
 
-    let reconnecting = lifecycle.iter().rposition(|event| event == "Reconnecting");
-    let reconnecting = reconnecting.ok_or_else(|| anyhow!("no reconnect: {lifecycle:?}"))?;
     assert_eq!(
-        lifecycle[reconnecting + 1..],
+        after_the_last_reconnecting(&lifecycle)?,
+        ["state Connected", "Reconnected", "state Disconnected", "Disconnected"],
+        "{lifecycle:?}"
+    );
+    Ok(())
+}
+
+/// A full reconnect ended its span, and the room holds back its events. The application closes
+/// the room meanwhile. The close does not wait for the reconnect. The room reports
+/// `Reconnected` first, then the disconnect, and the close ends the events after that.
+#[cfg(feature = "__lk-e2e-test")]
+#[test_log::test(tokio::test(flavor = "multi_thread", worker_threads = 4))]
+async fn test_close_while_a_reconnect_ends_its_span_reports_after_it() -> Result<()> {
+    let (room, mut events) = test_rooms(1).await?.pop().unwrap();
+    let (waits, release) = room.hold_next_reconnected(HoldReconnected::SpanEnded);
+    room.simulate_scenario(SimulateScenario::FullReconnect)
+        .await
+        .map_err(|e| anyhow!("simulate_scenario failed: {e:?}"))?;
+    timeout(Duration::from_secs(30), waits)
+        .await
+        .map_err(|_| anyhow!("the reconnect never ended its span"))??;
+    timeout(Duration::from_secs(30), room.close())
+        .await
+        .map_err(|_| anyhow!("the close waited for the held reconnect"))??;
+    assert_eq!(room.connection_state(), ConnectionState::Disconnected);
+
+    let mut lifecycle: Vec<_> =
+        std::iter::from_fn(|| events.try_recv().ok()).filter_map(|e| lifecycle(&e)).collect();
+    assert!(after_the_last_reconnecting(&lifecycle)?.is_empty(), "held: {lifecycle:?}");
+    let _ = release.send(());
+    while let Some(event) = timeout(Duration::from_secs(30), events.recv()).await? {
+        lifecycle.extend(self::lifecycle(&event));
+    }
+    assert_eq!(
+        after_the_last_reconnecting(&lifecycle)?,
         ["state Connected", "Reconnected", "state Disconnected", "Disconnected"],
         "{lifecycle:?}"
     );
