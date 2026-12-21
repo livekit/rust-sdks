@@ -90,17 +90,19 @@ pub struct TelemetryOptions {
     /// telemetry deletes the files in it that are not its batches, and [`disable`] deletes
     /// every file in it.
     ///
-    /// A start owns the directory once it finds no other pipeline installed, also if it fails
-    /// after that:
+    /// Telemetry keeps a list of the directories that [`disable`] erases:
     ///
+    /// - A start that succeeds adds its directory.
     /// - A start that fails with [`StartError::NoHttpClient`] or [`StartError::NoRuntime`] does
-    ///   not open the directory, but a later [`disable`] in this process deletes its files.
-    /// - A start that fails with [`StartError::AlreadyStarted`] found the slot occupied, by
-    ///   another pipeline or by the upload task of the previous one. It never owns the
-    ///   directory, and no later [`disable`] deletes its files. That includes a start that
-    ///   lacked a prerequisite while another pipeline took the slot.
+    ///   not open its directory, but adds it as well.
+    /// - A start that fails with [`StartError::AlreadyStarted`] adds nothing, also when it
+    ///   lacked a prerequisite too. It found the slot occupied, by another pipeline or by the
+    ///   upload task of the previous one. Its directory is erased only if it is in the list
+    ///   already, for example because a pipeline of this process uses or used it.
     /// - After [`disable`], a start deletes the files and fails with [`StartError::Disabled`].
-    ///   A file that it could not delete stays known, and the next [`disable`] deletes it.
+    ///
+    /// A directory whose files could not all be deleted stays in the list, and the next call to
+    /// [`disable`] tries again.
     ///
     /// Defaults to `None`: such batches stay in memory and end with the process.
     pub storage_dir: Option<String>,
