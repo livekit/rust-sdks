@@ -716,7 +716,8 @@ impl Room {
         signal_options.connect_timeout = options.connect_timeout;
 
         let telemetry = RoomTelemetry::new(url, token);
-        let connect_span = telemetry.connect_span();
+        // The span of the last join attempt once the engine connected or gave up.
+        let mut connect_span = telemetry.connect_span();
         let encryption_type = e2ee_manager.encryption_type();
         let mut publish_tracks = std::mem::take(&mut options.publish_tracks);
         // Requests and their responses are matched by track cid.
@@ -760,7 +761,7 @@ impl Room {
                 Some(e2ee_manager.clone()),
                 join_publish_tracks,
                 &telemetry,
-                &connect_span,
+                &mut connect_span,
             )
             .await
             .map_err(RoomError::from)

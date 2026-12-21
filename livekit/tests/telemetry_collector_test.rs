@@ -27,13 +27,16 @@
 
 #![cfg(feature = "telemetry")]
 
-#[cfg(feature = "__lk-e2e-test")]
-use std::time::SystemTime;
 use std::{
     future::Future,
     io::Read,
     sync::{Arc, Mutex, OnceLock},
     time::Duration,
+};
+#[cfg(feature = "__lk-e2e-test")]
+use std::{
+    sync::atomic::{AtomicUsize, Ordering},
+    time::SystemTime,
 };
 
 #[cfg(feature = "__lk-e2e-test")]
@@ -64,9 +67,14 @@ mod common;
 const REFUSING: &str = "collector-refusing.livekit.cloud";
 /// A LiveKit Cloud project whose signal server never answers.
 const SILENT: &str = "collector-silent.livekit.cloud";
+/// A LiveKit Cloud project whose signal server is unavailable: every join fails with a 503.
+const UNAVAILABLE: &str = "collector-unavailable.livekit.cloud";
 /// A LiveKit Cloud project that the LiveKit server of the end-to-end tests stands in for.
 #[cfg(feature = "__lk-e2e-test")]
 const LIVE: &str = "collector-live.livekit.cloud";
+/// Like [`LIVE`], but its first join fails as on [`UNAVAILABLE`].
+#[cfg(feature = "__lk-e2e-test")]
+const FLAKY: &str = "collector-flaky.livekit.cloud";
 /// A server that is not LiveKit Cloud and refuses every join. Its room sends nothing.
 const SELF_HOSTED: &str = "collector-test.example.com";
 /// Text that only the answer of a server carries. It must never leave the device.
@@ -107,13 +115,28 @@ impl Upload {
 }
 
 /// Every server of the tests. The collector keeps each upload, and every other HTTP request,
-/// such as the validation of a failed join, is refused with [`MARKER`] in the answer. The
-/// signal server of a project answers as the constant of that project says.
+/// such as the validation of a failed join, is refused with [`MARKER`] in the answer: with a
+/// 503 for an unavailable server, and a 401 for the others. The signal server of a project
+/// answers as the constant of that project says.
 #[derive(Default)]
 struct Servers {
     uploads: Mutex<Vec<Upload>>,
     /// A join reached the signal server of [`SILENT`].
     dialed: tokio::sync::Notify,
+    /// The joins that reached the signal server of [`FLAKY`].
+    #[cfg(feature = "__lk-e2e-test")]
+    flaky_dials: AtomicUsize,
+}
+
+impl Servers {
+    /// Whether the signal server of `url` is unavailable now.
+    fn unavailable(&self, url: &str) -> bool {
+        #[cfg(feature = "__lk-e2e-test")]
+        if url.contains(FLAKY) {
+            return self.flaky_dials.load(Ordering::SeqCst) < 2;
+        }
+        url.contains(UNAVAILABLE)
+    }
 }
 
 #[async_trait::async_trait]
@@ -130,6 +153,14 @@ impl HttpClient for Servers {
             let upload = Upload { url, headers, body: body.unwrap_or_default(), thread };
             self.uploads.lock().expect("lock").push(upload);
             return Ok(HttpResponse { status: 200, headers: Vec::new(), body: Vec::new() });
+        }
+        if self.unavailable(&url) {
+            let refusal = format!("the node is saturated ({MARKER})");
+            return Ok(HttpResponse {
+                status: 503,
+                headers: Vec::new(),
+                body: refusal.into_bytes(),
+            });
         }
         let refusal = format!("no permissions to access the room ({MARKER})");
         Ok(HttpResponse { status: 401, headers: Vec::new(), body: refusal.into_bytes() })
@@ -149,10 +180,19 @@ impl WsClient for Servers {
             return std::future::pending().await;
         }
         #[cfg(feature = "__lk-e2e-test")]
+        if url.starts_with(&format!("wss://{FLAKY}/")) {
+            self.flaky_dials.fetch_add(1, Ordering::SeqCst);
+        }
+        if self.unavailable(&url) {
+            return Err(TransportError::Http { status: 503 });
+        }
+        #[cfg(feature = "__lk-e2e-test")]
         {
-            // The LiveKit server answers for its own URL and for the project it stands in for.
+            // The LiveKit server answers for its own URL and for the projects it stands in for.
             let server = live::server_url();
-            let dialed = url.replacen(&format!("wss://{LIVE}"), &server, 1);
+            let dialed = [LIVE, FLAKY]
+                .iter()
+                .fold(url, |url, host| url.replacen(&format!("wss://{host}"), &server, 1));
             if dialed.starts_with(&server) {
                 let native = livekit_net::testing::native_ws_client();
                 return native.connect(dialed, headers, timeout_ms).await;
@@ -297,7 +337,6 @@ fn text<'a>(attributes: &'a [KeyValue], key: &str) -> Option<&'a str> {
     }
 }
 
-#[cfg(feature = "__lk-e2e-test")]
 fn int(attributes: &[KeyValue], key: &str) -> Option<i64> {
     let KeyValue { value, .. } = attributes.iter().find(|a| a.key == key)?;
     match value.as_ref()?.value.as_ref()? {
@@ -316,6 +355,22 @@ fn checkpoints(span: &Span) -> Vec<&str> {
     }
     assert!(last <= span.end_time_unix_nano, "{} ends before its last checkpoint", span.name);
     span.events.iter().map(|event| event.name.as_str()).collect()
+}
+
+/// The `lk.connect` spans of `spans`, in the order they started.
+fn connects<'a>(spans: &'a [Span]) -> Vec<&'a Span> {
+    let mut connects = named(spans, "lk.connect");
+    connects.sort_by_key(|span| span.start_time_unix_nano);
+    connects
+}
+
+/// Join attempt `attempt` of a room, which failed because its server was unavailable.
+fn assert_unavailable(span: &Span, attempt: i64) {
+    assert_eq!(int(&span.attributes, "lk.connect.attempt"), Some(attempt));
+    assert_eq!(text(&span.attributes, "lk.outcome"), Some("error"), "attempt {attempt}");
+    assert_eq!(text(&span.attributes, "error.type"), Some("Engine.Signal.Server"));
+    assert_eq!(span.status.as_ref().expect("status").message, "", "no text of the server");
+    assert_eq!(checkpoints(span), ["early_pc_created"], "only the checkpoints of its attempt");
 }
 
 /// The time on the clock of the collector, in nanoseconds since the Unix epoch.
@@ -401,6 +456,34 @@ async fn joins_that_fail_or_are_dropped_reach_only_the_project_of_their_room() {
         let records = log_records(&uploads, project);
         assert!(records.iter().all(|record| record.event_name != "lk.room.disconnected"));
     }
+}
+
+/// A join that retries reports each attempt as an `lk.connect` span of its own, numbered from
+/// 1, with its own outcome and checkpoints. The caller gets the error of the last attempt.
+#[tokio::test(flavor = "multi_thread")]
+async fn each_attempt_of_a_join_that_retries_reports_a_span_of_its_own() {
+    let _pipeline = PIPELINE.lock().await;
+    servers();
+    let telemetry = telemetry::start(TelemetryOptions::default()).expect("start");
+    let unavailable = token("key", "secret", "room", "unavailable");
+
+    let mut options = RoomOptions::default();
+    options.join_retries = 1;
+    let url = format!("wss://{UNAVAILABLE}");
+    let joined = bounded("the join that retries", Room::connect(&url, &unavailable, options)).await;
+    let error = joined.err().expect("the server is unavailable");
+    assert!(matches!(&error, RoomError::Engine(_)), "{error}");
+    assert!(error.to_string().contains(MARKER), "the caller still reads the answer: {error}");
+
+    let uploads = collected(telemetry).await;
+    assert_destinations(&uploads, &[(UNAVAILABLE, &unavailable)], &[MARKER]);
+    let spans = spans(&uploads, UNAVAILABLE);
+    let [first, second] = connects(&spans)[..] else { panic!("one span per attempt") };
+    assert_unavailable(first, 1);
+    assert_unavailable(second, 2);
+    assert_ne!(first.span_id, second.span_id);
+    assert_eq!(first.trace_id, second.trace_id, "one room, one trace");
+    assert!(first.end_time_unix_nano <= second.start_time_unix_nano, "one after the other");
 }
 
 /// Publishes one more track of `room`, after its join.
@@ -530,4 +613,51 @@ async fn a_live_room_reports_its_operations_in_order() {
     };
     assert_eq!(text(&left.attributes, "lk.disconnect_reason"), Some("CLIENT_INITIATED"));
     assert!(left.time_unix_nano >= full.end_time_unix_nano);
+}
+
+/// A join whose first attempt fails and whose retry succeeds reports both: a failed span
+/// numbered 1, and a span numbered 2 with the checkpoints of the join that succeeded.
+#[cfg(feature = "__lk-e2e-test")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_join_that_fails_once_reports_the_failure_and_then_the_success() {
+    let _pipeline = PIPELINE.lock().await;
+    let servers = servers();
+    servers.flaky_dials.store(0, Ordering::SeqCst);
+    let env = common::TestEnvironment::from_env_or_defaults();
+    let run = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).expect("clock");
+    let flaky = token(
+        &env.api_key,
+        &env.api_secret,
+        &format!("collector-flaky-{}", run.as_nanos()),
+        "flaky",
+    );
+    let telemetry = telemetry::start(TelemetryOptions::default()).expect("start");
+
+    let mut options = RoomOptions::default();
+    options.join_retries = 1;
+    options.publish_tracks.push((audio_track("join"), TrackPublishOptions::default()));
+    let url = format!("wss://{FLAKY}");
+    let connect = Room::connect(&url, &flaky, options);
+    let (room, _events) = bounded("the join that retries", connect).await.expect("the retry joins");
+    assert_eq!(servers.flaky_dials.load(Ordering::SeqCst), 2, "one dial per attempt");
+    bounded("the close", room.close()).await.expect("close");
+
+    let uploads = collected(telemetry).await;
+    assert_destinations(&uploads, &[(FLAKY, &flaky)], &[MARKER]);
+    let spans = spans(&uploads, FLAKY);
+    let [failed, joined] = connects(&spans)[..] else { panic!("one span per attempt") };
+    assert_unavailable(failed, 1);
+    assert_eq!(int(&joined.attributes, "lk.connect.attempt"), Some(2));
+    assert_eq!(text(&joined.attributes, "lk.outcome"), Some("ok"));
+    assert_eq!(
+        checkpoints(joined),
+        ["early_pc_created", "pc_created", "engine", "pc_connected", "room_connected"]
+    );
+    assert_ne!(failed.span_id, joined.span_id);
+    assert_eq!(failed.trace_id, joined.trace_id, "one room, one trace");
+    assert!(failed.end_time_unix_nano <= joined.start_time_unix_nano, "one after the other");
+    // The join-time track rode the request of the attempt that succeeded.
+    let [publish] = named(&spans, "lk.publish")[..] else { panic!("one publish") };
+    assert_eq!(text(&publish.attributes, "lk.outcome"), Some("ok"));
+    assert_eq!(publish.trace_id, joined.trace_id);
 }

@@ -305,6 +305,12 @@ impl OpSpan {
         }
     }
 
+    /// Ends a join attempt that the engine retries. Its error is named as the room names the
+    /// error of a join that fails, as in `Engine.Signal.Server`.
+    pub fn retried(&self, error: &EngineError) {
+        self.fail(&InRoom(error));
+    }
+
     /// Ends the span as a failure. Only the variant names of `error` leave the device.
     #[cfg_attr(not(feature = "telemetry"), expect(unused_variables, reason = "no span"))]
     pub fn fail(&self, error: &impl ErrorType) {
@@ -341,13 +347,20 @@ pub(crate) trait ErrorType {
     fn variant_names(&self, names: &mut Vec<&'static str>);
 }
 
+/// An error of the engine, named as the room names it.
+struct InRoom<'a>(&'a EngineError);
+
+impl ErrorType for InRoom<'_> {
+    fn variant_names(&self, names: &mut Vec<&'static str>) {
+        names.push("Engine");
+        self.0.variant_names(names);
+    }
+}
+
 impl ErrorType for RoomError {
     fn variant_names(&self, names: &mut Vec<&'static str>) {
         match self {
-            Self::Engine(error) => {
-                names.push("Engine");
-                error.variant_names(names);
-            }
+            Self::Engine(error) => InRoom(error).variant_names(names),
             Self::Internal(_) => names.push("Internal"),
             Self::Rtc(error) => {
                 names.push("Rtc");
