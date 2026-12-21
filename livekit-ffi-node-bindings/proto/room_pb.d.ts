@@ -2062,12 +2062,10 @@ export declare class TrackPublishOptions extends Message<TrackPublishOptions> {
   frameMetadataFeatures: FrameMetadataFeature[];
 
   /**
-   * RTP scalability mode (e.g. "L3T3_KEY"). When set, a single RTP
-   * encoding is produced with this mode, enabling true SVC for codecs
-   * that support it (VP9, AV1). The exception is VP9/AV1 with simulcast
-   * enabled and a single spatial layer mode (e.g. "L1T3"), which is
-   * published as simulcast with this mode on every layer; that needs a
-   * server newer than 1.13.6.
+   * RTP scalability mode for VP9 and AV1. A mode with several spatial
+   * layers (e.g. "L3T3_KEY") publishes one SVC stream. A mode with one
+   * spatial layer (e.g. "L1T3") publishes simulcast when simulcast is
+   * enabled, one stream per layer, which requires server 1.13.7 or newer.
    *
    * @generated from field: optional string scalability_mode = 11;
    */
