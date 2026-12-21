@@ -571,7 +571,7 @@ impl Drop for TelemetryHandle {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::{
         pin::pin,
         task::{Context, Poll, Wake},
@@ -654,6 +654,29 @@ mod tests {
             return Err(std::io::Error::other("no thread, for the test"));
         }
         Ok(thread)
+    }
+
+    /// Without `native`, the host registers the HTTP client. This one is offline, and answers
+    /// at once.
+    pub(crate) fn http_client() {
+        #[cfg(not(feature = "native"))]
+        {
+            use livekit_net::{Header, HttpMethod, HttpResponse, TransportError};
+            struct Offline;
+            #[async_trait::async_trait]
+            impl livekit_net::HttpClient for Offline {
+                async fn request(
+                    &self,
+                    _: HttpMethod,
+                    _: String,
+                    _: Vec<Header>,
+                    _: Option<Vec<u8>>,
+                ) -> Result<HttpResponse, TransportError> {
+                    Err(TransportError::Other("offline".into()))
+                }
+            }
+            livekit_net::set_http_client(Arc::new(Offline));
+        }
     }
 
     /// A transport whose poll blocks its thread until the test releases it, against the
@@ -743,6 +766,7 @@ mod tests {
     /// The current-thread runtime runs an aborted task only when the test yields.
     #[tokio::test]
     async fn start_owns_the_pipeline_until_its_upload_task_stops() {
+        http_client();
         assert!(!global::is_installed(), "nothing reports before start");
         assert!(!enrolled(), "no room reports before start");
 

@@ -523,6 +523,7 @@ mod tests {
     /// go, and a new pipeline does not bring it back.
     #[tokio::test]
     async fn a_room_lets_its_session_go_once_its_pipeline_stops() {
+        crate::telemetry::tests::http_client();
         let pipeline = || {
             let transport = lkt::NetTransport::from_registry().expect("an HTTP client");
             lkt::Telemetry::new(Default::default(), Arc::new(transport))
