@@ -162,8 +162,12 @@ impl RoomTelemetry {
     /// The room reports itself connected again: the reconnect that the engine finished ends.
     pub fn reconnected(&self) {
         #[cfg(feature = "telemetry")]
-        if let Some(span) = self.recovering.lock().take() {
-            span.ok();
+        {
+            // Ended outside the lock.
+            let finished = self.recovering.lock().take();
+            if let Some(span) = finished {
+                span.ok();
+            }
         }
     }
 

@@ -358,7 +358,7 @@ fn checkpoints(span: &Span) -> Vec<&str> {
 }
 
 /// The `lk.connect` spans of `spans`, in the order they started.
-fn connects<'a>(spans: &'a [Span]) -> Vec<&'a Span> {
+fn connects(spans: &[Span]) -> Vec<&Span> {
     let mut connects = named(spans, "lk.connect");
     connects.sort_by_key(|span| span.start_time_unix_nano);
     connects
@@ -471,7 +471,7 @@ async fn each_attempt_of_a_join_that_retries_reports_a_span_of_its_own() {
     options.join_retries = 1;
     let url = format!("wss://{UNAVAILABLE}");
     let joined = bounded("the join that retries", Room::connect(&url, &unavailable, options)).await;
-    let error = joined.err().expect("the server is unavailable");
+    let error = joined.expect_err("the server is unavailable");
     assert!(matches!(&error, RoomError::Engine(_)), "{error}");
     assert!(error.to_string().contains(MARKER), "the caller still reads the answer: {error}");
 

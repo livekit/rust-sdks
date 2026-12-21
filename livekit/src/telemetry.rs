@@ -342,16 +342,16 @@ impl Runner {
         self.thread.is_finished()
     }
 
-    /// Stops the task, and waits up to [`JOIN_GRACE`] for the thread. Whether it ended.
-    async fn stop(mut self) -> bool {
+    /// Stops the task, and waits up to [`JOIN_GRACE`] for the thread. A thread that takes
+    /// longer is left to end by itself.
+    async fn stop(mut self) {
         drop(self.stop.take());
         // An error means that the thread panicked, so it ended too.
         if tokio::time::timeout(JOIN_GRACE, &mut self.stopped).await.is_err() {
-            return false;
+            return;
         }
         // The thread ends right after it signalled.
         let _ = self.thread.join();
-        true
     }
 
     /// Stops the task and waits for the thread, which must end at once.
