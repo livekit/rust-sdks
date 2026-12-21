@@ -31,7 +31,7 @@ use super::common::{
 };
 use super::incoming::{
     ByteStreamReader, IncomingDataStreamHandler, IncomingDataStreamManager,
-    IncomingDataStreamManagerDelegate, TextStreamReader,
+    IncomingDataStreamManagerDelegate, IncomingStreamAck, TextStreamReader,
 };
 use super::outgoing::{
     OutgoingDataStreamManager, OutgoingDataStreamManagerDelegate,
@@ -1142,54 +1142,64 @@ fn polled_acks_are_released_across_repeated_sends() {
 
 // MARK: - Ordered handling (`IncomingDataStreamManager::with_handler`)
 
-/// Handles each text stream inside the call, as a host that wants wire order does: reads it to
-/// the end, waits for the time its payload names, then reports the payload.
-struct InCallHandler(mpsc::UnboundedSender<String>);
+/// Handles each text stream as a host that wants wire order does: reads it to the end, waits for
+/// the time its payload names, reports the payload, then completes the acknowledgment. Fails the
+/// call for a stream whose id starts with "fail", and never releases that acknowledgment.
+struct AckingHandler(mpsc::UnboundedSender<String>);
 
-#[async_trait::async_trait]
-impl IncomingDataStreamHandler for InCallHandler {
-    async fn handle_byte_stream(
+impl IncomingDataStreamHandler for AckingHandler {
+    fn handle_byte_stream(
         &self,
         _reader: Arc<ByteStreamReader>,
         _identity: String,
+        _ack: Arc<IncomingStreamAck>,
     ) -> Result<(), StreamHandlerError> {
         Ok(())
     }
 
-    async fn handle_text_stream(
+    fn handle_text_stream(
         &self,
         reader: Arc<TextStreamReader>,
         _identity: String,
+        ack: Arc<IncomingStreamAck>,
     ) -> Result<(), StreamHandlerError> {
-        let payload = reader.read_all().await.map_err(|error| failed(&error))?;
-        let millis = payload.split(':').nth(1).and_then(|m| m.parse().ok()).unwrap_or(0);
-        tokio::time::sleep(Duration::from_millis(millis)).await;
-        let _ = self.0.send(payload.clone());
-        // A failed handler still releases the streams behind it.
-        if payload.starts_with("fail") {
-            return Err(failed(&payload));
+        let id = reader.info().id;
+        if id.starts_with("fail") {
+            let _ = self.0.send(id.clone());
+            std::mem::forget(ack);
+            return Err(failed(&id));
         }
+        let tx = self.0.clone();
+        crate::runtime::runtime().spawn(async move {
+            let payload = reader.read_all().await.unwrap_or_default();
+            let millis = payload.split(':').nth(1).and_then(|m| m.parse().ok()).unwrap_or(0);
+            tokio::time::sleep(Duration::from_millis(millis)).await;
+            let _ = tx.send(payload);
+            ack.complete();
+        });
         Ok(())
     }
 }
 
-/// Returns at once and hands the reader to the test, as a host does for a concurrent topic.
+/// Hands the reader to the test and releases the acknowledgment at once, as a host does for a
+/// concurrent topic.
 struct DetachingHandler(mpsc::UnboundedSender<Arc<TextStreamReader>>);
 
-#[async_trait::async_trait]
 impl IncomingDataStreamHandler for DetachingHandler {
-    async fn handle_byte_stream(
+    fn handle_byte_stream(
         &self,
         _reader: Arc<ByteStreamReader>,
         _identity: String,
+        _ack: Arc<IncomingStreamAck>,
     ) -> Result<(), StreamHandlerError> {
         Ok(())
     }
 
-    async fn handle_text_stream(
+    fn handle_text_stream(
         &self,
         reader: Arc<TextStreamReader>,
         _identity: String,
+        _ack: Arc<IncomingStreamAck>,
     ) -> Result<(), StreamHandlerError> {
         let _ = self.0.send(reader);
         Ok(())
@@ -1219,7 +1229,7 @@ fn feed(manager: &IncomingDataStreamManager, packet: Bytes) {
 fn handler_gets_sequential_streams_in_wire_order() {
     crate::runtime::runtime().block_on(async {
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let manager = IncomingDataStreamManager::with_handler(Arc::new(InCallHandler(tx)), None);
+        let manager = IncomingDataStreamManager::with_handler(Arc::new(AckingHandler(tx)), None);
 
         let count = 16;
         let payloads: Vec<String> =
@@ -1237,7 +1247,7 @@ fn handler_gets_sequential_streams_in_wire_order() {
 fn handler_order_is_per_topic() {
     crate::runtime::runtime().block_on(async {
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let manager = IncomingDataStreamManager::with_handler(Arc::new(InCallHandler(tx)), None);
+        let manager = IncomingDataStreamManager::with_handler(Arc::new(AckingHandler(tx)), None);
 
         feed(&manager, inline_text_packet("s0", "alice", "slow", "slow:300"));
         feed(&manager, inline_text_packet("s1", "alice", "fast", "fast:0"));
@@ -1251,7 +1261,7 @@ fn handler_order_is_per_topic() {
 fn handler_is_not_held_back_by_an_open_stream() {
     crate::runtime::runtime().block_on(async {
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let manager = IncomingDataStreamManager::with_handler(Arc::new(InCallHandler(tx)), None);
+        let manager = IncomingDataStreamManager::with_handler(Arc::new(AckingHandler(tx)), None);
 
         feed(&manager, multipacket_text_header_packet("a", "alice", "deltas", 1));
         feed(&manager, inline_text_packet("b", "alice", "deltas", "b"));
@@ -1286,7 +1296,7 @@ fn handler_that_returns_at_once_keeps_a_topic_concurrent() {
 fn handler_order_survives_a_reused_stream_id() {
     crate::runtime::runtime().block_on(async {
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let manager = IncomingDataStreamManager::with_handler(Arc::new(InCallHandler(tx)), None);
+        let manager = IncomingDataStreamManager::with_handler(Arc::new(AckingHandler(tx)), None);
 
         let payloads = ["a:60", "b:30", "c:0"];
         for payload in payloads {
@@ -1302,12 +1312,32 @@ fn handler_order_survives_a_reused_stream_id() {
 fn handler_failure_does_not_stall_its_topic() {
     crate::runtime::runtime().block_on(async {
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let manager = IncomingDataStreamManager::with_handler(Arc::new(InCallHandler(tx)), None);
+        let manager = IncomingDataStreamManager::with_handler(Arc::new(AckingHandler(tx)), None);
 
-        feed(&manager, inline_text_packet("s0", "alice", "t", "fail:0"));
+        feed(&manager, inline_text_packet("fail", "alice", "t", "x"));
         feed(&manager, inline_text_packet("s1", "alice", "t", "ok:0"));
 
-        assert_eq!(collect(&mut rx, 2).await, ["fail:0", "ok:0"]);
+        assert_eq!(collect(&mut rx, 2).await, ["fail", "ok:0"]);
+    });
+}
+
+/// Overlapping streams are handed over in the order they opened, although none of them waits for
+/// another to be handled.
+#[test]
+fn handler_gets_overlapping_streams_in_open_order() {
+    crate::runtime::runtime().block_on(async {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let manager = IncomingDataStreamManager::with_handler(Arc::new(DetachingHandler(tx)), None);
+
+        let count = 64;
+        for index in 0..count {
+            feed(&manager, multipacket_text_header_packet(&format!("s{index}"), "alice", "t", 1));
+        }
+
+        let ids: Vec<String> =
+            collect(&mut rx, count).await.iter().map(|reader| reader.info().id).collect();
+        let expected: Vec<String> = (0..count).map(|index| format!("s{index}")).collect();
+        assert_eq!(ids, expected);
     });
 }
 
