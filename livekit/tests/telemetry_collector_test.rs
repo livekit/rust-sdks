@@ -27,16 +27,16 @@
 
 #![cfg(feature = "telemetry")]
 
+#[cfg(feature = "__lk-e2e-test")]
+use std::time::SystemTime;
 use std::{
     future::Future,
     io::Read,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc, Mutex, OnceLock,
+    },
     time::Duration,
-};
-#[cfg(feature = "__lk-e2e-test")]
-use std::{
-    sync::atomic::{AtomicUsize, Ordering},
-    time::SystemTime,
 };
 
 #[cfg(feature = "__lk-e2e-test")]
@@ -69,6 +69,8 @@ const REFUSING: &str = "collector-refusing.livekit.cloud";
 const SILENT: &str = "collector-silent.livekit.cloud";
 /// A LiveKit Cloud project whose signal server is unavailable: every join fails with a 503.
 const UNAVAILABLE: &str = "collector-unavailable.livekit.cloud";
+/// Like [`REFUSING`], but its collector never answers an upload.
+const STALLING: &str = "collector-stalling.livekit.cloud";
 /// A LiveKit Cloud project that the LiveKit server of the end-to-end tests stands in for.
 #[cfg(feature = "__lk-e2e-test")]
 const LIVE: &str = "collector-live.livekit.cloud";
@@ -126,6 +128,11 @@ struct Servers {
     /// The joins that reached the signal server of [`FLAKY`].
     #[cfg(feature = "__lk-e2e-test")]
     flaky_dials: AtomicUsize,
+    /// An upload reached the collector of [`STALLING`].
+    stalled: tokio::sync::Notify,
+    /// The uploads that reached the collector of [`STALLING`], and those that were dropped.
+    stalls: AtomicUsize,
+    stalls_dropped: AtomicUsize,
 }
 
 impl Servers {
@@ -136,6 +143,40 @@ impl Servers {
             return self.flaky_dials.load(Ordering::SeqCst) < 2;
         }
         url.contains(UNAVAILABLE)
+    }
+
+    /// An upload to [`STALLING`]: its future stays pending until it is dropped, and the thread
+    /// that polls it reports its end.
+    async fn stall(&self) -> ! {
+        struct Dropped<'a>(&'a AtomicUsize);
+        impl Drop for Dropped<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let _dropped = Dropped(&self.stalls_dropped);
+        UPLOAD_THREAD.with(|_| {});
+        self.stalls.fetch_add(1, Ordering::SeqCst);
+        self.stalled.notify_one();
+        std::future::pending().await
+    }
+}
+
+/// Set when a thread that polled an upload to [`STALLING`] ends.
+static UPLOAD_THREAD_ENDED: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    /// Sets [`UPLOAD_THREAD_ENDED`] when its thread ends.
+    static UPLOAD_THREAD: ThreadEnd = const { ThreadEnd };
+}
+
+struct ThreadEnd;
+
+impl Drop for ThreadEnd {
+    fn drop(&mut self) {
+        // Late, so that only a join of the thread waits for it.
+        std::thread::sleep(Duration::from_millis(200));
+        UPLOAD_THREAD_ENDED.store(true, Ordering::SeqCst);
     }
 }
 
@@ -148,6 +189,9 @@ impl HttpClient for Servers {
         headers: Vec<Header>,
         body: Option<Vec<u8>>,
     ) -> Result<HttpResponse, TransportError> {
+        if url.starts_with(&format!("https://{STALLING}/observability/")) {
+            self.stall().await
+        }
         if url.contains("/observability/") {
             let thread = std::thread::current().name().map(str::to_owned);
             let upload = Upload { url, headers, body: body.unwrap_or_default(), thread };
@@ -484,6 +528,44 @@ async fn each_attempt_of_a_join_that_retries_reports_a_span_of_its_own() {
     assert_ne!(first.span_id, second.span_id);
     assert_eq!(first.trace_id, second.trace_id, "one room, one trace");
     assert!(first.end_time_unix_nano <= second.start_time_unix_nano, "one after the other");
+}
+
+/// An upload is in flight to a collector that never answers, while the runtime that started
+/// telemetry stays parked. The shutdown drops the upload once its time is up, joins the thread
+/// that polled it, and telemetry starts again at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shutdown_drops_an_upload_in_flight_and_joins_its_thread() {
+    let _pipeline = PIPELINE.lock().await;
+    let servers = servers();
+    UPLOAD_THREAD_ENDED.store(false, Ordering::SeqCst);
+    let (started, telemetry) = std::sync::mpsc::channel();
+    let (unpark, parked) = std::sync::mpsc::channel::<()>();
+    let caller = std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a current-thread runtime");
+        let _ = started.send(runtime.block_on(async { telemetry::start(Default::default()) }));
+        // Nothing drives the runtime that called `start` from here on.
+        let _ = parked.recv();
+        drop(runtime);
+    });
+    let telemetry = telemetry.recv().expect("the caller started").expect("start");
+    let stalling = token("key", "secret", "room", "stalling");
+    let error = refused_join(&format!("wss://{STALLING}"), &stalling, 1).await;
+    assert!(error.to_string().contains(MARKER), "{error}");
+
+    let shutdown = tokio::spawn(telemetry.shutdown());
+    bounded("the upload to the collector", servers.stalled.notified()).await;
+    assert_eq!(servers.stalls_dropped.load(Ordering::SeqCst), 0, "the upload is in flight");
+    bounded("the shutdown", shutdown).await.expect("the shutdown returned");
+    let stalls = servers.stalls.load(Ordering::SeqCst);
+    assert_eq!(servers.stalls_dropped.load(Ordering::SeqCst), stalls, "every upload was dropped");
+    assert!(UPLOAD_THREAD_ENDED.load(Ordering::SeqCst), "the shutdown joined the thread");
+    let restarted = telemetry::start(TelemetryOptions::default()).expect("start at once");
+    bounded("the shutdown after the restart", restarted.shutdown()).await;
+    let _ = unpark.send(());
+    caller.join().expect("the thread of the parked runtime");
 }
 
 /// Publishes one more track of `room`, after its join.
