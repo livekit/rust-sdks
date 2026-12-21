@@ -404,4 +404,20 @@ mod tests {
         room.finish(number);
         assert_eq!(room.reported(), ["reconnecting", "reconnected", "disconnected"]);
     }
+
+    /// A finished recovery hands its span back still open: the room ends it once the lock is
+    /// released, since that end reaches the host logger.
+    #[test]
+    #[cfg(feature = "telemetry")]
+    fn a_finished_recovery_hands_back_its_span_open() {
+        let room = connected();
+        room.reconnecting();
+        let (span, ended) = reconnect();
+        let number = room.recovered(span);
+        let finished = room.reconnects.finish(number, || Some(()));
+        let (span, ()) = finished.expect("the recovery is the current one");
+        assert_eq!(ended.outcome(), None, "the span ended under the lock");
+        span.ok();
+        assert_eq!(ended.outcome(), Some(SpanOutcome::Ok));
+    }
 }
