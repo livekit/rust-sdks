@@ -78,7 +78,17 @@ use crate::room::telemetry::{Session, SessionCell};
 #[non_exhaustive]
 pub struct TelemetryOptions {
     /// A directory that keeps the batches a failed upload left behind, so the next launch can
-    /// send them. The pipeline owns it and deletes other files in it. Its parent must exist.
+    /// send them. Its parent must exist. Give telemetry a directory that nothing else uses:
+    /// telemetry deletes the files in it that are not its batches, and [`disable`] deletes
+    /// every file in it.
+    ///
+    /// A start owns the directory from the moment it finds no other pipeline running, also if
+    /// it fails after that. A start that fails with [`StartError::NoHttpClient`] or
+    /// [`StartError::NoRuntime`] does not open the directory, but a later [`disable`] in this
+    /// process still deletes its files. A start that fails with
+    /// [`StartError::AlreadyStarted`] found the slot occupied, by another pipeline or by the
+    /// upload task of the previous one, and never owns the directory. After [`disable`], a start
+    /// deletes the files at once and fails with [`StartError::Disabled`].
     ///
     /// Defaults to `None`: such batches stay in memory and end with the process.
     pub storage_dir: Option<String>,
