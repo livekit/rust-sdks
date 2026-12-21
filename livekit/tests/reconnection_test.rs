@@ -215,6 +215,57 @@ async fn test_close_during_republish_stays_disconnected() -> Result<()> {
     Ok(())
 }
 
+/// A full reconnect reports the room connected, and the application closes the room before
+/// the room reports `Reconnected`. The close waits for that event, so the room reports
+/// `Reconnected` and then `Disconnected`, and nothing about the reconnect after the disconnect.
+#[cfg(feature = "__lk-e2e-test")]
+#[test_log::test(tokio::test(flavor = "multi_thread", worker_threads = 4))]
+async fn test_close_while_the_room_reports_reconnected_comes_after_it() -> Result<()> {
+    let (room, mut events) = test_rooms(1).await?.pop().unwrap();
+    let (waits, release) = room.hold_next_reconnected();
+    room.simulate_scenario(SimulateScenario::FullReconnect)
+        .await
+        .map_err(|e| anyhow!("simulate_scenario failed: {e:?}"))?;
+    timeout(Duration::from_secs(30), waits)
+        .await
+        .map_err(|_| anyhow!("the reconnect never reported the room connected"))??;
+    assert_eq!(room.connection_state(), ConnectionState::Connected);
+
+    // Released from a plain thread, which no blocked worker of the runtime holds up: once the
+    // room reported `Disconnected`, or after three seconds, which is plenty for a close that
+    // does not wait.
+    let (disconnected, reported) = std::sync::mpsc::channel::<()>();
+    let releaser = std::thread::spawn(move || {
+        let _ = reported.recv_timeout(Duration::from_secs(3));
+        let _ = release.send(());
+    });
+    let close = tokio::spawn(async move { room.close().await });
+    let mut lifecycle = Vec::new();
+    while let Some(event) = timeout(Duration::from_secs(30), events.recv()).await? {
+        lifecycle.push(match event {
+            RoomEvent::ConnectionStateChanged(state) => format!("state {state:?}"),
+            RoomEvent::Reconnecting => "Reconnecting".to_owned(),
+            RoomEvent::Reconnected => "Reconnected".to_owned(),
+            RoomEvent::Disconnected { .. } => {
+                let _ = disconnected.send(());
+                "Disconnected".to_owned()
+            }
+            _ => continue,
+        });
+    }
+    close.await??;
+    releaser.join().map_err(|_| anyhow!("the releasing thread panicked"))?;
+
+    let reconnecting = lifecycle.iter().rposition(|event| event == "Reconnecting");
+    let reconnecting = reconnecting.ok_or_else(|| anyhow!("no reconnect: {lifecycle:?}"))?;
+    assert_eq!(
+        lifecycle[reconnecting + 1..],
+        ["state Connected", "Reconnected", "state Disconnected", "Disconnected"],
+        "{lifecycle:?}"
+    );
+    Ok(())
+}
+
 // The server drops the signalling link during the resume, so the resume cannot
 // complete and the engine must escalate to a full reconnect. Recovery here is
 // only possible via that escalation, so a successful Reconnecting → Reconnected
