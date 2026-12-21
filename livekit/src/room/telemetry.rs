@@ -41,9 +41,18 @@ pub(crate) struct RoomTelemetry {
     /// for all of them, and a new pipeline never revives it.
     #[cfg(feature = "telemetry")]
     session: Arc<SessionCell>,
-    /// The reconnect that the engine finished, until the room reports itself connected again.
+    /// The span of the reconnect that the engine recovered from, until the room takes it.
     #[cfg(feature = "telemetry")]
-    recovering: Arc<Mutex<Option<OpSpan>>>,
+    handoff: Arc<Mutex<Handoff>>,
+}
+
+/// Where the engine hands the span of a reconnect over to the room.
+#[cfg(feature = "telemetry")]
+#[derive(Default)]
+struct Handoff {
+    span: Option<OpSpan>,
+    /// The room disconnected: a span handed over from now on ends `cancelled` at once.
+    disconnected: bool,
 }
 
 /// The session of a room on a running pipeline.
@@ -133,12 +142,17 @@ impl RoomTelemetry {
         }
     }
 
-    /// The room is disconnected for good. A reconnect that it did not finish ends `cancelled`.
+    /// The room is disconnected for good. A span that the engine handed over and the room did
+    /// not take ends `cancelled`, as does one that the engine hands over from now on.
     #[cfg_attr(not(feature = "telemetry"), expect(unused_variables, reason = "no session"))]
     pub fn disconnected(&self, reason: proto::DisconnectReason) {
         #[cfg(feature = "telemetry")]
         {
-            let unfinished = self.recovering.lock().take();
+            let unfinished = {
+                let mut handoff = self.handoff.lock();
+                handoff.disconnected = true;
+                handoff.span.take()
+            };
             drop(unfinished);
             if let Some(Session { scope, .. }) = self.live() {
                 scope.disconnected((reason as i32).into());
@@ -146,29 +160,35 @@ impl RoomTelemetry {
         }
     }
 
-    /// The engine recovered with `span`. The room ends it once it reports itself connected
-    /// again, after it republished its tracks on a full reconnect, so that a quick and a full
-    /// reconnect end at the same point.
+    /// The engine recovered with `span`, right before it tells the room. The room takes the span
+    /// with [`recovered`](Self::recovered) when it handles that event, and ends it once it
+    /// reports itself connected again, after it republished its tracks on a full reconnect.
     #[cfg_attr(not(feature = "telemetry"), expect(unused_variables, reason = "no span"))]
     pub fn recovering(&self, span: OpSpan) {
         #[cfg(feature = "telemetry")]
         {
-            // One the room never finished ends `cancelled`, outside the lock.
-            let replaced = self.recovering.lock().replace(span);
-            drop(replaced);
+            // Ended `cancelled` outside the lock: one that the room can no longer take, or one
+            // that it never took.
+            let cancelled = {
+                let mut handoff = self.handoff.lock();
+                if handoff.disconnected {
+                    Some(span)
+                } else {
+                    handoff.span.replace(span)
+                }
+            };
+            drop(cancelled);
         }
     }
 
-    /// The room reports itself connected again: the reconnect that the engine finished ends.
-    pub fn reconnected(&self) {
+    /// The span that the engine handed over with [`recovering`](Self::recovering). The engine
+    /// waits for the room to handle its event before it can begin the next reconnect, so this
+    /// is the span of the reconnect whose event the room handles.
+    pub fn recovered(&self) -> OpSpan {
         #[cfg(feature = "telemetry")]
-        {
-            // Ended outside the lock.
-            let finished = self.recovering.lock().take();
-            if let Some(span) = finished {
-                span.ok();
-            }
-        }
+        return self.handoff.lock().span.take().unwrap_or_default();
+        #[cfg(not(feature = "telemetry"))]
+        OpSpan::default()
     }
 
     /// Starts `lk.connect`.
@@ -234,6 +254,13 @@ pub(crate) struct OpSpan {
 }
 
 impl OpSpan {
+    /// A span of no pipeline, and the span that it ends, for tests that read its outcome.
+    #[cfg(all(test, feature = "telemetry"))]
+    pub(crate) fn detached(name: SpanName) -> (Self, Arc<lkt::Span>) {
+        let span = lkt::Span::detached(name);
+        (Self { span: Some(span.clone()) }, span)
+    }
+
     /// The publisher connection exists before the join, as in single peer connection mode.
     pub fn early_pc_created(&self) {
         // The name is allocated only for a span, so a room that reports nothing pays nothing.
@@ -521,6 +548,39 @@ mod tests {
         assert!(room.connect_span().span.is_none(), "no span after the opt-out");
         assert!(released(&room));
         purge.abort();
+    }
+
+    /// A span that the engine handed over and that the room did not take ends `cancelled` with
+    /// the disconnect. One that the engine hands over after the disconnect ends `cancelled` at
+    /// once, and the room takes none.
+    #[test]
+    fn a_span_handed_over_around_the_disconnect_ends_cancelled() {
+        let reconnect =
+            || OpSpan::detached(SpanName::Reconnect { reason: lkt::ReconnectReason::Debug });
+        let telemetry = RoomTelemetry::default();
+        let (before, before_span) = reconnect();
+        telemetry.recovering(before);
+        telemetry.disconnected(proto::DisconnectReason::ClientInitiated);
+        assert_eq!(before_span.outcome(), Some(lkt::SpanOutcome::Cancelled));
+
+        let (after, after_span) = reconnect();
+        telemetry.recovering(after);
+        assert_eq!(after_span.outcome(), Some(lkt::SpanOutcome::Cancelled), "cancelled at once");
+        assert!(telemetry.recovered().span.is_none(), "the room takes no span");
+    }
+
+    /// The room takes the span that the engine handed over, once.
+    #[test]
+    fn the_room_takes_the_span_that_the_engine_handed_over() {
+        let telemetry = RoomTelemetry::default();
+        let (handed, span) =
+            OpSpan::detached(SpanName::Reconnect { reason: lkt::ReconnectReason::Debug });
+        telemetry.recovering(handed);
+        let taken = telemetry.recovered();
+        assert!(taken.span.as_ref().is_some_and(|taken| Arc::ptr_eq(taken, &span)));
+        assert!(telemetry.recovered().span.is_none(), "taken once");
+        taken.ok();
+        assert_eq!(span.outcome(), Some(lkt::SpanOutcome::Ok));
     }
 
     #[test]

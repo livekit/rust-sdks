@@ -84,6 +84,7 @@ pub mod id;
 pub mod options;
 pub mod participant;
 pub mod publication;
+mod reconnects;
 mod rpc_transport;
 pub(crate) mod telemetry;
 use rpc_transport::SessionTransport;
@@ -544,6 +545,14 @@ impl Default for DataChannelOptions {
     }
 }
 
+/// Test-only: see [`Room::hold_next_republish`].
+#[cfg(feature = "__lk-e2e-test")]
+struct RepublishHold {
+    waiting: oneshot::Sender<()>,
+    released: oneshot::Receiver<()>,
+    finished: oneshot::Sender<()>,
+}
+
 pub(crate) struct RoomSession {
     rtc_engine: Arc<RtcEngine>,
     sid_promise: Promise<RoomSid>,
@@ -569,10 +578,13 @@ pub(crate) struct RoomSession {
     /// may refer to; `None` once they are handled directly.
     deferred_publication_events: Mutex<Option<Vec<PublicationEvent>>>,
     telemetry: RoomTelemetry,
-    /// Test-only: the republish after the next full reconnect reports that it waits, and waits
-    /// for the release. See [`Room::hold_next_republish`].
+    /// Which reconnect is the current one, so that an older one that ends late neither reports
+    /// the room connected nor ends the span of the newer one.
+    reconnects: reconnects::Reconnects,
+    /// Test-only: the republish after the next full reconnect reports that it waits, waits for
+    /// the release, and reports that it finished. See [`Room::hold_next_republish`].
     #[cfg(feature = "__lk-e2e-test")]
-    republish_hold: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
+    republish_hold: Mutex<Option<RepublishHold>>,
     /// FEC protection the application requested for remote video tracks before a full
     /// reconnect, keyed by track SID. The SFU forgets subscription settings with the old
     /// session, so each entry is restored when the same track is published again.
@@ -933,6 +945,7 @@ impl Room {
             closing: AtomicBool::new(false),
             deferred_publication_events: Mutex::new((!publish_tracks.is_empty()).then(Vec::new)),
             telemetry,
+            reconnects: Default::default(),
             #[cfg(feature = "__lk-e2e-test")]
             republish_hold: Default::default(),
             fec_protections_to_restore: Default::default(),
@@ -1217,13 +1230,17 @@ impl Room {
     }
 
     /// Test-only: the republish after the next full reconnect waits until the returned sender
-    /// is used or dropped. The returned receiver resolves once it waits.
+    /// is used or dropped. The first returned receiver resolves once it waits, the second once
+    /// the room finished that reconnect, whether it then reported itself connected or not.
     #[cfg(feature = "__lk-e2e-test")]
-    pub fn hold_next_republish(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+    pub fn hold_next_republish(
+        &self,
+    ) -> (oneshot::Receiver<()>, oneshot::Sender<()>, oneshot::Receiver<()>) {
         let (waiting, republish_waits) = oneshot::channel();
         let (release, released) = oneshot::channel();
-        *self.inner.republish_hold.lock() = Some((waiting, released));
-        (republish_waits, release)
+        let (finished, republish_finished) = oneshot::channel();
+        *self.inner.republish_hold.lock() = Some(RepublishHold { waiting, released, finished });
+        (republish_waits, release, republish_finished)
     }
 
     /// Test-only: returns a probe that reports whether the room session has been dropped.
@@ -2069,19 +2086,51 @@ impl RoomSession {
         self.dispatcher.dispatch(&RoomEvent::Moved { room: info.clone() });
     }
 
-    fn handle_resuming(self: &Arc<Self>, tx: oneshot::Sender<()>) {
-        if self.update_connection_state(ConnectionState::Reconnecting) {
-            self.dispatcher.dispatch(&RoomEvent::Reconnecting);
+    /// A reconnect begins: the room reports itself reconnecting, and a reconnect that it did not
+    /// finish recovering from ends `cancelled`.
+    fn begin_reconnect(&self) {
+        let superseded = self.reconnects.begin(|| {
+            if self.update_connection_state(ConnectionState::Reconnecting) {
+                self.dispatcher.dispatch(&RoomEvent::Reconnecting);
+            }
+        });
+        drop(superseded);
+    }
+
+    /// The engine recovered from the current reconnect. Called before the room answers the
+    /// event of the engine: the engine handed the span over right before it sent that event,
+    /// and begins no other reconnect until the answer. Returns the number that the room
+    /// finishes this reconnect with.
+    fn reconnect_recovered(&self) -> u64 {
+        let (number, cancelled) = self.reconnects.recovered(self.telemetry.recovered());
+        drop(cancelled);
+        number
+    }
+
+    /// The room recovered from reconnect `number`: unless a newer reconnect began meanwhile, it
+    /// reports itself connected again and the span of that reconnect ends.
+    fn finish_reconnect(&self, number: u64) {
+        let finished = self.reconnects.finish(number, || {
+            let connected = self.update_connection_state(ConnectionState::Connected);
+            if connected {
+                self.dispatcher.dispatch(&RoomEvent::Reconnected);
+            }
+            connected
+        });
+        if let Some(span) = finished {
+            span.ok();
         }
+    }
+
+    fn handle_resuming(self: &Arc<Self>, tx: oneshot::Sender<()>) {
+        self.begin_reconnect();
 
         let _ = tx.send(());
     }
 
     fn handle_resumed(self: &Arc<Self>, tx: oneshot::Sender<()>) {
-        if self.update_connection_state(ConnectionState::Connected) {
-            self.dispatcher.dispatch(&RoomEvent::Reconnected);
-            self.telemetry.reconnected();
-        }
+        let number = self.reconnect_recovered();
+        self.finish_reconnect(number);
 
         let _ = tx.send(());
 
@@ -2111,9 +2160,7 @@ impl RoomSession {
     fn handle_restarting(self: &Arc<Self>, tx: oneshot::Sender<()>) {
         // Report Reconnecting first, so observers can tell the participant
         // removals below apart from participants actually leaving.
-        if self.update_connection_state(ConnectionState::Reconnecting) {
-            self.dispatcher.dispatch(&RoomEvent::Reconnecting);
-        }
+        self.begin_reconnect();
 
         // Remove existing participants/subscriptions on full reconnect
         let participants = self.remote_participants.read().clone();
@@ -2137,6 +2184,7 @@ impl RoomSession {
     }
 
     fn handle_restarted(self: &Arc<Self>, tx: oneshot::Sender<()>) {
+        let number = self.reconnect_recovered();
         let _ = tx.send(());
 
         // Ensure the SFU knows about existing data track publications.
@@ -2160,10 +2208,14 @@ impl RoomSession {
                 #[cfg(feature = "__lk-e2e-test")]
                 let held = session.republish_hold.lock().take();
                 #[cfg(feature = "__lk-e2e-test")]
-                if let Some((waiting, release)) = held {
-                    let _ = waiting.send(());
-                    let _ = release.await;
-                }
+                let held = match held {
+                    Some(RepublishHold { waiting, released, finished }) => {
+                        let _ = waiting.send(());
+                        let _ = released.await;
+                        Some(finished)
+                    }
+                    None => None,
+                };
 
                 let mut set = tokio::task::JoinSet::new();
 
@@ -2211,9 +2263,11 @@ impl RoomSession {
 
                 local_participant.update_track_subscription_permissions().await;
 
-                if session.update_connection_state(ConnectionState::Connected) {
-                    session.dispatcher.dispatch(&RoomEvent::Reconnected);
-                    session.telemetry.reconnected();
+                // A newer reconnect that began meanwhile reports the room connected instead.
+                session.finish_reconnect(number);
+                #[cfg(feature = "__lk-e2e-test")]
+                if let Some(finished) = held {
+                    let _ = finished.send(());
                 }
             }
         });
@@ -2238,6 +2292,8 @@ impl RoomSession {
         }
 
         self.dispatcher.dispatch(&RoomEvent::Disconnected { reason });
+        // Ends before the room reports the disconnect.
+        drop(self.reconnects.disconnected());
         self.telemetry.disconnected(reason);
         log::info!(
             "Disconnected from room \"{}\" with reason: {:?}",

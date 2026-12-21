@@ -548,7 +548,7 @@ async fn a_live_room_reports_its_operations_in_order() {
     recover(&room, &mut events, SimulateScenario::SignalReconnect).await;
     // The republish after the full reconnect waits until the test releases it, so that a span
     // that ended before the room recovered would show in its timestamps.
-    let (republish_waits, release) = room.hold_next_republish();
+    let (republish_waits, release, _) = room.hold_next_republish();
     room.simulate_scenario(SimulateScenario::FullReconnect).await.expect("the scenario starts");
     bounded("the held republish", republish_waits).await.expect("the room republishes");
     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -613,6 +613,163 @@ async fn a_live_room_reports_its_operations_in_order() {
     };
     assert_eq!(text(&left.attributes, "lk.disconnect_reason"), Some("CLIENT_INITIATED"));
     assert!(left.time_unix_nano >= full.end_time_unix_nano);
+}
+
+/// The reconnect spans of `spans`, in the order they started.
+#[cfg(feature = "__lk-e2e-test")]
+fn reconnects(spans: &[Span]) -> Vec<&Span> {
+    let mut reconnects = named(spans, "lk.reconnect");
+    reconnects.sort_by_key(|span| span.start_time_unix_nano);
+    reconnects
+}
+
+/// The events that `events` holds now, without waiting.
+#[cfg(feature = "__lk-e2e-test")]
+fn pending(events: &mut UnboundedReceiver<RoomEvent>) -> Vec<RoomEvent> {
+    std::iter::from_fn(|| events.try_recv().ok()).collect()
+}
+
+#[cfg(feature = "__lk-e2e-test")]
+fn is_recovery(event: &RoomEvent) -> bool {
+    matches!(event, RoomEvent::Reconnecting | RoomEvent::Reconnected)
+}
+
+/// A Cloud room on the LiveKit server of the end-to-end tests, with `tracks` join-time tracks.
+#[cfg(feature = "__lk-e2e-test")]
+async fn live_room(name: &str, tracks: usize) -> (Room, UnboundedReceiver<RoomEvent>, String) {
+    let env = common::TestEnvironment::from_env_or_defaults();
+    let run = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).expect("clock");
+    let room = format!("collector-{name}-{}", run.as_nanos());
+    let token = token(&env.api_key, &env.api_secret, &room, name);
+    let joined = bounded("the join", join(&format!("wss://{LIVE}"), &token, tracks)).await;
+    let (room, events) = joined.expect("join");
+    (room, events, token)
+}
+
+/// Full reconnect A recovers and its republish waits. Quick reconnect B begins and recovers
+/// meanwhile, then the republish of A ends. B alone reports the room connected and ends `ok`.
+/// A, which the room never finished, ends `cancelled`, and the late end of its republish
+/// changes neither the state of the room nor its events.
+///
+/// The room publishes nothing: with a track that A did not republish yet, the server answers
+/// the resume of B with a state mismatch, and B becomes a full reconnect, as in the next test.
+#[cfg(feature = "__lk-e2e-test")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_quick_reconnect_during_a_held_republish_supersedes_it() {
+    let _pipeline = PIPELINE.lock().await;
+    servers();
+    let telemetry = telemetry::start(TelemetryOptions::default()).expect("start");
+    let (room, mut events, token) = live_room("superseded-by-quick", 0).await;
+
+    let (a_waits, release_a, a_finished) = room.hold_next_republish();
+    room.simulate_scenario(SimulateScenario::FullReconnect).await.expect("the scenario starts");
+    bounded("the held republish of A", a_waits).await.expect("A republishes");
+    assert_eq!(room.connection_state(), ConnectionState::Reconnecting, "A republishes");
+
+    recover(&room, &mut events, SimulateScenario::SignalReconnect).await;
+    assert_eq!(room.connection_state(), ConnectionState::Connected, "B recovered");
+    let released = now();
+    let _ = release_a.send(());
+    bounded("the end of the republish of A", a_finished).await.expect("A finishes");
+    assert_eq!(room.connection_state(), ConnectionState::Connected);
+    let late: Vec<_> = pending(&mut events).into_iter().filter(is_recovery).collect();
+    assert!(late.is_empty(), "the late end of A reported {late:?}");
+    bounded("the close", room.close()).await.expect("close");
+
+    let uploads = collected(telemetry).await;
+    assert_destinations(&uploads, &[(LIVE, &token)], &[]);
+    let spans = spans(&uploads, LIVE);
+    let [a, b] = reconnects(&spans)[..] else { panic!("two reconnects") };
+    assert_eq!(text(&a.attributes, "lk.reconnect.mode"), Some("full"));
+    assert_cancelled(a);
+    assert_eq!(text(&b.attributes, "lk.reconnect.mode"), Some("quick"));
+    assert_eq!(text(&b.attributes, "lk.outcome"), Some("ok"));
+    assert!(a.end_time_unix_nano <= b.end_time_unix_nano, "B superseded A");
+    assert!(b.end_time_unix_nano <= released, "B ended before the republish of A");
+}
+
+/// Full reconnects A and B each recover with a republish that waits. The republish of A ends
+/// first: the room stays reconnecting and the span of B stays open, until the republish of B
+/// ends. A ends `cancelled`, superseded by B.
+#[cfg(feature = "__lk-e2e-test")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stale_republish_neither_reports_the_room_connected_nor_ends_the_newer_reconnect() {
+    let _pipeline = PIPELINE.lock().await;
+    servers();
+    let telemetry = telemetry::start(TelemetryOptions::default()).expect("start");
+    let (room, mut events, token) = live_room("stale-republish", 1).await;
+
+    let (a_waits, release_a, a_finished) = room.hold_next_republish();
+    room.simulate_scenario(SimulateScenario::FullReconnect).await.expect("the scenario starts");
+    bounded("the held republish of A", a_waits).await.expect("A republishes");
+    let (b_waits, release_b, b_finished) = room.hold_next_republish();
+    room.simulate_scenario(SimulateScenario::FullReconnect).await.expect("the scenario starts");
+    bounded("the held republish of B", b_waits).await.expect("B republishes");
+
+    let _ = release_a.send(());
+    bounded("the end of the republish of A", a_finished).await.expect("A finishes");
+    assert_eq!(room.connection_state(), ConnectionState::Reconnecting, "B still republishes");
+    let recoveries: Vec<_> = pending(&mut events).into_iter().filter(is_recovery).collect();
+    assert!(
+        matches!(recoveries[..], [RoomEvent::Reconnecting]),
+        "only A reported, as reconnecting: {recoveries:?}"
+    );
+
+    let released = now();
+    let _ = release_b.send(());
+    bounded("the end of the republish of B", b_finished).await.expect("B finishes");
+    reconnected(&mut events).await;
+    assert_eq!(room.connection_state(), ConnectionState::Connected);
+    bounded("the close", room.close()).await.expect("close");
+
+    let uploads = collected(telemetry).await;
+    assert_destinations(&uploads, &[(LIVE, &token)], &[]);
+    let spans = spans(&uploads, LIVE);
+    let [a, b] = reconnects(&spans)[..] else { panic!("two reconnects") };
+    assert_cancelled(a);
+    assert_eq!(text(&b.attributes, "lk.outcome"), Some("ok"));
+    assert!(b.end_time_unix_nano >= released, "B ended with its own republish, not with A");
+    assert!(a.end_time_unix_nano <= released, "B superseded A when it began");
+}
+
+/// The room closes while the republish of full reconnect A waits. A ends `cancelled` before
+/// the room reports the disconnect, and the end of its republish reports nothing.
+#[cfg(feature = "__lk-e2e-test")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_disconnect_during_a_held_republish_cancels_the_reconnect() {
+    let _pipeline = PIPELINE.lock().await;
+    servers();
+    let telemetry = telemetry::start(TelemetryOptions::default()).expect("start");
+    let (room, mut events, token) = live_room("closed-during-republish", 1).await;
+
+    let (a_waits, release_a, a_finished) = room.hold_next_republish();
+    room.simulate_scenario(SimulateScenario::FullReconnect).await.expect("the scenario starts");
+    bounded("the held republish of A", a_waits).await.expect("A republishes");
+    bounded("the close", room.close()).await.expect("close");
+    assert_eq!(room.connection_state(), ConnectionState::Disconnected);
+    let _ = release_a.send(());
+    bounded("the end of the republish of A", a_finished).await.expect("A finishes");
+    assert_eq!(room.connection_state(), ConnectionState::Disconnected);
+    let late: Vec<_> = pending(&mut events)
+        .into_iter()
+        .filter(|event| matches!(event, RoomEvent::Reconnected))
+        .collect();
+    assert!(late.is_empty(), "the republish after the close reported {late:?}");
+
+    let uploads = collected(telemetry).await;
+    assert_destinations(&uploads, &[(LIVE, &token)], &[]);
+    let spans = spans(&uploads, LIVE);
+    let [a] = reconnects(&spans)[..] else { panic!("one reconnect") };
+    assert_cancelled(a);
+    let records = log_records(&uploads, LIVE);
+    let [left] = records
+        .iter()
+        .filter(|record| record.event_name == "lk.room.disconnected")
+        .collect::<Vec<_>>()[..]
+    else {
+        panic!("one disconnect on {LIVE}")
+    };
+    assert!(a.end_time_unix_nano <= left.time_unix_nano, "A ended before the disconnect");
 }
 
 /// A join whose first attempt fails and whose retry succeeds reports both: a failed span
