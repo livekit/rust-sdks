@@ -172,6 +172,17 @@ impl Servers {
 /// Set when a thread that polled an upload to [`STALLING`] ends.
 static UPLOAD_THREAD_ENDED: AtomicBool = AtomicBool::new(false);
 
+/// Holds the end of such a thread until the test opens it.
+static UPLOAD_THREAD_GATE: (std::sync::Mutex<bool>, std::sync::Condvar) =
+    (std::sync::Mutex::new(true), std::sync::Condvar::new());
+
+/// Opens or closes [`UPLOAD_THREAD_GATE`].
+fn upload_thread_gate(open: bool) {
+    let (gate, opened) = &UPLOAD_THREAD_GATE;
+    *gate.lock().unwrap_or_else(|e| e.into_inner()) = open;
+    opened.notify_all();
+}
+
 thread_local! {
     /// Sets [`UPLOAD_THREAD_ENDED`] when its thread ends.
     static UPLOAD_THREAD: ThreadEnd = const { ThreadEnd };
@@ -181,8 +192,11 @@ struct ThreadEnd;
 
 impl Drop for ThreadEnd {
     fn drop(&mut self) {
-        // Late, so that only a join of the thread waits for it.
-        std::thread::sleep(Duration::from_millis(200));
+        // As a destructor of the host that waits: it runs after the code of the thread, so that
+        // only a join of the thread waits for it.
+        let (gate, opened) = &UPLOAD_THREAD_GATE;
+        let gate = gate.lock().unwrap_or_else(|e| e.into_inner());
+        drop(opened.wait_while(gate, |open| !*open).unwrap_or_else(|e| e.into_inner()));
         UPLOAD_THREAD_ENDED.store(true, Ordering::SeqCst);
     }
 }
@@ -571,13 +585,24 @@ async fn a_join_dropped_in_its_retry_keeps_the_error_of_the_first_attempt() {
 }
 
 /// An upload is in flight to a collector that never answers, while the runtime that started
-/// telemetry stays parked. The shutdown drops the upload once its time is up, joins the thread
-/// that polled it, and telemetry starts again at once.
+/// telemetry stays parked. A destructor of a thread-local value of the host then holds the end
+/// of the thread that polled it, past every grace. The shutdown drops the upload once its time
+/// is up, and returns at its bound without that thread. Once the destructor returns, telemetry
+/// joins the thread with no further call, and starts again at once.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_shutdown_drops_an_upload_in_flight_and_joins_its_thread() {
     let _pipeline = PIPELINE.lock().await;
     let servers = servers();
     UPLOAD_THREAD_ENDED.store(false, Ordering::SeqCst);
+    upload_thread_gate(false);
+    // Opened again also when the test fails, so the next test can start telemetry.
+    struct Reopen;
+    impl Drop for Reopen {
+        fn drop(&mut self) {
+            upload_thread_gate(true);
+        }
+    }
+    let _reopen = Reopen;
     let (started, telemetry) = std::sync::mpsc::channel();
     let (unpark, parked) = std::sync::mpsc::channel::<()>();
     let caller = std::thread::spawn(move || {
@@ -595,14 +620,54 @@ async fn a_shutdown_drops_an_upload_in_flight_and_joins_its_thread() {
     let error = refused_join(&format!("wss://{STALLING}"), &stalling, 1).await;
     assert!(error.to_string().contains(MARKER), "{error}");
 
+    let began = std::time::Instant::now();
     let shutdown = tokio::spawn(telemetry.shutdown());
     bounded("the upload to the collector", servers.stalled.notified()).await;
     assert_eq!(servers.stalls_dropped.load(Ordering::SeqCst), 0, "the upload is in flight");
     bounded("the shutdown", shutdown).await.expect("the shutdown returned");
+    // The export timeout, its grace and the grace for the thread: 12 s, with some slack.
+    let took = began.elapsed();
+    assert!(took < Duration::from_secs(15), "the shutdown returned at its bound: {took:?}");
     let stalls = servers.stalls.load(Ordering::SeqCst);
     assert_eq!(servers.stalls_dropped.load(Ordering::SeqCst), stalls, "every upload was dropped");
-    assert!(UPLOAD_THREAD_ENDED.load(Ordering::SeqCst), "the shutdown joined the thread");
-    let restarted = telemetry::start(TelemetryOptions::default()).expect("start at once");
+    assert!(!UPLOAD_THREAD_ENDED.load(Ordering::SeqCst), "the destructor holds the thread");
+    #[cfg(feature = "__lk-e2e-test")]
+    assert_eq!(telemetry::running_keepers(), 1, "telemetry keeps the thread");
+    let early = telemetry::start(TelemetryOptions::default());
+    assert!(matches!(early, Err(telemetry::StartError::AlreadyStarted)), "{early:?}");
+
+    // Held past every grace of the shutdown, then released.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(!UPLOAD_THREAD_ENDED.load(Ordering::SeqCst), "the destructor still holds the thread");
+    upload_thread_gate(true);
+    bounded("the end of the thread", async {
+        while !UPLOAD_THREAD_ENDED.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    // Joined with no further call into telemetry.
+    #[cfg(feature = "__lk-e2e-test")]
+    let restarted = {
+        bounded("the join of the thread", async {
+            while telemetry::running_keepers() != 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        telemetry::start(TelemetryOptions::default()).expect("start at once")
+    };
+    // Without the probe of the keepers, the start retries until the join cleared the storage.
+    #[cfg(not(feature = "__lk-e2e-test"))]
+    let restarted = bounded("a start once the thread ended", async {
+        loop {
+            if let Ok(restarted) = telemetry::start(TelemetryOptions::default()) {
+                return restarted;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
     bounded("the shutdown after the restart", restarted.shutdown()).await;
     let _ = unpark.send(());
     caller.join().expect("the thread of the parked runtime");
