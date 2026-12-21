@@ -68,20 +68,30 @@ impl Display for Handle {
 
 /// Utility for allocating unique track handles to use for publishing tracks.
 ///
-/// This is currently a simple linear allocator and handles are not reused
-/// once being allocated.
+/// Handles are allocated linearly. A handle is reused only after it is
+/// explicitly given back with [`HandleAllocator::release`].
 ///
 #[derive(Debug, Default)]
 pub struct HandleAllocator {
     /// Next handle value.
     value: u16,
+    /// Handles given back for reuse.
+    released: Vec<Handle>,
 }
 
 impl HandleAllocator {
     /// Returns a unique track handle for the next publication, if one can be obtained.
     pub fn get(&mut self) -> Option<Handle> {
+        if let Some(handle) = self.released.pop() {
+            return Some(handle);
+        }
         self.value = self.value.checked_add(1)?;
         Handle(self.value).into()
+    }
+
+    /// Gives back a handle that the SFU holds no state for, so it can be reused.
+    pub fn release(&mut self, handle: Handle) {
+        self.released.push(handle);
     }
 }
 
@@ -89,5 +99,21 @@ impl HandleAllocator {
 impl fake::Dummy<fake::Faker> for Handle {
     fn dummy_with_rng<R: rand::Rng + ?Sized>(_: &fake::Faker, rng: &mut R) -> Self {
         Self::try_from(rng.random_range(1..u16::MAX)).unwrap()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_released_handle_is_reused_after_exhaustion() {
+        let mut allocator = HandleAllocator::default();
+        let handles: Vec<Handle> = (0..u16::MAX).map(|_| allocator.get().unwrap()).collect();
+        assert!(allocator.get().is_none());
+
+        allocator.release(handles[41]);
+        assert_eq!(allocator.get(), Some(handles[41]));
+        assert!(allocator.get().is_none());
     }
 }

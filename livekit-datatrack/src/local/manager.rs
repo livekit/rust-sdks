@@ -209,7 +209,10 @@ impl Manager {
         };
         match descriptor {
             Descriptor::Pending(result_tx) => {
-                // SFU accepted initial publication request
+                if event.result.is_err() {
+                    // The SFU holds no state for a rejected publication, so the handle can be reused.
+                    self.handle_allocator.release(event.handle);
+                }
                 if result_tx.is_closed() {
                     return;
                 }
@@ -649,11 +652,19 @@ mod tests {
 
         // SFU rejects publication
         let event = expect_event!(output, OutputEvent::SfuPublishRequest);
+        let rejected_handle = event.handle;
         let event =
             SfuPublishResponse { handle: event.handle, result: Err(PublishError::LimitReached) };
         input.send(event.into()).unwrap();
 
         assert!(result_rx.await.unwrap().is_err());
+
+        // The rejected handle is reused by the next publication
+        let (result_tx, _result_rx) = oneshot::channel();
+        let event = PublishRequest { options: DataTrackOptions::new("test"), result_tx };
+        input.send(event.into()).unwrap();
+        let event = expect_event!(output, OutputEvent::SfuPublishRequest);
+        assert_eq!(event.handle, rejected_handle);
     }
 
     #[tokio::test]
@@ -689,6 +700,62 @@ mod tests {
         // Manager sends unpublish for the orphaned handle
         let event = expect_event!(output, OutputEvent::SfuUnpublishRequest);
         assert_eq!(event.handle, handle);
+    }
+
+    /// Sends a publish request and returns the handle of the resulting SFU request.
+    async fn request_publish(
+        input: &ManagerInput,
+        mut output: &mut ManagerOutput,
+    ) -> (Handle, oneshot::Receiver<Result<LocalDataTrack, PublishError>>) {
+        let (result_tx, result_rx) = oneshot::channel();
+        let event = PublishRequest { options: DataTrackOptions::new("test"), result_tx };
+        input.send(event.into()).unwrap();
+        let event = expect_event!(output, OutputEvent::SfuPublishRequest);
+        (event.handle, result_rx)
+    }
+
+    #[tokio::test]
+    async fn test_accepted_handle_is_not_reused() {
+        let options = ManagerOptions { encryption_provider: None };
+        let (manager, input, mut output) = Manager::new(options);
+        tokio::spawn(manager.run());
+
+        let (handle, result_rx) = request_publish(&input, &mut output).await;
+        let info = DataTrackInfo {
+            sid: RwLock::new(Faker.fake()).into(),
+            pub_handle: handle,
+            name: "test".into(),
+            uses_e2ee: false,
+            schema: None,
+            frame_encoding: None,
+        };
+        input.send(SfuPublishResponse { handle, result: Ok(info) }.into()).unwrap();
+        let _track = result_rx.await.unwrap().unwrap();
+
+        let (next_handle, _result_rx) = request_publish(&input, &mut output).await;
+        assert_ne!(next_handle, handle);
+    }
+
+    #[tokio::test]
+    async fn test_rejection_after_cancel_does_not_reuse_handle() {
+        let options = ManagerOptions { encryption_provider: None };
+        let (manager, input, mut output) = Manager::new(options);
+        tokio::spawn(manager.run());
+
+        let (handle, result_rx) = request_publish(&input, &mut output).await;
+
+        // Caller drops receiver before SFU responds
+        drop(result_rx);
+        sleep(Duration::from_millis(50)).await;
+
+        // Late SFU rejection arrives after cancellation
+        let event = SfuPublishResponse { handle, result: Err(PublishError::NotAllowed) };
+        input.send(event.into()).unwrap();
+        let event = expect_event!(output, OutputEvent::SfuUnpublishRequest);
+        assert_eq!(event.handle, handle);
+
+        let (next_handle, _result_rx) = request_publish(&input, &mut output).await;
+        assert_ne!(next_handle, handle);
     }
 
     #[tokio::test]
