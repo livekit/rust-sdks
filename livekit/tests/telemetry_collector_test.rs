@@ -27,6 +27,8 @@
 
 #![cfg(feature = "telemetry")]
 
+#[cfg(feature = "__lk-e2e-test")]
+use std::time::SystemTime;
 use std::{
     future::Future,
     io::Read,
@@ -316,6 +318,13 @@ fn checkpoints(span: &Span) -> Vec<&str> {
     span.events.iter().map(|event| event.name.as_str()).collect()
 }
 
+/// The time on the clock of the collector, in nanoseconds since the Unix epoch.
+#[cfg(feature = "__lk-e2e-test")]
+fn now() -> u64 {
+    let since = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).expect("clock");
+    since.as_nanos() as u64
+}
+
 /// A span that ended `cancelled`: no error, and no error type.
 fn assert_cancelled(span: &Span) {
     assert_eq!(text(&span.attributes, "lk.outcome"), Some("cancelled"), "{}", span.name);
@@ -402,14 +411,9 @@ async fn publish(room: &Room) {
     bounded("the publish", publish).await.expect("publish");
 }
 
-/// Starts the reconnect of `scenario`, and waits until the room recovered.
+/// Waits until the room reports itself connected again.
 #[cfg(feature = "__lk-e2e-test")]
-async fn recover(
-    room: &Room,
-    events: &mut UnboundedReceiver<RoomEvent>,
-    scenario: SimulateScenario,
-) {
-    room.simulate_scenario(scenario).await.expect("the scenario starts");
+async fn reconnected(events: &mut UnboundedReceiver<RoomEvent>) {
     let recovered = async {
         loop {
             match events.recv().await.expect("the room still reports") {
@@ -420,6 +424,17 @@ async fn recover(
         }
     };
     bounded("the recovery", recovered).await;
+}
+
+/// Starts the reconnect of `scenario`, and waits until the room recovered.
+#[cfg(feature = "__lk-e2e-test")]
+async fn recover(
+    room: &Room,
+    events: &mut UnboundedReceiver<RoomEvent>,
+    scenario: SimulateScenario,
+) {
+    room.simulate_scenario(scenario).await.expect("the scenario starts");
+    reconnected(events).await;
 }
 
 /// A Cloud room joins, publishes, reconnects in both modes and leaves. A room on a
@@ -448,7 +463,15 @@ async fn a_live_room_reports_its_operations_in_order() {
     bounded("the other close", other.close()).await.expect("close");
 
     recover(&room, &mut events, SimulateScenario::SignalReconnect).await;
-    recover(&room, &mut events, SimulateScenario::FullReconnect).await;
+    // The republish after the full reconnect waits until the test releases it, so that a span
+    // that ended before the room recovered would show in its timestamps.
+    let (republish_waits, release) = room.hold_next_republish();
+    room.simulate_scenario(SimulateScenario::FullReconnect).await.expect("the scenario starts");
+    bounded("the held republish", republish_waits).await.expect("the room republishes");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let released = now();
+    let _ = release.send(());
+    reconnected(&mut events).await;
     bounded("the close", room.close()).await.expect("close");
 
     let uploads = collected(telemetry).await;
@@ -475,6 +498,9 @@ async fn a_live_room_reports_its_operations_in_order() {
     }
     assert!(connect.end_time_unix_nano <= quick.start_time_unix_nano);
     assert!(quick.end_time_unix_nano <= full.start_time_unix_nano);
+    // Both modes end when the room reports itself connected again: the full reconnect only
+    // after its republish, which the test held.
+    assert!(full.end_time_unix_nano >= released, "the full reconnect ended before the republish");
 
     // The join-time track and the later one, and both again after the full reconnect.
     let publishes = named(&spans, "lk.publish");
@@ -485,8 +511,13 @@ async fn a_live_room_reports_its_operations_in_order() {
     assert_eq!((publishes.len(), tracks.len()), (4, 4), "each publish names its own track");
     assert!(publishes.iter().all(|span| ok(span) && span.trace_id == connect.trace_id));
     let first = publishes.iter().filter(|p| p.end_time_unix_nano <= quick.start_time_unix_nano);
-    let again = publishes.iter().filter(|p| p.start_time_unix_nano >= full.start_time_unix_nano);
-    assert_eq!((first.count(), again.count()), (2, 2));
+    let again: Vec<_> =
+        publishes.iter().filter(|p| p.start_time_unix_nano >= full.start_time_unix_nano).collect();
+    assert_eq!((first.count(), again.len()), (2, 2));
+    for republish in again {
+        assert!(republish.start_time_unix_nano >= released, "the republish waited");
+        assert!(republish.end_time_unix_nano <= full.end_time_unix_nano, "inside the reconnect");
+    }
 
     // The room left on purpose, after everything above.
     let records = log_records(&uploads, LIVE);

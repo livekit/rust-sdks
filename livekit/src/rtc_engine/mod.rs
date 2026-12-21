@@ -1188,45 +1188,42 @@ impl EngineInner {
                 let close_notifier = inner.close_notifier.clone();
                 let close_receiver = close_notifier.notified();
                 tokio::pin!(close_receiver);
-                // Ends `cancelled` if the close below wins.
-                let span = inner.telemetry.reconnect_span(reported_reconnect_reason);
+                // Ends `cancelled` if the close below wins. A recovery hands it to the room.
+                let mut span = inner.telemetry.reconnect_span(reported_reconnect_reason);
 
-                tokio::select! {
-                    _ = &mut close_receiver => {
-                        // The engine was closed; abandon the reconnect attempt.
-                        // Clear `reconnecting` (the success/failure path below does
-                        // this after the select; this branch returns early so it
-                        // must do so itself) to avoid leaving a closed engine stuck
-                        // with reconnecting = true.
-                        log::debug!("reconnection cancelled");
-                        inner.running_handle.write().reconnecting = false;
-                        return;
+                let res = tokio::select! {
+                    _ = &mut close_receiver => None,
+                    res = inner.reconnect_task(&mut span) => Some(res),
+                };
+                let Some(res) = res else {
+                    // The engine was closed; abandon the reconnect attempt.
+                    // Clear `reconnecting` (the success/failure path below does
+                    // this after the select; this branch returns early so it
+                    // must do so itself) to avoid leaving a closed engine stuck
+                    // with reconnecting = true.
+                    log::debug!("reconnection cancelled");
+                    inner.running_handle.write().reconnecting = false;
+                    return;
+                };
+                if let Err(err) = &res {
+                    span.fail(err);
+                    log::error!("failed to reconnect to the livekit room");
+                    // The loop may already have closed the engine with an
+                    // accurate reason (e.g. a server Disconnect hit
+                    // mid-attempt). Only close here for the paths that
+                    // didn't — chiefly attempt exhaustion — and do so with
+                    // the cause that started this episode rather than a
+                    // generic UnknownReason, avoiding a duplicate
+                    // Disconnected event with a stale reason.
+                    let (already_closed, reason) = {
+                        let handle = inner.running_handle.read();
+                        (handle.closed, handle.reconnect_reason)
+                    };
+                    if !already_closed {
+                        inner.close(reason).await;
                     }
-                    res = inner.reconnect_task(&span) => {
-                        match &res {
-                            Ok(()) => span.ok(),
-                            Err(err) => span.fail(err),
-                        }
-                        if res.is_err() {
-                            log::error!("failed to reconnect to the livekit room");
-                            // The loop may already have closed the engine with an
-                            // accurate reason (e.g. a server Disconnect hit
-                            // mid-attempt). Only close here for the paths that
-                            // didn't — chiefly attempt exhaustion — and do so with
-                            // the cause that started this episode rather than a
-                            // generic UnknownReason, avoiding a duplicate
-                            // Disconnected event with a stale reason.
-                            let (already_closed, reason) = {
-                                let handle = inner.running_handle.read();
-                                (handle.closed, handle.reconnect_reason)
-                            };
-                            if !already_closed {
-                                inner.close(reason).await;
-                            }
-                        } else {
-                            log::info!("RtcEngine successfully recovered")
-                        }
-                    }
+                } else {
+                    log::info!("RtcEngine successfully recovered")
                 }
 
                 let mut running_handle = inner.running_handle.write();
@@ -1239,8 +1236,9 @@ impl EngineInner {
 
     /// Runned every time the PeerConnection or the SignalClient is closed
     /// We first try to resume the connection, if it fails, we start a full reconnect.
+    /// A recovery hands `span` to the room, which ends it once it reports itself connected.
     /// NOTE: The reconnect_task must be canncellation safe
-    async fn reconnect_task(self: &Arc<Self>, span: &OpSpan) -> EngineResult<()> {
+    async fn reconnect_task(self: &Arc<Self>, span: &mut OpSpan) -> EngineResult<()> {
         // Get the latest connection info from the signal_client (including the refreshed token
         // because the initial join token may have expired)
         let (url, project_url, token, e2ee_manager) = {
@@ -1312,6 +1310,8 @@ impl EngineInner {
                     .await
                 {
                     Ok(()) => {
+                        // Handed over first: the room can be connected before `rx` answers.
+                        self.telemetry.recovering(std::mem::take(span));
                         let (tx, rx) = oneshot::channel();
                         let _ = self.engine_tx.send(EngineEvent::Restarted(tx));
                         let _ = rx.await;
@@ -1351,6 +1351,7 @@ impl EngineInner {
                 self.running_handle.write().signal_reopened = false;
                 match self.try_resume_connection().await {
                     Ok(()) => {
+                        self.telemetry.recovering(std::mem::take(span));
                         let (tx, rx) = oneshot::channel();
                         let _ = self.engine_tx.send(EngineEvent::Resumed(tx));
                         let _ = rx.await;

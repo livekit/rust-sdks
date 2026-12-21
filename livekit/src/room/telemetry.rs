@@ -41,6 +41,9 @@ pub(crate) struct RoomTelemetry {
     /// for all of them, and a new pipeline never revives it.
     #[cfg(feature = "telemetry")]
     session: Arc<SessionCell>,
+    /// The reconnect that the engine finished, until the room reports itself connected again.
+    #[cfg(feature = "telemetry")]
+    recovering: Arc<Mutex<Option<OpSpan>>>,
 }
 
 /// The session of a room on a running pipeline.
@@ -71,7 +74,7 @@ impl RoomTelemetry {
     pub fn new(url: &str, token: &str) -> Self {
         #[cfg(feature = "telemetry")]
         {
-            let telemetry = Self { session: crate::telemetry::enroll(url) };
+            let telemetry = Self { session: crate::telemetry::enroll(url), ..Default::default() };
             telemetry.token_refreshed(token);
             telemetry
         }
@@ -130,12 +133,37 @@ impl RoomTelemetry {
         }
     }
 
-    /// The room is disconnected for good.
+    /// The room is disconnected for good. A reconnect that it did not finish ends `cancelled`.
     #[cfg_attr(not(feature = "telemetry"), expect(unused_variables, reason = "no session"))]
     pub fn disconnected(&self, reason: proto::DisconnectReason) {
         #[cfg(feature = "telemetry")]
-        if let Some(Session { scope, .. }) = self.live() {
-            scope.disconnected((reason as i32).into());
+        {
+            let unfinished = self.recovering.lock().take();
+            drop(unfinished);
+            if let Some(Session { scope, .. }) = self.live() {
+                scope.disconnected((reason as i32).into());
+            }
+        }
+    }
+
+    /// The engine recovered with `span`. The room ends it once it reports itself connected
+    /// again, after it republished its tracks on a full reconnect, so that a quick and a full
+    /// reconnect end at the same point.
+    #[cfg_attr(not(feature = "telemetry"), expect(unused_variables, reason = "no span"))]
+    pub fn recovering(&self, span: OpSpan) {
+        #[cfg(feature = "telemetry")]
+        {
+            // One the room never finished ends `cancelled`, outside the lock.
+            let replaced = self.recovering.lock().replace(span);
+            drop(replaced);
+        }
+    }
+
+    /// The room reports itself connected again: the reconnect that the engine finished ends.
+    pub fn reconnected(&self) {
+        #[cfg(feature = "telemetry")]
+        if let Some(span) = self.recovering.lock().take() {
+            span.ok();
         }
     }
 
@@ -443,7 +471,7 @@ mod tests {
     fn room_on(telemetry: &lkt::Telemetry) -> RoomTelemetry {
         let session =
             Session { scope: telemetry.begin_scope(), url: "wss://a.livekit.cloud".into() };
-        RoomTelemetry { session: Arc::new(Mutex::new(Some(session))) }
+        RoomTelemetry { session: Arc::new(Mutex::new(Some(session))), ..Default::default() }
     }
 
     /// A connected room holds its session only while the pipeline of that session runs: after

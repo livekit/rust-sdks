@@ -569,6 +569,10 @@ pub(crate) struct RoomSession {
     /// may refer to; `None` once they are handled directly.
     deferred_publication_events: Mutex<Option<Vec<PublicationEvent>>>,
     telemetry: RoomTelemetry,
+    /// Test-only: the republish after the next full reconnect reports that it waits, and waits
+    /// for the release. See [`Room::hold_next_republish`].
+    #[cfg(feature = "__lk-e2e-test")]
+    republish_hold: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
     /// FEC protection the application requested for remote video tracks before a full
     /// reconnect, keyed by track SID. The SFU forgets subscription settings with the old
     /// session, so each entry is restored when the same track is published again.
@@ -928,6 +932,8 @@ impl Room {
             closing: AtomicBool::new(false),
             deferred_publication_events: Mutex::new((!publish_tracks.is_empty()).then(Vec::new)),
             telemetry,
+            #[cfg(feature = "__lk-e2e-test")]
+            republish_hold: Default::default(),
             fec_protections_to_restore: Default::default(),
         });
         inner.local_participant.set_session(Arc::downgrade(&inner));
@@ -1207,6 +1213,16 @@ impl Room {
     #[cfg(feature = "__lk-e2e-test")]
     pub fn publisher_senders(&self) -> Vec<libwebrtc::rtp_sender::RtpSender> {
         self.inner.rtc_engine.session().publisher_senders()
+    }
+
+    /// Test-only: the republish after the next full reconnect waits until the returned sender
+    /// is used or dropped. The returned receiver resolves once it waits.
+    #[cfg(feature = "__lk-e2e-test")]
+    pub fn hold_next_republish(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (waiting, republish_waits) = oneshot::channel();
+        let (release, released) = oneshot::channel();
+        *self.inner.republish_hold.lock() = Some((waiting, released));
+        (republish_waits, release)
     }
 
     /// Test-only: returns a probe that reports whether the room session has been dropped.
@@ -2063,6 +2079,7 @@ impl RoomSession {
     fn handle_resumed(self: &Arc<Self>, tx: oneshot::Sender<()>) {
         if self.update_connection_state(ConnectionState::Connected) {
             self.dispatcher.dispatch(&RoomEvent::Reconnected);
+            self.telemetry.reconnected();
         }
 
         let _ = tx.send(());
@@ -2139,6 +2156,14 @@ impl RoomSession {
         tokio::spawn({
             let session = self.clone();
             async move {
+                #[cfg(feature = "__lk-e2e-test")]
+                let held = session.republish_hold.lock().take();
+                #[cfg(feature = "__lk-e2e-test")]
+                if let Some((waiting, release)) = held {
+                    let _ = waiting.send(());
+                    let _ = release.await;
+                }
+
                 let mut set = tokio::task::JoinSet::new();
 
                 for previous_sid in published_tracks.into_keys() {
@@ -2187,6 +2212,7 @@ impl RoomSession {
 
                 if session.update_connection_state(ConnectionState::Connected) {
                     session.dispatcher.dispatch(&RoomEvent::Reconnected);
+                    session.telemetry.reconnected();
                 }
             }
         });
