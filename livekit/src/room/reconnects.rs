@@ -73,21 +73,31 @@ impl Reconnects {
         Some(std::mem::take(&mut state.recovering))
     }
 
-    /// The room disconnected. Returns the span of a reconnect that it did not finish, to end
-    /// `cancelled` outside the lock, before the room reports the disconnect.
-    pub fn disconnected(&self) -> OpSpan {
+    /// The room disconnects. `report` runs under the lock, as for [`begin`](Self::begin) and
+    /// [`finish`](Self::finish), so that a reconnect reports either all of its change before the
+    /// disconnect or nothing. It says whether the room reported itself disconnected. In that
+    /// case, returns the span of a reconnect that the room did not finish, to end `cancelled`
+    /// outside the lock.
+    pub fn disconnected(&self, report: impl FnOnce() -> bool) -> Option<OpSpan> {
         let mut state = self.0.lock();
+        if !report() {
+            return None;
+        }
         state.current += 1;
         state.disconnected = true;
-        std::mem::take(&mut state.recovering)
+        Some(std::mem::take(&mut state.recovering))
     }
 }
 
-#[cfg(all(test, feature = "telemetry"))]
+#[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::{sync::mpsc, time::Duration};
+    #[cfg(feature = "telemetry")]
+    use {
+        livekit_telemetry::{self as lkt, SpanOutcome},
+        std::sync::Arc,
+    };
 
-    use livekit_telemetry::{self as lkt, SpanOutcome};
     use parking_lot::Mutex;
 
     use super::Reconnects;
@@ -99,6 +109,8 @@ mod tests {
         reconnects: Reconnects,
         state: Mutex<Option<ConnectionState>>,
         reported: Mutex<Vec<&'static str>>,
+        /// Runs between the state change of a recovery and its event.
+        between: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     }
 
     impl Room {
@@ -135,6 +147,10 @@ mod tests {
             let finished = self.reconnects.finish(number, || {
                 let connected = self.update(ConnectionState::Connected);
                 if connected {
+                    let between = self.between.lock().take();
+                    if let Some(between) = between {
+                        between();
+                    }
                     self.reported.lock().push("reconnected");
                 }
                 connected
@@ -146,10 +162,14 @@ mod tests {
 
         /// As `handle_disconnected`.
         fn disconnect(&self) {
-            if self.update(ConnectionState::Disconnected) {
-                self.reported.lock().push("disconnected");
-                drop(self.reconnects.disconnected());
-            }
+            let cut_short = self.reconnects.disconnected(|| {
+                let disconnected = self.update(ConnectionState::Disconnected);
+                if disconnected {
+                    self.reported.lock().push("disconnected");
+                }
+                disconnected
+            });
+            drop(cut_short);
         }
 
         fn state(&self) -> Option<ConnectionState> {
@@ -167,6 +187,7 @@ mod tests {
         room
     }
 
+    #[cfg(feature = "telemetry")]
     fn reconnect() -> (OpSpan, Arc<lkt::Span>) {
         OpSpan::detached(lkt::SpanName::Reconnect { reason: lkt::ReconnectReason::Debug })
     }
@@ -175,6 +196,7 @@ mod tests {
     /// meanwhile, then the republish of A ends. B reports the room connected, and A, which
     /// the room never finished, ends `cancelled`. The late end of A changes nothing.
     #[test]
+    #[cfg(feature = "telemetry")]
     fn a_reconnect_that_begins_during_a_republish_supersedes_it() {
         let room = connected();
         let (a, a_span) = reconnect();
@@ -200,6 +222,7 @@ mod tests {
     /// its republish waits. The republish of A ends first: the room stays reconnecting, and the
     /// span of B stays open, until the republish of B ends.
     #[test]
+    #[cfg(feature = "telemetry")]
     fn a_stale_republish_neither_reports_the_room_connected_nor_ends_the_newer_span() {
         let room = connected();
         let (a, a_span) = reconnect();
@@ -224,6 +247,7 @@ mod tests {
     /// The room disconnects while the republish of A waits: A ends `cancelled` before the room
     /// reports the disconnect, and the end of its republish changes nothing.
     #[test]
+    #[cfg(feature = "telemetry")]
     fn a_disconnect_during_a_republish_cancels_it() {
         let room = connected();
         let (a, a_span) = reconnect();
@@ -239,6 +263,7 @@ mod tests {
     /// The room disconnects before it handles the recovery of A: the span that the engine
     /// handed over ends `cancelled` at once, and A changes nothing.
     #[test]
+    #[cfg(feature = "telemetry")]
     fn a_recovery_after_the_disconnect_ends_cancelled_at_once() {
         let room = connected();
         room.reconnecting();
@@ -254,6 +279,7 @@ mod tests {
     /// One reconnect that escalates from a resume to a full reconnect begins twice, and still
     /// finishes as the current one.
     #[test]
+    #[cfg(feature = "telemetry")]
     fn an_escalated_reconnect_finishes_as_the_current_one() {
         let room = connected();
         let (a, a_span) = reconnect();
@@ -263,5 +289,43 @@ mod tests {
         room.finish(a_number);
         assert_eq!(a_span.outcome(), Some(SpanOutcome::Ok));
         assert_eq!(room.reported(), ["reconnecting", "reconnected"]);
+    }
+
+    /// A reconnect reports the room connected, and a disconnect comes before it reports
+    /// `Reconnected`. The disconnect waits for the lock, so the room reports `Reconnected`
+    /// first, and never after `Disconnected`.
+    #[test]
+    fn a_disconnect_waits_until_a_recovery_reported_itself() {
+        let room = std::sync::Arc::new(connected());
+        room.reconnecting();
+        let number = room.recovered(OpSpan::default());
+        let (paused, pausing) = mpsc::channel();
+        let (release, released) = mpsc::channel::<()>();
+        *room.between.lock() = Some(Box::new(move || {
+            let _ = paused.send(());
+            let _ = released.recv();
+        }));
+        let recovering = std::thread::spawn({
+            let room = room.clone();
+            move || room.finish(number)
+        });
+        pausing.recv().expect("the recovery changed the state");
+        assert_eq!(room.state(), Some(ConnectionState::Connected));
+
+        let (reported, disconnect_returned) = mpsc::channel();
+        let disconnecting = std::thread::spawn({
+            let room = room.clone();
+            move || {
+                room.disconnect();
+                let _ = reported.send(());
+            }
+        });
+        let waited = disconnect_returned.recv_timeout(Duration::from_millis(300));
+        assert!(waited.is_err(), "the disconnect reported while the recovery reported");
+        release.send(()).expect("the recovery waits");
+        recovering.join().expect("the recovery");
+        disconnecting.join().expect("the disconnect");
+        assert_eq!(room.reported(), ["reconnecting", "reconnected", "disconnected"]);
+        assert_eq!(room.state(), Some(ConnectionState::Disconnected));
     }
 }
