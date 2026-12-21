@@ -19,6 +19,10 @@
 //! older one must then neither report the room connected while the newer one runs, nor end
 //! the span of the newer one. `EngineEvent` carries no identity, so the room numbers the
 //! reconnects itself, in the order in which it handles their events.
+//!
+//! The end of a span reaches the host logger, so no span ends under the lock. The room holds
+//! back its events instead, and a span that ends before them still ends before an observer sees
+//! them.
 
 use parking_lot::Mutex;
 
@@ -63,14 +67,19 @@ impl Reconnects {
     }
 
     /// The room finished recovering from reconnect `number`. `report` runs under the lock, only
-    /// while that reconnect is still the current one, and says whether the room reported itself
-    /// connected. Returns its span in that case, to end `ok` outside the lock.
-    pub fn finish(&self, number: u64, report: impl FnOnce() -> bool) -> Option<OpSpan> {
+    /// while that reconnect is still the current one, and returns something only once the room
+    /// reported itself connected. Returns that with the span, to end `ok` outside the lock.
+    pub fn finish<R>(
+        &self,
+        number: u64,
+        report: impl FnOnce() -> Option<R>,
+    ) -> Option<(OpSpan, R)> {
         let mut state = self.0.lock();
-        if state.current != number || !report() {
+        if state.current != number {
             return None;
         }
-        Some(std::mem::take(&mut state.recovering))
+        let reported = report()?;
+        Some((std::mem::take(&mut state.recovering), reported))
     }
 
     /// The room disconnects. `report` runs under the lock, as for [`begin`](Self::begin) and
@@ -91,29 +100,57 @@ impl Reconnects {
 
 #[cfg(test)]
 mod tests {
-    use std::{sync::mpsc, time::Duration};
     #[cfg(feature = "telemetry")]
-    use {
-        livekit_telemetry::{self as lkt, SpanOutcome},
-        std::sync::Arc,
+    use livekit_telemetry::{self as lkt, SpanOutcome};
+    use std::{
+        sync::{mpsc, Arc},
+        time::Duration,
     };
 
     use parking_lot::Mutex;
+    use tokio::sync::mpsc::UnboundedReceiver;
 
     use super::Reconnects;
-    use crate::{room::telemetry::OpSpan, ConnectionState};
+    use crate::{room::telemetry::OpSpan, utils::observer::Dispatcher, ConnectionState};
 
-    /// The room as these tests see it: its state, and the events that it reported.
-    #[derive(Default)]
+    /// A test hook of the room.
+    type Hook = Mutex<Option<Box<dyn FnOnce() + Send>>>;
+
+    /// The room as these tests see it: its state, and the events that an observer received.
     struct Room {
         reconnects: Reconnects,
         state: Mutex<Option<ConnectionState>>,
-        reported: Mutex<Vec<&'static str>>,
-        /// Runs between the state change of a recovery and its event.
-        between: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        events: Dispatcher<&'static str>,
+        observer: Mutex<UnboundedReceiver<&'static str>>,
+        received: Mutex<Vec<&'static str>>,
+        /// Runs under the lock, between the state change of a recovery and its event.
+        between: Hook,
+        /// Runs with no lock held, once a recovery ended its span, before its event goes out.
+        span_ended: Hook,
     }
 
     impl Room {
+        fn new() -> Self {
+            let events = Dispatcher::default();
+            Self {
+                reconnects: Reconnects::default(),
+                state: Mutex::default(),
+                observer: Mutex::new(events.register()),
+                events,
+                received: Mutex::default(),
+                between: Mutex::default(),
+                span_ended: Mutex::default(),
+            }
+        }
+
+        /// Runs `hook` once, if set.
+        fn run(hook: &Hook) {
+            let hook = hook.lock().take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+
         /// As `update_connection_state`: whether the state changed. A disconnected room stays so.
         fn update(&self, state: ConnectionState) -> bool {
             let mut current = self.state.lock();
@@ -128,7 +165,7 @@ mod tests {
         fn reconnecting(&self) {
             let superseded = self.reconnects.begin(|| {
                 if self.update(ConnectionState::Reconnecting) {
-                    self.reported.lock().push("reconnecting");
+                    self.events.dispatch(&"reconnecting");
                 }
             });
             drop(superseded);
@@ -142,22 +179,22 @@ mod tests {
             number
         }
 
-        /// As the end of `handle_resumed`, and of the republish of `handle_restarted`.
+        /// As `finish_reconnect`, at the end of `handle_resumed` and of the republish of
+        /// `handle_restarted`.
         fn finish(&self, number: u64) {
             let finished = self.reconnects.finish(number, || {
-                let connected = self.update(ConnectionState::Connected);
-                if connected {
-                    let between = self.between.lock().take();
-                    if let Some(between) = between {
-                        between();
-                    }
-                    self.reported.lock().push("reconnected");
+                let paused = self.events.pause();
+                if !self.update(ConnectionState::Connected) {
+                    return None;
                 }
-                connected
+                Self::run(&self.between);
+                self.events.dispatch(&"reconnected");
+                Some(paused)
             });
-            if let Some(span) = finished {
-                span.ok();
-            }
+            let Some((span, paused)) = finished else { return };
+            span.ok();
+            Self::run(&self.span_ended);
+            drop(paused);
         }
 
         /// As `handle_disconnected`.
@@ -165,7 +202,7 @@ mod tests {
             let cut_short = self.reconnects.disconnected(|| {
                 let disconnected = self.update(ConnectionState::Disconnected);
                 if disconnected {
-                    self.reported.lock().push("disconnected");
+                    self.events.dispatch(&"disconnected");
                 }
                 disconnected
             });
@@ -176,13 +213,17 @@ mod tests {
             *self.state.lock()
         }
 
+        /// What an observer received so far.
         fn reported(&self) -> Vec<&'static str> {
-            self.reported.lock().clone()
+            let mut received = self.received.lock();
+            let mut observer = self.observer.lock();
+            received.extend(std::iter::from_fn(|| observer.try_recv().ok()));
+            received.clone()
         }
     }
 
     fn connected() -> Room {
-        let room = Room::default();
+        let room = Room::new();
         assert!(room.update(ConnectionState::Connected));
         room
     }
@@ -296,7 +337,7 @@ mod tests {
     /// first, and never after `Disconnected`.
     #[test]
     fn a_disconnect_waits_until_a_recovery_reported_itself() {
-        let room = std::sync::Arc::new(connected());
+        let room = Arc::new(connected());
         room.reconnecting();
         let number = room.recovered(OpSpan::default());
         let (paused, pausing) = mpsc::channel();
@@ -327,5 +368,40 @@ mod tests {
         disconnecting.join().expect("the disconnect");
         assert_eq!(room.reported(), ["reconnecting", "reconnected", "disconnected"]);
         assert_eq!(room.state(), Some(ConnectionState::Disconnected));
+    }
+
+    /// A recovery ends its span with no lock held, since that end reaches the host logger. A
+    /// disconnect that comes meanwhile, for example from that logger, does not wait for the
+    /// recovery. The room still reports it after `Reconnected`, which goes out only once the
+    /// span ended.
+    #[test]
+    fn a_disconnect_while_a_recovery_ends_its_span_reports_after_it() {
+        let room = Arc::new(connected());
+        room.reconnecting();
+        #[cfg(feature = "telemetry")]
+        let (span, ended) = reconnect();
+        #[cfg(not(feature = "telemetry"))]
+        let span = OpSpan::default();
+        let number = room.recovered(span);
+        let during = room.clone();
+        *room.span_ended.lock() = Some(Box::new(move || {
+            #[cfg(feature = "telemetry")]
+            assert_eq!(ended.outcome(), Some(SpanOutcome::Ok), "the span ended first");
+            let (returned, returns) = mpsc::channel();
+            let disconnecting = {
+                let room = during.clone();
+                std::thread::spawn(move || {
+                    room.disconnect();
+                    let _ = returned.send(());
+                })
+            };
+            let waited = returns.recv_timeout(Duration::from_secs(5));
+            assert!(waited.is_ok(), "the disconnect waited for the recovery");
+            disconnecting.join().expect("the disconnect");
+            assert_eq!(during.state(), Some(ConnectionState::Disconnected));
+            assert_eq!(during.reported(), ["reconnecting"], "nothing of the recovery went out yet");
+        }));
+        room.finish(number);
+        assert_eq!(room.reported(), ["reconnecting", "reconnected", "disconnected"]);
     }
 }
