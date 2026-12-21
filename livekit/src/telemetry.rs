@@ -340,11 +340,15 @@ struct Keeper {
     cleanup: std::sync::mpsc::Sender<std::thread::JoinHandle<()>>,
 }
 
+/// What [`Runner::spawn`] starts: the runner, the keeper of its thread, and the sender that
+/// hands the thread its exporter.
+type Spawned = (Runner, Keeper, oneshot::Sender<(Exporter, TaskEnd)>);
+
 impl Runner {
     /// Starts the thread, which runs the exporter that it receives through the returned sender,
     /// and its [`Keeper`]. Without an exporter, the thread ends at once. `None` when a thread or
     /// the runtime could not start.
-    fn spawn() -> Option<(Self, Keeper, oneshot::Sender<(Exporter, TaskEnd)>)> {
+    fn spawn() -> Option<Spawned> {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -600,7 +604,7 @@ impl TelemetryHandle {
         let Ok((stopped, thread)) = stopping else { return };
         // The keeper joins this thread too, also when the caller drops this future.
         let _ = keeper.cleanup.send(thread);
-        drop(stopped.await);
+        stopped.await;
     }
 
     /// No room joins this pipeline from now on, no room holds a session of it, and it is no
