@@ -20,12 +20,17 @@ use {
         video::{SolidColorParams, SolidColorTrack},
         TestRoomOptions,
     },
+    libwebrtc::stats::RtcStats,
     livekit::{
-        options::VideoCodec,
+        options::{TrackPublishOptions, VideoCodec},
         prelude::*,
         track::{PublishingLayerQuality, VideoQuality},
     },
-    std::{collections::HashMap, sync::Arc, time::Duration},
+    std::{
+        collections::{BTreeSet, HashMap},
+        sync::Arc,
+        time::Duration,
+    },
     tokio::{
         sync::mpsc::UnboundedReceiver,
         time::{self, timeout},
@@ -328,6 +333,131 @@ async fn test_dynacast() -> Result<()> {
         "expected all layers active after HIGH request, got {:?}",
         layers
     );
+
+    Ok(())
+}
+
+/// Frames encoded so far by each of the track's outbound RTP streams, keyed by RID.
+#[cfg(feature = "__lk-e2e-test")]
+async fn frames_encoded_by_rid(track: &LocalVideoTrack) -> Result<HashMap<String, u32>> {
+    Ok(track
+        .get_stats()
+        .await?
+        .into_iter()
+        .filter_map(|stats| match stats {
+            RtcStats::OutboundRtp(stats) => {
+                Some((stats.outbound.rid, stats.outbound.frames_encoded))
+            }
+            _ => None,
+        })
+        .collect())
+}
+
+/// Polls the track's outbound RTP stats until exactly the streams in `expected` keep encoding
+/// frames, or times out.
+#[cfg(feature = "__lk-e2e-test")]
+async fn wait_for_encoding_rids(
+    track: &LocalVideoTrack,
+    label: &str,
+    max_wait: Duration,
+    expected: &[&str],
+) -> Result<()> {
+    let expected: BTreeSet<String> = expected.iter().map(|rid| rid.to_string()).collect();
+    let deadline = tokio::time::Instant::now() + max_wait;
+    loop {
+        let before = frames_encoded_by_rid(track).await?;
+        time::sleep(Duration::from_secs(1)).await;
+        let encoding: BTreeSet<String> = frames_encoded_by_rid(track)
+            .await?
+            .into_iter()
+            .filter(|(rid, frames)| *frames > before.get(rid).copied().unwrap_or(0))
+            .map(|(rid, _)| rid)
+            .collect();
+        log::info!("dynacast test [{}]: encoding rids = {:?}", label, encoding);
+        if encoding == expected {
+            return Ok(());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(anyhow!(
+                "dynacast test [{}]: timed out waiting for streams {:?} to be the only ones encoding, last = {:?}",
+                label,
+                expected,
+                encoding
+            ));
+        }
+    }
+}
+
+/// Verifies that dynacast pauses and resumes the individual streams of a VP9 simulcast track.
+///
+/// Unlike VP9 SVC, each quality is an encoder of its own, so pausing a layer must stop that
+/// stream alone. The last step leaves only the first send encoding active, the state in which
+/// libwebrtc configures the sender as a single stream.
+#[cfg(feature = "__lk-e2e-test")]
+#[test_log::test(tokio::test)]
+async fn test_dynacast_vp9_simulcast() -> Result<()> {
+    const WAIT: Duration = Duration::from_secs(30);
+
+    let mut pub_room_opts = RoomOptions::default();
+    pub_room_opts.dynacast = true;
+    let pub_options = TestRoomOptions { room: pub_room_opts, ..Default::default() };
+
+    let mut rooms = test_rooms_with_options([pub_options, TestRoomOptions::default()]).await?;
+    let (pub_room, _pub_events) = rooms.remove(0);
+    let (_sub_room, mut sub_events) = rooms.remove(0);
+
+    let pub_room = Arc::new(pub_room);
+    let solid_params = SolidColorParams { width: 1280, height: 720, luma: 128 };
+    let mut solid_track = SolidColorTrack::new(pub_room.clone(), solid_params);
+    solid_track
+        .publish_with_options(TrackPublishOptions {
+            video_codec: VideoCodec::VP9,
+            simulcast: true,
+            scalability_mode: Some("L1T3".to_string()),
+            ..Default::default()
+        })
+        .await?;
+
+    let sub_publication: RemoteTrackPublication = timeout(Duration::from_secs(15), async {
+        loop {
+            let Some(event) = sub_events.recv().await else {
+                return Err(anyhow!("Event channel closed before TrackSubscribed"));
+            };
+            if let RoomEvent::TrackSubscribed { publication, .. } = event {
+                return Ok(publication);
+            }
+        }
+    })
+    .await??;
+
+    let track = publisher_video_track(&pub_room)?;
+
+    wait_for_layers(&track, "vp9 baseline", WAIT, |layers| {
+        layers.len() == 3 && layers.iter().all(|layer| layer.active)
+    })
+    .await?;
+    wait_for_encoding_rids(&track, "vp9 baseline", WAIT, &["f", "h", "q"]).await?;
+
+    sub_publication.set_video_quality(VideoQuality::Low);
+    wait_for_layers(&track, "vp9 after LOW request", WAIT, |layers| {
+        layers.iter().all(|layer| layer.active == (layer.quality == PublishingLayerQuality::Low))
+    })
+    .await?;
+    wait_for_encoding_rids(&track, "vp9 after LOW request", WAIT, &["q"]).await?;
+
+    sub_publication.set_video_quality(VideoQuality::High);
+    wait_for_layers(&track, "vp9 after HIGH request", WAIT, |layers| {
+        layers.iter().all(|layer| layer.active)
+    })
+    .await?;
+    wait_for_encoding_rids(&track, "vp9 after HIGH request", WAIT, &["f", "h", "q"]).await?;
+
+    track.set_publishing_layers_for_test(&[
+        (PublishingLayerQuality::Low, false),
+        (PublishingLayerQuality::Medium, false),
+        (PublishingLayerQuality::High, true),
+    ])?;
+    wait_for_encoding_rids(&track, "vp9 only HIGH active", WAIT, &["f"]).await?;
 
     Ok(())
 }

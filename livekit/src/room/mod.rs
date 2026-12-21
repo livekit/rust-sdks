@@ -463,7 +463,8 @@ pub struct RoomOptions {
     /// With `single_peer_connection`, they are sent with the join request, saving the round
     /// trips of publishing after [`Room::connect`] returns. Otherwise, with end-to-end
     /// encryption enabled, or if the server does not support it, they are published normally
-    /// before `connect` returns. If any of them fails to publish, the room is closed and
+    /// before `connect` returns, as are VP9/AV1 simulcast tracks (see
+    /// [`TrackPublishOptions::scalability_mode`]). If any of them fails to publish, the room is closed and
     /// `connect` returns the error. Each track may be listed only once.
     pub publish_tracks: Vec<(LocalTrack, TrackPublishOptions)>,
     /// Negotiate FlexFEC for video, `true` by default.
@@ -726,10 +727,15 @@ impl Room {
         let restore_on_failure = RestoreOnDrop::new(&publish_tracks);
         // A join-time sender can send media as soon as the connection is up, before the E2EE
         // frame cryptor (which needs the identity from the join response) is attached. Encrypted
-        // rooms therefore publish these tracks normally instead.
-        let join_publish_tracks: &[(LocalTrack, TrackPublishOptions)] = match encryption_type {
-            EncryptionType::None => &publish_tracks,
-            _ => &[],
+        // rooms therefore publish these tracks normally instead. So do SVC codec simulcast
+        // tracks, whose encodings depend on the server version in the join response.
+        let join_publish_tracks: Vec<(LocalTrack, TrackPublishOptions)> = match encryption_type {
+            EncryptionType::None => publish_tracks
+                .iter()
+                .filter(|(_, options)| !crate::options::is_svc_simulcast(options))
+                .cloned()
+                .collect(),
+            _ => Vec::new(),
         };
         let (rtc_engine, join_response, engine_events, pre_publish_receivers) = RtcEngine::connect(
             url,
@@ -742,7 +748,7 @@ impl Room {
                 flex_fec: options.flex_fec,
             },
             Some(e2ee_manager.clone()),
-            join_publish_tracks,
+            &join_publish_tracks,
         )
         .await?;
         let rtc_engine = Arc::new(rtc_engine);

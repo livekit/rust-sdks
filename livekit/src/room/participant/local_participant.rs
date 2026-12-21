@@ -111,10 +111,18 @@ pub(crate) fn prepare_publish(
                     .map(|m| options::spatial_layers_from_scalability_mode(m) > 1)
                     .unwrap_or(false);
             if (options.simulcast && encodings.len() > 1) || is_svc_multilayer {
+                // The server assumes SVC for VP9/AV1 unless told that each layer is a
+                // stream of its own.
+                let video_layer_mode = if options::is_svc_simulcast(options) {
+                    proto::video_layer::Mode::OneSpatialLayerPerStream
+                } else {
+                    proto::video_layer::Mode::Unused
+                };
                 req.simulcast_codecs = vec![proto::SimulcastCodec {
                     codec: options.video_codec.as_str().to_string(),
                     cid: track.rtc_track().id(),
                     layers: req.layers.clone(),
+                    video_layer_mode: video_layer_mode as i32,
                     ..Default::default()
                 }];
             }
@@ -539,6 +547,13 @@ impl LocalParticipant {
             // the encodings, and a later republish all use the codec this
             // sender will actually produce.
             options.video_codec = negotiable_video_codec(&options)?;
+
+            let server_info =
+                self.inner.rtc_engine.session().signal_client().join_response().server_info;
+            options::disable_unsupported_svc_simulcast(
+                &mut options,
+                server_info.as_ref().map(|info| info.version.as_str()),
+            );
         }
 
         let (req, encodings) =

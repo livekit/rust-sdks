@@ -14,6 +14,7 @@
 
 use libwebrtc::prelude::*;
 use livekit_protocol as proto;
+use semver::Version;
 
 use crate::prelude::*;
 
@@ -33,6 +34,11 @@ pub enum VideoCodec {
 }
 
 impl VideoCodec {
+    /// Whether the codec can carry several spatial layers in one stream.
+    pub(crate) fn is_svc(&self) -> bool {
+        matches!(self, VideoCodec::VP9 | VideoCodec::AV1)
+    }
+
     pub fn as_str(&self) -> &'static str {
         match self {
             VideoCodec::VP8 => "vp8",
@@ -287,9 +293,16 @@ pub struct TrackPublishOptions {
     ///
     /// Ignored when [`RoomOptions::flex_fec`](crate::RoomOptions::flex_fec) is disabled.
     pub fec: FecProtection,
-    /// RTP scalability mode (e.g. "L3T3_KEY"). When set, a single RTP
-    /// encoding is produced and that mode is forwarded to libwebrtc to
-    /// enable true SVC for VP9/AV1. Has no effect for VP8/H264.
+    /// RTP scalability mode (e.g. "L3T3_KEY"), forwarded to libwebrtc.
+    ///
+    /// A single RTP encoding is produced, which enables true SVC for VP9/AV1, unless the
+    /// track is published as SVC codec simulcast: VP9 or AV1 with [`Self::simulcast`]
+    /// enabled and a single spatial layer mode such as "L1T3". Each simulcast layer is then
+    /// an independent stream carrying this mode, with its own bitrate taken from
+    /// [`Self::simulcast_layers`] or the default presets.
+    ///
+    /// SVC codec simulcast needs a server newer than 1.13.6; on an older server a single
+    /// encoding is published.
     pub scalability_mode: Option<String>,
     /// Controls how the encoder trades off between resolution and framerate
     /// when bandwidth is constrained.
@@ -448,12 +461,14 @@ pub fn compute_video_encodings(
         },
     };
 
+    let svc_simulcast = is_svc_simulcast(options);
+
     // SVC: when an explicit scalability_mode is set, emit a single encoding
     // and let libwebrtc produce the spatial/temporal layers internally.
-    if let Some(mode) = options.scalability_mode.clone() {
+    if let (Some(mode), false) = (options.scalability_mode.as_ref(), svc_simulcast) {
         let mut encodings = into_rtp_encodings(width, height, &[initial_preset]);
         if let Some(first) = encodings.first_mut() {
-            first.scalability_mode = Some(mode);
+            first.scalability_mode = Some(mode.clone());
         }
         return encodings;
     }
@@ -472,19 +487,71 @@ pub fn compute_video_encodings(
 
     let size = u32::max(width, height);
 
-    if size >= 960 && low_preset.is_some() {
+    let mut encodings = if size >= 960 && low_preset.is_some() {
         #[allow(clippy::unnecessary_unwrap)]
-        return into_rtp_encodings(
+        into_rtp_encodings(
             width,
             height,
             &[low_preset.unwrap(), mid_preset.unwrap(), initial_preset],
-        );
+        )
     } else if size >= 480 {
-        return into_rtp_encodings(width, height, &[mid_preset.unwrap(), initial_preset]);
+        into_rtp_encodings(width, height, &[mid_preset.unwrap(), initial_preset])
+    } else {
+        // Other layers not needed
+        into_rtp_encodings(width, height, &[initial_preset])
+    };
+
+    // libwebrtc only treats several VP9/AV1 encodings as simulcast when they carry a
+    // scalability mode next to their scale factor. Without one it collapses them into a
+    // single SVC stream.
+    if svc_simulcast {
+        for encoding in &mut encodings {
+            encoding.scalability_mode = options.scalability_mode.clone();
+        }
     }
 
-    // Other layers not needed
-    into_rtp_encodings(width, height, &[initial_preset])
+    encodings
+}
+
+/// Whether `options` publish an SVC capable codec (VP9/AV1) as simulcast, one independent
+/// single spatial layer stream per quality, rather than as one SVC stream.
+pub(crate) fn is_svc_simulcast(options: &TrackPublishOptions) -> bool {
+    options.simulcast
+        && options.video_codec.is_svc()
+        && options
+            .scalability_mode
+            .as_deref()
+            .is_some_and(|mode| spatial_layers_from_scalability_mode(mode) == 1)
+}
+
+/// Oldest server that forwards VP9/AV1 simulcast correctly.
+const MIN_SVC_SIMULCAST_SERVER_VERSION: Version = Version::new(1, 13, 7);
+
+/// Whether a server reporting `version` supports SVC codec simulcast. A missing or
+/// unparseable version counts as unsupported, since an old server stalls on the first
+/// layer switch.
+fn server_supports_svc_simulcast(version: Option<&str>) -> bool {
+    version
+        .and_then(|version| Version::parse(version).ok())
+        .is_some_and(|version| version >= MIN_SVC_SIMULCAST_SERVER_VERSION)
+}
+
+/// Turns simulcast off when `options` ask for SVC codec simulcast and the server reporting
+/// `server_version` cannot forward it, so the track is published as a single encoding.
+pub(crate) fn disable_unsupported_svc_simulcast(
+    options: &mut TrackPublishOptions,
+    server_version: Option<&str>,
+) {
+    if !is_svc_simulcast(options) || server_supports_svc_simulcast(server_version) {
+        return;
+    }
+    log::info!(
+        "{} simulcast needs server {} or newer (server version: {}); publishing a single encoding",
+        options.video_codec.as_str(),
+        MIN_SVC_SIMULCAST_SERVER_VERSION,
+        server_version.unwrap_or("unknown"),
+    );
+    options.simulcast = false;
 }
 
 /// Return an appropriate VideoEncdoding for the specified resolution based on our presets
@@ -800,8 +867,10 @@ mod tests {
     use libwebrtc::video_codec::VideoCodec as EncoderCodec;
 
     use super::{
-        codec_source_backend, get_default_degradation_preference, select_video_codec,
-        DegradationPreference, TrackPublishOptions, VideoCodec, VideoEncoderBackend,
+        codec_source_backend, compute_video_encodings, disable_unsupported_svc_simulcast,
+        get_default_degradation_preference, is_svc_simulcast, select_video_codec,
+        server_supports_svc_simulcast, DegradationPreference, TrackPublishOptions, VideoCodec,
+        VideoEncoderBackend, VideoEncoding, VideoPreset,
     };
     use crate::prelude::TrackSource;
 
@@ -873,6 +942,104 @@ mod tests {
             ),
             None
         );
+    }
+
+    fn svc_simulcast_options(codec: VideoCodec, mode: &str) -> TrackPublishOptions {
+        TrackPublishOptions {
+            video_codec: codec,
+            scalability_mode: Some(mode.to_string()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn svc_simulcast_needs_svc_codec_simulcast_and_single_spatial_layer() {
+        assert!(is_svc_simulcast(&svc_simulcast_options(VideoCodec::VP9, "L1T3")));
+        assert!(is_svc_simulcast(&svc_simulcast_options(VideoCodec::AV1, "L1T2")));
+
+        assert!(!is_svc_simulcast(&svc_simulcast_options(VideoCodec::VP9, "L3T3_KEY")));
+        assert!(!is_svc_simulcast(&svc_simulcast_options(VideoCodec::VP8, "L1T3")));
+        assert!(!is_svc_simulcast(&svc_simulcast_options(VideoCodec::H264, "L1T3")));
+        assert!(!is_svc_simulcast(&TrackPublishOptions {
+            simulcast: false,
+            ..svc_simulcast_options(VideoCodec::VP9, "L1T3")
+        }));
+        assert!(!is_svc_simulcast(&TrackPublishOptions {
+            video_codec: VideoCodec::VP9,
+            ..Default::default()
+        }));
+    }
+
+    #[test]
+    fn svc_simulcast_ladder_carries_mode_on_every_encoding() {
+        for codec in [VideoCodec::VP9, VideoCodec::AV1] {
+            let encodings =
+                compute_video_encodings(1280, 720, &svc_simulcast_options(codec, "L1T3"));
+            let mut rids: Vec<_> = encodings.iter().map(|e| e.rid.as_str()).collect();
+            rids.sort_unstable();
+            assert_eq!(rids, ["f", "h", "q"]);
+            for encoding in &encodings {
+                assert_eq!(encoding.scalability_mode.as_deref(), Some("L1T3"));
+                assert!(encoding.scale_resolution_down_by.is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn svc_simulcast_ladder_uses_custom_layers() {
+        let options = TrackPublishOptions {
+            video_encoding: Some(VideoEncoding { max_bitrate: 1_500_000, max_framerate: 30.0 }),
+            simulcast_layers: Some(vec![VideoPreset::new(256, 256, 500_000, 30.0)]),
+            ..svc_simulcast_options(VideoCodec::VP9, "L1T3")
+        };
+        let encodings = compute_video_encodings(512, 512, &options);
+        let bitrates: Vec<_> = encodings.iter().map(|e| (e.rid.as_str(), e.max_bitrate)).collect();
+        assert_eq!(bitrates, [("h", Some(1_500_000)), ("q", Some(500_000))]);
+        assert!(encodings.iter().all(|e| e.scalability_mode.as_deref() == Some("L1T3")));
+    }
+
+    #[test]
+    fn multi_spatial_layer_mode_stays_a_single_svc_encoding() {
+        let encodings =
+            compute_video_encodings(1280, 720, &svc_simulcast_options(VideoCodec::VP9, "L3T3_KEY"));
+        assert_eq!(encodings.len(), 1);
+        assert_eq!(encodings[0].scalability_mode.as_deref(), Some("L3T3_KEY"));
+    }
+
+    #[test]
+    fn single_spatial_layer_mode_without_simulcast_is_a_single_encoding() {
+        let options = TrackPublishOptions {
+            simulcast: false,
+            ..svc_simulcast_options(VideoCodec::VP9, "L1T3")
+        };
+        let encodings = compute_video_encodings(1280, 720, &options);
+        assert_eq!(encodings.len(), 1);
+        assert_eq!(encodings[0].scalability_mode.as_deref(), Some("L1T3"));
+    }
+
+    #[test]
+    fn svc_simulcast_needs_server_newer_than_1_13_6() {
+        for version in ["1.13.7", "1.14.0", "2.0.0"] {
+            assert!(server_supports_svc_simulcast(Some(version)), "{version}");
+        }
+        for version in ["1.13.6", "1.9.0", "0.15.1", "", "not-a-version"] {
+            assert!(!server_supports_svc_simulcast(Some(version)), "{version}");
+        }
+        assert!(!server_supports_svc_simulcast(None));
+    }
+
+    #[test]
+    fn unsupported_server_disables_only_svc_simulcast() {
+        let mut vp9 = svc_simulcast_options(VideoCodec::VP9, "L1T3");
+        disable_unsupported_svc_simulcast(&mut vp9, Some("1.13.7"));
+        assert!(vp9.simulcast);
+        disable_unsupported_svc_simulcast(&mut vp9, Some("1.13.6"));
+        assert!(!vp9.simulcast);
+        assert_eq!(compute_video_encodings(1280, 720, &vp9).len(), 1);
+
+        let mut vp8 = TrackPublishOptions::default();
+        disable_unsupported_svc_simulcast(&mut vp8, None);
+        assert!(vp8.simulcast);
     }
 
     #[test]

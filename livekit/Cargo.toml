@@ -61,6 +61,7 @@ livekit-datatrack = { workspace = true }
 livekit-rpc = { workspace = true }
 prost = { workspace = true }
 serde = { version = "1", features = ["derive"] }
+semver = "1.0"
 serde_json = "1.0"
 tokio = { version = "1", default-features = false, features = ["sync", "macros", "fs", "time", "rt-multi-thread"] }
 tokio-stream = { workspace = true, features = ["sync"] }
