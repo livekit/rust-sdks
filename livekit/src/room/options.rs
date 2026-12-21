@@ -171,8 +171,8 @@ impl FecProtectionLevel {
 
 /// Proactive FlexFEC protection applied to a published video track.
 ///
-/// FlexFEC is negotiated for every published video track; this sets how many repair packets are
-/// sent. Ratios are requests rather than caps: repair packets are rounded up to whole packets per
+/// FlexFEC is negotiated for video when [`RoomOptions::flex_fec`](crate::RoomOptions::flex_fec)
+/// is enabled, the default; this sets how many repair packets are sent. Ratios are requests rather than caps: repair packets are rounded up to whole packets per
 /// frame, so frames that span only a few packets get proportionally more overhead. libwebrtc does
 /// not send FlexFEC for simulcast senders, so disable simulcast on tracks that need protection.
 ///
@@ -283,7 +283,9 @@ pub struct TrackPublishOptions {
     /// If the requested backend is unavailable, the SDK logs a warning and
     /// falls back to another compatible encoder.
     pub video_encoder: VideoEncoderBackend,
-    /// Proactive FlexFEC protection for this video track.
+    /// Proactive FlexFEC protection for this video track, adaptive by default.
+    ///
+    /// Ignored when [`RoomOptions::flex_fec`](crate::RoomOptions::flex_fec) is disabled.
     pub fec: FecProtection,
     /// RTP scalability mode (e.g. "L3T3_KEY"). When set, a single RTP
     /// encoding is produced and that mode is forwarded to libwebrtc to
@@ -318,7 +320,7 @@ impl Default for TrackPublishOptions {
             preconnect_buffer: false,
             frame_metadata_features: FrameMetadataFeatures::default(),
             video_encoder: VideoEncoderBackend::Auto,
-            fec: FecProtection::DISABLED,
+            fec: FecProtection::adaptive(),
             scalability_mode: None,
             degradation_preference: None,
         }
@@ -355,8 +357,8 @@ mod fec_tests {
     }
 
     #[test]
-    fn fec_is_disabled_by_default() {
-        assert_eq!(TrackPublishOptions::default().fec, FecProtection::DISABLED);
+    fn published_video_is_adaptive_by_default() {
+        assert_eq!(TrackPublishOptions::default().fec, FecProtection::adaptive());
         assert_eq!(FecProtection::default(), FecProtection::DISABLED);
     }
 

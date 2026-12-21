@@ -27,10 +27,15 @@
 
 #![cfg(feature = "telemetry")]
 
+#[cfg(feature = "__lk-e2e-test")]
+use std::time::SystemTime;
 use std::{
     future::Future,
     io::Read,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc, Mutex, OnceLock,
+    },
     time::Duration,
 };
 
@@ -62,9 +67,18 @@ mod common;
 const REFUSING: &str = "collector-refusing.livekit.cloud";
 /// A LiveKit Cloud project whose signal server never answers.
 const SILENT: &str = "collector-silent.livekit.cloud";
+/// A LiveKit Cloud project whose signal server is unavailable: every join fails with a 503.
+const UNAVAILABLE: &str = "collector-unavailable.livekit.cloud";
+/// Like [`UNAVAILABLE`] for the first join, and like [`SILENT`] from then on.
+const HALTING: &str = "collector-halting.livekit.cloud";
+/// Like [`REFUSING`], but its collector never answers an upload.
+const STALLING: &str = "collector-stalling.livekit.cloud";
 /// A LiveKit Cloud project that the LiveKit server of the end-to-end tests stands in for.
 #[cfg(feature = "__lk-e2e-test")]
 const LIVE: &str = "collector-live.livekit.cloud";
+/// Like [`LIVE`], but its first join fails as on [`UNAVAILABLE`].
+#[cfg(feature = "__lk-e2e-test")]
+const FLAKY: &str = "collector-flaky.livekit.cloud";
 /// A server that is not LiveKit Cloud and refuses every join. Its room sends nothing.
 const SELF_HOSTED: &str = "collector-test.example.com";
 /// Text that only the answer of a server carries. It must never leave the device.
@@ -85,6 +99,8 @@ struct Upload {
     url: String,
     headers: Vec<Header>,
     body: Vec<u8>,
+    /// The thread that called the registered HTTP client.
+    thread: Option<String>,
 }
 
 impl Upload {
@@ -103,13 +119,72 @@ impl Upload {
 }
 
 /// Every server of the tests. The collector keeps each upload, and every other HTTP request,
-/// such as the validation of a failed join, is refused with [`MARKER`] in the answer. The
-/// signal server of a project answers as the constant of that project says.
+/// such as the validation of a failed join, is refused with [`MARKER`] in the answer: with a
+/// 503 for an unavailable server, and a 401 for the others. The signal server of a project
+/// answers as the constant of that project says.
 #[derive(Default)]
 struct Servers {
     uploads: Mutex<Vec<Upload>>,
-    /// A join reached the signal server of [`SILENT`].
+    /// A join reached a signal server that never answers.
     dialed: tokio::sync::Notify,
+    /// The joins that reached the signal server of [`FLAKY`].
+    #[cfg(feature = "__lk-e2e-test")]
+    flaky_dials: AtomicUsize,
+    /// The joins that reached the signal server of [`HALTING`].
+    halting_dials: AtomicUsize,
+    /// An upload reached the collector of [`STALLING`].
+    stalled: tokio::sync::Notify,
+    /// The uploads that reached the collector of [`STALLING`], and those that were dropped.
+    stalls: AtomicUsize,
+    stalls_dropped: AtomicUsize,
+}
+
+impl Servers {
+    /// Whether the signal server of `url` is unavailable now.
+    fn unavailable(&self, url: &str) -> bool {
+        #[cfg(feature = "__lk-e2e-test")]
+        if url.contains(FLAKY) {
+            return self.flaky_dials.load(Ordering::SeqCst) < 2;
+        }
+        if url.contains(HALTING) {
+            return self.halting_dials.load(Ordering::SeqCst) < 2;
+        }
+        url.contains(UNAVAILABLE)
+    }
+
+    /// An upload to [`STALLING`]: its future stays pending until it is dropped, and the thread
+    /// that polls it reports its end.
+    async fn stall(&self) -> ! {
+        struct Dropped<'a>(&'a AtomicUsize);
+        impl Drop for Dropped<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let _dropped = Dropped(&self.stalls_dropped);
+        UPLOAD_THREAD.with(|_| {});
+        self.stalls.fetch_add(1, Ordering::SeqCst);
+        self.stalled.notify_one();
+        std::future::pending().await
+    }
+}
+
+/// Set when a thread that polled an upload to [`STALLING`] ends.
+static UPLOAD_THREAD_ENDED: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    /// Sets [`UPLOAD_THREAD_ENDED`] when its thread ends.
+    static UPLOAD_THREAD: ThreadEnd = const { ThreadEnd };
+}
+
+struct ThreadEnd;
+
+impl Drop for ThreadEnd {
+    fn drop(&mut self) {
+        // Late, so that only a join of the thread waits for it.
+        std::thread::sleep(Duration::from_millis(200));
+        UPLOAD_THREAD_ENDED.store(true, Ordering::SeqCst);
+    }
 }
 
 #[async_trait::async_trait]
@@ -121,10 +196,22 @@ impl HttpClient for Servers {
         headers: Vec<Header>,
         body: Option<Vec<u8>>,
     ) -> Result<HttpResponse, TransportError> {
+        if url.starts_with(&format!("https://{STALLING}/observability/")) {
+            self.stall().await
+        }
         if url.contains("/observability/") {
-            let upload = Upload { url, headers, body: body.unwrap_or_default() };
+            let thread = std::thread::current().name().map(str::to_owned);
+            let upload = Upload { url, headers, body: body.unwrap_or_default(), thread };
             self.uploads.lock().expect("lock").push(upload);
             return Ok(HttpResponse { status: 200, headers: Vec::new(), body: Vec::new() });
+        }
+        if self.unavailable(&url) {
+            let refusal = format!("the node is saturated ({MARKER})");
+            return Ok(HttpResponse {
+                status: 503,
+                headers: Vec::new(),
+                body: refusal.into_bytes(),
+            });
         }
         let refusal = format!("no permissions to access the room ({MARKER})");
         Ok(HttpResponse { status: 401, headers: Vec::new(), body: refusal.into_bytes() })
@@ -139,15 +226,26 @@ impl WsClient for Servers {
         headers: Vec<Header>,
         timeout_ms: u64,
     ) -> Result<WsConnectResult, TransportError> {
-        if url.starts_with(&format!("wss://{SILENT}/")) {
+        let halting = url.starts_with(&format!("wss://{HALTING}/"))
+            && self.halting_dials.fetch_add(1, Ordering::SeqCst) > 0;
+        if halting || url.starts_with(&format!("wss://{SILENT}/")) {
             self.dialed.notify_one();
             return std::future::pending().await;
         }
         #[cfg(feature = "__lk-e2e-test")]
+        if url.starts_with(&format!("wss://{FLAKY}/")) {
+            self.flaky_dials.fetch_add(1, Ordering::SeqCst);
+        }
+        if self.unavailable(&url) {
+            return Err(TransportError::Http { status: 503 });
+        }
+        #[cfg(feature = "__lk-e2e-test")]
         {
-            // The LiveKit server answers for its own URL and for the project it stands in for.
+            // The LiveKit server answers for its own URL and for the projects it stands in for.
             let server = live::server_url();
-            let dialed = url.replacen(&format!("wss://{LIVE}"), &server, 1);
+            let dialed = [LIVE, FLAKY]
+                .iter()
+                .fold(url, |url, host| url.replacen(&format!("wss://{host}"), &server, 1));
             if dialed.starts_with(&server) {
                 let native = livekit_net::testing::native_ws_client();
                 return native.connect(dialed, headers, timeout_ms).await;
@@ -230,6 +328,11 @@ async fn collected(telemetry: TelemetryHandle) -> Vec<Upload> {
     bounded("the shutdown", telemetry.shutdown()).await;
     let uploads = std::mem::take(&mut *servers().uploads.lock().expect("lock"));
     assert!(!uploads.is_empty(), "the shutdown uploads what is pending");
+    // The registered client works from the thread and runtime that telemetry owns, whatever
+    // runtime the test runs on.
+    for upload in &uploads {
+        assert_eq!(upload.thread.as_deref(), Some("livekit-telemetry"), "{}", upload.url);
+    }
     uploads
 }
 
@@ -287,7 +390,6 @@ fn text<'a>(attributes: &'a [KeyValue], key: &str) -> Option<&'a str> {
     }
 }
 
-#[cfg(feature = "__lk-e2e-test")]
 fn int(attributes: &[KeyValue], key: &str) -> Option<i64> {
     let KeyValue { value, .. } = attributes.iter().find(|a| a.key == key)?;
     match value.as_ref()?.value.as_ref()? {
@@ -306,6 +408,29 @@ fn checkpoints(span: &Span) -> Vec<&str> {
     }
     assert!(last <= span.end_time_unix_nano, "{} ends before its last checkpoint", span.name);
     span.events.iter().map(|event| event.name.as_str()).collect()
+}
+
+/// The `lk.connect` spans of `spans`, in the order they started.
+fn connects(spans: &[Span]) -> Vec<&Span> {
+    let mut connects = named(spans, "lk.connect");
+    connects.sort_by_key(|span| span.start_time_unix_nano);
+    connects
+}
+
+/// Join attempt `attempt` of a room, which failed because its server was unavailable.
+fn assert_unavailable(span: &Span, attempt: i64) {
+    assert_eq!(int(&span.attributes, "lk.connect.attempt"), Some(attempt));
+    assert_eq!(text(&span.attributes, "lk.outcome"), Some("error"), "attempt {attempt}");
+    assert_eq!(text(&span.attributes, "error.type"), Some("Engine.Signal.Server"));
+    assert_eq!(span.status.as_ref().expect("status").message, "", "no text of the server");
+    assert_eq!(checkpoints(span), ["early_pc_created"], "only the checkpoints of its attempt");
+}
+
+/// The time on the clock of the collector, in nanoseconds since the Unix epoch.
+#[cfg(feature = "__lk-e2e-test")]
+fn now() -> u64 {
+    let since = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).expect("clock");
+    since.as_nanos() as u64
 }
 
 /// A span that ended `cancelled`: no error, and no error type.
@@ -386,6 +511,103 @@ async fn joins_that_fail_or_are_dropped_reach_only_the_project_of_their_room() {
     }
 }
 
+/// A join that retries reports each attempt as an `lk.connect` span of its own, numbered from
+/// 1, with its own outcome and checkpoints. The caller gets the error of the last attempt.
+#[tokio::test(flavor = "multi_thread")]
+async fn each_attempt_of_a_join_that_retries_reports_a_span_of_its_own() {
+    let _pipeline = PIPELINE.lock().await;
+    servers();
+    let telemetry = telemetry::start(TelemetryOptions::default()).expect("start");
+    let unavailable = token("key", "secret", "room", "unavailable");
+
+    let mut options = RoomOptions::default();
+    options.join_retries = 1;
+    let url = format!("wss://{UNAVAILABLE}");
+    let joined = bounded("the join that retries", Room::connect(&url, &unavailable, options)).await;
+    let error = joined.expect_err("the server is unavailable");
+    assert!(matches!(&error, RoomError::Engine(_)), "{error}");
+    assert!(error.to_string().contains(MARKER), "the caller still reads the answer: {error}");
+
+    let uploads = collected(telemetry).await;
+    assert_destinations(&uploads, &[(UNAVAILABLE, &unavailable)], &[MARKER]);
+    let spans = spans(&uploads, UNAVAILABLE);
+    let [first, second] = connects(&spans)[..] else { panic!("one span per attempt") };
+    assert_unavailable(first, 1);
+    assert_unavailable(second, 2);
+    assert_ne!(first.span_id, second.span_id);
+    assert_eq!(first.trace_id, second.trace_id, "one room, one trace");
+    assert!(first.end_time_unix_nano <= second.start_time_unix_nano, "one after the other");
+}
+
+/// A join whose retry is dropped while it waits for the server. The first attempt keeps its
+/// error, and the second ends `cancelled`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_join_dropped_in_its_retry_keeps_the_error_of_the_first_attempt() {
+    let _pipeline = PIPELINE.lock().await;
+    let servers = servers();
+    let telemetry = telemetry::start(TelemetryOptions::default()).expect("start");
+    let halting = token("key", "secret", "room", "halting");
+
+    let mut options = RoomOptions::default();
+    options.join_retries = 1;
+    let url = format!("wss://{HALTING}");
+    tokio::select! {
+        joined = Room::connect(&url, &halting, options) => {
+            panic!("the retry got an answer: {:?}", joined.err())
+        }
+        // The application gives up on the join, which the select drops.
+        () = bounded("the dial of the retry", servers.dialed.notified()) => {}
+    }
+
+    let uploads = collected(telemetry).await;
+    assert_destinations(&uploads, &[(HALTING, &halting)], &[MARKER]);
+    let spans = spans(&uploads, HALTING);
+    let [first, second] = connects(&spans)[..] else { panic!("one span per attempt") };
+    assert_unavailable(first, 1);
+    assert_eq!(int(&second.attributes, "lk.connect.attempt"), Some(2));
+    assert_cancelled(second);
+    assert_eq!(first.trace_id, second.trace_id, "one room, one trace");
+    assert!(first.end_time_unix_nano <= second.start_time_unix_nano, "one after the other");
+}
+
+/// An upload is in flight to a collector that never answers, while the runtime that started
+/// telemetry stays parked. The shutdown drops the upload once its time is up, joins the thread
+/// that polled it, and telemetry starts again at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shutdown_drops_an_upload_in_flight_and_joins_its_thread() {
+    let _pipeline = PIPELINE.lock().await;
+    let servers = servers();
+    UPLOAD_THREAD_ENDED.store(false, Ordering::SeqCst);
+    let (started, telemetry) = std::sync::mpsc::channel();
+    let (unpark, parked) = std::sync::mpsc::channel::<()>();
+    let caller = std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a current-thread runtime");
+        let _ = started.send(runtime.block_on(async { telemetry::start(Default::default()) }));
+        // Nothing drives the runtime that called `start` from here on.
+        let _ = parked.recv();
+        drop(runtime);
+    });
+    let telemetry = telemetry.recv().expect("the caller started").expect("start");
+    let stalling = token("key", "secret", "room", "stalling");
+    let error = refused_join(&format!("wss://{STALLING}"), &stalling, 1).await;
+    assert!(error.to_string().contains(MARKER), "{error}");
+
+    let shutdown = tokio::spawn(telemetry.shutdown());
+    bounded("the upload to the collector", servers.stalled.notified()).await;
+    assert_eq!(servers.stalls_dropped.load(Ordering::SeqCst), 0, "the upload is in flight");
+    bounded("the shutdown", shutdown).await.expect("the shutdown returned");
+    let stalls = servers.stalls.load(Ordering::SeqCst);
+    assert_eq!(servers.stalls_dropped.load(Ordering::SeqCst), stalls, "every upload was dropped");
+    assert!(UPLOAD_THREAD_ENDED.load(Ordering::SeqCst), "the shutdown joined the thread");
+    let restarted = telemetry::start(TelemetryOptions::default()).expect("start at once");
+    bounded("the shutdown after the restart", restarted.shutdown()).await;
+    let _ = unpark.send(());
+    caller.join().expect("the thread of the parked runtime");
+}
+
 /// Publishes one more track of `room`, after its join.
 #[cfg(feature = "__lk-e2e-test")]
 async fn publish(room: &Room) {
@@ -394,14 +616,9 @@ async fn publish(room: &Room) {
     bounded("the publish", publish).await.expect("publish");
 }
 
-/// Starts the reconnect of `scenario`, and waits until the room recovered.
+/// Waits until the room reports itself connected again.
 #[cfg(feature = "__lk-e2e-test")]
-async fn recover(
-    room: &Room,
-    events: &mut UnboundedReceiver<RoomEvent>,
-    scenario: SimulateScenario,
-) {
-    room.simulate_scenario(scenario).await.expect("the scenario starts");
+async fn reconnected(events: &mut UnboundedReceiver<RoomEvent>) {
     let recovered = async {
         loop {
             match events.recv().await.expect("the room still reports") {
@@ -412,6 +629,17 @@ async fn recover(
         }
     };
     bounded("the recovery", recovered).await;
+}
+
+/// Starts the reconnect of `scenario`, and waits until the room recovered.
+#[cfg(feature = "__lk-e2e-test")]
+async fn recover(
+    room: &Room,
+    events: &mut UnboundedReceiver<RoomEvent>,
+    scenario: SimulateScenario,
+) {
+    room.simulate_scenario(scenario).await.expect("the scenario starts");
+    reconnected(events).await;
 }
 
 /// A Cloud room joins, publishes, reconnects in both modes and leaves. A room on a
@@ -440,7 +668,15 @@ async fn a_live_room_reports_its_operations_in_order() {
     bounded("the other close", other.close()).await.expect("close");
 
     recover(&room, &mut events, SimulateScenario::SignalReconnect).await;
-    recover(&room, &mut events, SimulateScenario::FullReconnect).await;
+    // The republish after the full reconnect waits until the test releases it, so that a span
+    // that ended before the room recovered would show in its timestamps.
+    let (republish_waits, release, _) = room.hold_next_republish();
+    room.simulate_scenario(SimulateScenario::FullReconnect).await.expect("the scenario starts");
+    bounded("the held republish", republish_waits).await.expect("the room republishes");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let released = now();
+    let _ = release.send(());
+    reconnected(&mut events).await;
     bounded("the close", room.close()).await.expect("close");
 
     let uploads = collected(telemetry).await;
@@ -479,6 +715,9 @@ async fn a_live_room_reports_its_operations_in_order() {
     }
     assert!(connect.end_time_unix_nano <= quick.start_time_unix_nano);
     assert!(quick.end_time_unix_nano <= full.start_time_unix_nano);
+    // Both modes end when the room reports itself connected again: the full reconnect only
+    // after its republish, which the test held.
+    assert!(full.end_time_unix_nano >= released, "the full reconnect ended before the republish");
 
     // The join-time track and the later one, and both again after the full reconnect.
     let publishes = named(&spans, "lk.publish");
@@ -489,8 +728,13 @@ async fn a_live_room_reports_its_operations_in_order() {
     assert_eq!((publishes.len(), tracks.len()), (4, 4), "each publish names its own track");
     assert!(publishes.iter().all(|span| ok(span) && span.trace_id == connect.trace_id));
     let first = publishes.iter().filter(|p| p.end_time_unix_nano <= quick.start_time_unix_nano);
-    let again = publishes.iter().filter(|p| p.start_time_unix_nano >= full.start_time_unix_nano);
-    assert_eq!((first.count(), again.count()), (2, 2));
+    let again: Vec<_> =
+        publishes.iter().filter(|p| p.start_time_unix_nano >= full.start_time_unix_nano).collect();
+    assert_eq!((first.count(), again.len()), (2, 2));
+    for republish in again {
+        assert!(republish.start_time_unix_nano >= released, "the republish waited");
+        assert!(republish.end_time_unix_nano <= full.end_time_unix_nano, "inside the reconnect");
+    }
 
     // The room left on purpose, after everything above.
     let records = log_records(&uploads, LIVE);
@@ -503,4 +747,219 @@ async fn a_live_room_reports_its_operations_in_order() {
     };
     assert_eq!(text(&left.attributes, "lk.disconnect_reason"), Some("CLIENT_INITIATED"));
     assert!(left.time_unix_nano >= full.end_time_unix_nano);
+}
+
+/// The reconnect spans of `spans`, in the order they started.
+#[cfg(feature = "__lk-e2e-test")]
+fn reconnects(spans: &[Span]) -> Vec<&Span> {
+    let mut reconnects = named(spans, "lk.reconnect");
+    reconnects.sort_by_key(|span| span.start_time_unix_nano);
+    reconnects
+}
+
+/// The events that `events` holds now, without waiting.
+#[cfg(feature = "__lk-e2e-test")]
+fn pending(events: &mut UnboundedReceiver<RoomEvent>) -> Vec<RoomEvent> {
+    std::iter::from_fn(|| events.try_recv().ok()).collect()
+}
+
+#[cfg(feature = "__lk-e2e-test")]
+fn is_recovery(event: &RoomEvent) -> bool {
+    matches!(event, RoomEvent::Reconnecting | RoomEvent::Reconnected)
+}
+
+/// A Cloud room on the LiveKit server of the end-to-end tests, with `tracks` join-time tracks.
+#[cfg(feature = "__lk-e2e-test")]
+async fn live_room(name: &str, tracks: usize) -> (Room, UnboundedReceiver<RoomEvent>, String) {
+    let env = common::TestEnvironment::from_env_or_defaults();
+    let run = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).expect("clock");
+    let room = format!("collector-{name}-{}", run.as_nanos());
+    let token = token(&env.api_key, &env.api_secret, &room, name);
+    let joined = bounded("the join", join(&format!("wss://{LIVE}"), &token, tracks)).await;
+    let (room, events) = joined.expect("join");
+    (room, events, token)
+}
+
+/// Full reconnect A recovers and its republish waits. Quick reconnect B begins and recovers
+/// meanwhile, then the republish of A ends. B alone reports the room connected and ends `ok`.
+/// A, which the room never finished, ends `cancelled`, and the late end of its republish
+/// changes neither the state of the room nor its events.
+///
+/// The room publishes nothing: with a track that A did not republish yet, the server answers
+/// the resume of B with a state mismatch, and B becomes a full reconnect, as in the next test.
+#[cfg(feature = "__lk-e2e-test")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_quick_reconnect_during_a_held_republish_supersedes_it() {
+    let _pipeline = PIPELINE.lock().await;
+    servers();
+    let telemetry = telemetry::start(TelemetryOptions::default()).expect("start");
+    let (room, mut events, token) = live_room("superseded-by-quick", 0).await;
+
+    let (a_waits, release_a, a_finished) = room.hold_next_republish();
+    room.simulate_scenario(SimulateScenario::FullReconnect).await.expect("the scenario starts");
+    bounded("the held republish of A", a_waits).await.expect("A republishes");
+    assert_eq!(room.connection_state(), ConnectionState::Reconnecting, "A republishes");
+
+    recover(&room, &mut events, SimulateScenario::SignalReconnect).await;
+    assert_eq!(room.connection_state(), ConnectionState::Connected, "B recovered");
+    let released = now();
+    let _ = release_a.send(());
+    bounded("the end of the republish of A", a_finished).await.expect("A finishes");
+    assert_eq!(room.connection_state(), ConnectionState::Connected);
+    let late: Vec<_> = pending(&mut events).into_iter().filter(is_recovery).collect();
+    assert!(late.is_empty(), "the late end of A reported {late:?}");
+    bounded("the close", room.close()).await.expect("close");
+
+    let uploads = collected(telemetry).await;
+    assert_destinations(&uploads, &[(LIVE, &token)], &[]);
+    let spans = spans(&uploads, LIVE);
+    let [a, b] = reconnects(&spans)[..] else { panic!("two reconnects") };
+    assert_eq!(text(&a.attributes, "lk.reconnect.mode"), Some("full"));
+    assert_cancelled(a);
+    assert_eq!(text(&b.attributes, "lk.reconnect.mode"), Some("quick"));
+    assert_eq!(text(&b.attributes, "lk.outcome"), Some("ok"));
+    assert!(a.end_time_unix_nano <= b.end_time_unix_nano, "B superseded A");
+    assert!(b.end_time_unix_nano <= released, "B ended before the republish of A");
+}
+
+/// Full reconnects A and B each recover with a republish that waits. The republish of A ends
+/// first: the room stays reconnecting and the span of B stays open, until the republish of B
+/// ends. A ends `cancelled`, superseded by B.
+#[cfg(feature = "__lk-e2e-test")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stale_republish_neither_reports_the_room_connected_nor_ends_the_newer_reconnect() {
+    let _pipeline = PIPELINE.lock().await;
+    servers();
+    let telemetry = telemetry::start(TelemetryOptions::default()).expect("start");
+    let (room, mut events, token) = live_room("stale-republish", 1).await;
+
+    let (a_waits, release_a, a_finished) = room.hold_next_republish();
+    room.simulate_scenario(SimulateScenario::FullReconnect).await.expect("the scenario starts");
+    bounded("the held republish of A", a_waits).await.expect("A republishes");
+    let (b_waits, release_b, b_finished) = room.hold_next_republish();
+    room.simulate_scenario(SimulateScenario::FullReconnect).await.expect("the scenario starts");
+    bounded("the held republish of B", b_waits).await.expect("B republishes");
+
+    let _ = release_a.send(());
+    bounded("the end of the republish of A", a_finished).await.expect("A finishes");
+    assert_eq!(room.connection_state(), ConnectionState::Reconnecting, "B still republishes");
+    let recoveries: Vec<_> = pending(&mut events).into_iter().filter(is_recovery).collect();
+    assert!(
+        matches!(recoveries[..], [RoomEvent::Reconnecting]),
+        "only A reported, as reconnecting: {recoveries:?}"
+    );
+
+    let released = now();
+    let _ = release_b.send(());
+    bounded("the end of the republish of B", b_finished).await.expect("B finishes");
+    reconnected(&mut events).await;
+    assert_eq!(room.connection_state(), ConnectionState::Connected);
+    bounded("the close", room.close()).await.expect("close");
+
+    let uploads = collected(telemetry).await;
+    assert_destinations(&uploads, &[(LIVE, &token)], &[]);
+    let spans = spans(&uploads, LIVE);
+    let [a, b] = reconnects(&spans)[..] else { panic!("two reconnects") };
+    assert_cancelled(a);
+    assert_eq!(text(&b.attributes, "lk.outcome"), Some("ok"));
+    assert!(b.end_time_unix_nano >= released, "B ended with its own republish, not with A");
+    assert!(a.end_time_unix_nano <= released, "B superseded A when it began");
+}
+
+/// The room closes while the republish of full reconnect A waits. A ends `cancelled` before
+/// the room reports the disconnect, and the end of its republish reports nothing.
+#[cfg(feature = "__lk-e2e-test")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_disconnect_during_a_held_republish_cancels_the_reconnect() {
+    let _pipeline = PIPELINE.lock().await;
+    servers();
+    let telemetry = telemetry::start(TelemetryOptions::default()).expect("start");
+    let (room, mut events, token) = live_room("closed-during-republish", 1).await;
+
+    let (a_waits, release_a, a_finished) = room.hold_next_republish();
+    room.simulate_scenario(SimulateScenario::FullReconnect).await.expect("the scenario starts");
+    bounded("the held republish of A", a_waits).await.expect("A republishes");
+    bounded("the close", room.close()).await.expect("close");
+    assert_eq!(room.connection_state(), ConnectionState::Disconnected);
+    let _ = release_a.send(());
+    bounded("the end of the republish of A", a_finished).await.expect("A finishes");
+    assert_eq!(room.connection_state(), ConnectionState::Disconnected);
+    let late: Vec<_> = pending(&mut events)
+        .into_iter()
+        .filter(|event| matches!(event, RoomEvent::Reconnected))
+        .collect();
+    assert!(late.is_empty(), "the republish after the close reported {late:?}");
+
+    let uploads = collected(telemetry).await;
+    assert_destinations(&uploads, &[(LIVE, &token)], &[]);
+    let spans = spans(&uploads, LIVE);
+    let [a] = reconnects(&spans)[..] else { panic!("one reconnect") };
+    assert_cancelled(a);
+    let records = log_records(&uploads, LIVE);
+    let [left] = records
+        .iter()
+        .filter(|record| record.event_name == "lk.room.disconnected")
+        .collect::<Vec<_>>()[..]
+    else {
+        panic!("one disconnect on {LIVE}")
+    };
+    assert!(a.end_time_unix_nano <= left.time_unix_nano, "A ended before the disconnect");
+}
+
+/// A join whose first attempt fails and whose retry succeeds reports both: a failed span
+/// numbered 1, and a span numbered 2 with the checkpoints of the join that succeeded.
+#[cfg(feature = "__lk-e2e-test")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_join_that_fails_once_reports_the_failure_and_then_the_success() {
+    let _pipeline = PIPELINE.lock().await;
+    let servers = servers();
+    servers.flaky_dials.store(0, Ordering::SeqCst);
+    let env = common::TestEnvironment::from_env_or_defaults();
+    let run = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).expect("clock");
+    let flaky = token(
+        &env.api_key,
+        &env.api_secret,
+        &format!("collector-flaky-{}", run.as_nanos()),
+        "flaky",
+    );
+    let telemetry = telemetry::start(TelemetryOptions::default()).expect("start");
+
+    let mut options = RoomOptions::default();
+    options.join_retries = 1;
+    options.publish_tracks.push((audio_track("join"), TrackPublishOptions::default()));
+    let url = format!("wss://{FLAKY}");
+    let connect = Room::connect(&url, &flaky, options);
+    let (room, _events) = bounded("the join that retries", connect).await.expect("the retry joins");
+    assert_eq!(servers.flaky_dials.load(Ordering::SeqCst), 2, "one dial per attempt");
+    bounded("the close", room.close()).await.expect("close");
+
+    let uploads = collected(telemetry).await;
+    assert_destinations(&uploads, &[(FLAKY, &flaky)], &[MARKER]);
+    let spans = spans(&uploads, FLAKY);
+    let [failed, joined] = connects(&spans)[..] else { panic!("one span per attempt") };
+    assert_unavailable(failed, 1);
+    assert_eq!(int(&joined.attributes, "lk.connect.attempt"), Some(2));
+    assert_eq!(text(&joined.attributes, "lk.outcome"), Some("ok"));
+    // The signal client of each attempt stamps the span of that attempt: the refused upgrade
+    // of the first opened no WebSocket, and the retry stamps its steps once.
+    assert_eq!(
+        checkpoints(joined),
+        [
+            "early_pc_created",
+            "ws_open",
+            "signal",
+            "join_recv",
+            "pc_created",
+            "engine",
+            "pc_connected",
+            "room_connected"
+        ]
+    );
+    assert_ne!(failed.span_id, joined.span_id);
+    assert_eq!(failed.trace_id, joined.trace_id, "one room, one trace");
+    assert!(failed.end_time_unix_nano <= joined.start_time_unix_nano, "one after the other");
+    // The join-time track rode the request of the attempt that succeeded.
+    let [publish] = named(&spans, "lk.publish")[..] else { panic!("one publish") };
+    assert_eq!(text(&publish.attributes, "lk.outcome"), Some("ok"));
+    assert_eq!(publish.trace_id, joined.trace_id);
 }

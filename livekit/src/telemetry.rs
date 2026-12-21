@@ -21,9 +21,40 @@
 //! Records go to the LiveKit Cloud project of each room, authorized by the room's token. A room
 //! on a self-hosted server sends nothing.
 //!
+//! Uploads use the process-wide HTTP client of the `livekit-net` crate. With the `native`
+//! feature, that is its built-in client. Without it, the host registers its own client with
+//! `livekit_net::set_http_client` before it calls [`start`]. Until then, [`start`] fails with
+//! [`StartError::NoHttpClient`].
+//!
+//! The upload task polls the futures of that client on a thread of its own. As every future
+//! must, each poll has to return promptly, whether the request is done or not. A poll that
+//! blocks, for example on a synchronous call into the host, holds that thread until it returns:
+//! nothing can stop it from outside. [`TelemetryHandle::shutdown`] then returns at its bound
+//! without that thread, which ends once the poll returns, and [`start`] fails with
+//! [`StartError::AlreadyStarted`] until then.
+//!
 //! ```
 //! # #[tokio::main]
 //! # async fn main() -> Result<(), livekit::telemetry::StartError> {
+//! # // Without `native`, a client of the host that is offline stands in.
+//! # #[cfg(not(feature = "native"))]
+//! # {
+//! #     use livekit_net::{Header, HttpMethod, HttpResponse, TransportError};
+//! #     struct Host;
+//! #     #[async_trait::async_trait]
+//! #     impl livekit_net::HttpClient for Host {
+//! #         async fn request(
+//! #             &self,
+//! #             _: HttpMethod,
+//! #             _: String,
+//! #             _: Vec<Header>,
+//! #             _: Option<Vec<u8>>,
+//! #         ) -> Result<HttpResponse, TransportError> {
+//! #             Err(TransportError::Other("offline".into()))
+//! #         }
+//! #     }
+//! #     livekit_net::set_http_client(std::sync::Arc::new(Host));
+//! # }
 //! let telemetry = livekit::telemetry::start(Default::default())?;
 //! // Connect and use rooms here.
 //! telemetry.shutdown().await;
@@ -41,14 +72,11 @@ use std::{
 };
 
 use livekit_telemetry::{
-    global::{self, NotInstalled, TelemetryInstrument},
-    NetTransport, Sdk, Telemetry, TelemetryConfig, TelemetryResource,
+    global::{self, FailedConfiguration, NotInstalled, TelemetryInstrument},
+    Exporter, NetTransport, Sdk, Telemetry, TelemetryConfig, TelemetryResource, TelemetryTransport,
 };
 use thiserror::Error;
-use tokio::{
-    runtime::{Handle, Runtime},
-    task::{AbortHandle, JoinHandle},
-};
+use tokio::sync::oneshot;
 
 use crate::room::telemetry::{Session, SessionCell};
 
@@ -57,7 +85,21 @@ use crate::room::telemetry::{Session, SessionCell};
 #[non_exhaustive]
 pub struct TelemetryOptions {
     /// A directory that keeps the batches a failed upload left behind, so the next launch can
-    /// send them. The pipeline owns it and deletes other files in it. Its parent must exist.
+    /// send them. Its parent must exist. Give telemetry a directory that nothing else uses:
+    /// telemetry deletes the files in it that are not its batches, and [`disable`] deletes
+    /// every file in it.
+    ///
+    /// A start owns the directory once it finds no other pipeline installed, also if it fails
+    /// after that:
+    ///
+    /// - A start that fails with [`StartError::NoHttpClient`] or [`StartError::NoRuntime`] does
+    ///   not open the directory, but a later [`disable`] in this process deletes its files.
+    /// - A start that fails with [`StartError::AlreadyStarted`] found the slot occupied, by
+    ///   another pipeline or by the upload task of the previous one. It never owns the
+    ///   directory, and no later [`disable`] deletes its files. That includes a start that
+    ///   lacked a prerequisite while another pipeline took the slot.
+    /// - After [`disable`], a start deletes the files and fails with [`StartError::Disabled`].
+    ///   A file that it could not delete stays known, and the next [`disable`] deletes it.
     ///
     /// Defaults to `None`: such batches stay in memory and end with the process.
     pub storage_dir: Option<String>,
@@ -68,16 +110,18 @@ pub struct TelemetryOptions {
 #[non_exhaustive]
 pub enum StartError {
     /// Telemetry already runs in this process, or the upload task of the previous
-    /// [`TelemetryHandle`] has not stopped yet.
+    /// [`TelemetryHandle`] has not stopped yet. Also reported when a prerequisite was missing
+    /// and another pipeline took the slot meanwhile.
     #[error("telemetry is already started")]
     AlreadyStarted,
     /// [`disable`] opted this process out.
     #[error("telemetry is disabled for this process")]
     Disabled,
-    /// Called outside a Tokio runtime, and no runtime could be built for the upload task.
+    /// No thread, or no runtime on it, could be started for the upload task.
     #[error("no runtime is available for the telemetry upload task")]
     NoRuntime,
-    /// `livekit-net` has no HTTP client: build with the `native` feature, or register one.
+    /// `livekit-net` has no HTTP client: build with the `native` feature, or register the client
+    /// of the host with `livekit_net::set_http_client` first.
     #[error("no HTTP client is available for telemetry uploads")]
     NoHttpClient,
 }
@@ -162,8 +206,9 @@ impl Drop for Exporting {
 /// Starts telemetry for every [`Room`](crate::Room) that this process connects from now on.
 ///
 /// Call it from any thread, where a short block is acceptable: the first call can load the
-/// system root certificates, and it opens [`TelemetryOptions::storage_dir`]. Inside a Tokio
-/// runtime the upload task runs on that runtime; elsewhere it runs on a thread of its own.
+/// system root certificates, and it opens [`TelemetryOptions::storage_dir`]. The upload task
+/// runs on a thread of its own, with a runtime of its own, so it never waits for a runtime of
+/// the application. It also joins the threads of earlier upload tasks that ended.
 ///
 /// After [`disable`], this deletes the batches that `storage_dir` keeps from an earlier launch
 /// and fails.
@@ -180,6 +225,7 @@ fn start_with(
     static STARTING: Mutex<()> = Mutex::new(());
     let _starting = STARTING.lock().unwrap_or_else(|e| e.into_inner());
 
+    reap();
     let storage_dir = options.storage_dir.as_deref();
     if global::is_disabled() {
         // Erases what the directory kept, or retains it for the next opt-out.
@@ -196,28 +242,16 @@ fn start_with(
     // A start that fails from here on still names a directory that an earlier launch can have
     // left batches in. The core reads the slot again under its lock: an opt-out that came
     // meanwhile erases the directory now, a vacant slot keeps it known to the next opt-out, and
-    // a pipeline that took the slot meanwhile keeps it out.
-    let unstartable = |error: StartError| {
-        if global::refuse_configuration(storage_dir) {
-            StartError::Disabled
-        } else {
-            error
-        }
+    // a pipeline that took the slot meanwhile keeps it out, as for any start that it rejects.
+    let unstartable = |error: StartError| match global::admit_failed_configuration(storage_dir) {
+        FailedConfiguration::Disabled => StartError::Disabled,
+        FailedConfiguration::Admitted => error,
+        FailedConfiguration::Occupied => StartError::AlreadyStarted,
     };
     let transport =
         NetTransport::from_registry().ok_or_else(|| unstartable(StartError::NoHttpClient))?;
-    let (runtime, owned) = match Handle::try_current() {
-        Ok(handle) => (handle, None),
-        Err(_) => {
-            let runtime = tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(1)
-                .thread_name("livekit-telemetry")
-                .enable_all()
-                .build()
-                .map_err(|_| unstartable(StartError::NoRuntime))?;
-            (runtime.handle().clone(), Some(runtime))
-        }
-    };
+    // Started before the install, so that no start fails once it owns the slot.
+    let (runner, deliver) = Runner::spawn().ok_or_else(|| unstartable(StartError::NoRuntime))?;
 
     let os = os_info::get();
     let config = TelemetryConfig {
@@ -233,13 +267,19 @@ fn start_with(
     };
     // Built only once the slot is won, as one step with the install: the pipeline opens its
     // directory and deletes other files in it, which a start that loses the slot must not do.
-    let build = || Telemetry::new(config, Arc::new(transport));
+    let transport: Arc<dyn TelemetryTransport> = Arc::new(transport);
+    #[cfg(test)]
+    let transport = tests::transport().unwrap_or(transport);
+    #[cfg(test)]
+    let transport_probe = Arc::downgrade(&transport);
+    let build = || Telemetry::new(config, transport);
     let rooms = Arc::new(Rooms(Mutex::new(Some(Vec::new()))));
     let (telemetry, exporter) = match global::install_new_if_vacant(build, vec![rooms.clone()]) {
         Ok(built) => built,
         Err(reason) => {
-            // Outside any runtime, so dropping the owned one may block.
-            drop(owned);
+            // The thread ends at once without its exporter.
+            drop(deliver);
+            runner.join();
             return Err(match reason {
                 NotInstalled::Disabled => {
                     global::refuse_configuration(storage_dir);
@@ -249,43 +289,186 @@ fn start_with(
             });
         }
     };
-    // Installed before its exporter is spawned, so no exporter runs for a start that failed.
+    // Installed before its exporter runs, so no exporter runs for a start that failed.
     let started = Arc::new(Started { telemetry, rooms });
     EXPORTING.store(true, Ordering::SeqCst);
-    let exporting = Exporting(Arc::downgrade(&started));
-    let exporter = runtime.spawn(async move {
-        let _exporting = exporting;
-        exporter.run().await;
-    });
+    // The thread waits for this, so the send fails only if the thread is gone: then the
+    // exporter and the guard drop here, and the pipeline retires as at the end of its task.
+    let _ = deliver.send((exporter, Exporting(Arc::downgrade(&started))));
     *STARTED.lock().unwrap_or_else(|e| e.into_inner()) = Some(started.clone());
-    Ok(TelemetryHandle { started, abort: exporter.abort_handle(), exporter: Some(exporter), owned })
+    Ok(TelemetryHandle {
+        started,
+        runner: Some(runner),
+        #[cfg(test)]
+        transport_probe,
+    })
 }
 
-/// How long [`TelemetryHandle::shutdown`] waits for the upload task to end, once it told the
-/// task to stop.
+/// How long the runtime of the upload task waits for its other tasks, such as those of the HTTP
+/// client, once the upload task ended.
+const RUNTIME_GRACE: Duration = Duration::from_millis(500);
+
+/// How long [`TelemetryHandle::shutdown`] waits for the thread of the upload task to end, once
+/// it told the task to stop. Longer than [`RUNTIME_GRACE`], so that a thread whose runtime
+/// waits for other tasks still counts.
 const JOIN_GRACE: Duration = Duration::from_secs(1);
 
-/// Runs `work` on a thread of its own, with a Tokio timer. `work` waits on Tokio timers, which
-/// the executor of the caller may not drive, and its own thread also keeps it from waiting on
-/// a runtime that does not run. The returned future resolves on any executor, to `None` when
-/// the thread or its runtime could not start.
-fn on_own_runtime<T: Send + 'static>(
-    thread: &str,
-    work: impl Future<Output = T> + Send + 'static,
-) -> impl Future<Output = Option<T>> + Send + 'static {
-    let (done, result) = tokio::sync::oneshot::channel();
-    let spawned = std::thread::Builder::new().name(thread.to_owned()).spawn(move || {
-        match tokio::runtime::Builder::new_current_thread().enable_time().build() {
-            Ok(runtime) => {
-                let _ = done.send(runtime.block_on(work));
-            }
-            Err(err) => log::warn!("telemetry: no runtime for its cleanup ({err})"),
+/// The threads of upload tasks that were told to stop and did not end yet, for example one that
+/// a poll of the HTTP client blocks. They stay owned here until [`start`] joins them, once they
+/// ended. A thread enters only after a start succeeded, and no start succeeds while a thread
+/// holds the storage, so this keeps one thread that blocks at most, beside threads that are
+/// about to end.
+static STOPPING: Mutex<Vec<Runner>> = Mutex::new(Vec::new());
+
+/// Joins the threads in [`STOPPING`] that ended.
+fn reap() {
+    let ended: Vec<Runner> = {
+        let mut stopping = STOPPING.lock().unwrap_or_else(|e| e.into_inner());
+        let (ended, running) =
+            std::mem::take(&mut *stopping).into_iter().partition(Runner::is_finished);
+        *stopping = running;
+        ended
+    };
+    for runner in ended {
+        let _ = runner.thread.join();
+    }
+}
+
+/// The thread of the upload task, with a runtime of its own. The task needs no runtime of the
+/// application to upload or to stop, and [`TelemetryHandle::shutdown`] joins the thread.
+struct Runner {
+    /// Dropped to stop the task without its last upload.
+    stop: Option<oneshot::Sender<()>>,
+    /// Resolves once the thread dropped the task, the runtime and the [`Exporting`] guard.
+    stopped: oneshot::Receiver<()>,
+    thread: std::thread::JoinHandle<()>,
+}
+
+impl Runner {
+    /// Starts the thread, which runs the exporter that it receives through the returned sender.
+    /// Without one, the thread ends at once. `None` when no thread or no runtime could start.
+    fn spawn() -> Option<(Self, oneshot::Sender<(Exporter, Exporting)>)> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .inspect_err(|err| log::warn!("telemetry: no runtime for its upload task ({err})"))
+            .ok()?;
+        let (deliver, delivered) = oneshot::channel::<(Exporter, Exporting)>();
+        let (stop, stopping) = oneshot::channel::<()>();
+        let (done, stopped) = oneshot::channel();
+        let ends = (delivered, stopping, done);
+        let thread = spawn_with("livekit-telemetry", runtime, ends, |runtime, ends| {
+            let (delivered, stopping, done) = ends;
+            let exporting = runtime.block_on(async move {
+                let (exporter, exporting) = delivered.await.ok()?;
+                tokio::select! {
+                    () = exporter.run() => {}
+                    _ = stopping => {}
+                }
+                Some(exporting)
+            });
+            // Also drops what the HTTP client spawned. A blocking call, such as a DNS lookup,
+            // can outlast this on a thread of the runtime.
+            runtime.shutdown_timeout(RUNTIME_GRACE);
+            drop(exporting);
+            let _ = done.send(());
+        })
+        .ok()?;
+        Some((Self { stop: Some(stop), stopped, thread }, deliver))
+    }
+
+    /// Whether the upload task already ended, for example after an opt-out.
+    fn is_finished(&self) -> bool {
+        self.thread.is_finished()
+    }
+
+    /// Stops the task, and waits up to [`JOIN_GRACE`] for the thread. A thread that takes
+    /// longer goes to [`STOPPING`].
+    async fn stop(mut self) {
+        drop(self.stop.take());
+        // An error means that the thread panicked, so it ended too.
+        if tokio::time::timeout(JOIN_GRACE, &mut self.stopped).await.is_err() {
+            log::warn!("telemetry: its upload task did not stop within {JOIN_GRACE:?}");
+            self.abandon();
+            return;
+        }
+        // The thread ends right after it signalled.
+        let _ = self.thread.join();
+    }
+
+    /// Stops the task without waiting, and leaves the thread to [`STOPPING`] until it ends.
+    fn abandon(mut self) {
+        drop(self.stop.take());
+        STOPPING.lock().unwrap_or_else(|e| e.into_inner()).push(self);
+    }
+
+    /// Stops the task and waits for the thread, which must end at once.
+    fn join(mut self) {
+        drop(self.stop.take());
+        let _ = self.thread.join();
+    }
+}
+
+/// Starts a thread named `name` that calls `run` with `runtime` and `input`. Both reach the
+/// thread only once it runs. When it does not, `input` comes back, and the runtime shuts down
+/// here without waiting, which a caller inside a runtime could not do otherwise.
+fn spawn_with<T: Send + 'static>(
+    name: &str,
+    runtime: tokio::runtime::Runtime,
+    input: T,
+    run: impl FnOnce(tokio::runtime::Runtime, T) + Send + 'static,
+) -> Result<std::thread::JoinHandle<()>, T> {
+    let (hand, handed) = std::sync::mpsc::channel();
+    let spawned = std::thread::Builder::new().name(name.to_owned()).spawn(move || {
+        if let Ok((runtime, input)) = handed.recv() {
+            run(runtime, input);
         }
     });
-    if let Err(err) = spawned {
-        log::warn!("telemetry: no thread for its cleanup ({err})");
+    #[cfg(test)]
+    let spawned = spawned.and_then(tests::spawned);
+    let thread = match spawned {
+        Ok(thread) => thread,
+        Err(err) => {
+            log::warn!("telemetry: no thread for {name} ({err})");
+            runtime.shutdown_background();
+            return Err(input);
+        }
+    };
+    // The thread waits for this, and is gone only once it panicked.
+    if let Err(std::sync::mpsc::SendError((runtime, input))) = hand.send((runtime, input)) {
+        runtime.shutdown_background();
+        return Err(input);
     }
-    async move { result.await.ok() }
+    Ok(thread)
+}
+
+/// Runs `work(input)` on a thread of its own, with a Tokio timer. The work waits on Tokio
+/// timers, which the executor of the caller may not drive, and its own thread also keeps it
+/// from waiting on a runtime that does not run. The returned future resolves on any executor.
+/// When the thread or its runtime cannot start, `input` comes back instead.
+fn on_own_runtime<T, F>(
+    thread: &str,
+    input: T,
+    work: impl FnOnce(T) -> F + Send + 'static,
+) -> Result<impl Future<Output = Option<F::Output>> + Send + 'static, T>
+where
+    T: Send + 'static,
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    let runtime = match tokio::runtime::Builder::new_current_thread().enable_time().build() {
+        Ok(runtime) => runtime,
+        Err(err) => {
+            log::warn!("telemetry: no runtime for {thread} ({err})");
+            return Err(input);
+        }
+    };
+    let (done, result) = oneshot::channel();
+    spawn_with(thread, runtime, input, move |runtime, input| {
+        let _ = done.send(runtime.block_on(work(input)));
+    })?;
+    // `None` only when the work panicked.
+    Ok(async move { result.await.ok() })
 }
 
 /// Opts this process out of telemetry for good: it stops collecting at once, and [`start`]
@@ -293,12 +476,19 @@ fn on_own_runtime<T: Send + 'static>(
 ///
 /// It also starts to delete what was collected and not sent yet, on a thread of its own, so the
 /// caller needs no runtime. The returned future resolves once that is done, to `false` when some
-/// of it could not be deleted. Await it on any executor, or drop it.
+/// of it could not be deleted, or when no thread could start for it. The next call deletes what
+/// is left. Await it on any executor, or drop it.
 pub fn disable() -> impl Future<Output = bool> + Send + 'static {
     // No record of a room leaves from here on, and the core retires the rooms in this call.
     let purge = global::disable();
-    let deleted = on_own_runtime("livekit-telemetry-disable", purge);
-    async move { deleted.await.unwrap_or(false) }
+    let deleted = on_own_runtime("livekit-telemetry-disable", purge, |purge| purge);
+    async move {
+        match deleted {
+            Ok(deleted) => deleted.await.unwrap_or(false),
+            // The core keeps what is left for the next opt-out.
+            Err(_purge) => false,
+        }
+    }
 }
 
 /// The running telemetry of this process, returned by [`start`].
@@ -308,12 +498,11 @@ pub fn disable() -> impl Future<Output = bool> + Send + 'static {
 #[must_use = "dropping the handle stops telemetry"]
 pub struct TelemetryHandle {
     started: Arc<Started>,
-    /// The upload task, until [`shutdown`](Self::shutdown) waits for it.
-    exporter: Option<JoinHandle<()>>,
-    /// Stops the upload task, also when no shutdown waited for it.
-    abort: AbortHandle,
-    /// The runtime of the upload task, when [`start`] built it because it was called outside one.
-    owned: Option<Runtime>,
+    /// The thread of the upload task, until [`shutdown`](Self::shutdown) joins it.
+    runner: Option<Runner>,
+    /// Dies with the exporter, which alone holds the transport.
+    #[cfg(test)]
+    transport_probe: Weak<dyn TelemetryTransport>,
 }
 
 impl std::fmt::Debug for TelemetryHandle {
@@ -326,30 +515,34 @@ impl TelemetryHandle {
     /// Uploads what is pending, then stops telemetry and its upload task.
     ///
     /// The upload has a budget of 10 seconds, and the wait for it one more second of grace.
-    /// Work already under way, such as a cache write, can still run past that. With a
-    /// [`storage_dir`](TelemetryOptions::storage_dir), a batch that is still in the cache can be
-    /// sent by a later launch. The caller can await this on any executor: the wait runs on a
-    /// thread of its own.
+    /// With a [`storage_dir`](TelemetryOptions::storage_dir), a batch that is still in the cache
+    /// can be sent by a later launch. The caller can await this on any executor: the wait runs
+    /// on a thread of its own, and no runtime of the application has to run.
     ///
-    /// This returns once the upload task has stopped, with one exception. The upload task runs
-    /// on the runtime that called [`start`]. When that runtime does not run, as a
-    /// current-thread runtime that nothing drives, the task can neither upload nor stop. This
-    /// then gives up one second after the budget and the grace above, and returns while the
-    /// task still exists. The task stops when that runtime runs again or is dropped, and
-    /// [`start`] fails with [`StartError::AlreadyStarted`] until then.
+    /// This returns once the upload task, its thread and its runtime are gone, and a new
+    /// [`start`] can succeed at once. One exception: work that blocks the thread of the task,
+    /// such as a slow cache write or a poll of the HTTP client that does not return promptly,
+    /// can keep it past one more second of grace. Nothing can stop that work from outside. This
+    /// then returns without the thread, which telemetry keeps until it ends, and [`start`]
+    /// fails with [`StartError::AlreadyStarted`] until then.
+    ///
+    /// When no thread can start for the wait, this returns at once, and the task stops without
+    /// its last upload, as when the handle is dropped.
     pub async fn shutdown(mut self) {
         self.retire();
-        let Some(exporter) = self.exporter.take() else { return };
+        let Some(runner) = self.runner.take() else { return };
         let telemetry = self.started.telemetry.clone();
-        let stopped = on_own_runtime("livekit-telemetry-shutdown", async move {
+        let stopping = on_own_runtime("livekit-telemetry-shutdown", runner, |runner| async move {
             // An opt-out already stopped the exporter, and a drain would wait for it in vain.
-            if !exporter.is_finished() {
+            if !runner.is_finished() {
                 telemetry.shutdown().await;
             }
-            exporter.abort();
-            let _ = tokio::time::timeout(JOIN_GRACE, exporter).await;
+            runner.stop().await;
         });
-        stopped.await;
+        match stopping {
+            Ok(stopped) => drop(stopped.await),
+            Err(runner) => runner.abandon(),
+        }
     }
 
     /// No room joins this pipeline from now on, no room holds a session of it, and it is no
@@ -369,21 +562,23 @@ impl TelemetryHandle {
 impl Drop for TelemetryHandle {
     fn drop(&mut self) {
         self.retire();
-        self.abort.abort();
-        // Not dropped here: dropping a runtime blocks, which an async caller must not do.
-        if let Some(runtime) = self.owned.take() {
-            runtime.shutdown_background();
+        // Stops the task without waiting for its thread, which an async caller must not do.
+        // [`STOPPING`] keeps the thread until it ends, and [`start`] fails until then.
+        if let Some(runner) = self.runner.take() {
+            runner.abandon();
         }
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::{
         pin::pin,
         task::{Context, Poll, Wake},
         time::Duration,
     };
+
+    use livekit_protocol as proto;
 
     use super::*;
     use crate::{
@@ -438,6 +633,87 @@ mod tests {
         matches!(result, Err(StartError::AlreadyStarted))
     }
 
+    thread_local! {
+        /// The transport of the next start on this thread, in place of the HTTP client.
+        static TRANSPORT: std::cell::RefCell<Option<Arc<dyn TelemetryTransport>>> =
+            const { std::cell::RefCell::new(None) };
+        /// Whether the threads that telemetry starts from this thread fail to start.
+        static NO_THREADS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    pub(super) fn transport() -> Option<Arc<dyn TelemetryTransport>> {
+        TRANSPORT.take()
+    }
+
+    /// `thread`, or the failure to start one while [`NO_THREADS`] holds. The thread then gets
+    /// nothing to run, and ends at once.
+    pub(super) fn spawned(
+        thread: std::thread::JoinHandle<()>,
+    ) -> std::io::Result<std::thread::JoinHandle<()>> {
+        if NO_THREADS.get() {
+            return Err(std::io::Error::other("no thread, for the test"));
+        }
+        Ok(thread)
+    }
+
+    /// Without `native`, the host registers the HTTP client. This one is offline, and answers
+    /// at once.
+    pub(crate) fn http_client() {
+        #[cfg(not(feature = "native"))]
+        {
+            use livekit_net::{Header, HttpMethod, HttpResponse, TransportError};
+            struct Offline;
+            #[async_trait::async_trait]
+            impl livekit_net::HttpClient for Offline {
+                async fn request(
+                    &self,
+                    _: HttpMethod,
+                    _: String,
+                    _: Vec<Header>,
+                    _: Option<Vec<u8>>,
+                ) -> Result<HttpResponse, TransportError> {
+                    Err(TransportError::Other("offline".into()))
+                }
+            }
+            livekit_net::set_http_client(Arc::new(Offline));
+        }
+    }
+
+    /// A transport whose poll blocks its thread until the test releases it, against the
+    /// contract of a future.
+    struct Blocking {
+        entered: Mutex<std::sync::mpsc::Sender<()>>,
+        released: Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    #[async_trait::async_trait]
+    impl TelemetryTransport for Blocking {
+        async fn send(
+            &self,
+            _: livekit_telemetry::ExportRequest,
+        ) -> Result<livekit_telemetry::ExportResponse, livekit_telemetry::ExportError> {
+            let _ = self.entered.lock().expect("lock").send(());
+            let _ = self.released.lock().expect("lock").recv();
+            Err(livekit_telemetry::ExportError::Retryable {
+                reason: "released".into(),
+                retry_after_ms: None,
+            })
+        }
+    }
+
+    /// Waits until the threads in [`STOPPING`] ended, for at most five seconds.
+    fn wait_for_stopping_threads() {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !STOPPING.lock().expect("lock").iter().all(Runner::is_finished) {
+            assert!(std::time::Instant::now() < deadline, "a stopping thread did not end");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn stopping() -> usize {
+        STOPPING.lock().expect("lock").len()
+    }
+
     /// Runs once, inside the next [`start`], right after it found the slot vacant.
     static AFTER_THE_VACANCY_CHECK: Mutex<Option<Box<dyn FnOnce() + Send>>> = Mutex::new(None);
 
@@ -490,6 +766,7 @@ mod tests {
     /// The current-thread runtime runs an aborted task only when the test yields.
     #[tokio::test]
     async fn start_owns_the_pipeline_until_its_upload_task_stops() {
+        http_client();
         assert!(!global::is_installed(), "nothing reports before start");
         assert!(!enrolled(), "no room reports before start");
 
@@ -510,21 +787,20 @@ mod tests {
         let without = records_of_a_failed_connect(0).await;
         assert_eq!(records_of_a_failed_connect(2).await, without + 2, "one span per track");
 
-        // A dropped handle uninstalls at once, but its upload task still owns the storage
-        // until it has stopped.
+        // A dropped handle uninstalls at once, and its upload task stops by itself soon after.
         drop(start(TelemetryOptions::default()).expect("start after shutdown"));
         assert!(!global::is_installed(), "a dropped handle removes the pipeline");
-        assert!(already_started(rejected()), "the old task still runs");
+        assert_eq!(stopping(), 1, "telemetry keeps the thread of the dropped handle");
         let restarted = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
-                tokio::task::yield_now().await;
+                tokio::time::sleep(Duration::from_millis(10)).await;
                 if let Ok(telemetry) = start(TelemetryOptions::default()) {
                     return telemetry;
                 }
             }
         })
         .await
-        .expect("the aborted upload task did not release the pipeline");
+        .expect("the stopped upload task did not release the pipeline");
         // An idle room holds its session only until its pipeline retires. No hook of the room
         // runs here, and what the session owned is destroyed.
         let idle = RoomTelemetry::new("wss://a.livekit.cloud", "token");
@@ -538,11 +814,11 @@ mod tests {
         assert!(session.upgrade().is_none(), "a dropped handle released the session too");
         tokio::time::timeout(Duration::from_secs(5), async {
             while EXPORTING.load(Ordering::SeqCst) {
-                tokio::task::yield_now().await;
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await
-        .expect("the aborted upload task did not stop");
+        .expect("the stopped upload task did not end");
 
         // A pipeline that another caller installed through the core is not replaced, and the
         // refused start leaves nothing behind.
@@ -572,8 +848,33 @@ mod tests {
         assert!(global::uninstall_if_current(&rival).is_some(), "the rival stays installed");
         drop(rival_exporter);
 
-        // Started inside a current-thread runtime that nothing drives afterwards: the upload
-        // task cannot run, and a shutdown that another thread awaits still returns in its bound.
+        // No thread starts for the upload task, and a pipeline that another caller installs
+        // meanwhile wins the slot. The start reports the occupied slot, not the missing thread,
+        // and the file survives the opt-out further down.
+        let (occupied, occupied_kept) = dir_with_a_file("occupied");
+        let transport = NetTransport::from_registry().expect("an HTTP client");
+        let (rival, rival_exporter) = Telemetry::new(Default::default(), Arc::new(transport));
+        let installing = rival.clone();
+        *AFTER_THE_VACANCY_CHECK.lock().expect("lock") = Some(Box::new(move || {
+            assert!(global::install(installing, Vec::new()).is_none(), "the slot was vacant");
+        }));
+        NO_THREADS.set(true);
+        let lost = start(TelemetryOptions { storage_dir: Some(occupied.clone()) });
+        assert!(already_started(lost), "the slot that another pipeline took");
+        assert!(global::uninstall_if_current(&rival).is_some(), "the rival stays installed");
+        drop(rival_exporter);
+        // Without that rival, the start owns its directory: the opt-out further down deletes
+        // the file.
+        let (owned, owned_deleted) = dir_with_a_file("no-runtime");
+        let failed = start(TelemetryOptions { storage_dir: Some(owned.clone()) });
+        assert!(matches!(failed, Err(StartError::NoRuntime)), "{failed:?}");
+        NO_THREADS.set(false);
+        assert!(occupied_kept.exists() && owned_deleted.exists(), "no start opened them");
+        assert!(!global::is_installed() && !EXPORTING.load(Ordering::SeqCst));
+
+        // Started inside a current-thread runtime that nothing drives afterwards. The upload
+        // task runs on its own thread, so a shutdown that another thread awaits destroys it,
+        // and telemetry starts again at once, while that runtime stays parked.
         on_a_thread("the shutdown beside a parked runtime", || {
             let parked = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -583,6 +884,8 @@ mod tests {
             let telemetry = parked
                 .block_on(async { start_with(TelemetryOptions::default(), config) })
                 .expect("start inside block_on");
+            let exporter = telemetry.transport_probe.clone();
+            assert!(exporter.upgrade().is_some(), "the exporter runs");
             let bound = telemetry.started.telemetry.shutdown_bound() + JOIN_GRACE;
             let (done, returned) = std::sync::mpsc::channel();
             let waiter = std::thread::spawn(move || {
@@ -594,22 +897,27 @@ mod tests {
                 .expect("the shutdown did not return while the runtime of start stays parked");
             waiter.join().expect("the thread that awaited the shutdown");
             assert!(!global::is_installed(), "the shutdown removed the pipeline");
-            assert!(EXPORTING.load(Ordering::SeqCst), "the parked upload task still owns storage");
+            assert!(exporter.upgrade().is_none(), "the shutdown destroyed the exporter");
+            assert!(!EXPORTING.load(Ordering::SeqCst), "the upload task released the storage");
+            let restarted = start(TelemetryOptions::default())
+                .expect("a start right after the shutdown, while the old runtime stays parked");
+            let exporter = restarted.transport_probe.clone();
+            block_on(restarted.shutdown());
+            assert!(exporter.upgrade().is_none() && !EXPORTING.load(Ordering::SeqCst));
             drop(parked);
-            assert!(!EXPORTING.load(Ordering::SeqCst), "its dropped runtime ended the task");
         });
 
-        // Outside any runtime, telemetry runs its own, and shuts down on any executor.
+        // Outside any runtime, telemetry shuts down on any executor.
         on_a_thread("the start on a plain thread", || {
-            assert!(Handle::try_current().is_err());
+            assert!(tokio::runtime::Handle::try_current().is_err());
             let telemetry = start(TelemetryOptions::default()).expect("start on a plain thread");
             assert!(global::is_installed());
             block_on(telemetry.shutdown());
             assert!(!global::is_installed() && !EXPORTING.load(Ordering::SeqCst));
         });
 
-        // An upload task that ends by itself, here with its runtime, retires its pipeline too:
-        // the idle room lets its session go, while the handle is still held.
+        // The runtime that called `start` goes away under a held handle. The upload task does
+        // not depend on it: the room keeps its session until the handle shuts down.
         on_a_thread("the runtime dropped under a held handle", || {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -621,13 +929,73 @@ mod tests {
             let idle = RoomTelemetry::new("wss://a.livekit.cloud", "token");
             let session = idle.session_probe().expect("the room joined the pipeline");
             drop(runtime);
-            assert!(session.upgrade().is_none(), "the ended upload task released the session");
-            drop(telemetry);
+            assert!(session.upgrade().is_some() && EXPORTING.load(Ordering::SeqCst));
+            block_on(telemetry.shutdown());
+            assert!(session.upgrade().is_none(), "the shutdown released the session");
+        });
+
+        // No thread starts for the wait of a shutdown. It returns at once, and the task stops
+        // without its last upload, as at a drop. Telemetry keeps its thread until the next
+        // start joins it.
+        let telemetry = start(TelemetryOptions::default()).expect("start");
+        let exporter = telemetry.transport_probe.clone();
+        NO_THREADS.set(true);
+        telemetry.shutdown().await;
+        NO_THREADS.set(false);
+        assert!(!global::is_installed(), "the shutdown removed the pipeline");
+        assert_eq!(stopping(), 1, "telemetry keeps the thread that it told to stop");
+        wait_for_stopping_threads();
+        assert!(exporter.upgrade().is_none() && !EXPORTING.load(Ordering::SeqCst));
+        let restarted = start(TelemetryOptions::default()).expect("start after the shutdown");
+        assert_eq!(stopping(), 0, "the start joined the thread that ended");
+        bounded("the shutdown after the restart", restarted.shutdown()).await;
+
+        // A poll of the transport blocks the upload task. Nothing stops it from outside: the
+        // shutdown returns at its bound without the thread, which telemetry keeps, and which
+        // holds the storage until the poll returns. A start fails until then, and the first
+        // start after it joins the thread.
+        on_a_thread("a poll that blocks the upload task", || {
+            let (entered, uploading) = std::sync::mpsc::channel();
+            let (release, released) = std::sync::mpsc::channel();
+            let blocking =
+                Blocking { entered: Mutex::new(entered), released: Mutex::new(released) };
+            TRANSPORT.set(Some(Arc::new(blocking)));
+            let config = TelemetryConfig { export_timeout_ms: 1000, ..Default::default() };
+            let telemetry = start_with(TelemetryOptions::default(), config).expect("start");
+            let exporter = telemetry.transport_probe.clone();
+            let bound = telemetry.started.telemetry.shutdown_bound() + JOIN_GRACE;
+            // A token that grants the upload, so the record leaves.
+            let mut grants = livekit_token::ObservabilityGrants::default();
+            grants.write = true;
+            let token = livekit_token::AccessToken::with_api_key("key", "secret")
+                .with_observability_grants(grants)
+                .to_jwt()
+                .expect("token");
+            RoomTelemetry::new("wss://a.livekit.cloud", &token)
+                .disconnected(proto::DisconnectReason::ClientInitiated);
+
+            let began = std::time::Instant::now();
+            block_on(telemetry.shutdown());
+            let took = began.elapsed();
+            assert!(uploading.try_recv().is_ok(), "the drain polled the transport");
+            assert!(took >= JOIN_GRACE && took < bound + Duration::from_secs(2), "{took:?}");
+            assert!(!global::is_installed(), "the shutdown removed the pipeline");
+            assert!(EXPORTING.load(Ordering::SeqCst), "the blocked thread holds the storage");
+            assert_eq!(stopping(), 1, "telemetry keeps the blocked thread");
+            assert!(already_started(start(TelemetryOptions::default())));
+
+            release.send(()).expect("the poll waits");
+            wait_for_stopping_threads();
+            assert!(exporter.upgrade().is_none(), "the thread dropped the exporter");
+            assert!(!EXPORTING.load(Ordering::SeqCst), "the thread released the storage");
+            let restarted = start(TelemetryOptions::default()).expect("start once the poll ended");
+            assert_eq!(stopping(), 0, "the start joined the thread that ended");
+            block_on(restarted.shutdown());
         });
 
         // An opt-out that another caller makes through the core, while the runtime of `start`
-        // is parked and the handle is held. Neither the upload task nor a hook of the room
-        // runs, and the idle room still lets its session go, within that call.
+        // is parked and the handle is held. No hook of the room runs, and the idle room still
+        // lets its session go, within that call.
         on_a_thread("the opt-out beside a parked runtime", || {
             let parked = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -637,37 +1005,42 @@ mod tests {
             let telemetry = parked
                 .block_on(async { start_with(TelemetryOptions::default(), config) })
                 .expect("start inside block_on");
+            let exporter = telemetry.transport_probe.clone();
             let idle = RoomTelemetry::new("wss://a.livekit.cloud", "token");
             let session = idle.session_probe().expect("the room joined the pipeline");
             let purge = global::disable();
             assert!(session.upgrade().is_none(), "the core opt-out released the idle session");
-            assert!(EXPORTING.load(Ordering::SeqCst), "the parked upload task did not run");
             drop(purge);
 
+            // Without a thread for its purge, the opt-out of this crate reports that it did not
+            // delete everything, and the next call deletes what is left.
+            NO_THREADS.set(true);
+            assert!(!block_on(disable()), "no thread deleted anything");
+            NO_THREADS.set(false);
             // The opt-out of this crate needs no runtime. It finishes the purge that the core
-            // call above left, in its bound, while the upload task stays parked.
-            assert!(Handle::try_current().is_err());
-            assert!(block_on(disable()), "nothing to delete, so the purge is complete");
+            // call above left, in its bound.
+            assert!(tokio::runtime::Handle::try_current().is_err());
+            assert!(block_on(disable()), "the purge is complete");
             assert!(!global::is_installed() && !enrolled());
-            assert!(EXPORTING.load(Ordering::SeqCst), "the upload task is still parked");
 
-            // Its runtime runs again: the opted-out upload task ends, so the shutdown of the
-            // handle has nothing to drain.
-            parked.block_on(async {
-                tokio::time::timeout(Duration::from_secs(5), async {
-                    while EXPORTING.load(Ordering::SeqCst) {
-                        tokio::task::yield_now().await;
-                    }
-                })
-                .await
-                .expect("the opted-out upload task did not stop")
-            });
+            // The opted-out upload task ends by itself, with the runtime of `start` still
+            // parked, so the shutdown of the handle has nothing to drain.
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while EXPORTING.load(Ordering::SeqCst) {
+                assert!(std::time::Instant::now() < deadline, "the opted-out task did not stop");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(exporter.upgrade().is_none(), "the opt-out destroyed the exporter");
             block_on(telemetry.shutdown());
+            drop(parked);
         });
         assert!(kept.exists(), "the opt-out left the directory of the rejected starts alone");
         assert!(raced_kept.exists(), "the opt-out left the directory of the lost slot alone");
-        let _ = std::fs::remove_dir_all(&unowned);
-        let _ = std::fs::remove_dir_all(&raced);
+        assert!(occupied_kept.exists(), "the opt-out left the directory of the taken slot alone");
+        assert!(!owned_deleted.exists(), "the opt-out deleted the file of the failed start");
+        for dir in [&unowned, &raced, &occupied, &owned] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
 
         // An opt-out that came first still erases what an earlier launch left in the storage.
         let dir = std::env::temp_dir().join(format!("lk-telemetry-start-{}", std::process::id()));

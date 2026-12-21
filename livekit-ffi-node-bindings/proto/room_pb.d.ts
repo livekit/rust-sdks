@@ -2086,7 +2086,8 @@ export declare class TrackPublishOptions extends Message<TrackPublishOptions> {
   degradationPreference?: DegradationPreference;
 
   /**
-   * Proactive FlexFEC protection for a video track. Defaults to disabled.
+   * Proactive FlexFEC protection for a video track. Defaults to adaptive.
+   * Ignored when the room disables FlexFEC, see RoomOptions.flex_fec.
    *
    * @generated from field: optional livekit.proto.FecProtection fec = 14;
    */
@@ -2322,6 +2323,15 @@ export declare class RoomOptions extends Message<RoomOptions> {
    * @generated from field: optional string other_sdks = 11;
    */
   otherSdks?: string;
+
+  /**
+   * Negotiate FlexFEC for video (default: true). When enabled, published video tracks without
+   * simulcast use TrackPublishOptions.fec and subscribed video tracks request adaptive repairs
+   * until changed per track. When disabled, flexfec-03 is not negotiated in either direction.
+   *
+   * @generated from field: optional bool flex_fec = 12;
+   */
+  flexFec?: boolean;
 
   constructor(data?: PartialMessage<RoomOptions>);
 

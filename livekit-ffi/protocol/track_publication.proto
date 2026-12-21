@@ -59,3 +59,15 @@ message SetRemoteTrackPublicationFecProtectionRequest {
 }
 
 message SetRemoteTrackPublicationFecProtectionResponse {}
+
+// Change the FlexFEC protection a published video track sends, without renegotiation.
+// The protection is kept for republishing after a full reconnect. It has no effect on audio or
+// simulcast tracks, or when the room disables FlexFEC (RoomOptions.flex_fec).
+message SetLocalTrackPublicationFecProtectionRequest {
+  required uint64 track_publication_handle = 1;
+  required FecProtection protection = 2;
+}
+
+message SetLocalTrackPublicationFecProtectionResponse {
+  optional string error = 1;
+}
