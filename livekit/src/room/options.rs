@@ -484,18 +484,13 @@ pub fn compute_video_encodings(
 
     let size = u32::max(width, height);
 
-    let mut encodings = if size >= 960 && low_preset.is_some() {
-        #[allow(clippy::unnecessary_unwrap)]
-        into_rtp_encodings(
-            width,
-            height,
-            &[low_preset.unwrap(), mid_preset.unwrap(), initial_preset],
-        )
-    } else if size >= 480 {
-        into_rtp_encodings(width, height, &[mid_preset.unwrap(), initial_preset])
-    } else {
-        // Other layers not needed
-        into_rtp_encodings(width, height, &[initial_preset])
+    let mut encodings = match (low_preset, mid_preset) {
+        (Some(low), Some(mid)) if size >= 960 => {
+            into_rtp_encodings(width, height, &[low, mid, initial_preset])
+        }
+        (_, Some(mid)) if size >= 480 => into_rtp_encodings(width, height, &[mid, initial_preset]),
+        // Other layers not needed, or none configured
+        _ => into_rtp_encodings(width, height, &[initial_preset]),
     };
 
     // libwebrtc treats several VP9/AV1 encodings as simulcast only when each has a
@@ -844,16 +839,18 @@ pub mod screenshare {
         const SCALE_DOWN_FACTOR: u32 = 2;
         const FPS: f64 = 3.0;
 
+        // The layer cannot run faster than its source.
+        let fps = f64::min(FPS, initial.encoding.max_framerate);
+        let framerate_ratio = u64::max(1, (initial.encoding.max_framerate / fps) as u64);
+
         VideoPreset::new(
             initial.width / SCALE_DOWN_FACTOR,
             initial.height / SCALE_DOWN_FACTOR,
             u64::max(
                 150_000,
-                initial.encoding.max_bitrate
-                    / (SCALE_DOWN_FACTOR.pow(2) as u64
-                        * (initial.encoding.max_framerate / FPS) as u64),
+                initial.encoding.max_bitrate / (SCALE_DOWN_FACTOR.pow(2) as u64 * framerate_ratio),
             ),
-            FPS,
+            fps,
         )
     }
 }
@@ -992,6 +989,39 @@ mod tests {
         let bitrates: Vec<_> = encodings.iter().map(|e| (e.rid.as_str(), e.max_bitrate)).collect();
         assert_eq!(bitrates, [("h", Some(1_500_000)), ("q", Some(500_000))]);
         assert!(encodings.iter().all(|e| e.scalability_mode.as_deref() == Some("L1T3")));
+    }
+
+    #[test]
+    fn empty_custom_simulcast_layers_publish_a_single_encoding() {
+        for codec in [VideoCodec::VP8, VideoCodec::VP9] {
+            let options = TrackPublishOptions {
+                simulcast_layers: Some(Vec::new()),
+                ..svc_simulcast_options(codec, "L1T3")
+            };
+            let options = match codec {
+                VideoCodec::VP8 => TrackPublishOptions { scalability_mode: None, ..options },
+                _ => options,
+            };
+            let encodings = compute_video_encodings(1280, 720, &options);
+            assert_eq!(encodings.len(), 1, "{}", codec.as_str());
+            assert_eq!(encodings[0].scale_resolution_down_by, Some(1.0));
+            assert_eq!(encodings[0].scalability_mode, options.scalability_mode);
+        }
+    }
+
+    #[test]
+    fn low_frame_rate_screen_share_gets_a_simulcast_layer() {
+        let options = TrackPublishOptions {
+            source: TrackSource::Screenshare,
+            video_encoding: Some(VideoEncoding { max_bitrate: 500_000, max_framerate: 2.0 }),
+            ..svc_simulcast_options(VideoCodec::VP9, "L1T3")
+        };
+        let encodings = compute_video_encodings(1280, 720, &options);
+        assert_eq!(encodings.len(), 2);
+        for encoding in &encodings {
+            assert_eq!(encoding.max_framerate, Some(2.0));
+            assert!(encoding.max_bitrate.is_some_and(|bitrate| bitrate > 0));
+        }
     }
 
     #[test]
