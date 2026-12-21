@@ -17,6 +17,9 @@ name: Tests
 on:
   workflow_call:
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
   RUST_LOG: debug
@@ -150,9 +153,19 @@ jobs:
             # participant by default, and test_publish_many_tracks publishes 256.
             limit:
               max_data_tracks_per_participant: 300
+            # livekit/tests/flexfec_test.rs measures FlexFEC repairs in both directions and
+            # counts publisher repairs from the server's metrics.
+            rtc:
+              flexfec:
+                upstream_enabled: true
+                downstream_enabled: true
+            prometheus_port: 6789
       - name: Test
         env:
           RUST_LOG: info
+          # The dev server above sends and accepts FlexFEC and serves metrics, so the FlexFEC
+          # tests fail instead of skipping when repairs are missing.
+          LIVEKIT_FLEXFEC_SERVER: "1"
         shell: bash
         run: |
           cargo test --verbose \
