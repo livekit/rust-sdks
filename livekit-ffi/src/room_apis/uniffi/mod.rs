@@ -55,6 +55,8 @@ pub use observation::Changes;
 pub use options::RoomOptions;
 pub use records::{RoomError, RoomEvent};
 pub use rpc::RpcError;
+#[cfg(test)]
+mod tests;
 
 mod errors;
 pub(crate) mod log_forward;
