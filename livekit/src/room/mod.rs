@@ -2130,13 +2130,18 @@ impl RoomSession {
 
     /// A reconnect begins: the room reports itself reconnecting, and a reconnect that it did not
     /// finish recovering from ends `cancelled`.
+    ///
+    /// The events go out once the room released its locks: a send can wake a task of the
+    /// application on this thread, at once, and that task can use the room.
     fn begin_reconnect(&self) {
+        let paused = self.dispatcher.pause();
         let superseded = self.reconnects.begin(|| {
             if self.update_connection_state(ConnectionState::Reconnecting) {
                 self.dispatcher.dispatch(&RoomEvent::Reconnecting);
             }
         });
         drop(superseded);
+        drop(paused);
     }
 
     /// The engine recovered from the current reconnect. Called before the room answers the
@@ -2155,22 +2160,24 @@ impl RoomSession {
     /// The span ends before an observer can see the room connected again, so the end comes
     /// first on any clock that the observer reads. It ends outside the lock of the reconnects,
     /// since that end reaches the host logger. The events of the room wait for it meanwhile,
-    /// and a disconnect or a newer reconnect that comes in between reports after them.
+    /// and a disconnect or a newer reconnect that comes in between reports after them. They go
+    /// out once the room released its locks, as in [`Self::begin_reconnect`].
     fn finish_reconnect(&self, number: u64) {
+        let paused = self.dispatcher.pause();
         let finished = self.reconnects.finish(number, || {
-            let paused = self.dispatcher.pause();
             if !self.update_connection_state(ConnectionState::Connected) {
                 return None;
             }
             #[cfg(feature = "__lk-e2e-test")]
             self.hold_reconnected(HoldReconnected::StateChanged);
             self.dispatcher.dispatch(&RoomEvent::Reconnected);
-            Some(paused)
+            Some(())
         });
-        let Some((span, paused)) = finished else { return };
-        span.ok();
-        #[cfg(feature = "__lk-e2e-test")]
-        self.hold_reconnected(HoldReconnected::SpanEnded);
+        if let Some((span, ())) = finished {
+            span.ok();
+            #[cfg(feature = "__lk-e2e-test")]
+            self.hold_reconnected(HoldReconnected::SpanEnded);
+        }
         drop(paused);
     }
 
@@ -2356,8 +2363,10 @@ impl RoomSession {
     }
 
     fn handle_disconnected(self: &Arc<Self>, reason: DisconnectReason) {
+        // The events go out once the room released its locks, as in `begin_reconnect`.
+        let paused = self.dispatcher.pause();
         // Under the lock of the reconnects, so that a reconnect that changes the state now
-        // reports its event before this one, or changes nothing.
+        // queues its event before this one, or changes nothing.
         let cut_short = self.reconnects.disconnected(|| {
             let disconnected = self.update_connection_state(ConnectionState::Disconnected);
             if disconnected {
@@ -2366,9 +2375,10 @@ impl RoomSession {
             disconnected
         });
         let Some(cut_short) = cut_short else { return };
-        // The reconnect that the disconnect cut short ends before the telemetry of the room
-        // reports the disconnect.
+        // The reconnect that the disconnect cut short ends before an observer sees the
+        // disconnect, and before the telemetry of the room reports it.
         drop(cut_short);
+        drop(paused);
         self.telemetry.disconnected(reason);
         log::info!(
             "Disconnected from room \"{}\" with reason: {:?}",

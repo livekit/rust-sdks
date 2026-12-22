@@ -232,7 +232,7 @@ fn start_with(
 ) -> Result<TelemetryHandle, StartError> {
     // One start at a time, so two callers cannot both find no pipeline.
     static STARTING: Mutex<()> = Mutex::new(());
-    let _starting = STARTING.lock().unwrap_or_else(|e| e.into_inner());
+    let starting = STARTING.lock().unwrap_or_else(|e| e.into_inner());
 
     let storage_dir = options.storage_dir.as_deref();
     if global::is_disabled() {
@@ -259,8 +259,17 @@ fn start_with(
     let transport =
         NetTransport::from_registry().ok_or_else(|| unstartable(StartError::NoHttpClient))?;
     // Started before the install, so that no start fails once it owns the slot.
-    let (runner, keeper, deliver) =
-        Runner::spawn().ok_or_else(|| unstartable(StartError::NoRuntime))?;
+    let (runner, keeper, deliver) = match Runner::spawn() {
+        Ok(spawned) => spawned,
+        Err(warning) => {
+            let error = unstartable(StartError::NoRuntime);
+            // Logged once other starts can come in: the host logger can start telemetry from
+            // this thread.
+            drop(starting);
+            log::warn!("telemetry: {warning}");
+            return Err(error);
+        }
+    };
 
     let os = os_info::get();
     let config = TelemetryConfig {
@@ -334,17 +343,29 @@ struct Runner {
 
 /// The owner of the thread of an upload task, on a thread of its own. It joins that thread
 /// whenever it ends, whether a shutdown waits for it or not, then clears [`EXPORTING`]. It
-/// also joins the thread that a shutdown waits on, once that thread is handed over.
+/// also joins the thread that a shutdown waits on, when that thread was handed over by then.
 ///
 /// Only a start that failed joins the keeper. Otherwise nothing does, as anything that joined
 /// it would need an owner in turn: its handle is dropped, and the system reclaims the thread
 /// when it returns. It runs none of the code of the host, and returns right after the threads
-/// that it owns ended.
+/// that it owns ended. It waits for no handle: after an opt-out, it ends while the handle lives.
 struct Keeper {
     thread: std::thread::JoinHandle<()>,
-    /// Hands over the thread of a shutdown. Dropped unused, it ends the keeper once the thread
-    /// of the task ended.
-    cleanup: std::sync::mpsc::Sender<std::thread::JoinHandle<()>>,
+    /// Where a shutdown hands over its thread.
+    handover: Arc<Mutex<Handover>>,
+}
+
+/// The thread of a shutdown, on its way to the [`Keeper`]. A shutdown starts that thread and
+/// hands it over under the lock on which the keeper closes this. So either the keeper joins it,
+/// or the keeper already joined the thread of the task, and the shutdown starts no thread, as
+/// nothing is left to wait for.
+enum Handover {
+    /// No shutdown handed its thread over.
+    Open,
+    /// The thread of a shutdown, for the keeper to join.
+    Handed(std::thread::JoinHandle<()>),
+    /// The thread of the task ended, and the keeper took what was handed over.
+    Closed,
 }
 
 /// What [`Runner::spawn`] starts: the runner, the keeper of its thread, and the sender that
@@ -353,14 +374,13 @@ type Spawned = (Runner, Keeper, oneshot::Sender<(Exporter, TaskEnd)>);
 
 impl Runner {
     /// Starts the thread, which runs the exporter that it receives through the returned sender,
-    /// and its [`Keeper`]. Without an exporter, the thread ends at once. `None` when a thread or
-    /// the runtime could not start.
-    fn spawn() -> Option<Spawned> {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .inspect_err(|err| log::warn!("telemetry: no runtime for its upload task ({err})"))
-            .ok()?;
+    /// and its [`Keeper`]. Without an exporter, the thread ends at once. When a thread or the
+    /// runtime could not start, it returns a warning for the caller to log.
+    fn spawn() -> Result<Spawned, String> {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build();
+        #[cfg(test)]
+        let runtime = runtime.and_then(tests::built);
+        let runtime = runtime.map_err(|err| format!("no runtime for its upload task ({err})"))?;
         let (deliver, delivered) = oneshot::channel::<(Exporter, TaskEnd)>();
         let (stop, stopping) = oneshot::channel::<()>();
         let upload = spawn_with("livekit-telemetry", (runtime, delivered, stopping), |input| {
@@ -380,20 +400,25 @@ impl Runner {
         });
         let upload = match upload {
             Ok(upload) => upload,
-            Err((runtime, ..)) => {
+            Err(((runtime, ..), warning)) => {
                 runtime.shutdown_background();
-                return None;
+                return Err(warning);
             }
         };
 
         let (exit, exited) = oneshot::channel();
-        let (cleanup, handed) = std::sync::mpsc::channel::<std::thread::JoinHandle<()>>();
+        let handover = Arc::new(Mutex::new(Handover::Open));
+        let handed = handover.clone();
         let keeper = spawn_with("livekit-telemetry-keeper", (upload, exit), move |input| {
             let (upload, exit) = input;
             let _ = upload.join();
             EXPORTING.store(false, Ordering::SeqCst);
             let _ = exit.send(());
-            if let Ok(cleanup) = handed.recv() {
+            let handed = {
+                let mut handed = handed.lock().unwrap_or_else(|e| e.into_inner());
+                std::mem::replace(&mut *handed, Handover::Closed)
+            };
+            if let Handover::Handed(cleanup) = handed {
                 let _ = cleanup.join();
             }
             #[cfg(any(test, feature = "__lk-e2e-test"))]
@@ -401,11 +426,11 @@ impl Runner {
         });
         let keeper = match keeper {
             Ok(keeper) => keeper,
-            Err((upload, _)) => {
+            Err(((upload, _), warning)) => {
                 // Ends at once without its exporter, and ran none of the code of the host.
                 drop(deliver);
                 let _ = upload.join();
-                return None;
+                return Err(warning);
             }
         };
         #[cfg(any(test, feature = "__lk-e2e-test"))]
@@ -413,7 +438,7 @@ impl Runner {
         // Cleared by the keeper, which cannot join the thread before the exporter is delivered
         // or its sender dropped.
         EXPORTING.store(true, Ordering::SeqCst);
-        Some((Self { stop: Some(stop), exited }, Keeper { thread: keeper, cleanup }, deliver))
+        Ok((Self { stop: Some(stop), exited }, Keeper { thread: keeper, handover }, deliver))
     }
 
     /// Whether the thread of the task already ended, for example after an opt-out.
@@ -439,7 +464,6 @@ impl Runner {
 impl Keeper {
     /// Waits for the keeper, once the thread of the task ends at once, for a start that failed.
     fn join(self) {
-        drop(self.cleanup);
         let _ = self.thread.join();
     }
 }
@@ -458,12 +482,13 @@ pub fn running_keepers() -> usize {
 
 /// Starts a thread named `name` that calls `run` with `input`. The input reaches the thread only
 /// once it runs, and comes back when it does not, so the caller can shut down a runtime in it
-/// without waiting, which a caller inside a runtime could not do otherwise.
+/// without waiting, which a caller inside a runtime could not do otherwise. It comes back with a
+/// warning, which the caller logs once it holds no lock: the host logger can call telemetry.
 fn spawn_with<T: Send + 'static>(
     name: &str,
     input: T,
     run: impl FnOnce(T) + Send + 'static,
-) -> Result<std::thread::JoinHandle<()>, T> {
+) -> Result<std::thread::JoinHandle<()>, (T, String)> {
     let (hand, handed) = std::sync::mpsc::channel();
     let spawned = std::thread::Builder::new().name(name.to_owned()).spawn(move || {
         if let Ok(input) = handed.recv() {
@@ -474,14 +499,11 @@ fn spawn_with<T: Send + 'static>(
     let spawned = spawned.and_then(tests::spawned);
     let thread = match spawned {
         Ok(thread) => thread,
-        Err(err) => {
-            log::warn!("telemetry: no thread for {name} ({err})");
-            return Err(input);
-        }
+        Err(err) => return Err((input, format!("no thread for {name} ({err})"))),
     };
     // The thread waits for this, and is gone only once it panicked.
     if let Err(std::sync::mpsc::SendError(input)) = hand.send(input) {
-        return Err(input);
+        return Err((input, format!("{name} ended before it ran")));
     }
     Ok(thread)
 }
@@ -490,14 +512,15 @@ fn spawn_with<T: Send + 'static>(
 /// timers, which the executor of the caller may not drive, and its own thread also keeps it
 /// from waiting on a runtime that does not run. The returned future resolves on any executor,
 /// to `None` only when the work panicked. The thread sends that result last, after its runtime
-/// shut down. When the thread or its runtime cannot start, `input` comes back instead.
+/// shut down. When the thread or its runtime cannot start, `input` comes back instead, with a
+/// warning to log as for [`spawn_with`].
 fn on_own_runtime<T, F>(
     thread: &str,
     input: T,
     work: impl FnOnce(T) -> F + Send + 'static,
 ) -> Result<
     (impl Future<Output = Option<F::Output>> + Send + 'static, std::thread::JoinHandle<()>),
-    T,
+    (T, String),
 >
 where
     T: Send + 'static,
@@ -506,10 +529,7 @@ where
 {
     let runtime = match tokio::runtime::Builder::new_current_thread().enable_time().build() {
         Ok(runtime) => runtime,
-        Err(err) => {
-            log::warn!("telemetry: no runtime for {thread} ({err})");
-            return Err(input);
-        }
+        Err(err) => return Err((input, format!("no runtime for {thread} ({err})"))),
     };
     let (done, result) = oneshot::channel();
     let spawned = spawn_with(thread, (runtime, input), move |(runtime, input)| {
@@ -519,9 +539,9 @@ where
     });
     match spawned {
         Ok(thread) => Ok((async move { result.await.ok() }, thread)),
-        Err((runtime, input)) => {
+        Err(((runtime, input), warning)) => {
             runtime.shutdown_background();
-            Err(input)
+            Err((input, warning))
         }
     }
 }
@@ -536,7 +556,12 @@ where
 pub fn disable() -> impl Future<Output = bool> + Send + 'static {
     // No record of a room leaves from here on, and the core retires the rooms in this call.
     let purge = global::disable();
-    let deleted = on_own_runtime("livekit-telemetry-disable", purge, |purge| purge);
+    let deleted = on_own_runtime("livekit-telemetry-disable", purge, |purge| purge).map_err(
+        |(purge, warning)| {
+            log::warn!("telemetry: {warning}");
+            purge
+        },
+    );
     async move {
         match deleted {
             Ok((deleted, thread)) => {
@@ -598,20 +623,37 @@ impl TelemetryHandle {
             return;
         };
         let telemetry = self.started.telemetry.clone();
-        let stopping = on_own_runtime("livekit-telemetry-shutdown", runner, |mut runner| {
-            async move {
-                // An opt-out already stopped the exporter, and a drain would wait for it in vain.
-                if !runner.has_exited() {
-                    telemetry.shutdown().await;
-                }
-                runner.stop().await;
+        let stopping = {
+            // Held until the keeper has the thread of the wait: the keeper takes it under this
+            // lock once the thread of the task ended. A keeper that did so already joined that
+            // thread. While the handle holds the runner, only an opt-out or a panic ends it, and
+            // either left no exporter to drain and nothing to wait for.
+            let mut handover = keeper.handover.lock().unwrap_or_else(|e| e.into_inner());
+            if matches!(*handover, Handover::Closed) {
+                return;
             }
-        });
-        // Without a thread for the wait, the runner drops with the error, which stops the task.
-        let Ok((stopped, thread)) = stopping else { return };
-        // The keeper joins this thread too, also when the caller drops this future.
-        let _ = keeper.cleanup.send(thread);
-        stopped.await;
+            let stopping = on_own_runtime("livekit-telemetry-shutdown", runner, |mut runner| {
+                async move {
+                    // An opt-out already stopped the exporter, and a drain would wait for it in
+                    // vain.
+                    if !runner.has_exited() {
+                        telemetry.shutdown().await;
+                    }
+                    runner.stop().await;
+                }
+            });
+            // The keeper joins this thread too, also when the caller drops this future.
+            stopping.map(|(stopped, thread)| {
+                *handover = Handover::Handed(thread);
+                stopped
+            })
+        };
+        match stopping {
+            Ok(stopped) => drop(stopped.await),
+            // Without a thread for the wait, the runner drops with the error, which stops the
+            // task.
+            Err((_runner, warning)) => log::warn!("telemetry: {warning}"),
+        }
     }
 
     /// No room joins this pipeline from now on, no room holds a session of it, and it is no
@@ -706,10 +748,55 @@ pub(crate) mod tests {
             const { std::cell::RefCell::new(None) };
         /// How many more of the threads that telemetry starts from this thread start, if not all.
         static THREADS_LEFT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+        /// While set, the runtime of the upload task of a start on this thread fails to build.
+        static NO_RUNTIME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// Runs once, from inside the next warning that this thread logs, as a host logger can.
+        static ON_WARNING: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::RefCell::new(None) };
     }
 
     pub(super) fn transport() -> Option<Arc<dyn TelemetryTransport>> {
         TRANSPORT.take()
+    }
+
+    /// `runtime`, or the failure to build one while [`NO_RUNTIME`] is set.
+    pub(super) fn built(
+        runtime: tokio::runtime::Runtime,
+    ) -> std::io::Result<tokio::runtime::Runtime> {
+        if NO_RUNTIME.get() {
+            return Err(std::io::Error::other("no runtime, for the test"));
+        }
+        Ok(runtime)
+    }
+
+    /// The host logger of these tests. It logs nothing, and runs [`ON_WARNING`].
+    struct HostLogger;
+
+    impl log::Log for HostLogger {
+        fn enabled(&self, metadata: &log::Metadata) -> bool {
+            metadata.level() <= log::Level::Warn
+        }
+
+        fn log(&self, record: &log::Record) {
+            if !self.enabled(record.metadata()) {
+                return;
+            }
+            if let Some(hook) = ON_WARNING.take() {
+                hook();
+            }
+        }
+
+        fn flush(&self) {}
+    }
+
+    /// Has `hook` run once, from inside the next warning that this thread logs.
+    fn on_the_next_warning(hook: impl FnOnce() + 'static) {
+        static INSTALL: std::sync::Once = std::sync::Once::new();
+        INSTALL.call_once(|| {
+            log::set_logger(&HostLogger).expect("the only logger of these tests");
+            log::set_max_level(log::LevelFilter::Warn);
+        });
+        ON_WARNING.set(Some(Box::new(hook)));
     }
 
     /// `thread`, or the failure to start one once [`THREADS_LEFT`] ran out. The thread then gets
@@ -952,6 +1039,31 @@ pub(crate) mod tests {
         assert!(occupied_kept.exists() && owned_deleted.exists(), "no start opened them");
         assert!(!global::is_installed() && !EXPORTING.load(Ordering::SeqCst));
 
+        // A start that fails logs a warning, and the host logger can start telemetry from inside
+        // it, on the same thread. The start lets other starts in before it logs: when no runtime
+        // builds for its upload task, when no thread starts for that task, and when none starts
+        // for its keeper.
+        on_a_thread("a start from inside the warning of a failed start", || {
+            for (no_runtime, threads) in [(true, None), (false, Some(0)), (false, Some(1))] {
+                NO_RUNTIME.set(no_runtime);
+                THREADS_LEFT.set(threads);
+                let nested = std::rc::Rc::new(std::cell::Cell::new(None));
+                on_the_next_warning({
+                    let nested = nested.clone();
+                    move || nested.set(Some(start(TelemetryOptions::default()).map(drop)))
+                });
+                let failed = start(TelemetryOptions::default());
+                assert!(matches!(failed, Err(StartError::NoRuntime)), "{failed:?}");
+                // Fails as well: the runtime or the thread that it needs is still missing.
+                let nested = nested.take().expect("the failed start logged a warning");
+                assert!(matches!(nested, Err(StartError::NoRuntime)), "{nested:?}");
+                assert!(threads_ended(), "the starts left no thread behind");
+            }
+            NO_RUNTIME.set(false);
+            THREADS_LEFT.set(None);
+        });
+        assert!(!global::is_installed() && !EXPORTING.load(Ordering::SeqCst));
+
         // Started inside a current-thread runtime that nothing drives afterwards. The upload
         // task runs on its own thread, so a shutdown that another thread awaits destroys it,
         // and telemetry starts again at once, while that runtime stays parked.
@@ -1144,7 +1256,13 @@ pub(crate) mod tests {
                 std::thread::sleep(Duration::from_millis(10));
             }
             assert!(exporter.upgrade().is_none(), "the opt-out destroyed the exporter");
+            // Its keeper ends too, while the handle lives, with no call of the handle.
+            wait_until("the keeper of the opted-out task ended while its handle lives", || {
+                KEEPERS.load(Ordering::SeqCst) == 0
+            });
+            let began = std::time::Instant::now();
             block_on(telemetry.shutdown());
+            assert!(began.elapsed() < JOIN_GRACE, "the shutdown found nothing to wait for");
             drop(parked);
         });
         wait_until("a thread of telemetry did not end", threads_ended);
