@@ -751,14 +751,26 @@ async fn a_live_room_reports_its_operations_in_order() {
     let ok = |span: &Span| text(&span.attributes, "lk.outcome") == Some("ok");
 
     // One join, of the Cloud room, with the checkpoints of a join in the order they happened.
+    // The signal client stamps `ws_open`, `signal` and `join_recv`, each once: the signal
+    // connection that the full reconnect below opens stamps nothing on this span.
     let [connect] = named(&spans, "lk.connect")[..] else { panic!("one join on {LIVE}") };
     assert!(ok(connect), "{:?}", connect.attributes);
     assert_eq!(
         checkpoints(connect),
-        ["early_pc_created", "pc_created", "engine", "pc_connected", "room_connected"]
+        [
+            "early_pc_created",
+            "ws_open",
+            "signal",
+            "join_recv",
+            "pc_created",
+            "engine",
+            "pc_connected",
+            "room_connected"
+        ]
     );
 
-    // A quick reconnect, then a full one, each recovered at its first attempt.
+    // A quick reconnect, then a full one, each recovered at its first attempt. The new signal
+    // connection of the full one stamps no checkpoint of a join on its span either.
     let [quick, full] = named(&spans, "lk.reconnect")[..] else { panic!("two reconnects") };
     for (reconnect, mode) in [(quick, "quick"), (full, "full")] {
         assert!(ok(reconnect), "{:?}", reconnect.attributes);
@@ -1023,9 +1035,20 @@ async fn a_join_that_fails_once_reports_the_failure_and_then_the_success() {
     assert_unavailable(failed, 1);
     assert_eq!(int(&joined.attributes, "lk.connect.attempt"), Some(2));
     assert_eq!(text(&joined.attributes, "lk.outcome"), Some("ok"));
+    // The signal client of each attempt stamps the span of that attempt: the refused upgrade
+    // of the first opened no WebSocket, and the retry stamps its steps once.
     assert_eq!(
         checkpoints(joined),
-        ["early_pc_created", "pc_created", "engine", "pc_connected", "room_connected"]
+        [
+            "early_pc_created",
+            "ws_open",
+            "signal",
+            "join_recv",
+            "pc_created",
+            "engine",
+            "pc_connected",
+            "room_connected"
+        ]
     );
     assert_ne!(failed.span_id, joined.span_id);
     assert_eq!(failed.trace_id, joined.trace_id, "one room, one trace");

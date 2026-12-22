@@ -23,6 +23,7 @@
 use std::sync::Arc;
 
 use livekit_protocol as proto;
+use livekit_signaling::SignalOptions;
 #[cfg(feature = "telemetry")]
 use livekit_telemetry::{self as lkt, SpanName, SpanStep};
 #[cfg(feature = "telemetry")]
@@ -272,6 +273,17 @@ impl OpSpan {
         }
     }
 
+    /// Gives the span to the signal client of `options`, which stamps `ws_open`, `signal` and
+    /// `join_recv` on it during the connect. Without a span of its own, a span that the caller
+    /// of the engine set in `options` stays.
+    #[cfg_attr(not(feature = "telemetry"), expect(unused_variables, reason = "no span"))]
+    pub fn report_signaling(&self, options: &mut SignalOptions) {
+        #[cfg(feature = "telemetry")]
+        if let Some(span) = &self.span {
+            options.connect_span = Some(span.clone().into());
+        }
+    }
+
     /// The peer connections of the joined session exist.
     pub fn pc_created(&self) {
         #[cfg(feature = "telemetry")]
@@ -481,6 +493,11 @@ mod tests {
     fn a_connect_records_its_checkpoints_in_order() {
         let (connect, span) = span(SpanName::Connect);
         connect.early_pc_created();
+        // The signal client stamps these three through the options.
+        let mut signal_options = SignalOptions::default();
+        connect.report_signaling(&mut signal_options);
+        assert!(signal_options.connect_span.is_some());
+        connect.steps([SpanStep::WsOpen, SpanStep::Signal, SpanStep::JoinRecv]);
         connect.pc_created();
         connect.pc_connected();
         connect.room_connected();
@@ -488,7 +505,16 @@ mod tests {
 
         let line = span.describe();
         let mut from = 0;
-        for step in ["early_pc_created", "pc_created", "engine", "pc_connected", "room_connected"] {
+        for step in [
+            "early_pc_created",
+            "ws_open",
+            "signal",
+            "join_recv",
+            "pc_created",
+            "engine",
+            "pc_connected",
+            "room_connected",
+        ] {
             let at = line[from..].find(step).unwrap_or_else(|| panic!("{step} missing: {line}"));
             from += at + step.len();
         }
@@ -588,6 +614,9 @@ mod tests {
     fn without_a_pipeline_every_hook_is_a_no_op() {
         let telemetry = RoomTelemetry::default();
         let connect = telemetry.connect_span();
+        let mut signal_options = SignalOptions::default();
+        connect.report_signaling(&mut signal_options);
+        assert!(signal_options.connect_span.is_none());
         connect.fail(&RoomError::AlreadyClosed);
         telemetry.token_refreshed("token");
         telemetry.disconnected(proto::DisconnectReason::ClientInitiated);

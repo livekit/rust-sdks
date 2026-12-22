@@ -154,6 +154,16 @@ impl Default for EngineOptions {
     }
 }
 
+impl EngineOptions {
+    /// These options for the connects after the initial join, such as a full reconnect: only
+    /// the first attempt of the initial join reports on a connect span that the caller set in
+    /// `signal_options`.
+    fn for_reconnects(mut self) -> Self {
+        self.signal_options.release_connect_span();
+        self
+    }
+}
+
 #[derive(Debug)]
 pub enum EngineEvent {
     ParticipantUpdate {
@@ -651,7 +661,7 @@ impl EngineInner {
     async fn connect(
         url: &str,
         token: &str,
-        options: EngineOptions,
+        mut options: EngineOptions,
         e2ee_manager: Option<E2eeManager>,
         publish_tracks: &[(LocalTrack, TrackPublishOptions)],
         telemetry: &RoomTelemetry,
@@ -666,9 +676,13 @@ impl EngineInner {
         let max_retries = options.join_retries;
 
         // Each attempt owns its span, and hands it back with its result.
-        let try_connect = {
+        let mut try_connect = {
             move |connect_span: OpSpan| {
-                let options = options.clone();
+                let attempt = options.clone();
+                // A connect span that the caller set reports the first attempt only. A retry
+                // reports on the span of its own attempt, which the room gives it.
+                options.signal_options.release_connect_span();
+                let options = attempt;
                 let lk_runtime = lk_runtime.clone();
                 let e2ee_manager = e2ee_manager.clone();
                 async move {
@@ -711,7 +725,7 @@ impl EngineInner {
                                 replaced_signal_closes: 0,
                                 engine_task: None,
                             }),
-                            options,
+                            options: options.for_reconnects(),
                             telemetry: telemetry.clone(),
                             reconnecting_lock: AsyncRwLock::default(),
                             retry_now_notify: Arc::new(Notify::new()),
@@ -1654,6 +1668,26 @@ fn auth_failure_reason(err: &EngineError) -> Option<DisconnectReason> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A connect span that the caller of the engine sets reports the initial join, also when
+    /// the room telemetry has no span, and nothing the engine keeps for a full reconnect holds
+    /// it. Runs with and without the `telemetry` feature: the dev-dependencies turn on the
+    /// signal client's span.
+    #[test]
+    fn only_the_initial_join_reports_on_a_caller_connect_span() {
+        let span = livekit_telemetry::Span::detached(livekit_telemetry::SpanName::Connect);
+        let mut options = EngineOptions::default();
+        options.signal_options.connect_span = Some(span.clone().into());
+
+        let mut initial = options.signal_options.clone();
+        OpSpan::default().report_signaling(&mut initial);
+        assert!(initial.connect_span.is_some(), "the initial join reports on the caller's span");
+        drop(initial);
+
+        let reused = options.for_reconnects();
+        assert!(reused.signal_options.connect_span.is_none());
+        assert_eq!(Arc::strong_count(&span), 1, "a full reconnect gets no span");
+    }
 
     #[test]
     fn signal_close_before_reopen_does_not_escalate() {
