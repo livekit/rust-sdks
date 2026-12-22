@@ -1426,6 +1426,10 @@ impl RoomSession {
     }
 
     async fn on_engine_event(self: &Arc<Self>, event: EngineEvent) -> RoomResult<()> {
+        // The handlers below take locks of the room and of its participants, and send events
+        // under them. Whichever thread sends also sends what other tasks queued meanwhile, so
+        // every event waits until the handler released its locks. No handler awaits.
+        let _paused = self.dispatcher.pause();
         match event {
             EngineEvent::ParticipantUpdate { updates } => self.handle_participant_update(updates),
             EngineEvent::ParticipantReconcile { seen_identities } => {

@@ -252,3 +252,110 @@ async fn a_disconnect_ends_a_handed_over_reconnect_before_it_wakes_a_task() {
     );
     assert_eq!(handed.outcome(), Some(SpanOutcome::Cancelled));
 }
+
+/// Two tasks of the application that wait on the events of a room, and run on the thread that
+/// sends the event that wakes them, as some executors run a task. Each wake runs its work on a
+/// thread of its own, which the waking thread waits for, for at most two seconds.
+struct InlineTasks {
+    session: std::sync::Weak<RoomSession>,
+    /// The receiver of the task that waits for the metadata change.
+    updates: Mutex<mpsc::UnboundedReceiver<RoomEvent>>,
+    /// The receiver of the task that the event of another task wakes, once subscribed.
+    reading: Mutex<Option<mpsc::UnboundedReceiver<RoomEvent>>>,
+    /// For each wake of the reading task, whether its thread read the metadata in time.
+    reads: Mutex<Vec<bool>>,
+}
+
+/// The task that waits for the metadata change. At that change, it subscribes the reading task,
+/// and queues an event as another task of the room does, such as the forward task of the data
+/// tracks.
+struct Updating(Arc<InlineTasks>);
+/// The task that reads the metadata of the room once an event wakes it.
+struct Reading(Arc<InlineTasks>);
+
+/// Runs `work` on a thread of its own, and returns whether it finished within two seconds.
+fn on_a_helper(work: impl FnOnce() + Send + 'static) -> bool {
+    let (done, finished) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        work();
+        let _ = done.send(());
+    });
+    finished.recv_timeout(Duration::from_secs(2)).is_ok()
+}
+
+impl std::task::Wake for Updating {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        let task = self.clone();
+        on_a_helper(move || {
+            let tasks = &task.0;
+            let waker = std::task::Waker::from(task.clone());
+            let mut context = std::task::Context::from_waker(&waker);
+            let mut changed = false;
+            let mut updates = tasks.updates.lock();
+            while let std::task::Poll::Ready(Some(event)) = updates.poll_recv(&mut context) {
+                changed |= matches!(event, RoomEvent::RoomMetadataChanged { .. });
+            }
+            drop(updates);
+            let Some(session) = tasks.session.upgrade().filter(|_| changed) else { return };
+            let mut reading = session.dispatcher.register();
+            let waker = std::task::Waker::from(Arc::new(Reading(tasks.clone())));
+            let polled = reading.poll_recv(&mut std::task::Context::from_waker(&waker));
+            assert!(polled.is_pending(), "the reading task waits");
+            *tasks.reading.lock() = Some(reading);
+            session.dispatcher.dispatch(&RoomEvent::ActiveSpeakersChanged { speakers: Vec::new() });
+        });
+    }
+}
+
+impl std::task::Wake for Reading {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        let session = self.0.session.clone();
+        let read = on_a_helper(move || {
+            if let Some(session) = session.upgrade() {
+                drop(session.info.read().metadata.clone());
+            }
+        });
+        self.0.reads.lock().push(read);
+    }
+}
+
+/// The room updates its metadata, and another task of the room queues an event while the room
+/// sends the change. The room sends that event too once it released the lock of its state: the
+/// task that the event wakes, on the sending thread, reads the metadata of the room.
+#[tokio::test]
+async fn a_room_update_sends_the_event_of_another_task_with_no_lock_held() {
+    let (room, _events) = test_room().await;
+    let tasks = Arc::new(InlineTasks {
+        session: Arc::downgrade(&room.inner),
+        updates: Mutex::new(room.subscribe()),
+        reading: Mutex::default(),
+        reads: Mutex::default(),
+    });
+    // Waits before the update.
+    std::task::Wake::wake_by_ref(&Arc::new(Updating(tasks.clone())));
+
+    let update = proto::Room {
+        sid: room.inner.info.read().sid.as_ref().map(ToString::to_string).unwrap_or_default(),
+        name: room.name(),
+        metadata: "changed".into(),
+        ..Default::default()
+    };
+    room.inner.on_engine_event(EngineEvent::RoomUpdate { room: update }).await.unwrap();
+
+    assert!(tasks.reading.lock().is_some(), "the metadata change did not wake the first task");
+    let reads = tasks.reads.lock().clone();
+    assert!(!reads.is_empty(), "the event of the other task did not wake the reading task");
+    assert!(
+        reads.iter().all(|read| *read),
+        "the room sent the event of another task under the lock of its state: {reads:?}"
+    );
+    room.close().await.unwrap();
+}
