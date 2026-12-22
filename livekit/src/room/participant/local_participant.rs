@@ -547,8 +547,13 @@ impl LocalParticipant {
             // sender will actually produce.
             options.video_codec = negotiable_video_codec(&options)?;
 
-            // A republish after a full reconnect reaches this point too, so the check always
-            // runs against the server the track is about to be published to.
+            // Every publish of a VP9/AV1 simulcast track passes this check. Room::connect
+            // publishes such tracks here after joining, and a full reconnect republishes
+            // through `publish_track`.
+            //
+            // `complete_publish` stores the checked options on the publication, and a
+            // republish starts from those. A track that fell back to a single encoding
+            // therefore stays on a single encoding.
             let server_version = self.inner.rtc_engine.server_version().await?;
             options::disable_unsupported_svc_simulcast(&mut options, server_version.as_deref());
         }
