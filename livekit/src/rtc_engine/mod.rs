@@ -510,6 +510,21 @@ impl RtcEngine {
         session.create_sender(track, options, encodings).await
     }
 
+    /// Version reported by the server of the current session, read once any reconnect in
+    /// progress has finished. Servers that send no [`proto::ServerInfo`] report it in
+    /// [`proto::JoinResponse::server_version`].
+    pub(crate) async fn server_version(&self) -> EngineResult<Option<String>> {
+        let (handle, _r_lock) = self.inner.wait_reconnection().await?;
+        let join_response = handle.session.signal_client().join_response();
+        let legacy_version = join_response.server_version;
+        let version = join_response
+            .server_info
+            .map(|info| info.version)
+            .filter(|version| !version.is_empty())
+            .unwrap_or(legacy_version);
+        Ok(Some(version).filter(|version| !version.is_empty()))
+    }
+
     pub fn publisher_negotiation_needed(&self) {
         let inner = self.inner.clone();
         tokio::spawn(async move {

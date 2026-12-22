@@ -547,12 +547,10 @@ impl LocalParticipant {
             // sender will actually produce.
             options.video_codec = negotiable_video_codec(&options)?;
 
-            let server_info =
-                self.inner.rtc_engine.session().signal_client().join_response().server_info;
-            options::disable_unsupported_svc_simulcast(
-                &mut options,
-                server_info.as_ref().map(|info| info.version.as_str()),
-            );
+            // A republish after a full reconnect reaches this point too, so the check always
+            // runs against the server the track is about to be published to.
+            let server_version = self.inner.rtc_engine.server_version().await?;
+            options::disable_unsupported_svc_simulcast(&mut options, server_version.as_deref());
         }
 
         let (req, encodings) =

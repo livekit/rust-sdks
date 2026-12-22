@@ -14,7 +14,6 @@
 
 use libwebrtc::prelude::*;
 use livekit_protocol as proto;
-use semver::Version;
 
 use crate::prelude::*;
 
@@ -517,13 +516,39 @@ pub(crate) fn is_svc_simulcast(options: &TrackPublishOptions) -> bool {
 
 /// First server version that forwards VP9/AV1 simulcast. Older servers stall when a
 /// subscriber switches layers.
-const MIN_SVC_SIMULCAST_SERVER_VERSION: Version = Version::new(1, 13, 7);
+const MIN_SVC_SIMULCAST_SERVER_VERSION: ServerVersion = ServerVersion(1, 13, 7);
+
+/// Major, minor and patch numbers of a server version.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct ServerVersion(u32, u32, u32);
+
+impl ServerVersion {
+    /// Reads the leading number of each dot-separated component, so "v1.14",
+    /// "1.13.7-rc1" and "1.13.7+build" all parse. A missing minor or patch number is 0.
+    /// Returns `None` without a major number.
+    fn parse(version: &str) -> Option<Self> {
+        let mut numbers = version.strip_prefix('v').unwrap_or(version).split('.').map(|part| {
+            let digits = part.split(|c: char| !c.is_ascii_digit()).next().unwrap_or_default();
+            digits.parse::<u32>().ok()
+        });
+        let major = numbers.next().flatten()?;
+        let minor = numbers.next().flatten().unwrap_or(0);
+        let patch = numbers.next().flatten().unwrap_or(0);
+        Some(Self(major, minor, patch))
+    }
+}
+
+impl std::fmt::Display for ServerVersion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}.{}.{}", self.0, self.1, self.2)
+    }
+}
 
 /// Whether a server reporting `version` supports VP9/AV1 simulcast. A missing or
 /// unparseable version counts as unsupported.
 fn server_supports_svc_simulcast(version: Option<&str>) -> bool {
     version
-        .and_then(|version| Version::parse(version).ok())
+        .and_then(ServerVersion::parse)
         .is_some_and(|version| version >= MIN_SVC_SIMULCAST_SERVER_VERSION)
 }
 
@@ -536,7 +561,13 @@ pub(crate) fn disable_unsupported_svc_simulcast(
     if !is_svc_simulcast(options) || server_supports_svc_simulcast(server_version) {
         return;
     }
-    log::info!(
+    // An old server is expected; a version that cannot be read is worth a warning.
+    let level = match server_version.and_then(ServerVersion::parse) {
+        Some(_) => log::Level::Info,
+        None => log::Level::Warn,
+    };
+    log::log!(
+        level,
         "{} simulcast needs server {} or newer (server version: {}); publishing a single encoding",
         options.video_codec.as_str(),
         MIN_SVC_SIMULCAST_SERVER_VERSION,
@@ -651,16 +682,15 @@ pub fn video_quality_for_rid(rid: &str) -> Option<proto::VideoQuality> {
 }
 
 /// Parse the number of spatial layers from an RTP scalability mode string.
-/// Standard modes start with `L<N>` or `S<N>`, where `<N>` is the spatial-layer count
-/// (e.g. "L3T3_KEY" -> 3, "S2T1" -> 2, "L1T3" -> 1). An unrecognized mode counts as one
-/// layer.
+/// Modes that start with `L<N>` have `<N>` spatial layers (e.g. "L3T3_KEY" -> 3,
+/// "L1T3" -> 1). Any other mode counts as one layer.
 pub fn spatial_layers_from_scalability_mode(mode: &str) -> u32 {
     parse_spatial_layers(mode).unwrap_or(1)
 }
 
-/// Spatial-layer count of a scalability mode, or `None` if the mode is not recognized.
+/// Spatial-layer count of an `L<N>` scalability mode, or `None` for any other mode.
 fn parse_spatial_layers(mode: &str) -> Option<u32> {
-    let rest = mode.strip_prefix(['L', 'S'])?;
+    let rest = mode.strip_prefix('L')?;
     let digits = rest.split(|c: char| !c.is_ascii_digit()).next()?;
     digits.parse().ok().filter(|layers| *layers > 0)
 }
@@ -864,9 +894,8 @@ mod tests {
     use super::{
         codec_source_backend, compute_video_encodings, disable_unsupported_svc_simulcast,
         get_default_degradation_preference, is_svc_simulcast, select_video_codec,
-        server_supports_svc_simulcast, spatial_layers_from_scalability_mode,
-        video_layers_from_encodings, DegradationPreference, TrackPublishOptions, VideoCodec,
-        VideoEncoderBackend, VideoEncoding, VideoPreset,
+        server_supports_svc_simulcast, spatial_layers_from_scalability_mode, DegradationPreference,
+        TrackPublishOptions, VideoCodec, VideoEncoderBackend, VideoEncoding, VideoPreset,
     };
     use crate::prelude::TrackSource;
 
@@ -967,34 +996,22 @@ mod tests {
     }
 
     #[test]
-    fn spatial_layers_are_parsed_for_both_mode_prefixes() {
-        for (mode, layers) in
-            [("L1T3", 1), ("L3T3_KEY", 3), ("L2T1h", 2), ("S2T1", 2), ("S3T3h", 3), ("S1T3", 1)]
-        {
+    fn spatial_layers_are_parsed_from_l_modes() {
+        for (mode, layers) in [("L1T3", 1), ("L3T3_KEY", 3), ("L2T1h", 2)] {
             assert_eq!(spatial_layers_from_scalability_mode(mode), layers, "{mode}");
         }
-        for mode in ["", "T3", "L", "L0T3", "bogus"] {
+        for mode in ["", "T3", "L", "L0T3", "S2T1", "S3T3h", "bogus"] {
             assert_eq!(spatial_layers_from_scalability_mode(mode), 1, "{mode}");
         }
     }
 
     #[test]
-    fn only_recognized_single_spatial_layer_modes_publish_simulcast() {
-        for mode in ["S2T1", "S3T3", "", "bogus"] {
+    fn only_single_spatial_layer_l_modes_publish_simulcast() {
+        for mode in ["S1T3", "S2T1", "S3T3", "", "bogus"] {
             let options = svc_simulcast_options(VideoCodec::VP9, mode);
             assert!(!is_svc_simulcast(&options), "{mode}");
             assert_eq!(compute_video_encodings(1280, 720, &options).len(), 1, "{mode}");
         }
-        assert!(is_svc_simulcast(&svc_simulcast_options(VideoCodec::VP9, "S1T3")));
-    }
-
-    #[test]
-    fn multi_layer_s_mode_is_announced_with_its_spatial_layers() {
-        let options = svc_simulcast_options(VideoCodec::VP9, "S2T1");
-        let encodings = compute_video_encodings(1280, 720, &options);
-        let layers = video_layers_from_encodings(1280, 720, &encodings);
-        let sizes: Vec<_> = layers.iter().map(|layer| (layer.width, layer.height)).collect();
-        assert_eq!(sizes, [(640, 360), (1280, 720)]);
     }
 
     #[test]
@@ -1093,10 +1110,14 @@ mod tests {
 
     #[test]
     fn svc_simulcast_needs_server_newer_than_1_13_6() {
-        for version in ["1.13.7", "1.14.0", "2.0.0"] {
+        for version in
+            ["1.13.7", "1.14.0", "2.0.0", "1.14", "2", "v1.13.7", "1.13.7-rc1", "1.13.7+build.5"]
+        {
             assert!(server_supports_svc_simulcast(Some(version)), "{version}");
         }
-        for version in ["1.13.6", "1.9.0", "0.15.1", "", "not-a-version"] {
+        for version in
+            ["1.13.6", "1.13.6-rc1", "1.13.6.1", "1.13", "1.9.0", "0.15.1", "", "not-a-version"]
+        {
             assert!(!server_supports_svc_simulcast(Some(version)), "{version}");
         }
         assert!(!server_supports_svc_simulcast(None));
