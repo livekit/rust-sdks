@@ -22,10 +22,14 @@ use {
         DisconnectReason, Room, RoomOptions,
     },
     livekit_api::services::room::RoomClient,
+    livekit_net::{Header, TransportError, WsClient, WsConnectResult, WsConnection},
     livekit_telemetry::{Span, SpanName},
     livekit_token::{AccessToken, VideoGrants},
     std::{
-        sync::Arc,
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc, OnceLock,
+        },
         time::{Duration, Instant},
     },
     tokio::{
@@ -179,6 +183,95 @@ async fn test_caller_connect_span_reports_only_the_initial_join() -> Result<()> 
     restart(&engine, &mut events).await?;
     assert_eq!(checkpoints(&span), ["ws_open", "signal", "join_recv"], "the restart stamped");
     assert_eq!(Arc::strong_count(&span), 1, "the restart keeps the span");
+
+    timeout(Duration::from_secs(10), engine.close(DisconnectReason::ClientInitiated))
+        .await
+        .map_err(|_| anyhow!("the close did not return within 10 seconds"))?;
+    Ok(())
+}
+
+/// A server whose first WebSocket opens and closes before the join response. The dev server
+/// answers every later dial. Other URLs reach the dev server unchanged.
+#[cfg(feature = "__lk-e2e-test")]
+const FLAKY: &str = "ws://first-socket-closes.invalid";
+
+/// Dials to [`FLAKY`] so far. The registry of `livekit-net` keeps the first client of the
+/// process, so this one serves every test of this file.
+#[cfg(feature = "__lk-e2e-test")]
+fn flaky_dials() -> &'static AtomicUsize {
+    struct Servers(AtomicUsize);
+    struct Closes;
+
+    #[async_trait::async_trait]
+    impl WsConnection for Closes {
+        async fn send(&self, _: Vec<u8>) -> std::result::Result<(), TransportError> {
+            std::result::Result::Ok(())
+        }
+        async fn recv(&self) -> std::result::Result<Option<Vec<u8>>, TransportError> {
+            std::result::Result::Ok(None)
+        }
+        async fn close(&self) {}
+    }
+
+    #[async_trait::async_trait]
+    impl WsClient for Servers {
+        async fn connect(
+            &self,
+            url: String,
+            headers: Vec<Header>,
+            timeout_ms: u64,
+        ) -> std::result::Result<WsConnectResult, TransportError> {
+            let mut url = url;
+            if url.starts_with(FLAKY) {
+                if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+                    return std::result::Result::Ok(WsConnectResult {
+                        connection: Arc::new(Closes),
+                    });
+                }
+                let server = TestEnvironment::from_env_or_defaults().server_url;
+                let server = server.strip_prefix("http").map(|rest| format!("ws{rest}"));
+                url = url.replacen(FLAKY, &server.unwrap_or_default(), 1);
+            }
+            livekit_net::testing::native_ws_client().connect(url, headers, timeout_ms).await
+        }
+    }
+
+    static SERVERS: OnceLock<Arc<Servers>> = OnceLock::new();
+    &SERVERS
+        .get_or_init(|| {
+            let servers = Arc::new(Servers(AtomicUsize::new(0)));
+            livekit_net::set_ws_client(servers.clone());
+            servers
+        })
+        .0
+}
+
+/// The WebSocket of the first join attempt opens and closes before the join response, and the
+/// retry joins. A connect span that the caller of the engine set reports the first attempt
+/// only: one `ws_open`, and nothing of the retry.
+#[cfg(feature = "__lk-e2e-test")]
+#[test_log::test(tokio::test)]
+async fn test_caller_connect_span_reports_only_the_first_attempt() -> Result<()> {
+    let dials = flaky_dials();
+    let test_env = TestEnvironment::from_env_or_defaults();
+    let room_name = format!("test_room_{}", create_random_uuid());
+    let token = AccessToken::with_api_key(&test_env.api_key, &test_env.api_secret)
+        .with_grants(VideoGrants { room_join: true, room: room_name, ..Default::default() })
+        .with_identity("p0")
+        .to_jwt()
+        .context("Failed to generate JWT")?;
+    let span = Span::detached(SpanName::Connect);
+    let mut options = EngineOptions { join_retries: 1, ..Default::default() };
+    options.signal_options.connect_span = Some(span.clone().into());
+
+    let connect = RtcEngine::connect(FLAKY, &token, options, None, &[]);
+    let (engine, ..) = timeout(Duration::from_secs(30), connect)
+        .await
+        .map_err(|_| anyhow!("the join did not end within 30 seconds"))?
+        .context("the retry did not join")?;
+    assert_eq!(dials.load(Ordering::SeqCst), 2, "one dial per attempt");
+    assert_eq!(checkpoints(&span), ["ws_open"], "only the first attempt reports");
+    assert_eq!(Arc::strong_count(&span), 1, "the engine keeps the span after the join");
 
     timeout(Duration::from_secs(10), engine.close(DisconnectReason::ClientInitiated))
         .await

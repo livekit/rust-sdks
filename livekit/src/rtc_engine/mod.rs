@@ -156,7 +156,8 @@ impl Default for EngineOptions {
 
 impl EngineOptions {
     /// These options for the connects after the initial join, such as a full reconnect: only
-    /// the initial join reports on a connect span that the caller set in `signal_options`.
+    /// the first attempt of the initial join reports on a connect span that the caller set in
+    /// `signal_options`.
     fn for_reconnects(mut self) -> Self {
         self.signal_options.release_connect_span();
         self
@@ -660,7 +661,7 @@ impl EngineInner {
     async fn connect(
         url: &str,
         token: &str,
-        options: EngineOptions,
+        mut options: EngineOptions,
         e2ee_manager: Option<E2eeManager>,
         publish_tracks: &[(LocalTrack, TrackPublishOptions)],
         telemetry: &RoomTelemetry,
@@ -675,9 +676,13 @@ impl EngineInner {
         let max_retries = options.join_retries;
 
         // Each attempt owns its span, and hands it back with its result.
-        let try_connect = {
+        let mut try_connect = {
             move |connect_span: OpSpan| {
-                let options = options.clone();
+                let attempt = options.clone();
+                // A connect span that the caller set reports the first attempt only. A retry
+                // reports on the span of its own attempt, which the room gives it.
+                options.signal_options.release_connect_span();
+                let options = attempt;
                 let lk_runtime = lk_runtime.clone();
                 let e2ee_manager = e2ee_manager.clone();
                 async move {
