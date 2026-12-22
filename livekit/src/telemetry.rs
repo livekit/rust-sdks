@@ -343,17 +343,29 @@ struct Runner {
 
 /// The owner of the thread of an upload task, on a thread of its own. It joins that thread
 /// whenever it ends, whether a shutdown waits for it or not, then clears [`EXPORTING`]. It
-/// also joins the thread that a shutdown waits on, once that thread is handed over.
+/// also joins the thread that a shutdown waits on, when that thread was handed over by then.
 ///
 /// Only a start that failed joins the keeper. Otherwise nothing does, as anything that joined
 /// it would need an owner in turn: its handle is dropped, and the system reclaims the thread
 /// when it returns. It runs none of the code of the host, and returns right after the threads
-/// that it owns ended.
+/// that it owns ended. It waits for no handle: after an opt-out, it ends while the handle lives.
 struct Keeper {
     thread: std::thread::JoinHandle<()>,
-    /// Hands over the thread of a shutdown. Dropped unused, it ends the keeper once the thread
-    /// of the task ended.
-    cleanup: std::sync::mpsc::Sender<std::thread::JoinHandle<()>>,
+    /// Where a shutdown hands over its thread.
+    handover: Arc<Mutex<Handover>>,
+}
+
+/// The thread of a shutdown, on its way to the [`Keeper`]. A shutdown starts that thread and
+/// hands it over under the lock on which the keeper closes this. So either the keeper joins it,
+/// or the keeper already joined the thread of the task, and the shutdown starts no thread, as
+/// nothing is left to wait for.
+enum Handover {
+    /// No shutdown handed its thread over.
+    Open,
+    /// The thread of a shutdown, for the keeper to join.
+    Handed(std::thread::JoinHandle<()>),
+    /// The thread of the task ended, and the keeper took what was handed over.
+    Closed,
 }
 
 /// What [`Runner::spawn`] starts: the runner, the keeper of its thread, and the sender that
@@ -395,13 +407,18 @@ impl Runner {
         };
 
         let (exit, exited) = oneshot::channel();
-        let (cleanup, handed) = std::sync::mpsc::channel::<std::thread::JoinHandle<()>>();
+        let handover = Arc::new(Mutex::new(Handover::Open));
+        let handed = handover.clone();
         let keeper = spawn_with("livekit-telemetry-keeper", (upload, exit), move |input| {
             let (upload, exit) = input;
             let _ = upload.join();
             EXPORTING.store(false, Ordering::SeqCst);
             let _ = exit.send(());
-            if let Ok(cleanup) = handed.recv() {
+            let handed = {
+                let mut handed = handed.lock().unwrap_or_else(|e| e.into_inner());
+                std::mem::replace(&mut *handed, Handover::Closed)
+            };
+            if let Handover::Handed(cleanup) = handed {
                 let _ = cleanup.join();
             }
             #[cfg(any(test, feature = "__lk-e2e-test"))]
@@ -421,7 +438,7 @@ impl Runner {
         // Cleared by the keeper, which cannot join the thread before the exporter is delivered
         // or its sender dropped.
         EXPORTING.store(true, Ordering::SeqCst);
-        Ok((Self { stop: Some(stop), exited }, Keeper { thread: keeper, cleanup }, deliver))
+        Ok((Self { stop: Some(stop), exited }, Keeper { thread: keeper, handover }, deliver))
     }
 
     /// Whether the thread of the task already ended, for example after an opt-out.
@@ -447,7 +464,6 @@ impl Runner {
 impl Keeper {
     /// Waits for the keeper, once the thread of the task ends at once, for a start that failed.
     fn join(self) {
-        drop(self.cleanup);
         let _ = self.thread.join();
     }
 }
@@ -607,27 +623,37 @@ impl TelemetryHandle {
             return;
         };
         let telemetry = self.started.telemetry.clone();
-        let stopping = on_own_runtime("livekit-telemetry-shutdown", runner, |mut runner| {
-            async move {
-                // An opt-out already stopped the exporter, and a drain would wait for it in vain.
-                if !runner.has_exited() {
-                    telemetry.shutdown().await;
-                }
-                runner.stop().await;
-            }
-        });
-        let (stopped, thread) = match stopping {
-            Ok(stopping) => stopping,
-            // Without a thread for the wait, the runner drops with the error, which stops the
-            // task.
-            Err((_runner, warning)) => {
-                log::warn!("telemetry: {warning}");
+        let stopping = {
+            // Held until the keeper has the thread of the wait: the keeper takes it under this
+            // lock once the thread of the task ended. A keeper that did so already joined that
+            // thread. While the handle holds the runner, only an opt-out or a panic ends it, and
+            // either left no exporter to drain and nothing to wait for.
+            let mut handover = keeper.handover.lock().unwrap_or_else(|e| e.into_inner());
+            if matches!(*handover, Handover::Closed) {
                 return;
             }
+            let stopping = on_own_runtime("livekit-telemetry-shutdown", runner, |mut runner| {
+                async move {
+                    // An opt-out already stopped the exporter, and a drain would wait for it in
+                    // vain.
+                    if !runner.has_exited() {
+                        telemetry.shutdown().await;
+                    }
+                    runner.stop().await;
+                }
+            });
+            // The keeper joins this thread too, also when the caller drops this future.
+            stopping.map(|(stopped, thread)| {
+                *handover = Handover::Handed(thread);
+                stopped
+            })
         };
-        // The keeper joins this thread too, also when the caller drops this future.
-        let _ = keeper.cleanup.send(thread);
-        stopped.await;
+        match stopping {
+            Ok(stopped) => drop(stopped.await),
+            // Without a thread for the wait, the runner drops with the error, which stops the
+            // task.
+            Err((_runner, warning)) => log::warn!("telemetry: {warning}"),
+        }
     }
 
     /// No room joins this pipeline from now on, no room holds a session of it, and it is no
@@ -1230,7 +1256,13 @@ pub(crate) mod tests {
                 std::thread::sleep(Duration::from_millis(10));
             }
             assert!(exporter.upgrade().is_none(), "the opt-out destroyed the exporter");
+            // Its keeper ends too, while the handle lives, with no call of the handle.
+            wait_until("the keeper of the opted-out task ended while its handle lives", || {
+                KEEPERS.load(Ordering::SeqCst) == 0
+            });
+            let began = std::time::Instant::now();
             block_on(telemetry.shutdown());
+            assert!(began.elapsed() < JOIN_GRACE, "the shutdown found nothing to wait for");
             drop(parked);
         });
         wait_until("a thread of telemetry did not end", threads_ended);
