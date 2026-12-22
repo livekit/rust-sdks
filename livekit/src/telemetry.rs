@@ -368,10 +368,8 @@ impl Runner {
             let ended = runtime.block_on(async move {
                 let (exporter, ended) = delivered.await.ok()?;
                 tokio::select! {
-                    // A stop wins over an upload that is due at the same time.
-                    biased;
-                    _ = stopping => {}
                     () = exporter.run() => {}
+                    _ = stopping => {}
                 }
                 Some(ended)
             });
