@@ -372,12 +372,13 @@ mod net {
         ///
         /// A registered client gets a decoded-size check after its callback buffers the body.
         /// That check does not bound host read-time allocation. Without a registered client, on
-        /// a `livekit-net/native` build, the first lookup builds the native client — a `reqwest`
-        /// client, whose TLS backend may load the system root store synchronously — and
-        /// concurrent first lookups wait for it; later lookups return the memoized client.
-        /// Call it where blocking is acceptable (the exporter's own task), not on a Room's
-        /// connect path. That build panics if the TLS backend fails to initialize, as
-        /// `reqwest::Client::new` does.
+        /// a `livekit-net/native` build, each lookup builds a native client of its own — a
+        /// `reqwest` client, whose TLS backend may load the system root store synchronously.
+        /// Its connections serve only this transport, so they run on the runtime that sends
+        /// with it, and a runtime of the application that stops never holds an upload. Call it
+        /// where blocking is acceptable (the exporter's own task), not on a Room's connect path.
+        /// That build panics if the TLS backend fails to initialize, as `reqwest::Client::new`
+        /// does.
         pub fn from_registry() -> Option<Self> {
             livekit_net::http_client_with_response_limit(MAX_RESPONSE_BYTES as u64).map(Self::new)
         }
