@@ -886,6 +886,81 @@ pub(crate) mod tests {
         }
     }
 
+    /// A collector on a local port. It keeps each connection open after its answer, as an
+    /// HTTP/1.1 server does, and records each request line with the number of its connection.
+    #[cfg(feature = "native")]
+    struct KeepAlive {
+        origin: String,
+        requests: Arc<Mutex<Vec<(usize, String)>>>,
+    }
+
+    #[cfg(feature = "native")]
+    impl KeepAlive {
+        fn start() -> Self {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a local port");
+            let origin = format!("http://{}", listener.local_addr().expect("its address"));
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let recorded = requests.clone();
+            // Ends with the process: a connection thread ends once its client closes.
+            std::thread::spawn(move || {
+                for (connection, stream) in listener.incoming().enumerate() {
+                    let Ok(stream) = stream else { return };
+                    let recorded = recorded.clone();
+                    std::thread::spawn(move || Self::answer(connection, stream, &recorded));
+                }
+            });
+            Self { origin, requests }
+        }
+
+        /// Answers each request on `stream` with an empty `200`, until the client closes it.
+        fn answer(
+            connection: usize,
+            stream: std::net::TcpStream,
+            recorded: &Mutex<Vec<(usize, String)>>,
+        ) {
+            use std::io::{BufRead, Read, Write};
+            let Ok(read) = stream.try_clone() else { return };
+            let mut reader = std::io::BufReader::new(read);
+            let mut writer = stream;
+            loop {
+                let mut request = String::new();
+                if reader.read_line(&mut request).unwrap_or(0) == 0 {
+                    return;
+                }
+                let mut length = 0;
+                loop {
+                    let mut header = String::new();
+                    if reader.read_line(&mut header).unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let header = header.trim_end();
+                    if header.is_empty() {
+                        break;
+                    }
+                    if let Some((name, value)) = header.split_once(':') {
+                        if name.eq_ignore_ascii_case("content-length") {
+                            length = value.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+                let mut body = vec![0; length];
+                if reader.read_exact(&mut body).is_err() {
+                    return;
+                }
+                let line = request.trim_end().to_owned();
+                recorded.lock().expect("lock").push((connection, line));
+                let answered = writer.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n");
+                if answered.is_err() {
+                    return;
+                }
+            }
+        }
+
+        fn requests(&self) -> Vec<(usize, String)> {
+            self.requests.lock().expect("lock").clone()
+        }
+    }
+
     /// Waits until `done` holds, for at most five seconds, and fails with `what` after that. It
     /// calls nothing of telemetry, so telemetry must get there by itself.
     fn wait_until(what: &str, done: impl Fn() -> bool) {
@@ -1124,6 +1199,43 @@ pub(crate) mod tests {
             let exporter = restarted.transport_probe.clone();
             block_on(restarted.shutdown());
             assert!(exporter.upgrade().is_none() && !EXPORTING.load(Ordering::SeqCst));
+            drop(parked);
+        });
+
+        // The application looked up its region on a current-thread runtime, and then stopped
+        // driving it. The native client keeps that connection open for later requests, and the
+        // connection runs on that runtime. The upload goes to the same origin, and must not wait
+        // for that connection: the shutdown would give up on the batch, which in-memory storage
+        // then loses.
+        #[cfg(feature = "native")]
+        on_a_thread("an upload to the origin of a connection on a parked runtime", || {
+            wait_until("the threads of the earlier pipelines did not end", threads_ended);
+            let collector = KeepAlive::start();
+            let parked = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("a current-thread runtime");
+            parked.block_on(async {
+                let client = livekit_net::http_client().expect("the native client");
+                let url = format!("{}/settings/regions", collector.origin);
+                let lookup = client.request(livekit_net::HttpMethod::Get, url, Vec::new(), None);
+                assert_eq!(lookup.await.expect("the lookup").status, 200);
+                // The application drives its runtime a little longer, and then stops.
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            });
+            std::env::set_var(livekit_telemetry::ENDPOINT_OVERRIDE_ENV, &collector.origin);
+            let config = TelemetryConfig { export_timeout_ms: 1000, ..Default::default() };
+            let started = start_with(TelemetryOptions::default(), config);
+            std::env::remove_var(livekit_telemetry::ENDPOINT_OVERRIDE_ENV);
+            let telemetry = started.expect("start");
+            RoomTelemetry::new("wss://a.livekit.cloud", &uploading_token())
+                .disconnected(proto::DisconnectReason::ClientInitiated);
+            block_on(telemetry.shutdown());
+            let requests = collector.requests();
+            assert!(
+                requests.iter().any(|(_, request)| request.starts_with("POST ")),
+                "the collector did not receive the batch: {requests:?}"
+            );
             drop(parked);
         });
 
