@@ -22,19 +22,25 @@ use {
         DisconnectReason, Room, RoomOptions,
     },
     livekit_api::services::room::RoomClient,
-    livekit_net::{Header, TransportError, WsClient, WsConnectResult, WsConnection},
     livekit_telemetry::{Span, SpanName},
     livekit_token::{AccessToken, VideoGrants},
     std::{
-        sync::{
-            atomic::{AtomicUsize, Ordering},
-            Arc, OnceLock,
-        },
+        sync::Arc,
         time::{Duration, Instant},
     },
     tokio::{
         sync::mpsc::UnboundedReceiver,
         time::{self, timeout},
+    },
+};
+
+// The retry fixture dials through the native WebSocket client of `livekit-net`.
+#[cfg(all(feature = "__lk-e2e-test", feature = "native"))]
+use {
+    livekit_net::{Header, TransportError, WsClient, WsConnectResult, WsConnection},
+    std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        OnceLock,
     },
 };
 
@@ -192,12 +198,30 @@ async fn test_caller_connect_span_reports_only_the_initial_join() -> Result<()> 
 
 /// A server whose first WebSocket opens and closes before the join response. The dev server
 /// answers every later dial. Other URLs reach the dev server unchanged.
-#[cfg(feature = "__lk-e2e-test")]
+#[cfg(all(feature = "__lk-e2e-test", feature = "native"))]
 const FLAKY: &str = "ws://first-socket-closes.invalid";
+
+/// The WebSocket URL of `server`, as the collector tests convert it: `http` becomes `ws` and
+/// `https` becomes `wss`. A `ws` or `wss` URL stays as it is.
+#[cfg(all(feature = "__lk-e2e-test", feature = "native"))]
+fn ws_url(server: &str) -> String {
+    server.strip_prefix("http").map_or_else(|| server.to_owned(), |rest| format!("ws{rest}"))
+}
+
+/// The retry fixture dials the dev server at the WebSocket URL of `LIVEKIT_URL`, whichever
+/// scheme that has.
+#[cfg(all(feature = "__lk-e2e-test", feature = "native"))]
+#[test]
+fn test_caller_connect_span_retry_dials_the_websocket_url_of_the_server() {
+    assert_eq!(ws_url("http://127.0.0.1:7880"), "ws://127.0.0.1:7880");
+    assert_eq!(ws_url("https://example.livekit.cloud"), "wss://example.livekit.cloud");
+    assert_eq!(ws_url("ws://127.0.0.1:7880"), "ws://127.0.0.1:7880");
+    assert_eq!(ws_url("wss://example.livekit.cloud"), "wss://example.livekit.cloud");
+}
 
 /// Dials to [`FLAKY`] so far. The registry of `livekit-net` keeps the first client of the
 /// process, so this one serves every test of this file.
-#[cfg(feature = "__lk-e2e-test")]
+#[cfg(all(feature = "__lk-e2e-test", feature = "native"))]
 fn flaky_dials() -> &'static AtomicUsize {
     struct Servers(AtomicUsize);
     struct Closes;
@@ -228,9 +252,8 @@ fn flaky_dials() -> &'static AtomicUsize {
                         connection: Arc::new(Closes),
                     });
                 }
-                let server = TestEnvironment::from_env_or_defaults().server_url;
-                let server = server.strip_prefix("http").map(|rest| format!("ws{rest}"));
-                url = url.replacen(FLAKY, &server.unwrap_or_default(), 1);
+                let server = ws_url(&TestEnvironment::from_env_or_defaults().server_url);
+                url = url.replacen(FLAKY, &server, 1);
             }
             livekit_net::testing::native_ws_client().connect(url, headers, timeout_ms).await
         }
@@ -249,7 +272,7 @@ fn flaky_dials() -> &'static AtomicUsize {
 /// The WebSocket of the first join attempt opens and closes before the join response, and the
 /// retry joins. A connect span that the caller of the engine set reports the first attempt
 /// only: one `ws_open`, and nothing of the retry.
-#[cfg(feature = "__lk-e2e-test")]
+#[cfg(all(feature = "__lk-e2e-test", feature = "native"))]
 #[test_log::test(tokio::test)]
 async fn test_caller_connect_span_reports_only_the_first_attempt() -> Result<()> {
     let dials = flaky_dials();
