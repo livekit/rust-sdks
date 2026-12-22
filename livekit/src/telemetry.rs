@@ -896,17 +896,38 @@ pub(crate) mod tests {
         address: std::net::SocketAddr,
         requests: Arc<Mutex<Vec<(usize, String)>>>,
         stopping: Arc<AtomicBool>,
-        connections: Arc<Mutex<Vec<Accepted>>>,
+        /// The thread that answers each connection that the collector accepted.
+        connections: Arc<Mutex<Vec<std::thread::JoinHandle<()>>>>,
         /// How many threads of the collector run.
         running: Arc<std::sync::atomic::AtomicUsize>,
         /// The thread that accepts the connections, until the stop joined it.
         accept: Option<std::thread::JoinHandle<()>>,
     }
 
-    /// A connection that a collector accepted: a handle that shuts it down, and the thread that
-    /// answers it.
+    /// Reads a connection that does not block, and reads its end once the collector stops.
+    /// Windows does not wake a blocked read when another thread shuts the connection down.
     #[cfg(feature = "native")]
-    type Accepted = (std::net::TcpStream, std::thread::JoinHandle<()>);
+    struct Polled<'a> {
+        stream: &'a std::net::TcpStream,
+        stopping: &'a AtomicBool,
+    }
+
+    #[cfg(feature = "native")]
+    impl std::io::Read for Polled<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            loop {
+                match std::io::Read::read(&mut self.stream, buf) {
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        if self.stopping.load(Ordering::SeqCst) {
+                            return Ok(0);
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    read => return read,
+                }
+            }
+        }
+    }
 
     /// Counts a thread of a collector until it ends, also by a panic.
     #[cfg(feature = "native")]
@@ -948,14 +969,14 @@ pub(crate) mod tests {
                             return;
                         }
                         let Ok(stream) = stream else { return };
-                        let Ok(handle) = stream.try_clone() else { continue };
-                        let (requests, counted) = (requests.clone(), Running::count(&running));
+                        let (requests, stopping) = (requests.clone(), stopping.clone());
+                        let counted = Running::count(&running);
                         let answering = std::thread::spawn(move || {
                             let _counted = counted;
-                            Self::answer(connection, stream, &requests);
+                            Self::answer(connection, stream, &requests, &stopping);
                         });
                         let mut connections = connections.lock().unwrap_or_else(|e| e.into_inner());
-                        connections.push((handle, answering));
+                        connections.push(answering);
                     }
                 })
             };
@@ -970,16 +991,20 @@ pub(crate) mod tests {
             }
         }
 
-        /// Answers each request on `stream` with an empty `200`, until the connection closes.
+        /// Answers each request on `stream` with an empty `200`, until the connection closes or
+        /// the collector stops. The connection closes when this returns.
         fn answer(
             connection: usize,
             stream: std::net::TcpStream,
             recorded: &Mutex<Vec<(usize, String)>>,
+            stopping: &AtomicBool,
         ) {
             use std::io::{BufRead, Read, Write};
-            let Ok(read) = stream.try_clone() else { return };
-            let mut reader = std::io::BufReader::new(read);
-            let mut writer = stream;
+            let Ok(()) = stream.set_nonblocking(true) else { return };
+            let mut reader = std::io::BufReader::new(Polled { stream: &stream, stopping });
+            // ponytail: an answer this short fits the empty send buffer, so the write does not
+            // block. Retry on `WouldBlock` too if a test ever answers with a large body.
+            let mut writer = &stream;
             loop {
                 let mut request = String::new();
                 if reader.read_line(&mut request).unwrap_or(0) == 0 {
@@ -1039,9 +1064,8 @@ pub(crate) mod tests {
                 std::mem::take(&mut *connections)
             };
             let joined = connections.len();
-            for (handle, answering) in connections {
-                // Wakes a read or a write that blocks on the connection.
-                let _ = handle.shutdown(std::net::Shutdown::Both);
+            // Each thread sees the stop at its next read, and closes its connection as it ends.
+            for answering in connections {
                 let _ = answering.join();
             }
             joined
