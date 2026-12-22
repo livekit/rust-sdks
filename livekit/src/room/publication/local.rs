@@ -21,21 +21,15 @@ use std::{
 };
 
 use livekit_protocol::{self as proto, AudioTrackFeature, PacketTrailerFeature};
-use parking_lot::Mutex;
 
 use super::TrackPublicationInner;
 use crate::{e2ee::EncryptionType, options::TrackPublishOptions, prelude::*};
 
-#[derive(Default)]
-struct LocalInfo {
-    publish_options: Mutex<TrackPublishOptions>,
-    unpublished_for_republish: AtomicBool,
-}
-
 #[derive(Clone)]
 pub struct LocalTrackPublication {
-    inner: Arc<TrackPublicationInner>,
-    local: Arc<LocalInfo>,
+    pub(super) inner: Arc<TrackPublicationInner>,
+    // Republish cause survives retirement; publish options remain solely in PublicationInfo.
+    pub(super) unpublished_for_republish: Arc<AtomicBool>,
 }
 
 impl Debug for LocalTrackPublication {
@@ -50,10 +44,9 @@ impl Debug for LocalTrackPublication {
 
 impl LocalTrackPublication {
     pub(crate) fn new(info: proto::TrackInfo, track: LocalTrack) -> Self {
-        Self {
-            inner: super::new_inner(info, Some(track.into())),
-            local: Arc::new(LocalInfo::default()),
-        }
+        let inner = super::new_inner(info, Some(track.into()));
+        inner.info.write().publish_options = Some(TrackPublishOptions::default());
+        Self { inner, unpublished_for_republish: Arc::new(AtomicBool::new(false)) }
     }
 
     pub(crate) fn on_muted(&self, f: impl Fn(TrackPublication) + Send + 'static) {
@@ -69,13 +62,13 @@ impl LocalTrackPublication {
     }
 
     pub(crate) fn mark_unpublished_for_republish(&self) {
-        self.local.unpublished_for_republish.store(true, Ordering::Relaxed);
+        self.unpublished_for_republish.store(true, Ordering::Relaxed);
     }
 
     /// Returns whether this publication's unpublish event came from automatic republish.
     #[doc(hidden)]
     pub fn was_unpublished_for_republish(&self) -> bool {
-        self.local.unpublished_for_republish.load(Ordering::Relaxed)
+        self.unpublished_for_republish.load(Ordering::Relaxed)
     }
 
     pub(crate) fn proto_info(&self) -> proto::TrackInfo {
@@ -88,14 +81,20 @@ impl LocalTrackPublication {
     }
 
     pub(crate) fn update_publish_options(&self, opts: TrackPublishOptions) {
-        *self.local.publish_options.lock() = opts;
+        let mut info = self.inner.info.write();
+        if !self.inner.info.is_terminal() {
+            info.publish_options = Some(opts);
+        }
     }
 
     pub fn publish_options(&self) -> TrackPublishOptions {
-        self.local.publish_options.lock().clone()
+        self.inner.info.read().publish_options.clone().unwrap_or_default()
     }
 
     pub fn mute(&self) {
+        if self.inner.info.is_terminal() {
+            return;
+        }
         if let Some(track) = self.track() {
             track.mute();
         }
@@ -106,6 +105,9 @@ impl LocalTrackPublication {
     }
 
     pub fn unmute(&self) {
+        if self.inner.info.is_terminal() {
+            return;
+        }
         if let Some(track) = self.track() {
             track.unmute();
         }
@@ -120,7 +122,7 @@ impl LocalTrackPublication {
     }
 
     pub fn name(&self) -> String {
-        self.inner.info.read().name.clone()
+        self.inner.info.read().proto_info.name.clone()
     }
 
     pub fn kind(&self) -> TrackKind {
@@ -128,15 +130,16 @@ impl LocalTrackPublication {
     }
 
     pub fn source(&self) -> TrackSource {
-        self.inner.info.read().source
+        self.inner.info.read().proto_info.source().into()
     }
 
     pub fn simulcasted(&self) -> bool {
-        self.inner.info.read().simulcasted
+        super::is_simulcasted(&self.inner.info.read().proto_info)
     }
 
     pub fn dimension(&self) -> TrackDimension {
-        self.inner.info.read().dimension
+        let info = self.inner.info.read();
+        TrackDimension(info.proto_info.width, info.proto_info.height)
     }
 
     pub fn track(&self) -> Option<LocalTrack> {
@@ -144,7 +147,7 @@ impl LocalTrackPublication {
     }
 
     pub fn mime_type(&self) -> String {
-        self.inner.info.read().mime_type.clone()
+        self.inner.info.read().proto_info.mime_type.clone()
     }
 
     pub fn is_muted(&self) -> bool {
@@ -160,14 +163,14 @@ impl LocalTrackPublication {
     }
 
     pub fn encryption_type(&self) -> EncryptionType {
-        self.inner.info.read().encryption_type
+        self.inner.info.read().proto_info.encryption().into()
     }
 
     pub fn audio_features(&self) -> Vec<AudioTrackFeature> {
-        self.inner.info.read().audio_features.clone()
+        self.inner.info.read().proto_info.audio_features().collect()
     }
 
     pub fn frame_metadata_features(&self) -> Vec<PacketTrailerFeature> {
-        self.inner.info.read().frame_metadata_features.clone()
+        self.inner.info.read().proto_info.packet_trailer_features().collect()
     }
 }

@@ -110,13 +110,8 @@ async fn test_participant_disconnect() -> Result<()> {
     Ok(())
 }
 
-/// A cancelled `close()` must still have closed the peer connections.
-///
-/// `SessionInner::close` ends with two unbounded awaits, so a caller bounding it with a
-/// timeout used to drop the future before the transports were closed — and nothing else
-/// closes them, so their ICE sockets stayed bound for the process's lifetime. Cancelling at
-/// the first `.await` makes this deterministic: the assertion holds only if the close ran
-/// before the future suspended.
+/// Cancelling the caller must not leak ICE sockets. RTC tasks stop before their
+/// transports close, so wait for teardown without issuing a second close request.
 #[cfg(feature = "__lk-e2e-test")]
 #[test_log::test(tokio::test)]
 async fn test_cancelled_close_still_closes_peer_connections() -> Result<()> {
@@ -127,11 +122,10 @@ async fn test_cancelled_close_still_closes_peer_connections() -> Result<()> {
         "publisher should be connected before teardown, or the assertion below proves nothing"
     );
 
-    // Poll the close exactly once, then drop it. `Duration::ZERO` elapses on the first poll,
-    // so `timeout` yields `Err` the moment the inner future suspends — cancelling it at the
-    // earliest possible point rather than at some arbitrary later one.
-    let cancelled = timeout(Duration::ZERO, room.close()).await;
-    assert!(cancelled.is_err(), "close should have been cancelled at its first suspension point");
+    // A zero-duration timer may allow more than one poll. Drop at the first suspension.
+    let result = futures_util::FutureExt::now_or_never(room.close());
+    assert!(result.is_none(), "close should suspend while joining the room tasks");
+    timeout(Duration::from_secs(5), room.closed()).await?;
 
     assert_eq!(
         room.publisher_connection_state(),
@@ -139,6 +133,8 @@ async fn test_cancelled_close_still_closes_peer_connections() -> Result<()> {
         "a cancelled close must not leave the publisher transport open: its ICE sockets are \
          only released by PeerConnection::close, so anything else leaks them permanently"
     );
+    assert!(room.subscribe().is_closed(), "late subscriber must see EOF");
+    assert!(matches!(room.close().await, Err(livekit::RoomError::AlreadyClosed)));
     Ok(())
 }
 
@@ -182,11 +178,7 @@ async fn test_close_releases_encrypted_remote_participants() -> Result<()> {
 
 /// A cancelled `close()` must still release the remote participants and the room session.
 ///
-/// `close` takes the room handle before it does anything else, so a caller that bounds it
-/// with a timeout and drops the future cannot retry: a later call returns `AlreadyClosed`.
-/// If the participant teardown sat behind the engine shutdown and the task joins, dropping
-/// the future at any of those suspension points would skip it permanently, and the publication
-/// callbacks would keep holding the participant and its `RtcEngine`.
+/// Neither the caller nor a retained event receiver should need to drive teardown.
 #[cfg(feature = "__lk-e2e-test")]
 #[test_log::test(tokio::test)]
 async fn test_cancelled_close_releases_remote_participants() -> Result<()> {

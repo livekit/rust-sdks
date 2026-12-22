@@ -23,8 +23,8 @@ use std::{
 };
 
 use super::{
-    ClientCapability, ConnectionQuality, ParticipantInner, ParticipantKind, ParticipantKindDetail,
-    ParticipantState, ParticipantTrackPermission,
+    ConnectionQuality, ParticipantInner, ParticipantKind, ParticipantKindDetail, ParticipantState,
+    ParticipantTrackPermission,
 };
 use crate::{
     data_stream::api::{
@@ -235,7 +235,7 @@ struct LocalInfo {
 
 #[derive(Clone)]
 pub struct LocalParticipant {
-    inner: Arc<ParticipantInner>,
+    pub(super) inner: Arc<ParticipantInner>,
     local: Arc<LocalInfo>,
 }
 
@@ -253,36 +253,12 @@ impl Debug for LocalParticipant {
 impl LocalParticipant {
     pub(crate) fn new(
         rtc_engine: Arc<RtcEngine>,
-        kind: ParticipantKind,
-        kind_details: Vec<ParticipantKindDetail>,
-        sid: ParticipantSid,
-        identity: ParticipantIdentity,
-        name: String,
-        state: ParticipantState,
-        metadata: String,
-        attributes: HashMap<String, String>,
-        joined_at: i64,
+        info: super::ParticipantInfo,
+        dispatcher: Arc<super::Dispatcher<RoomEvent>>,
         encryption_type: EncryptionType,
-        permission: Option<proto::ParticipantPermission>,
-        client_protocol: i32,
-        capabilities: Vec<ClientCapability>,
     ) -> Self {
         Self {
-            inner: super::new_inner(
-                rtc_engine,
-                sid,
-                identity,
-                name,
-                state,
-                metadata,
-                attributes,
-                kind,
-                kind_details,
-                joined_at,
-                permission,
-                client_protocol,
-                capabilities,
-            ),
+            inner: super::new_inner(rtc_engine, info, dispatcher),
             local: Arc::new(LocalInfo {
                 events: LocalEvents::default(),
                 encryption_type,
@@ -301,24 +277,8 @@ impl LocalParticipant {
         self.local.session.read().as_ref().and_then(|s| s.upgrade())
     }
 
-    pub(crate) fn internal_track_publications(&self) -> HashMap<TrackSid, TrackPublication> {
-        self.inner.track_publications.read().clone()
-    }
-
     pub(crate) fn update_info(&self, info: proto::ParticipantInfo) {
-        super::update_info(&self.inner, &Participant::Local(self.clone()), info);
-    }
-
-    pub(crate) fn set_speaking(&self, speaking: bool) {
-        super::set_speaking(&self.inner, &Participant::Local(self.clone()), speaking);
-    }
-
-    pub(crate) fn set_audio_level(&self, level: f32) {
-        super::set_audio_level(&self.inner, &Participant::Local(self.clone()), level);
-    }
-
-    pub(crate) fn set_connection_quality(&self, quality: ConnectionQuality) {
-        super::set_connection_quality(&self.inner, &Participant::Local(self.clone()), quality);
+        super::update_info(Participant::Local(self.clone()), info);
     }
 
     pub(crate) fn on_local_track_published(
@@ -333,48 +293,6 @@ impl LocalParticipant {
         handler: impl Fn(LocalParticipant, LocalTrackPublication) + Send + 'static,
     ) {
         *self.local.events.local_track_unpublished.lock() = Some(Box::new(handler));
-    }
-
-    pub(crate) fn on_track_muted(
-        &self,
-        handler: impl Fn(Participant, TrackPublication) + Send + 'static,
-    ) {
-        super::on_track_muted(&self.inner, handler)
-    }
-
-    pub(crate) fn on_track_unmuted(
-        &self,
-        handler: impl Fn(Participant, TrackPublication) + Send + 'static,
-    ) {
-        super::on_track_unmuted(&self.inner, handler)
-    }
-
-    pub(crate) fn on_metadata_changed(
-        &self,
-        handler: impl Fn(Participant, String, String) + Send + 'static,
-    ) {
-        super::on_metadata_changed(&self.inner, handler)
-    }
-
-    pub(crate) fn on_name_changed(
-        &self,
-        handler: impl Fn(Participant, String, String) + Send + 'static,
-    ) {
-        super::on_name_changed(&self.inner, handler)
-    }
-
-    pub(crate) fn on_attributes_changed(
-        &self,
-        handler: impl Fn(Participant, HashMap<String, String>) + Send + 'static,
-    ) {
-        super::on_attributes_changed(&self.inner, handler)
-    }
-
-    pub(crate) fn on_permission_changed(
-        &self,
-        handler: impl Fn(Participant, Option<proto::ParticipantPermission>) + Send + 'static,
-    ) {
-        super::on_permission_changed(&self.inner, handler)
     }
 
     pub(crate) fn add_publication(&self, publication: TrackPublication) {
@@ -742,7 +660,19 @@ impl LocalParticipant {
         // _stop_on_unpublish: bool,
     ) -> RoomResult<LocalTrackPublication> {
         let (publication, track) = self
-            .take_local_publication(sid)
+            .take_local_publication(sid, None)
+            .ok_or_else(|| RoomError::Internal("track not found".to_string()))?;
+        self.finish_unpublish(&publication, &track)?;
+        Ok(publication)
+    }
+
+    /// Removes only the expected instance, leaving a replacement with the same SID intact.
+    pub async fn unpublish_publication(
+        &self,
+        expected: &LocalTrackPublication,
+    ) -> RoomResult<LocalTrackPublication> {
+        let (publication, track) = self
+            .take_local_publication(&expected.sid(), Some(expected))
             .ok_or_else(|| RoomError::Internal("track not found".to_string()))?;
         self.finish_unpublish(&publication, &track)?;
         Ok(publication)
@@ -753,7 +683,7 @@ impl LocalParticipant {
         sid: &TrackSid,
     ) -> Option<(LocalTrack, TrackPublishOptions)> {
         // An explicit unpublish can remove the publication after reconnect snapshots the SIDs.
-        let (publication, track) = self.take_local_publication(sid)?;
+        let (publication, track) = self.take_local_publication(sid, None)?;
         publication.mark_unpublished_for_republish();
 
         // The sender belongs to the old peer connection. Republish even if removing it fails.
@@ -764,11 +694,22 @@ impl LocalParticipant {
     fn take_local_publication(
         &self,
         sid: &TrackSid,
+        expected: Option<&LocalTrackPublication>,
     ) -> Option<(LocalTrackPublication, LocalTrack)> {
-        let TrackPublication::Local(publication) = self.remove_publication(sid)? else {
+        let expected = expected.cloned().map(TrackPublication::Local);
+        let TrackPublication::Local(publication) = super::remove_publication_if(
+            &self.inner,
+            &Participant::Local(self.clone()),
+            sid,
+            expected.as_ref(),
+        )?
+        else {
             return None;
         };
-        let track = publication.track()?;
+        let Some(track) = publication.track() else {
+            TrackPublication::Local(publication).finish_observation();
+            return None;
+        };
         Some((publication, track))
     }
 
@@ -789,6 +730,7 @@ impl LocalParticipant {
         }
 
         publication.set_track(None);
+        TrackPublication::Local(publication.clone()).finish_observation();
         if remove_result.is_ok() {
             self.inner.rtc_engine.publisher_negotiation_needed();
         }
@@ -1140,7 +1082,7 @@ impl LocalParticipant {
     }
 
     pub fn is_encrypted(&self) -> bool {
-        *self.inner.is_encrypted.read()
+        self.inner.info.read().is_encrypted
     }
 
     #[doc(hidden)]

@@ -1414,6 +1414,8 @@ async fn forward_event(
                 .into(),
             );
         }
+        // The protobuf surface has no stream-state event.
+        RoomEvent::TrackStreamStateChanged { .. } => {}
         RoomEvent::ActiveSpeakersChanged { speakers } => {
             let participant_identities =
                 speakers.iter().map(|p| p.identity().to_string()).collect::<Vec<_>>();
@@ -1429,7 +1431,7 @@ async fn forward_event(
                 .into(),
             );
         }
-        RoomEvent::DataReceived { payload, kind, participant, topic } => {
+        RoomEvent::DataReceived { payload, kind, participant, topic, .. } => {
             let handle_id = server.next_id();
             let buffer_info = proto::BufferInfo {
                 data_ptr: payload.as_ptr() as u64,

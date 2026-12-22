@@ -63,6 +63,88 @@ async fn assert_released(probes: &[&dyn Fn() -> bool]) {
     .expect("room, participant, or publication retained after teardown");
 }
 
+/// A disconnect reason cannot tell us whether Room already owns the close.
+#[tokio::test]
+async fn engine_first_close_finishes_without_polling_the_room() {
+    let (room, mut events) = test_room().await;
+    let released = room.drop_probe();
+    let mut changes = room.changes();
+    assert!(changes.next().await);
+    assert_eq!(room.connection_state(), ConnectionState::Connected);
+
+    let reason = DisconnectReason::ClientInitiated;
+    room.inner.rtc_engine.close(reason).await;
+    tokio::time::timeout(Duration::from_secs(10), room.closed()).await.unwrap();
+    assert!(changes.next().await);
+    assert!(!changes.next().await);
+    assert!(!room.inner.update_connection_state(ConnectionState::Connected));
+    assert_eq!(room.connection_state(), ConnectionState::Disconnected);
+
+    assert!(matches!(events.try_recv(), Ok(RoomEvent::Connected { .. })));
+    assert!(matches!(
+        events.try_recv(),
+        Ok(RoomEvent::ConnectionStateChanged(ConnectionState::Connected))
+    ));
+    let mut terminal = 0;
+    while let Ok(event) = events.try_recv() {
+        if let RoomEvent::Disconnected { reason: actual } = event {
+            assert_eq!(actual, reason);
+            terminal += 1;
+        }
+    }
+    assert_eq!(terminal, 1);
+    assert!(events.is_closed());
+    drop(room);
+    assert_released(&[&released]).await;
+}
+
+#[tokio::test]
+async fn stream_state_follows_the_attached_remote_track() {
+    let (room, mut events) = test_room().await;
+    room.inner.handle_participant_update(vec![remote_info()]);
+    let participant = room.remote_participants().into_values().next().unwrap();
+    let publication = participant.track_publications().into_values().next().unwrap();
+    // This synthetic track has no RTP receiver for E2EE setup. Real encrypted subscriptions
+    // are covered by room_test; retain the production unsubscribe and encryption callbacks.
+    participant.on_track_subscribed(|_, _, _| {});
+    let source = NativeVideoSource::new(VideoResolution { width: 64, height: 64 }, false);
+    let local = LocalVideoTrack::create_video_track("video", RtcVideoSource::Native(source));
+    let track = RemoteVideoTrack::new(publication.sid(), "video".into(), local.rtc_track());
+    let signal = |state: proto::StreamState| {
+        EngineEvent::StreamStateUpdate(proto::StreamStateUpdate {
+            stream_states: vec![proto::StreamStateInfo {
+                participant_sid: participant.sid().to_string(),
+                track_sid: publication.sid().to_string(),
+                state: state as i32,
+            }],
+        })
+    };
+    room.inner.on_engine_event(signal(proto::StreamState::Paused));
+    publication.set_track(Some(RemoteTrack::Video(track.clone())));
+    let track = Track::RemoteVideo(track);
+    let mut changes = track.changes();
+    assert!(changes.next().await);
+    assert_eq!(track.values().stream_state, StreamState::Paused);
+    while events.try_recv().is_ok() {}
+    for (wire, expected) in [
+        (proto::StreamState::Active, StreamState::Active),
+        (proto::StreamState::Paused, StreamState::Paused),
+    ] {
+        room.inner.on_engine_event(signal(wire));
+        assert_eq!(futures_util::FutureExt::now_or_never(changes.next()), Some(true));
+        assert_eq!(track.values().stream_state, expected);
+        assert!(
+            matches!(events.try_recv(), Ok(RoomEvent::TrackStreamStateChanged { state, .. }) if state == expected)
+        );
+        room.inner.on_engine_event(signal(wire));
+        assert!(futures_util::FutureExt::now_or_never(changes.next()).is_none());
+    }
+    publication.set_track(None);
+    room.inner.on_engine_event(signal(proto::StreamState::Active));
+    assert_eq!(track.values().stream_state, StreamState::Paused);
+    room.close().await.unwrap();
+}
+
 /// With no background peer events, keeping a receiver undrained must not retain remote state.
 #[tokio::test]
 async fn close_with_undrained_receiver_releases_encrypted_remote() {
@@ -180,5 +262,129 @@ async fn reconnect_claim_respects_explicit_unpublish() {
         assert_eq!(unpublished.sid(), sid);
         assert_eq!(unpublished.was_unpublished_for_republish(), for_republish);
     }
+    room.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn speaker_deltas_publish_complete_ordered_membership() {
+    let (room, mut events) = test_room().await;
+    let mut peer = remote_info();
+    peer.tracks.clear();
+    room.inner.handle_participant_update(vec![peer.clone()]);
+    let local = room.local_participant().sid().to_string();
+    let speaker = |sid: &str, level: f32| proto::SpeakerInfo {
+        sid: sid.into(),
+        active: level != 0.0,
+        level,
+        ..Default::default()
+    };
+    for delta in [
+        vec![speaker(&peer.sid, 0.7)],
+        vec![speaker(&local, 0.2)],
+        vec![],
+        vec![speaker(&local, 0.0)],
+    ] {
+        room.inner.handle_speakers_changed(delta);
+    }
+    // A replacement with the same identity does not inherit the old speaker.
+    let mut stale = peer.clone();
+    stale.state = proto::participant_info::State::Disconnected as i32;
+    peer.sid = "PA_new".into();
+    room.inner.handle_participant_update(vec![peer, stale]);
+    room.inner.handle_speakers_changed(vec![speaker("invalid", 0.5), speaker("PA_unknown", 1.0)]);
+    room.inner.handle_speakers_changed(vec![speaker(&local, f32::NAN), speaker("PA_new", 0.2)]);
+    assert_eq!(room.local_participant().audio_level(), 0.0);
+    let mut lists = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        if let RoomEvent::ActiveSpeakersChanged { speakers } = event {
+            lists.push(speakers.iter().map(|p| p.identity().to_string()).collect::<Vec<_>>());
+        }
+    }
+    assert_eq!(
+        lists,
+        [
+            vec!["remote"],
+            vec!["local", "remote"],
+            vec!["local", "remote"],
+            vec!["remote"],
+            vec![],
+            vec!["local", "remote"]
+        ]
+    );
+    room.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn equal_room_updates_are_quiet_but_sid_and_time_still_wake_readers() {
+    use futures_util::FutureExt;
+    let (room, mut events) = test_room().await;
+    let mut update =
+        proto::Room { sid: "RM_one".into(), metadata: "first".into(), ..Default::default() };
+    room.inner.handle_room_update(update.clone());
+    while events.try_recv().is_ok() {}
+    let mut changes = room.changes();
+    assert!(changes.next().await);
+    room.inner.handle_room_update(update.clone());
+    assert!(changes.next().now_or_never().is_none());
+    update.sid = "RM_two".into();
+    room.inner.handle_room_update(update.clone());
+    assert_eq!(changes.next().now_or_never(), Some(true));
+    update.creation_time_ms = 42;
+    room.inner.handle_room_update(update.clone());
+    assert_eq!(changes.next().now_or_never(), Some(true));
+    assert!(events.try_recv().is_err());
+    update.metadata = "second".into();
+    room.inner.handle_room_update(update);
+    assert!(
+        matches!(events.try_recv(), Ok(RoomEvent::RoomMetadataChanged { old_metadata, metadata }) if old_metadata == "first" && metadata == "second")
+    );
+    assert!(
+        matches!(events.try_recv(), Ok(RoomEvent::RoomUpdated { room }) if room.metadata == "second")
+    );
+    room.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn participant_events_keep_their_values_while_reads_coalesce() {
+    use futures_util::FutureExt;
+    let (room, mut events) = test_room().await;
+    let mut peer = remote_info();
+    peer.attributes =
+        HashMap::from([("remove".into(), "old".into()), ("same".into(), "kept".into())]);
+    room.inner.handle_participant_update(vec![peer.clone()]);
+    let remote = Participant::Remote(room.remote_participants().into_values().next().unwrap());
+    let mut changes = remote.changes();
+    assert!(changes.next().await);
+    room.inner.handle_participant_update(vec![peer.clone()]);
+    assert!(changes.next().now_or_never().is_none());
+    while events.try_recv().is_ok() {}
+    peer.name = "B".into();
+    peer.metadata = "meta".into();
+    peer.attributes.remove("remove");
+    peer.attributes.insert("added".into(), "new".into());
+    peer.tracks[0].muted = true;
+    room.inner.handle_participant_update(vec![peer.clone()]);
+    peer.name.clear();
+    peer.tracks[0].muted = false;
+    room.inner.handle_participant_update(vec![peer]);
+    assert!(changes.next().await);
+    assert!(changes.next().now_or_never().is_none());
+    assert_eq!(remote.name(), "");
+    assert!(
+        matches!(events.try_recv(), Ok(RoomEvent::ParticipantNameChanged { name, .. }) if name == "B")
+    );
+    assert!(
+        matches!(events.try_recv(), Ok(RoomEvent::ParticipantMetadataChanged { metadata, .. }) if metadata == "meta")
+    );
+    assert!(
+        matches!(events.try_recv(), Ok(RoomEvent::ParticipantAttributesChanged { changed_attributes, .. })
+        if changed_attributes == HashMap::from([("remove".into(), String::new()), ("added".into(), "new".into())]))
+    );
+    assert!(matches!(events.try_recv(), Ok(RoomEvent::TrackMuted { .. })));
+    assert!(matches!(events.try_recv(), Ok(RoomEvent::ParticipantsUpdated { .. })));
+    assert!(
+        matches!(events.try_recv(), Ok(RoomEvent::ParticipantNameChanged { name, .. }) if name.is_empty())
+    );
+    assert!(matches!(events.try_recv(), Ok(RoomEvent::TrackUnmuted { .. })));
     room.close().await.unwrap();
 }

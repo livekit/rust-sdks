@@ -32,21 +32,15 @@ use crate::{prelude::*, rtc_engine::RtcEngine, track::TrackError};
 
 const ADD_TRACK_TIMEOUT: Duration = Duration::from_secs(5);
 
-type TrackPublishedHandler = Box<dyn Fn(RemoteParticipant, RemoteTrackPublication) + Send>;
-type TrackUnpublishedHandler = Box<dyn Fn(RemoteParticipant, RemoteTrackPublication) + Send>;
 type TrackSubscribedHandler =
     Box<dyn Fn(RemoteParticipant, RemoteTrackPublication, RemoteTrack) + Send>;
 type TrackUnsubscribedHandler =
     Box<dyn Fn(RemoteParticipant, RemoteTrackPublication, RemoteTrack) + Send>;
-type TrackSubscriptionFailedHandler = Box<dyn Fn(RemoteParticipant, TrackSid, TrackError) + Send>;
 
 #[derive(Default)]
 struct RemoteEvents {
-    track_published: Mutex<Option<TrackPublishedHandler>>,
-    track_unpublished: Mutex<Option<TrackUnpublishedHandler>>,
     track_subscribed: Mutex<Option<TrackSubscribedHandler>>,
     track_unsubscribed: Mutex<Option<TrackUnsubscribedHandler>>,
-    track_subscription_failed: Mutex<Option<TrackSubscriptionFailedHandler>>,
 }
 
 struct RemoteInfo {
@@ -58,7 +52,7 @@ struct RemoteInfo {
 
 #[derive(Clone)]
 pub struct RemoteParticipant {
-    inner: Arc<ParticipantInner>,
+    pub(super) inner: Arc<ParticipantInner>,
     remote: Arc<RemoteInfo>,
 }
 
@@ -76,46 +70,18 @@ impl Debug for RemoteParticipant {
 impl RemoteParticipant {
     pub(crate) fn new(
         rtc_engine: Arc<RtcEngine>,
-        kind: ParticipantKind,
-        kind_details: Vec<ParticipantKindDetail>,
-        sid: ParticipantSid,
-        identity: ParticipantIdentity,
-        name: String,
-        state: ParticipantState,
-        metadata: String,
-        attributes: HashMap<String, String>,
-        joined_at: i64,
+        info: super::ParticipantInfo,
+        dispatcher: Arc<super::Dispatcher<RoomEvent>>,
         auto_subscribe: bool,
-        permission: Option<proto::ParticipantPermission>,
-        client_protocol: i32,
-        capabilities: Vec<ClientCapability>,
     ) -> Self {
         Self {
-            inner: super::new_inner(
-                rtc_engine,
-                sid,
-                identity,
-                name,
-                state,
-                metadata,
-                attributes,
-                kind,
-                kind_details,
-                joined_at,
-                permission,
-                client_protocol,
-                capabilities,
-            ),
+            inner: super::new_inner(rtc_engine, info, dispatcher),
             remote: Arc::new(RemoteInfo {
                 events: Default::default(),
                 auto_subscribe,
                 closed: Mutex::new(false),
             }),
         }
-    }
-
-    pub(crate) fn internal_track_publications(&self) -> HashMap<TrackSid, TrackPublication> {
-        self.inner.track_publications.read().clone()
     }
 
     /// Silently unlinks publication callbacks and prevents in-flight updates from restoring them.
@@ -132,16 +98,24 @@ impl RemoteParticipant {
         }
         *closed = true;
 
-        // Removing the last encrypted publication normally emits a participant notification.
-        // A room closing locally must not enqueue that event and retain this participant.
-        self.on_encryption_status_changed(|_, _| {});
-        for (sid, publication) in self.track_publications() {
-            self.remove_publication_inner(&sid);
+        // Drain silently. Ordinary removal emits an encryption event for the final track,
+        // which would retain this participant in an undrained receiver during shutdown.
+        let tracks = std::mem::take(&mut *self.inner.track_publications.write());
+        for publication in tracks.into_values() {
+            publication.on_muted(|_| {});
+            publication.on_unmuted(|_| {});
+            let TrackPublication::Remote(publication) = publication else { continue };
+            Self::detach(&publication);
             if let Some(track) = publication.track() {
                 track.disable();
             }
             publication.set_track(None);
+            TrackPublication::Remote(publication).finish_observation();
         }
+        if self.inner.info.read().is_encrypted {
+            self.inner.info.write().is_encrypted = false;
+        }
+        Participant::Remote(self.clone()).finish_observation();
     }
 
     /// Test-only: returns a probe that reports whether this participant's state has been
@@ -234,15 +208,11 @@ impl RemoteParticipant {
             }
             log::error!("could not find published track with sid: {:?}", sid);
 
-            if let Some(track_subscription_failed) =
-                self.remote.events.track_subscription_failed.lock().as_ref()
-            {
-                track_subscription_failed(
-                    self.clone(),
-                    sid.clone(),
-                    TrackError::TrackNotFound(sid),
-                );
-            }
+            self.inner.dispatcher.dispatch(RoomEvent::TrackSubscriptionFailed {
+                participant: self.clone(),
+                track_sid: sid.clone(),
+                error: TrackError::TrackNotFound(sid),
+            });
         }
     }
 
@@ -263,64 +233,64 @@ impl RemoteParticipant {
                 publication.set_track(None); // This will fire TrackUnsubscribed on the publication
             }
 
-            self.remove_publication_inner(sid);
+            super::remove_publication(&self.inner, &Participant::Remote(self.clone()), sid);
+            Self::detach(&publication);
+            TrackPublication::Remote(publication.clone()).finish_observation();
 
-            if let Some(track_unpublished) = self.remote.events.track_unpublished.lock().as_ref() {
-                track_unpublished(self.clone(), publication);
-            }
+            self.inner
+                .dispatcher
+                .dispatch(RoomEvent::TrackUnpublished { participant: self.clone(), publication });
         }
     }
 
-    pub(crate) fn update_info(&self, info: proto::ParticipantInfo) {
+    pub(crate) fn update_info(&self, mut info: proto::ParticipantInfo) {
+        let tracks = std::mem::take(&mut info.tracks);
+        self.apply_update(Some(info), tracks);
+    }
+
+    /// Initial values are installed at construction. Publish tracks only after the join event.
+    pub(crate) fn apply_update(
+        &self,
+        info: Option<proto::ParticipantInfo>,
+        tracks: Vec<proto::TrackInfo>,
+    ) {
         let closed = self.remote.closed.lock();
         if *closed {
             return;
         }
-        super::update_info(&self.inner, &Participant::Remote(self.clone()), info.clone());
+        if let Some(info) = info {
+            super::update_info(Participant::Remote(self.clone()), info);
+        }
 
         let mut valid_tracks = HashSet::<TrackSid>::new();
-        for track in info.tracks {
+        for track in tracks {
             let track_sid = track.sid.clone().try_into().unwrap();
             if let Some(publication) = self.get_track_publication(&track_sid) {
-                publication.update_info(track.clone());
+                publication.update_info(track);
             } else {
                 let publication =
-                    RemoteTrackPublication::new(track.clone(), None, self.remote.auto_subscribe);
+                    RemoteTrackPublication::new(track, None, self.remote.auto_subscribe);
 
                 self.add_publication_inner(TrackPublication::Remote(publication.clone()));
 
-                // This is a new track, dispatch publish event
-                if let Some(track_published) = self.remote.events.track_published.lock().as_ref() {
-                    track_published(self.clone(), publication);
-                }
+                self.inner
+                    .dispatcher
+                    .dispatch(RoomEvent::TrackPublished { participant: self.clone(), publication });
             }
-
             valid_tracks.insert(track_sid);
         }
 
-        // remove tracks that are no longer valid
-        let tracks = self.inner.track_publications.read().clone();
-        for sid in tracks.keys() {
-            if valid_tracks.contains(sid) {
-                continue;
-            }
-
-            self.unpublish_track_inner(sid);
+        let removed: Vec<_> = self
+            .inner
+            .track_publications
+            .read()
+            .keys()
+            .filter(|sid| !valid_tracks.contains(*sid))
+            .cloned()
+            .collect();
+        for sid in removed {
+            self.unpublish_track_inner(&sid);
         }
-    }
-
-    pub(crate) fn on_track_published(
-        &self,
-        track_published: impl Fn(RemoteParticipant, RemoteTrackPublication) + Send + 'static,
-    ) {
-        *self.remote.events.track_published.lock() = Some(Box::new(track_published));
-    }
-
-    pub(crate) fn on_track_unpublished(
-        &self,
-        track_unpublished: impl Fn(RemoteParticipant, RemoteTrackPublication) + Send + 'static,
-    ) {
-        *self.remote.events.track_unpublished.lock() = Some(Box::new(track_unpublished));
     }
 
     pub(crate) fn on_track_subscribed(
@@ -339,75 +309,6 @@ impl RemoteParticipant {
             + 'static,
     ) {
         *self.remote.events.track_unsubscribed.lock() = Some(Box::new(track_unsubscribed));
-    }
-
-    pub(crate) fn on_track_subscription_failed(
-        &self,
-        track_subscription_failed: impl Fn(RemoteParticipant, TrackSid, TrackError) + Send + 'static,
-    ) {
-        *self.remote.events.track_subscription_failed.lock() =
-            Some(Box::new(track_subscription_failed));
-    }
-
-    pub(crate) fn on_track_muted(
-        &self,
-        handler: impl Fn(Participant, TrackPublication) + Send + 'static,
-    ) {
-        super::on_track_muted(&self.inner, handler)
-    }
-
-    pub(crate) fn on_track_unmuted(
-        &self,
-        handler: impl Fn(Participant, TrackPublication) + Send + 'static,
-    ) {
-        super::on_track_unmuted(&self.inner, handler)
-    }
-
-    pub(crate) fn on_metadata_changed(
-        &self,
-        handler: impl Fn(Participant, String, String) + Send + 'static,
-    ) {
-        super::on_metadata_changed(&self.inner, handler)
-    }
-
-    pub(crate) fn on_name_changed(
-        &self,
-        handler: impl Fn(Participant, String, String) + Send + 'static,
-    ) {
-        super::on_name_changed(&self.inner, handler)
-    }
-
-    pub(crate) fn on_attributes_changed(
-        &self,
-        handler: impl Fn(Participant, HashMap<String, String>) + Send + 'static,
-    ) {
-        super::on_attributes_changed(&self.inner, handler)
-    }
-
-    pub(crate) fn on_permission_changed(
-        &self,
-        handler: impl Fn(Participant, Option<proto::ParticipantPermission>) + Send + 'static,
-    ) {
-        super::on_permission_changed(&self.inner, handler)
-    }
-
-    pub(crate) fn on_encryption_status_changed(
-        &self,
-        handler: impl Fn(Participant, bool) + Send + 'static,
-    ) {
-        super::on_encryption_status_changed(&self.inner, handler);
-    }
-
-    pub(crate) fn set_speaking(&self, speaking: bool) {
-        super::set_speaking(&self.inner, &Participant::Remote(self.clone()), speaking);
-    }
-
-    pub(crate) fn set_audio_level(&self, level: f32) {
-        super::set_audio_level(&self.inner, &Participant::Remote(self.clone()), level);
-    }
-
-    pub(crate) fn set_connection_quality(&self, quality: ConnectionQuality) {
-        super::set_connection_quality(&self.inner, &Participant::Remote(self.clone()), quality);
     }
 
     /// Installs callbacks while the caller holds the publication mutation lock.
@@ -576,22 +477,10 @@ impl RemoteParticipant {
         });
     }
 
-    /// Removes callbacks while the caller holds the publication mutation lock.
-    fn remove_publication_inner(&self, sid: &TrackSid) -> Option<TrackPublication> {
-        let publication =
-            super::remove_publication(&self.inner, &Participant::Remote(self.clone()), sid);
-
-        if let Some(publication) = publication.clone() {
-            let TrackPublication::Remote(publication) = publication else {
-                panic!("expected remote publication");
-            };
-
-            publication.on_subscription_update_needed(|_, _| {});
-            publication.on_subscribed(|_, _| {});
-            publication.on_unsubscribed(|_, _| {});
-        }
-
-        publication
+    fn detach(publication: &RemoteTrackPublication) {
+        publication.on_subscription_update_needed(|_, _| {});
+        publication.on_subscribed(|_, _| {});
+        publication.on_unsubscribed(|_, _| {});
     }
 
     pub fn get_track_publication(&self, sid: &TrackSid) -> Option<RemoteTrackPublication> {
@@ -601,6 +490,10 @@ impl RemoteParticipant {
             }
             unreachable!()
         })
+    }
+
+    pub(crate) fn matches_sid(&self, sid: &ParticipantSid) -> bool {
+        &self.inner.info.read().sid == sid
     }
 
     pub fn sid(&self) -> ParticipantSid {
@@ -684,7 +577,7 @@ impl RemoteParticipant {
     }
 
     pub fn is_encrypted(&self) -> bool {
-        *self.inner.is_encrypted.read()
+        self.inner.info.read().is_encrypted
     }
 
     #[doc(hidden)]

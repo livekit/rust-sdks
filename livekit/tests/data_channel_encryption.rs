@@ -74,9 +74,10 @@ async fn test_data_channel_encryption() -> Result<()> {
     let receive_packets = async move {
         let mut recv_idx = 0;
         while let Some(event) = receiving_event_rx.recv().await {
-            let RoomEvent::DataReceived { payload, .. } = event else {
+            let RoomEvent::DataReceived { payload, encryption_type, .. } = event else {
                 continue;
             };
+            assert_eq!(encryption_type, EncryptionType::Gcm);
             assert!(payload.iter().all(|byte| *byte == recv_idx as u8));
             recv_idx += 1;
             if recv_idx >= ITERATIONS {
@@ -122,7 +123,8 @@ async fn test_data_channel_encryption_follows_set_enabled() -> Result<()> {
     // readable, it would arrive first.
     let received = timeout(Duration::from_secs(5), async {
         while let Some(event) = receiving_event_rx.recv().await {
-            if let RoomEvent::DataReceived { payload, .. } = event {
+            if let RoomEvent::DataReceived { payload, encryption_type, .. } = event {
+                assert_eq!(encryption_type, EncryptionType::None);
                 return Some(payload);
             }
         }

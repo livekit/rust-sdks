@@ -201,6 +201,7 @@ pub enum SessionEvent {
         stream: MediaStream,
         transceiver: RtpTransceiver,
     },
+    StreamStateUpdate(proto::StreamStateUpdate),
     SpeakersChanged {
         speakers: Vec<proto::SpeakerInfo>,
     },
@@ -1558,7 +1559,7 @@ impl SessionInner {
     /// Updates the packet receive state (TTL map) for reliable packets.
     /// Returns `false` if the packet is a duplicate and must be dropped.
     fn update_packet_rx_state(&self, packet: &proto::DataPacket) -> bool {
-        if packet.sequence <= 0 || packet.participant_sid.is_empty() {
+        if packet.sequence == 0 || packet.participant_sid.is_empty() {
             return true;
         };
         let mut rx_state = self.packet_rx_state.lock();
@@ -1698,6 +1699,9 @@ impl SessionInner {
                 let _ = self
                     .emitter
                     .send(SessionEvent::ParticipantUpdate { updates: update.participants });
+            }
+            proto::signal_response::Message::StreamStateUpdate(update) => {
+                let _ = self.emitter.send(SessionEvent::StreamStateUpdate(update));
             }
             proto::signal_response::Message::SpeakersChanged(speaker) => {
                 let _ =

@@ -326,3 +326,57 @@ async fn test_send_text() -> Result<()> {
     timeout(Duration::from_secs(5), async { try_join!(send_text, receive_text) }).await??;
     Ok(())
 }
+
+#[cfg(feature = "__lk-e2e-test")]
+#[tokio::test]
+async fn raw_packet_events_are_optional_and_independent_of_stream_readers() -> Result<()> {
+    for raw in [true, false] {
+        let mut options = RoomOptions::default();
+        if !raw {
+            options.data_stream = options.data_stream.without_raw_packet_events();
+        }
+        let mut rooms =
+            test_rooms_with_options([options.into(), TestRoomOptions::default()]).await?;
+        let (sender, _) = rooms.pop().unwrap();
+        let (_receiver, mut events) = rooms.pop().unwrap();
+        let mut bytes = vec![0; 128 * 1024];
+        StdRng::seed_from_u64(7).fill_bytes(&mut bytes);
+        let send = async {
+            sender
+                .local_participant()
+                .send_bytes(&bytes, SendByteOptions::new_with_topic("raw"))
+                .await?;
+            // The second open follows the first stream's trailer on the same actor.
+            sender
+                .local_participant()
+                .send_text("done", SendTextOptions::new_with_topic("end"))
+                .await?;
+            Ok(())
+        };
+        let receive = async {
+            let (mut headers, mut payload, mut trailers) = (0, 0, 0);
+            let mut read = false;
+            while let Some(event) = events.recv().await {
+                match event {
+                    RoomEvent::StreamHeaderReceived { .. } => headers += 1,
+                    RoomEvent::StreamChunkReceived { chunk, .. } => payload += chunk.content.len(),
+                    RoomEvent::StreamTrailerReceived { .. } => trailers += 1,
+                    RoomEvent::ByteStreamOpened { reader, .. } => {
+                        assert_eq!(reader.take().unwrap().read_all().await?, bytes);
+                        read = true;
+                    }
+                    RoomEvent::TextStreamOpened { .. } => break,
+                    _ => {}
+                }
+            }
+            assert!(read);
+            assert_eq!(
+                (headers, payload, trailers),
+                if raw { (2, bytes.len(), 1) } else { (0, 0, 0) }
+            );
+            Ok(())
+        };
+        timeout(Duration::from_secs(10), async { try_join!(send, receive) }).await??;
+    }
+    Ok(())
+}

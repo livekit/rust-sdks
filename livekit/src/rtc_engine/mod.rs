@@ -191,6 +191,7 @@ pub enum EngineEvent {
     RpcAck {
         request_id: String,
     },
+    StreamStateUpdate(proto::StreamStateUpdate),
     SpeakersChanged {
         speakers: Vec<proto::SpeakerInfo>,
     },
@@ -939,6 +940,9 @@ impl EngineInner {
             }
             SessionEvent::ParticipantUpdate { updates } => {
                 let _ = self.engine_tx.send(EngineEvent::ParticipantUpdate { updates });
+            }
+            SessionEvent::StreamStateUpdate(update) => {
+                let _ = self.engine_tx.send(EngineEvent::StreamStateUpdate(update));
             }
             SessionEvent::SpeakersChanged { speakers } => {
                 let _ = self.engine_tx.send(EngineEvent::SpeakersChanged { speakers });
