@@ -22,7 +22,9 @@
 //!
 //! The end of a span reaches the host logger, so no span ends under the lock. The room holds
 //! back its events instead, and a span that ends before them still ends before an observer sees
-//! them.
+//! them. No event goes out under the lock either: a send can wake a task of the application at
+//! once, on the same thread, and that task can use the room. The room pauses its events before
+//! it takes the lock, and they go out, in order, once it released it.
 
 use parking_lot::Mutex;
 
@@ -163,12 +165,14 @@ mod tests {
 
         /// As `handle_resuming` and `handle_restarting`.
         fn reconnecting(&self) {
+            let paused = self.events.pause();
             let superseded = self.reconnects.begin(|| {
                 if self.update(ConnectionState::Reconnecting) {
                     self.events.dispatch(&"reconnecting");
                 }
             });
             drop(superseded);
+            drop(paused);
         }
 
         /// As `handle_resumed` and `handle_restarted`: the room takes the span that the engine
@@ -182,23 +186,25 @@ mod tests {
         /// As `finish_reconnect`, at the end of `handle_resumed` and of the republish of
         /// `handle_restarted`.
         fn finish(&self, number: u64) {
+            let paused = self.events.pause();
             let finished = self.reconnects.finish(number, || {
-                let paused = self.events.pause();
                 if !self.update(ConnectionState::Connected) {
                     return None;
                 }
                 Self::run(&self.between);
                 self.events.dispatch(&"reconnected");
-                Some(paused)
+                Some(())
             });
-            let Some((span, paused)) = finished else { return };
-            span.ok();
-            Self::run(&self.span_ended);
+            if let Some((span, ())) = finished {
+                span.ok();
+                Self::run(&self.span_ended);
+            }
             drop(paused);
         }
 
         /// As `handle_disconnected`.
         fn disconnect(&self) {
+            let paused = self.events.pause();
             let cut_short = self.reconnects.disconnected(|| {
                 let disconnected = self.update(ConnectionState::Disconnected);
                 if disconnected {
@@ -207,6 +213,7 @@ mod tests {
                 disconnected
             });
             drop(cut_short);
+            drop(paused);
         }
 
         fn state(&self) -> Option<ConnectionState> {
@@ -403,6 +410,92 @@ mod tests {
         }));
         room.finish(number);
         assert_eq!(room.reported(), ["reconnecting", "reconnected", "disconnected"]);
+    }
+
+    /// A task that runs at once when an event wakes it, on the thread that sends the event, as
+    /// some executors poll a task.
+    struct Reacting(Hook);
+
+    impl std::task::Wake for Reacting {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            Room::run(&self.0);
+        }
+    }
+
+    /// Runs `work` on a thread of its own, and fails once it takes longer than five seconds.
+    fn bounded(what: &str, work: impl FnOnce() + Send + 'static) {
+        let (done, returned) = mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            work();
+            let _ = done.send(());
+        });
+        // A thread that panicked drops its sender, and the join below reports the panic.
+        if let Err(mpsc::RecvTimeoutError::Timeout) = returned.recv_timeout(Duration::from_secs(5))
+        {
+            panic!("{what} did not return within five seconds");
+        }
+        thread.join().expect(what);
+    }
+
+    impl Room {
+        /// Has `then` run with the room once the next event that the observer gets wakes it.
+        /// Weakly: the room holds the task, through the receiver that it waits on, until it wakes.
+        fn on_the_next_event(self: &Arc<Self>, then: impl FnOnce(&Room) + Send + 'static) {
+            let room = Arc::downgrade(self);
+            let then: Box<dyn FnOnce() + Send> =
+                Box::new(move || then(&room.upgrade().expect("the room")));
+            let task = Arc::new(Reacting(Mutex::new(Some(then))));
+            let waker = std::task::Waker::from(task);
+            let mut context = std::task::Context::from_waker(&waker);
+            assert!(self.observer.lock().poll_recv(&mut context).is_pending(), "nothing waits");
+        }
+    }
+
+    /// An event can wake a task that changes the room right away, on the thread that sends it:
+    /// the room sends no event under the lock of the reconnects, nor under that of its events.
+    /// What the task reports goes out after the event that woke it.
+    #[test]
+    fn a_task_that_an_event_wakes_can_change_the_room_at_once() {
+        // `Reconnecting` goes out from `begin`, and the task disconnects the room.
+        let room = Arc::new(connected());
+        room.on_the_next_event(|room| room.disconnect());
+        bounded("the reconnect that wakes the task", {
+            let room = room.clone();
+            move || room.reconnecting()
+        });
+        assert_eq!(room.reported(), ["reconnecting", "disconnected"]);
+        assert_eq!(room.state(), Some(ConnectionState::Disconnected));
+
+        // `Reconnected` goes out once the pause of `finish` ends, and the task begins the next
+        // reconnect.
+        let room = Arc::new(connected());
+        room.reconnecting();
+        let number = room.recovered(OpSpan::default());
+        assert_eq!(room.reported(), ["reconnecting"]);
+        room.on_the_next_event(|room| room.reconnecting());
+        bounded("the recovery that wakes the task", {
+            let room = room.clone();
+            move || room.finish(number)
+        });
+        assert_eq!(room.reported(), ["reconnecting", "reconnected", "reconnecting"]);
+        assert_eq!(room.state(), Some(ConnectionState::Reconnecting));
+
+        // `Disconnected` goes out from `disconnected`, and the task handles a late recovery.
+        let room = Arc::new(connected());
+        room.reconnecting();
+        let number = room.recovered(OpSpan::default());
+        assert_eq!(room.reported(), ["reconnecting"]);
+        room.on_the_next_event(move |room| room.finish(number));
+        bounded("the disconnect that wakes the task", {
+            let room = room.clone();
+            move || room.disconnect()
+        });
+        assert_eq!(room.reported(), ["reconnecting", "disconnected"]);
+        assert_eq!(room.state(), Some(ConnectionState::Disconnected));
     }
 
     /// A finished recovery hands its span back still open: the room ends it once the lock is
