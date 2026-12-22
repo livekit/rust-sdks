@@ -14,6 +14,7 @@
 
 #![doc = include_str!("../README.md")]
 
+pub mod observation;
 mod plugin;
 pub mod proto;
 mod room;
