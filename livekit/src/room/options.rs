@@ -506,13 +506,13 @@ pub fn compute_video_encodings(
 
 /// Whether `options` publish VP9 or AV1 as simulcast: one stream per quality, each with a
 /// single spatial layer.
+///
+/// Pre-encoded tracks never do, since their source supplies a single encoded stream.
 pub(crate) fn is_svc_simulcast(options: &TrackPublishOptions) -> bool {
     options.simulcast
         && options.video_codec.is_svc()
-        && options
-            .scalability_mode
-            .as_deref()
-            .is_some_and(|mode| spatial_layers_from_scalability_mode(mode) == 1)
+        && options.video_encoder != VideoEncoderBackend::PreEncoded
+        && options.scalability_mode.as_deref().and_then(parse_spatial_layers) == Some(1)
 }
 
 /// First server version that forwards VP9/AV1 simulcast. Older servers stall when a
@@ -651,16 +651,18 @@ pub fn video_quality_for_rid(rid: &str) -> Option<proto::VideoQuality> {
 }
 
 /// Parse the number of spatial layers from an RTP scalability mode string.
-/// Standard modes start with `L<N>` where `<N>` is the spatial-layer count
-/// (e.g. "L3T3_KEY" -> 3, "L2T3" -> 2, "L1T3" -> 1).
+/// Standard modes start with `L<N>` or `S<N>`, where `<N>` is the spatial-layer count
+/// (e.g. "L3T3_KEY" -> 3, "S2T1" -> 2, "L1T3" -> 1). An unrecognized mode counts as one
+/// layer.
 pub fn spatial_layers_from_scalability_mode(mode: &str) -> u32 {
-    if let Some(rest) = mode.strip_prefix('L') {
-        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-        if let Ok(n) = digits.parse::<u32>() {
-            return n.max(1);
-        }
-    }
-    1
+    parse_spatial_layers(mode).unwrap_or(1)
+}
+
+/// Spatial-layer count of a scalability mode, or `None` if the mode is not recognized.
+fn parse_spatial_layers(mode: &str) -> Option<u32> {
+    let rest = mode.strip_prefix(['L', 'S'])?;
+    let digits = rest.split(|c: char| !c.is_ascii_digit()).next()?;
+    digits.parse().ok().filter(|layers| *layers > 0)
 }
 
 /// A single encoding, or one without a recognized RID, represents the full-quality layer.
@@ -862,7 +864,8 @@ mod tests {
     use super::{
         codec_source_backend, compute_video_encodings, disable_unsupported_svc_simulcast,
         get_default_degradation_preference, is_svc_simulcast, select_video_codec,
-        server_supports_svc_simulcast, DegradationPreference, TrackPublishOptions, VideoCodec,
+        server_supports_svc_simulcast, spatial_layers_from_scalability_mode,
+        video_layers_from_encodings, DegradationPreference, TrackPublishOptions, VideoCodec,
         VideoEncoderBackend, VideoEncoding, VideoPreset,
     };
     use crate::prelude::TrackSource;
@@ -961,6 +964,51 @@ mod tests {
             video_codec: VideoCodec::VP9,
             ..Default::default()
         }));
+    }
+
+    #[test]
+    fn spatial_layers_are_parsed_for_both_mode_prefixes() {
+        for (mode, layers) in
+            [("L1T3", 1), ("L3T3_KEY", 3), ("L2T1h", 2), ("S2T1", 2), ("S3T3h", 3), ("S1T3", 1)]
+        {
+            assert_eq!(spatial_layers_from_scalability_mode(mode), layers, "{mode}");
+        }
+        for mode in ["", "T3", "L", "L0T3", "bogus"] {
+            assert_eq!(spatial_layers_from_scalability_mode(mode), 1, "{mode}");
+        }
+    }
+
+    #[test]
+    fn only_recognized_single_spatial_layer_modes_publish_simulcast() {
+        for mode in ["S2T1", "S3T3", "", "bogus"] {
+            let options = svc_simulcast_options(VideoCodec::VP9, mode);
+            assert!(!is_svc_simulcast(&options), "{mode}");
+            assert_eq!(compute_video_encodings(1280, 720, &options).len(), 1, "{mode}");
+        }
+        assert!(is_svc_simulcast(&svc_simulcast_options(VideoCodec::VP9, "S1T3")));
+    }
+
+    #[test]
+    fn multi_layer_s_mode_is_announced_with_its_spatial_layers() {
+        let options = svc_simulcast_options(VideoCodec::VP9, "S2T1");
+        let encodings = compute_video_encodings(1280, 720, &options);
+        let layers = video_layers_from_encodings(1280, 720, &encodings);
+        let sizes: Vec<_> = layers.iter().map(|layer| (layer.width, layer.height)).collect();
+        assert_eq!(sizes, [(640, 360), (1280, 720)]);
+    }
+
+    #[test]
+    fn pre_encoded_track_keeps_a_single_encoding() {
+        for codec in [VideoCodec::VP9, VideoCodec::AV1] {
+            let options = TrackPublishOptions {
+                video_encoder: VideoEncoderBackend::PreEncoded,
+                ..svc_simulcast_options(codec, "L1T1")
+            };
+            assert!(!is_svc_simulcast(&options));
+            let encodings = compute_video_encodings(1280, 720, &options);
+            assert_eq!(encodings.len(), 1);
+            assert_eq!(encodings[0].scalability_mode.as_deref(), Some("L1T1"));
+        }
     }
 
     #[test]
