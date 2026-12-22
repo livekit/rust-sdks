@@ -76,30 +76,14 @@ pub struct RpcInvocationData {
     pub response_timeout: Duration,
 }
 
-// Core accepts a Rust closure returning a future, not an external reply object.
-// This adapter owns the oneshot sender needed to answer via the event stream;
-// it enforces one response and does not copy or replace core RPC routing.
+/// One reply to an incoming RPC. The event carries the request by value.
 #[derive(uniffi::Object, Debug)]
-pub struct RpcInvocation {
-    method: String,
-    data: RpcInvocationData,
-    reply: Mutex<Option<oneshot::Sender<Result<String, CoreRpcError>>>>,
+pub struct RpcReply {
+    sender: Mutex<Option<oneshot::Sender<Result<String, CoreRpcError>>>>,
 }
-impl PartialEq for RpcInvocation {
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
+
 #[uniffi::export]
-impl RpcInvocation {
-    /// The registered method that this request calls.
-    pub fn method(&self) -> String {
-        self.method.clone()
-    }
-    /// The core request values, with the timeout that the caller supplied.
-    pub fn data(&self) -> RpcInvocationData {
-        self.data.clone()
-    }
+impl RpcReply {
     /// Replies successfully once. Returns false after the deadline, after a previous reply, or
     /// after the room or its events ended.
     pub fn respond(&self, payload: String) -> bool {
@@ -110,15 +94,16 @@ impl RpcInvocation {
         self.complete(Err(error.into()))
     }
 }
-impl RpcInvocation {
+impl RpcReply {
     /// Whether a reply can still reach the handler. Does not take the reply.
     #[cfg(test)]
     pub(super) fn is_answerable(&self) -> bool {
-        self.reply.lock().as_ref().is_some_and(|reply| !reply.is_closed())
+        self.sender.lock().as_ref().is_some_and(|reply| !reply.is_closed())
     }
 
+    /// Take the only sender so concurrent replies cannot both succeed.
     fn complete(&self, value: Result<String, CoreRpcError>) -> bool {
-        self.reply.lock().take().is_some_and(|reply| reply.send(value).is_ok())
+        self.sender.lock().take().is_some_and(|reply| reply.send(value).is_ok())
     }
 }
 
@@ -181,11 +166,10 @@ impl RoomRpc for Room {
                 // Held until the reply: the cap counts the requests that wait for the consumer
                 // and the requests that wait for its reply.
                 let _slot = slots.try_acquire_owned().map_err(|_| busy())?;
-                let (reply, receive) = oneshot::channel();
+                let (sender, receive) = oneshot::channel();
                 let timeout = data.response_timeout;
-                let invocation =
-                    Arc::new(RpcInvocation { method, data, reply: Mutex::new(Some(reply)) });
-                requests.try_send(invocation).map_err(|error| match error {
+                let reply = Arc::new(RpcReply { sender: Mutex::new(Some(sender)) });
+                requests.try_send((method, data, reply)).map_err(|error| match error {
                     TrySendError::Full(_) => busy(),
                     TrySendError::Closed(_) => gone(),
                 })?;
@@ -198,6 +182,8 @@ impl RoomRpc for Room {
                 };
                 match result {
                     Ok(Ok(result)) => result,
+                    // Dropping the event queue also closes replies the app never received.
+                    Ok(Err(_)) if ended.is_cancelled() => Err(gone()),
                     Ok(Err(_)) => Err(CoreRpcError::built_in(
                         RpcErrorCode::ApplicationError,
                         Some("Reply handle released".into()),

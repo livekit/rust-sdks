@@ -175,6 +175,14 @@ after that membership. No struct of this crate wraps the room.
 depend on the Swift v2 SDK or its media adapters, so it does not show full v2
 compatibility.
 
+Live resources cross the boundary as handles. Immutable information travels by value.
+Each reader tracks its own progress. For example, each call to `observe()` starts an
+independent reader, while callers sharing one `RoomEvents` take turns on the same queue.
+
+An incoming RPC illustrates the split. `RpcRequested` carries the method and request data
+by value. Only `RpcReply` is a handle. Call `respond` or `reject` once before the deadline.
+Cancelling the reader disconnects pending callers, including requests still in the queue.
+
 ### Names
 
 The room bindings use plain names with no prefix. A core type keeps its core name: `Room`,

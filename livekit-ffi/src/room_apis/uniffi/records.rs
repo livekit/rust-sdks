@@ -308,7 +308,9 @@ pub use permissions::ParticipantPermission;
 pub enum RoomEvent {
     /// An incoming RPC awaiting a reply before its deadline.
     RpcRequested {
-        invocation: std::sync::Arc<super::RpcInvocation>,
+        method: String,
+        data: super::RpcInvocationData,
+        reply: std::sync::Arc<super::RpcReply>,
     },
     /// A byte reader owned by the connected core room.
     ByteStreamOpened {
