@@ -18,14 +18,20 @@ use {
     common::{test_engine, test_engine_with_options, TestEnvironment},
     libwebrtc::{native::create_random_uuid, peer_connection_factory::IceTransportsType},
     livekit::{
-        rtc_engine::{EngineEvent, EngineOptions, SimulateScenario},
+        rtc_engine::{EngineEvent, EngineOptions, RtcEngine, SimulateScenario},
         DisconnectReason, Room, RoomOptions,
     },
     livekit_api::services::room::RoomClient,
     livekit_telemetry::{Span, SpanName},
     livekit_token::{AccessToken, VideoGrants},
-    std::{sync::Arc, time::Duration},
-    tokio::time::{self, timeout},
+    std::{
+        sync::Arc,
+        time::{Duration, Instant},
+    },
+    tokio::{
+        sync::mpsc::UnboundedReceiver,
+        time::{self, timeout},
+    },
 };
 
 mod common;
@@ -118,6 +124,41 @@ fn checkpoints(span: &Span) -> Vec<String> {
     steps.split(", ").filter_map(|step| Some(step.split_once(" +")?.0.to_owned())).collect()
 }
 
+/// No restart of these tests takes longer, the trigger included.
+#[cfg(feature = "__lk-e2e-test")]
+const RESTART_DEADLINE: Duration = Duration::from_secs(30);
+
+/// Starts a full reconnect of `engine` and answers the engine at each stage of the restart, until
+/// it restarted, all within [`RESTART_DEADLINE`]. The trigger runs next to the answers: it waits
+/// for the reconnect lock, which a reconnect that already began holds until it got its answers.
+#[cfg(feature = "__lk-e2e-test")]
+async fn restart(engine: &RtcEngine, events: &mut UnboundedReceiver<EngineEvent>) -> Result<()> {
+    let trigger = async {
+        engine
+            .simulate_scenario(SimulateScenario::FullReconnect)
+            .await
+            .map_err(|e| anyhow!("simulate_scenario failed: {e:?}"))
+    };
+    let restarted = async {
+        loop {
+            match events.recv().await.context("the engine stopped before it restarted")? {
+                EngineEvent::Restarting(tx) | EngineEvent::SignalRestarted { tx, .. } => {
+                    let _ = tx.send(());
+                }
+                EngineEvent::Restarted(tx) => {
+                    let _ = tx.send(());
+                    return Ok(());
+                }
+                EngineEvent::Disconnected { reason } => bail!("no restart: {reason:?}"),
+                _ => {}
+            }
+        }
+    };
+    timeout(RESTART_DEADLINE, async { tokio::try_join!(trigger, restarted).map(|_| ()) })
+        .await
+        .map_err(|_| anyhow!("the engine did not restart within {RESTART_DEADLINE:?}"))?
+}
+
 /// A connect span that the caller of the engine sets reports the initial join through the
 /// public connect. A full reconnect then opens a new signal connection, which stamps nothing
 /// more on the span and holds no reference to it.
@@ -135,34 +176,58 @@ async fn test_caller_connect_span_reports_only_the_initial_join() -> Result<()> 
     assert_eq!(checkpoints(&span), ["ws_open", "signal", "join_recv"]);
     assert_eq!(Arc::strong_count(&span), 1, "the engine keeps the span after the join");
 
-    engine
-        .simulate_scenario(SimulateScenario::FullReconnect)
-        .await
-        .map_err(|e| anyhow!("simulate_scenario failed: {e:?}"))?;
-    // The engine waits for the answer of its owner at each stage of a restart.
-    let restarted = async {
-        loop {
-            match events.recv().await.context("the engine stopped before it restarted")? {
-                EngineEvent::Restarting(tx) | EngineEvent::SignalRestarted { tx, .. } => {
-                    let _ = tx.send(());
-                }
-                EngineEvent::Restarted(tx) => {
-                    let _ = tx.send(());
-                    return Ok(());
-                }
-                EngineEvent::Disconnected { reason } => bail!("no restart: {reason:?}"),
-                _ => {}
-            }
-        }
-    };
-    timeout(Duration::from_secs(30), restarted)
-        .await
-        .map_err(|_| anyhow!("the engine did not restart within 30 seconds"))??;
+    restart(&engine, &mut events).await?;
     assert_eq!(checkpoints(&span), ["ws_open", "signal", "join_recv"], "the restart stamped");
     assert_eq!(Arc::strong_count(&span), 1, "the restart keeps the span");
 
     timeout(Duration::from_secs(10), engine.close(DisconnectReason::ClientInitiated))
         .await
         .map_err(|_| anyhow!("the close did not return within 10 seconds"))?;
+    Ok(())
+}
+
+/// A full reconnect waits for the answer to `Restarting`, and holds the reconnect lock. A restart
+/// that the tests start meanwhile waits for that lock in its trigger, and still ends within its
+/// deadline: it answers each stage of the reconnect while its trigger waits. Once the engine is
+/// closed, a restart fails at once instead of waiting for an event that never comes.
+#[cfg(feature = "__lk-e2e-test")]
+#[test_log::test(tokio::test)]
+async fn test_a_restart_answers_the_reconnect_that_holds_its_trigger() -> Result<()> {
+    let (engine, mut events) =
+        timeout(Duration::from_secs(30), test_engine_with_options(EngineOptions::default()))
+            .await??;
+    timeout(Duration::from_secs(10), engine.simulate_scenario(SimulateScenario::FullReconnect))
+        .await
+        .map_err(|_| anyhow!("the first trigger did not return"))?
+        .map_err(|e| anyhow!("simulate_scenario failed: {e:?}"))?;
+    let held = timeout(Duration::from_secs(10), async {
+        loop {
+            match events.recv().await.context("the engine stopped before it restarted")? {
+                EngineEvent::Restarting(tx) => return Ok(tx),
+                EngineEvent::Disconnected { reason } => bail!("no restart: {reason:?}"),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .map_err(|_| anyhow!("no Restarting within 10 seconds"))??;
+
+    let began = Instant::now();
+    let answer = async {
+        // The trigger of the restart below waits for the lock that this reconnect holds.
+        time::sleep(Duration::from_millis(200)).await;
+        let _ = held.send(());
+    };
+    let (restarted, ()) = tokio::join!(restart(&engine, &mut events), answer);
+    restarted?;
+    assert!(began.elapsed() < RESTART_DEADLINE, "took {:?}", began.elapsed());
+
+    timeout(Duration::from_secs(10), engine.close(DisconnectReason::ClientInitiated))
+        .await
+        .map_err(|_| anyhow!("the close did not return within 10 seconds"))?;
+    let began = Instant::now();
+    let failed = restart(&engine, &mut events).await;
+    assert!(failed.is_err(), "a closed engine restarted");
+    assert!(began.elapsed() < Duration::from_secs(10), "took {:?}", began.elapsed());
     Ok(())
 }
