@@ -43,6 +43,12 @@ record emitted inside a room's span is filed under that room's scope; anything e
 a scope — device state, pre-room errors, self-telemetry — belongs to the pipeline's own process
 scope. Scopes are not ended: a room's last record is simply its last.
 
+The pipeline is process-wide, but a process with no active Room reports only failures. A Room is
+**active** from the start of its first `lk.connect` span until its `lk.room.disconnected`, or
+until that connect ends without a server. With no active Room the pipeline still accepts
+`lk.device.capture.failed`, pre-room errors and self-telemetry, and it still uploads what is
+queued or cached. It emits no device state event (see [Device state events](#device-state-events)).
+
 ### Destination and credentials
 
 The platform passes exactly two things per room, through `Scope::set_server(url, token)`: the
@@ -153,12 +159,31 @@ cadence: appended to the next upload whenever a loss, a failure, a refusal, a ca
 platforms: all
 ```
 
+### Device state events
+
+The device state events are `lk.device.thermal.changed`, `lk.device.low_power.changed`,
+`lk.device.app_state.changed`, `lk.device.memory.changed`, `lk.device.network.changed`,
+`lk.device.battery.changed`, `lk.device.audio_route.changed` and `lk.device.audio.interruption`.
+`lk.device.capture.failed` is not one of them: it is emitted on every failure, with or without a
+Room, because eager device initialization and permission prompts happen before a connect.
+
+- The host reports device state for the life of the process (`set_device_state`). The core always
+  keeps the latest state: the cadence factors and the flush on background need it.
+- The core emits a device state event only while at least one Room is active. A change with no
+  active Room updates the latest state and emits nothing. It is not queued for later.
+- **Initial value:** when a Room becomes active and no other Room is active, the core emits the
+  latest state once, one event per state it has a reading for (`lk.device.battery.changed`
+  included; the audio events have no state and are never part of it). A connect attempt that
+  never reaches a server therefore has its device context.
+- The events stay in the process scope. Their routing does not change (see
+  [Destination and credentials](#destination-and-credentials)).
+
 ```yaml
 event: lk.device.thermal.changed
 area: device
 attributes:
   lk.device.thermal.state: enum(nominal | fair | serious | critical)
-cadence: on change (+ initial value on the first `set_device_state`); `unknown` (no thermal
+cadence: on change (+ initial value); `unknown` (no thermal
          source on the platform, the default) is no reading: no event, no stretch
 platforms: ios, macos, android — optional elsewhere
 ```
@@ -178,7 +203,8 @@ event: lk.device.app_state.changed
 area: device
 attributes:
   lk.device.app_state: enum(foreground | background)
-cadence: on change (+ initial value); entering background also forces a flush
+cadence: on change (+ initial value); entering background also forces a flush, with or without
+         an active Room
 platforms: all
 ```
 
@@ -211,7 +237,7 @@ attributes:
   lk.device.battery.level: int      # percent, 0–100
   lk.device.battery.charging: bool
 cadence: on charging change and when the level crosses 20 % or 10 % unplugged — never per
-         percent; silent where the level is unknown (desktops, tvOS)
+         percent (+ initial value); silent where the level is unknown (desktops, tvOS)
 platforms: ios, android — optional elsewhere
 ```
 
@@ -241,7 +267,7 @@ severity: warn
 attributes:
   lk.device.capture.device: enum(camera | microphone | screen_share)
   lk.device.capture.reason: enum(permission_denied | not_found | in_use | disconnected | other)   # the getUserMedia failure taxonomy
-cadence: on failure
+cadence: on failure, with or without an active Room (process scope)
 platforms: all — ios: authorization status, capture interruptions; android: permission checks, camera callbacks; web: DOMException names
 ```
 
@@ -298,7 +324,8 @@ platforms: all
 `flush_interval × factor` and `stats_window × factor`, capped at 4× (60 s → 4 min at the default
 cadence: one export and one RTC window per minute, conservative for the collector's shared
 per-project quota). Factors multiply; a change applies at the next tick, and a *shorter* period
-applies at once (pressure relieved → no waiting out a stretched period).
+applies at once (pressure relieved → no waiting out a stretched period). The factors follow the
+latest device state, with or without an active Room.
 
 | Condition | factor | source |
 |---|---|---|
