@@ -182,3 +182,73 @@ async fn reconnect_claim_respects_explicit_unpublish() {
     }
     room.close().await.unwrap();
 }
+
+/// A task that runs on the thread that sends the event that wakes it, as some executors run a
+/// task. At each wake once the room is disconnected, it reads how the span ended that the engine
+/// handed over.
+#[cfg(feature = "telemetry")]
+struct AtDisconnect {
+    room: std::sync::Weak<RoomSession>,
+    handed: Arc<livekit_telemetry::Span>,
+    outcomes: Mutex<Vec<Option<livekit_telemetry::SpanOutcome>>>,
+    woken: tokio::sync::Notify,
+}
+
+#[cfg(feature = "telemetry")]
+impl std::task::Wake for AtDisconnect {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        let room = self.room.upgrade();
+        if room.is_some_and(|room| room.disconnected.load(Ordering::Relaxed)) {
+            self.outcomes.lock().push(self.handed.outcome());
+        }
+        self.woken.notify_one();
+    }
+}
+
+/// The engine handed over the span of the reconnect that it recovered from, and the room
+/// disconnects before it takes that span. The span ends `cancelled` before a task that the
+/// disconnect wakes runs.
+#[cfg(feature = "telemetry")]
+#[tokio::test]
+async fn a_disconnect_ends_a_handed_over_reconnect_before_it_wakes_a_task() {
+    use livekit_telemetry::{ReconnectReason, SpanName, SpanOutcome};
+    use std::task::{Context, Poll, Waker};
+
+    let (room, mut events) = test_room().await;
+    // As the engine does right before it sends `Restarted`, which the room never handles here.
+    let (span, handed) = OpSpan::detached(SpanName::Reconnect { reason: ReconnectReason::Debug });
+    room.inner.telemetry.recovering(span);
+    let task = Arc::new(AtDisconnect {
+        room: Arc::downgrade(&room.inner),
+        handed: handed.clone(),
+        outcomes: Mutex::default(),
+        woken: tokio::sync::Notify::new(),
+    });
+    let waker = Waker::from(task.clone());
+    let mut waits = || events.poll_recv(&mut Context::from_waker(&waker));
+    // Waits before the close begins.
+    while let Poll::Ready(Some(_)) = waits() {}
+    let watching = async {
+        loop {
+            match waits() {
+                Poll::Ready(Some(RoomEvent::Disconnected { .. }) | None) => return,
+                Poll::Ready(Some(_)) => {}
+                Poll::Pending => task.woken.notified().await,
+            }
+        }
+    };
+    let (closed, ()) = tokio::join!(room.close(), watching);
+    closed.unwrap();
+
+    let outcomes = task.outcomes.lock().clone();
+    assert!(!outcomes.is_empty(), "no event of the disconnect woke the task");
+    assert!(
+        outcomes.iter().all(|outcome| *outcome == Some(SpanOutcome::Cancelled)),
+        "the disconnect woke the task before the handed-over span ended: {outcomes:?}"
+    );
+    assert_eq!(handed.outcome(), Some(SpanOutcome::Cancelled));
+}

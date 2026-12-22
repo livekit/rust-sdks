@@ -2376,10 +2376,11 @@ impl RoomSession {
         });
         let Some(cut_short) = cut_short else { return };
         // The reconnect that the disconnect cut short ends before an observer sees the
-        // disconnect, and before the telemetry of the room reports it.
+        // disconnect, and before the telemetry of the room reports it. So does one that the
+        // engine handed over and the room did not take yet.
         drop(cut_short);
-        drop(paused);
         self.telemetry.disconnected(reason);
+        drop(paused);
         log::info!(
             "Disconnected from room \"{}\" with reason: {:?}",
             self.info.read().name,
