@@ -51,6 +51,7 @@ use crate::{
     room::{
         e2ee::manager::E2eeManager,
         participant::{configure_sender, prepare_publish},
+        telemetry::OpSpan,
         DisconnectReason,
     },
     rtc_engine::{
@@ -568,6 +569,7 @@ impl RtcSession {
         options: EngineOptions,
         e2ee_manager: Option<E2eeManager>,
         publish_tracks: &[(LocalTrack, TrackPublishOptions)],
+        connect_span: &OpSpan,
     ) -> EngineResult<(
         Self,
         proto::JoinResponse,
@@ -596,6 +598,9 @@ impl RtcSession {
         } else {
             None
         };
+        if early_publisher.is_some() {
+            connect_span.early_pc_created();
+        }
 
         // A token of this session's own, cancelled by `close`: the engine reuses its options for
         // the next session of a full reconnect. It replaces any configured token, because a
@@ -692,6 +697,7 @@ impl RtcSession {
                 false,
             ))
         };
+        connect_span.pc_created();
 
         // Forward events received inside the signaling thread to our rtc channel
         rtc_events::forward_pc_events(&mut publisher_pc, rtc_emitter.clone());
@@ -3328,6 +3334,7 @@ mod tests {
                 Default::default(),
                 None,
                 &[],
+                &Default::default(),
             )
             .await
             .unwrap();

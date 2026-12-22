@@ -36,7 +36,10 @@ use crate::{
     id::ParticipantSid,
     options::TrackPublishOptions,
     prelude::LocalTrack,
-    room::DisconnectReason,
+    room::{
+        telemetry::{OpSpan, RoomTelemetry},
+        DisconnectReason,
+    },
     rtc_engine::{
         lk_runtime::LkRuntime,
         rtc_session::{RtcSession, SessionEvent, SessionEvents},
@@ -321,6 +324,7 @@ struct EngineInner {
     lk_runtime: Arc<LkRuntime>,
     engine_tx: EngineEmitter,
     options: EngineOptions,
+    telemetry: RoomTelemetry,
 
     close_notifier: Arc<Notify>,
     running_handle: RwLock<EngineHandle>,
@@ -384,8 +388,46 @@ impl RtcEngine {
         EngineEvents,
         Vec<(String, oneshot::Receiver<EngineResult<proto::TrackInfo>>)>,
     )> {
-        let (inner, join_response, engine_events, pre_publish_receivers) =
-            EngineInner::connect(url, token, options, e2ee_manager, publish_tracks).await?;
+        Self::connect_with_telemetry(
+            url,
+            token,
+            options,
+            e2ee_manager,
+            publish_tracks,
+            &RoomTelemetry::default(),
+            &mut OpSpan::default(),
+        )
+        .await
+    }
+
+    /// [`connect`](Self::connect) for a room that reports to telemetry: the engine keeps
+    /// `telemetry` for its reconnects and stamps the checkpoints of `connect_span`. A join that
+    /// is retried ends that span, and the next attempt gets a span of its own: `connect_span`
+    /// is then the span of the last attempt.
+    pub(crate) async fn connect_with_telemetry(
+        url: &str,
+        token: &str,
+        options: EngineOptions,
+        e2ee_manager: Option<E2eeManager>,
+        publish_tracks: &[(LocalTrack, TrackPublishOptions)],
+        telemetry: &RoomTelemetry,
+        connect_span: &mut OpSpan,
+    ) -> EngineResult<(
+        Self,
+        proto::JoinResponse,
+        EngineEvents,
+        Vec<(String, oneshot::Receiver<EngineResult<proto::TrackInfo>>)>,
+    )> {
+        let (inner, join_response, engine_events, pre_publish_receivers) = EngineInner::connect(
+            url,
+            token,
+            options,
+            e2ee_manager,
+            publish_tracks,
+            telemetry,
+            connect_span,
+        )
+        .await?;
         Ok((Self { inner }, join_response, engine_events, pre_publish_receivers))
     }
 
@@ -612,6 +654,8 @@ impl EngineInner {
         options: EngineOptions,
         e2ee_manager: Option<E2eeManager>,
         publish_tracks: &[(LocalTrack, TrackPublishOptions)],
+        telemetry: &RoomTelemetry,
+        connect_span: &mut OpSpan,
     ) -> EngineResult<(
         Arc<Self>,
         proto::JoinResponse,
@@ -621,103 +665,114 @@ impl EngineInner {
         let lk_runtime = LkRuntime::instance();
         let max_retries = options.join_retries;
 
+        // Each attempt owns its span, and hands it back with its result.
         let try_connect = {
-            move || {
+            move |connect_span: OpSpan| {
                 let options = options.clone();
                 let lk_runtime = lk_runtime.clone();
                 let e2ee_manager = e2ee_manager.clone();
                 async move {
-                    let (session, join_response, session_events, pre_publish_receivers) =
-                        RtcSession::connect(
-                            url,
-                            token,
-                            options.clone(),
-                            e2ee_manager,
-                            publish_tracks,
-                        )
-                        .await?;
-                    if let Err(err) = session.wait_pc_connection().await {
-                        session.close(DisconnectReason::JoinFailure).await;
-                        for (track, _) in publish_tracks {
-                            track.set_transceiver(None);
+                    let result = async {
+                        let (session, join_response, session_events, pre_publish_receivers) =
+                            RtcSession::connect(
+                                url,
+                                token,
+                                options.clone(),
+                                e2ee_manager,
+                                publish_tracks,
+                                &connect_span,
+                            )
+                            .await?;
+                        if let Err(err) = session.wait_pc_connection().await {
+                            session.close(DisconnectReason::JoinFailure).await;
+                            for (track, _) in publish_tracks {
+                                track.set_transceiver(None);
+                            }
+                            return Err(err);
                         }
-                        return Err(err);
+                        connect_span.pc_connected();
+
+                        let session = Arc::new(session);
+                        let (engine_tx, engine_rx) = mpsc::unbounded_channel();
+                        let inner = Arc::new(Self {
+                            lk_runtime,
+                            engine_tx,
+                            close_notifier: Arc::new(Notify::new()),
+                            join_session: Arc::downgrade(&session),
+                            running_handle: RwLock::new(EngineHandle {
+                                session,
+                                closed: false,
+                                reconnecting: false,
+                                can_reconnect: true,
+                                full_reconnect: false,
+                                reconnect_reason: DisconnectReason::UnknownReason,
+                                reported_reconnect_reason: proto::ReconnectReason::RrUnknown,
+                                signal_reopened: false,
+                                replaced_signal_closes: 0,
+                                engine_task: None,
+                            }),
+                            options,
+                            telemetry: telemetry.clone(),
+                            reconnecting_lock: AsyncRwLock::default(),
+                            retry_now_notify: Arc::new(Notify::new()),
+                            #[cfg(feature = "__lk-e2e-test")]
+                            fail_resume_attempts: std::sync::atomic::AtomicU32::new(0),
+                            #[cfg(feature = "__lk-e2e-test")]
+                            fail_transport_during_next_resume: std::sync::atomic::AtomicBool::new(
+                                false,
+                            ),
+                            #[cfg(feature = "__lk-e2e-test")]
+                            held_signal_closes: parking_lot::Mutex::new(None),
+                        });
+
+                        // Start initial tasks
+                        let (close_tx, close_rx) = oneshot::channel();
+                        let session_task = tokio::spawn(Self::engine_task(
+                            Arc::downgrade(&inner),
+                            session_events,
+                            close_rx,
+                        ));
+                        inner.running_handle.write().engine_task = Some((session_task, close_tx));
+
+                        Ok((inner, join_response, engine_rx, pre_publish_receivers))
                     }
-
-                    let session = Arc::new(session);
-                    let (engine_tx, engine_rx) = mpsc::unbounded_channel();
-                    let inner = Arc::new(Self {
-                        lk_runtime,
-                        engine_tx,
-                        close_notifier: Arc::new(Notify::new()),
-                        join_session: Arc::downgrade(&session),
-                        running_handle: RwLock::new(EngineHandle {
-                            session,
-                            closed: false,
-                            reconnecting: false,
-                            can_reconnect: true,
-                            full_reconnect: false,
-                            reconnect_reason: DisconnectReason::UnknownReason,
-                            reported_reconnect_reason: proto::ReconnectReason::RrUnknown,
-                            signal_reopened: false,
-                            replaced_signal_closes: 0,
-                            engine_task: None,
-                        }),
-                        options,
-                        reconnecting_lock: AsyncRwLock::default(),
-                        retry_now_notify: Arc::new(Notify::new()),
-                        #[cfg(feature = "__lk-e2e-test")]
-                        fail_resume_attempts: std::sync::atomic::AtomicU32::new(0),
-                        #[cfg(feature = "__lk-e2e-test")]
-                        fail_transport_during_next_resume: std::sync::atomic::AtomicBool::new(
-                            false,
-                        ),
-                        #[cfg(feature = "__lk-e2e-test")]
-                        held_signal_closes: parking_lot::Mutex::new(None),
-                    });
-
-                    // Start initial tasks
-                    let (close_tx, close_rx) = oneshot::channel();
-                    let session_task = tokio::spawn(Self::engine_task(
-                        Arc::downgrade(&inner),
-                        session_events,
-                        close_rx,
-                    ));
-                    inner.running_handle.write().engine_task = Some((session_task, close_tx));
-
-                    Ok((inner, join_response, engine_rx, pre_publish_receivers))
+                    .await;
+                    (connect_span, result)
                 }
             }
         };
 
-        let mut last_error = None;
-        for i in 0..(max_retries + 1) {
-            match try_connect().await {
-                Ok(res) => return Ok(res),
-                Err(e) => {
-                    // A validated auth failure (401/403) will not succeed on
-                    // retry with the same token — surface it immediately instead
-                    // of burning the remaining join attempts. Same classification
-                    // as the reconnect loop (see `auth_failure_reason`).
-                    if auth_failure_reason(&e).is_some() {
-                        log::warn!("authentication rejected during connect ({e}); not retrying");
-                        return Err(e);
-                    }
-                    let attempt_i = i + 1;
-                    if i < max_retries {
-                        log::warn!(
-                            "failed to connect: {:?}, retrying... ({}/{})",
-                            e,
-                            attempt_i,
-                            max_retries
-                        );
-                    }
-                    last_error = Some(e)
+        let mut span = std::mem::take(connect_span);
+        let mut attempt = 1;
+        loop {
+            let (tried, result) = try_connect(span).await;
+            let e = match result {
+                Ok(res) => {
+                    *connect_span = tried;
+                    return Ok(res);
                 }
+                Err(e) => e,
+            };
+            // A validated auth failure (401/403) will not succeed on
+            // retry with the same token — surface it immediately instead
+            // of burning the remaining join attempts. Same classification
+            // as the reconnect loop (see `auth_failure_reason`).
+            let auth_failed = auth_failure_reason(&e).is_some();
+            if auth_failed {
+                log::warn!("authentication rejected during connect ({e}); not retrying");
             }
+            if auth_failed || attempt > max_retries {
+                // The room ends the span of the last attempt with the error it returns.
+                *connect_span = tried;
+                return Err(e);
+            }
+            log::warn!("failed to connect: {:?}, retrying... ({}/{})", e, attempt, max_retries);
+            // The next attempt is an `lk.connect` span of its own, with the next number.
+            tried.retried(&e);
+            attempt += 1;
+            span = telemetry.connect_span();
+            span.join_attempt(attempt);
         }
-
-        Err(last_error.unwrap())
     }
 
     /// Forwards session events to the engine for as long as the engine is alive.
@@ -1140,39 +1195,42 @@ impl EngineInner {
                 let close_notifier = inner.close_notifier.clone();
                 let close_receiver = close_notifier.notified();
                 tokio::pin!(close_receiver);
+                // Ends `cancelled` if the close below wins. A recovery hands it to the room.
+                let mut span = inner.telemetry.reconnect_span(reported_reconnect_reason);
 
-                tokio::select! {
-                    _ = &mut close_receiver => {
-                        // The engine was closed; abandon the reconnect attempt.
-                        // Clear `reconnecting` (the success/failure path below does
-                        // this after the select; this branch returns early so it
-                        // must do so itself) to avoid leaving a closed engine stuck
-                        // with reconnecting = true.
-                        log::debug!("reconnection cancelled");
-                        inner.running_handle.write().reconnecting = false;
-                        return;
+                let res = tokio::select! {
+                    _ = &mut close_receiver => None,
+                    res = inner.reconnect_task(&mut span) => Some(res),
+                };
+                let Some(res) = res else {
+                    // The engine was closed; abandon the reconnect attempt.
+                    // Clear `reconnecting` (the success/failure path below does
+                    // this after the select; this branch returns early so it
+                    // must do so itself) to avoid leaving a closed engine stuck
+                    // with reconnecting = true.
+                    log::debug!("reconnection cancelled");
+                    inner.running_handle.write().reconnecting = false;
+                    return;
+                };
+                if let Err(err) = &res {
+                    span.fail(err);
+                    log::error!("failed to reconnect to the livekit room");
+                    // The loop may already have closed the engine with an
+                    // accurate reason (e.g. a server Disconnect hit
+                    // mid-attempt). Only close here for the paths that
+                    // didn't — chiefly attempt exhaustion — and do so with
+                    // the cause that started this episode rather than a
+                    // generic UnknownReason, avoiding a duplicate
+                    // Disconnected event with a stale reason.
+                    let (already_closed, reason) = {
+                        let handle = inner.running_handle.read();
+                        (handle.closed, handle.reconnect_reason)
+                    };
+                    if !already_closed {
+                        inner.close(reason).await;
                     }
-                    res = inner.reconnect_task() => {
-                        if res.is_err() {
-                            log::error!("failed to reconnect to the livekit room");
-                            // The loop may already have closed the engine with an
-                            // accurate reason (e.g. a server Disconnect hit
-                            // mid-attempt). Only close here for the paths that
-                            // didn't — chiefly attempt exhaustion — and do so with
-                            // the cause that started this episode rather than a
-                            // generic UnknownReason, avoiding a duplicate
-                            // Disconnected event with a stale reason.
-                            let (already_closed, reason) = {
-                                let handle = inner.running_handle.read();
-                                (handle.closed, handle.reconnect_reason)
-                            };
-                            if !already_closed {
-                                inner.close(reason).await;
-                            }
-                        } else {
-                            log::info!("RtcEngine successfully recovered")
-                        }
-                    }
+                } else {
+                    log::info!("RtcEngine successfully recovered")
                 }
 
                 let mut running_handle = inner.running_handle.write();
@@ -1185,8 +1243,9 @@ impl EngineInner {
 
     /// Runned every time the PeerConnection or the SignalClient is closed
     /// We first try to resume the connection, if it fails, we start a full reconnect.
+    /// A recovery hands `span` to the room, which ends it once it reports itself connected.
     /// NOTE: The reconnect_task must be canncellation safe
-    async fn reconnect_task(self: &Arc<Self>) -> EngineResult<()> {
+    async fn reconnect_task(self: &Arc<Self>, span: &mut OpSpan) -> EngineResult<()> {
         // Get the latest connection info from the signal_client (including the refreshed token
         // because the initial join token may have expired)
         let (url, project_url, token, e2ee_manager) = {
@@ -1238,6 +1297,7 @@ impl EngineInner {
                 break;
             }
 
+            span.reconnect_attempt(i, full_reconnect);
             if full_reconnect {
                 if !restarting_emitted {
                     restarting_emitted = true;
@@ -1257,6 +1317,8 @@ impl EngineInner {
                     .await
                 {
                     Ok(()) => {
+                        // Handed over first: the room can be connected before `rx` answers.
+                        self.telemetry.recovering(std::mem::take(span));
                         let (tx, rx) = oneshot::channel();
                         let _ = self.engine_tx.send(EngineEvent::Restarted(tx));
                         let _ = rx.await;
@@ -1296,6 +1358,7 @@ impl EngineInner {
                 self.running_handle.write().signal_reopened = false;
                 match self.try_resume_connection().await {
                     Ok(()) => {
+                        self.telemetry.recovering(std::mem::take(span));
                         let (tx, rx) = oneshot::channel();
                         let _ = self.engine_tx.send(EngineEvent::Resumed(tx));
                         let _ = rx.await;
@@ -1380,7 +1443,7 @@ impl EngineInner {
 
         // Join-time tracks are not replayed: the room republishes its local tracks after a restart.
         let (new_session, join_response, session_events, _) =
-            RtcSession::connect(url, token, options, e2ee_manager, &[]).await?;
+            RtcSession::connect(url, token, options, e2ee_manager, &[], &OpSpan::default()).await?;
 
         // On SignalRestarted, the room will try to unpublish the local tracks
         // NOTE: Doing operations that use rtc_session will not use the new one

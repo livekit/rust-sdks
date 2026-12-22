@@ -93,9 +93,11 @@ pub(crate) fn native_http_client() -> Arc<dyn HttpClient> {
     default_transport()
 }
 
-/// An opt-in view over the shared transport; no back-reference to the view is retained.
+/// An opt-in view with a transport of its own, so its connections serve no other caller. Hyper
+/// runs a connection on the runtime that opened it: a connection shared with a runtime that
+/// nobody drives any more would hold a request of the view until that runtime runs again.
 struct LimitedNativeClient {
-    transport: Arc<NativeTransport>,
+    transport: NativeTransport,
     limit: u64,
 }
 
@@ -113,7 +115,7 @@ impl HttpClient for LimitedNativeClient {
 }
 
 pub(crate) fn native_http_client_with_response_limit(limit: u64) -> Arc<dyn HttpClient> {
-    Arc::new(LimitedNativeClient { transport: default_transport(), limit })
+    Arc::new(LimitedNativeClient { transport: NativeTransport::new(), limit })
 }
 
 #[async_trait::async_trait]

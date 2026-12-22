@@ -29,6 +29,10 @@ native-tls-vendored = ["livekit-signaling/native-tls-vendored"]
 rustls-tls-native-roots = ["livekit-signaling/rustls-tls-native-roots"]
 rustls-tls-webpki-roots = ["livekit-signaling/rustls-tls-webpki-roots"]
 __rustls-tls = ["livekit-signaling/__rustls-tls"]
+
+# Client telemetry for LiveKit Cloud. The feature compiles the reporting into `Room`; nothing
+# is collected until the application calls `livekit::telemetry::start`.
+telemetry = ["dep:livekit-telemetry", "dep:os_info", "dep:device-info"]
 __lk-internal = [] # internal features (used by livekit-ffi)
 __lk-e2e-test = ["livekit-data-stream/test-utils"] # end-to-end testing with a LiveKit server
 
@@ -49,6 +53,9 @@ check = [
     ["native", "rustls-tls-webpki-roots"],
     ["native", "rustls-tls-webpki-roots", "glib-main-loop"],
     ["native", "__lk-internal"],
+    ["default", "telemetry"],
+    ["native", "rustls-tls-webpki-roots", "telemetry"],
+    ["telemetry"],                                      # the host registers its HTTP client
 ]
 
 [dependencies]
@@ -59,6 +66,10 @@ livekit-common = { workspace = true }
 livekit-data-stream = { workspace = true }
 livekit-datatrack = { workspace = true }
 livekit-rpc = { workspace = true }
+livekit-telemetry = { workspace = true, features = ["net"], optional = true }
+# The OS and device that signaling already reports in `ClientInfo`.
+os_info = { version = "3.14.0", optional = true }
+device-info = { workspace = true, optional = true }
 prost = { workspace = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1.0"
@@ -89,3 +100,9 @@ test-case = "3.3"
 serial_test = "3.0"
 http = "1.1"
 rand = { workspace = true }
+# The collector test of the telemetry feature registers fake network clients and decodes the
+# uploads. Each of these is already built for `livekit-net` or `livekit-telemetry`.
+livekit-net = { workspace = true }
+async-trait = "0.1"
+flate2 = "1"
+opentelemetry-proto = { version = "0.32", default-features = false, features = ["trace", "logs", "gen-tonic-messages"] }

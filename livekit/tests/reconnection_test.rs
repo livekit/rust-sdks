@@ -42,6 +42,7 @@ use {
         audio::{SineParameters, SineTrack},
         test_rooms,
     },
+    futures_util::FutureExt,
     libwebrtc::{
         native::create_random_uuid,
         prelude::{RtcVideoSource, VideoResolution},
@@ -50,7 +51,8 @@ use {
     livekit::{
         options::TrackPublishOptions,
         track::{LocalTrack, LocalVideoTrack},
-        ConnectionState, HoldSignalCloses, Room, RoomEvent, RoomOptions, SimulateScenario,
+        ConnectionState, HoldReconnected, HoldSignalCloses, Room, RoomEvent, RoomOptions,
+        SimulateScenario,
     },
     livekit_api::services::room::RoomClient,
     livekit_token::{AccessToken, VideoGrants},
@@ -213,6 +215,235 @@ async fn test_close_during_republish_stays_disconnected() -> Result<()> {
         time::sleep(Duration::from_millis(100)).await;
     }
     Ok(())
+}
+
+/// The label of a lifecycle event of the room, for the order tests below.
+#[cfg(feature = "__lk-e2e-test")]
+fn lifecycle(event: &RoomEvent) -> Option<String> {
+    Some(match event {
+        RoomEvent::ConnectionStateChanged(state) => format!("state {state:?}"),
+        RoomEvent::Reconnecting => "Reconnecting".to_owned(),
+        RoomEvent::Reconnected => "Reconnected".to_owned(),
+        RoomEvent::Disconnected { .. } => "Disconnected".to_owned(),
+        _ => return None,
+    })
+}
+
+/// What `lifecycle` holds after the last `Reconnecting`.
+#[cfg(feature = "__lk-e2e-test")]
+fn after_the_last_reconnecting(lifecycle: &[String]) -> Result<&[String]> {
+    let reconnecting = lifecycle.iter().rposition(|event| event == "Reconnecting");
+    let reconnecting = reconnecting.ok_or_else(|| anyhow!("no reconnect: {lifecycle:?}"))?;
+    Ok(&lifecycle[reconnecting + 1..])
+}
+
+/// A full reconnect reports the room connected, and the application closes the room before
+/// the room reports `Reconnected`. The close waits for that event, so the room reports
+/// `Reconnected` and then `Disconnected`, and nothing about the reconnect after the disconnect.
+#[cfg(feature = "__lk-e2e-test")]
+#[test_log::test(tokio::test(flavor = "multi_thread", worker_threads = 4))]
+async fn test_close_while_the_room_reports_reconnected_comes_after_it() -> Result<()> {
+    let (room, mut events) = test_rooms(1).await?.pop().unwrap();
+    let (waits, release) = room.hold_next_reconnected(HoldReconnected::StateChanged);
+    room.simulate_scenario(SimulateScenario::FullReconnect)
+        .await
+        .map_err(|e| anyhow!("simulate_scenario failed: {e:?}"))?;
+    timeout(Duration::from_secs(30), waits)
+        .await
+        .map_err(|_| anyhow!("the reconnect never reported the room connected"))??;
+    assert_eq!(room.connection_state(), ConnectionState::Connected);
+
+    // Released from a plain thread, which no blocked worker of the runtime holds up: once the
+    // room reported `Disconnected`, or after three seconds, which is plenty for a close that
+    // does not wait.
+    let (disconnected, reported) = std::sync::mpsc::channel::<()>();
+    let releaser = std::thread::spawn(move || {
+        let _ = reported.recv_timeout(Duration::from_secs(3));
+        let _ = release.send(());
+    });
+    let close = tokio::spawn(async move { room.close().await });
+    let mut lifecycle = Vec::new();
+    while let Some(event) = timeout(Duration::from_secs(30), events.recv()).await? {
+        if matches!(event, RoomEvent::Disconnected { .. }) {
+            let _ = disconnected.send(());
+        }
+        lifecycle.extend(self::lifecycle(&event));
+    }
+    close.await??;
+    releaser.join().map_err(|_| anyhow!("the releasing thread panicked"))?;
+
+    assert_eq!(
+        after_the_last_reconnecting(&lifecycle)?,
+        ["state Connected", "Reconnected", "state Disconnected", "Disconnected"],
+        "{lifecycle:?}"
+    );
+    Ok(())
+}
+
+/// A full reconnect ended its span, and the room holds back its events. The application closes
+/// the room meanwhile. The close does not wait for the reconnect. The room reports
+/// `Reconnected` first, then the disconnect, and the close ends the events after that.
+#[cfg(feature = "__lk-e2e-test")]
+#[test_log::test(tokio::test(flavor = "multi_thread", worker_threads = 4))]
+async fn test_close_while_a_reconnect_ends_its_span_reports_after_it() -> Result<()> {
+    let (room, mut events) = test_rooms(1).await?.pop().unwrap();
+    let (waits, release) = room.hold_next_reconnected(HoldReconnected::SpanEnded);
+    room.simulate_scenario(SimulateScenario::FullReconnect)
+        .await
+        .map_err(|e| anyhow!("simulate_scenario failed: {e:?}"))?;
+    timeout(Duration::from_secs(30), waits)
+        .await
+        .map_err(|_| anyhow!("the reconnect never ended its span"))??;
+    timeout(Duration::from_secs(30), room.close())
+        .await
+        .map_err(|_| anyhow!("the close waited for the held reconnect"))??;
+    assert_eq!(room.connection_state(), ConnectionState::Disconnected);
+
+    let mut lifecycle: Vec<_> =
+        std::iter::from_fn(|| events.try_recv().ok()).filter_map(|e| lifecycle(&e)).collect();
+    assert!(after_the_last_reconnecting(&lifecycle)?.is_empty(), "held: {lifecycle:?}");
+    let _ = release.send(());
+    while let Some(event) = timeout(Duration::from_secs(30), events.recv()).await? {
+        lifecycle.extend(self::lifecycle(&event));
+    }
+    assert_eq!(
+        after_the_last_reconnecting(&lifecycle)?,
+        ["state Connected", "Reconnected", "state Disconnected", "Disconnected"],
+        "{lifecycle:?}"
+    );
+    Ok(())
+}
+
+/// A task that runs at once when an event of the room wakes it, on the thread that sends the
+/// event, as some executors poll a task. It subscribes to the room right away, and has another
+/// thread read the state of the room meanwhile. It holds the room weakly: the room holds it,
+/// through the receiver that it waits on, until it wakes.
+#[cfg(feature = "__lk-e2e-test")]
+#[derive(Default)]
+struct Subscribing {
+    room: std::sync::Weak<Room>,
+    /// For each wake, in order, whether the other thread read the state within two seconds:
+    /// not when the room sent the event under the lock of its state.
+    state_read: std::sync::Mutex<Vec<bool>>,
+    /// How many wakes there were when the task last found no event, while it waits.
+    waiting_since: std::sync::Mutex<Option<usize>>,
+    woken: tokio::sync::Notify,
+}
+
+#[cfg(feature = "__lk-e2e-test")]
+impl Subscribing {
+    fn wakes(&self) -> usize {
+        self.state_read.lock().unwrap().len()
+    }
+}
+
+#[cfg(feature = "__lk-e2e-test")]
+impl std::task::Wake for Subscribing {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        if let Some(room) = self.room.upgrade() {
+            drop(room.subscribe());
+            let (read, state) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = read.send(room.connection_state());
+            });
+            let read = state.recv_timeout(Duration::from_secs(2)).is_ok();
+            self.state_read.lock().unwrap().push(read);
+        }
+        self.woken.notify_one();
+    }
+}
+
+/// The events that `events` holds, polled by `task`, until `last` holds for one of them or the
+/// events end. Each label of a lifecycle event goes to `lifecycle`. Fails when the room sent a
+/// lifecycle event under the lock of its state, and the event woke the task.
+#[cfg(feature = "__lk-e2e-test")]
+async fn poll_as(
+    task: &Arc<Subscribing>,
+    events: &mut UnboundedReceiver<RoomEvent>,
+    lifecycle: &mut Vec<String>,
+    last: impl Fn(&RoomEvent) -> bool,
+) -> Result<()> {
+    let waker = std::task::Waker::from(task.clone());
+    loop {
+        // Counted before the poll, so a wake right after it counts as one that came later.
+        let wakes = task.wakes();
+        match events.poll_recv(&mut std::task::Context::from_waker(&waker)) {
+            std::task::Poll::Ready(Some(event)) => {
+                let label = self::lifecycle(&event);
+                let since = task.waiting_since.lock().unwrap().take();
+                // The first event after a wait is the one that woke the task.
+                if let (Some(since), Some(label)) = (since, &label) {
+                    let woke = timeout(Duration::from_secs(5), async {
+                        while task.wakes() <= since {
+                            time::sleep(Duration::from_millis(10)).await;
+                        }
+                    });
+                    woke.await.map_err(|_| anyhow!("{label} came without a wake"))?;
+                    if !task.state_read.lock().unwrap()[since] {
+                        bail!("the room sent {label} under the lock of its state");
+                    }
+                }
+                lifecycle.extend(label);
+                if last(&event) {
+                    return Ok(());
+                }
+            }
+            std::task::Poll::Ready(None) => return Ok(()),
+            std::task::Poll::Pending => {
+                *task.waiting_since.lock().unwrap() = Some(wakes);
+                task.woken.notified().await;
+            }
+        }
+    }
+}
+
+/// The room sends its events with no lock held that the application can need. A task that an
+/// event wakes can so run at once, on the thread that sends it, and use the room: here it
+/// subscribes, while the room reports a reconnect and then a close.
+#[cfg(feature = "__lk-e2e-test")]
+#[test_log::test]
+fn test_a_task_that_an_event_wakes_can_use_the_room_at_once() -> Result<()> {
+    // A runtime of the test's own: when a worker deadlocks, the test fails at its deadline, and
+    // the runtime shuts down without waiting for that worker.
+    let runtime =
+        tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build()?;
+    let observe = async {
+        let (room, mut events) = test_rooms(1).await?.pop().unwrap();
+        let room = Arc::new(room);
+        let task = Arc::new(Subscribing { room: Arc::downgrade(&room), ..Default::default() });
+        let mut lifecycle = Vec::new();
+        // The task waits on the events from here on.
+        poll_as(&task, &mut events, &mut lifecycle, |_| false).now_or_never().transpose()?;
+
+        room.simulate_scenario(SimulateScenario::SignalReconnect)
+            .await
+            .map_err(|e| anyhow!("simulate_scenario failed: {e:?}"))?;
+        let reconnected = |event: &RoomEvent| matches!(event, RoomEvent::Reconnected);
+        poll_as(&task, &mut events, &mut lifecycle, reconnected).await?;
+        poll_as(&task, &mut events, &mut lifecycle, |_| false).now_or_never().transpose()?;
+
+        let close = tokio::spawn({
+            let room = room.clone();
+            async move { room.close().await }
+        });
+        // The close ends the events.
+        poll_as(&task, &mut events, &mut lifecycle, |_| false).await?;
+        close.await??;
+        assert_eq!(
+            after_the_last_reconnecting(&lifecycle)?,
+            ["state Connected", "Reconnected", "state Disconnected", "Disconnected"],
+            "{lifecycle:?}"
+        );
+        assert!(task.wakes() > 0, "no event woke the task");
+        anyhow::Ok(())
+    };
+    let observed = runtime.block_on(async { timeout(Duration::from_secs(60), observe).await });
+    runtime.shutdown_background();
+    observed.map_err(|_| anyhow!("a task that an event woke did not get the room in time"))?
 }
 
 // The server drops the signalling link during the resume, so the resume cannot

@@ -28,8 +28,8 @@ use std::{
 };
 
 use crate::{
-    telemetry::Shared, AttributeValue, BatchCache, DeviceEvent, DeviceState, FileCache, LogRecord,
-    Scope, Telemetry, TelemetryEvent, TelemetryStats,
+    telemetry::Shared, AttributeValue, BatchCache, DeviceEvent, DeviceState, Exporter, FileCache,
+    LogRecord, Scope, Telemetry, TelemetryEvent, TelemetryStats,
 };
 
 /// A platform instrument — device signals, log capture — that feeds the pipeline while it runs.
@@ -170,7 +170,15 @@ pub fn install(
     telemetry: Telemetry,
     instruments: Vec<Arc<dyn TelemetryInstrument>>,
 ) -> Option<Telemetry> {
-    let lifecycle = lifecycle();
+    install_locked(lifecycle(), telemetry, instruments)
+}
+
+/// [`install`] while the caller holds the lifecycle lock, which this releases.
+fn install_locked(
+    lifecycle: MutexGuard<'static, ()>,
+    telemetry: Telemetry,
+    instruments: Vec<Arc<dyn TelemetryInstrument>>,
+) -> Option<Telemetry> {
     if is_disabled() {
         telemetry.shared.revoke();
         GENERATIONS.lock().unwrap_or_else(|e| e.into_inner()).register(&telemetry.shared);
@@ -206,6 +214,44 @@ pub fn install(
     previous.map(|p| p.telemetry).filter(|p| !Arc::ptr_eq(&p.shared, &shared))
 }
 
+/// Why [`install_new_if_vacant`] built no pipeline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotInstalled {
+    /// [`disable`] opted the process out.
+    Disabled,
+    /// Another pipeline is installed.
+    Occupied,
+}
+
+/// Builds and installs a pipeline only while no pipeline is installed. Unlike [`install`], it
+/// never replaces a pipeline. `build` runs only once the slot is vacant and the process is not
+/// opted out, under the lifecycle lock. A configuration that loses the slot to a concurrent
+/// [`install`] therefore never opens its storage directory, and one that wins it is registered
+/// for later opt-outs in the same step.
+///
+/// Every lifecycle operation waits for `build`: keep it short, and call none of them from it.
+pub fn install_new_if_vacant(
+    build: impl FnOnce() -> (Telemetry, Exporter),
+    instruments: Vec<Arc<dyn TelemetryInstrument>>,
+) -> Result<(Telemetry, Exporter), NotInstalled> {
+    let lifecycle = lifecycle();
+    if is_disabled() {
+        return Err(NotInstalled::Disabled);
+    }
+    if current().is_some() {
+        return Err(NotInstalled::Occupied);
+    }
+    let (telemetry, exporter) = build();
+    // Vacant and not opted out under the lock, so no pipeline comes back.
+    drop(install_locked(lifecycle, telemetry.clone(), instruments));
+    Ok((telemetry, exporter))
+}
+
+/// Whether a pipeline is installed: one read, and no scope is created.
+pub fn is_installed() -> bool {
+    current().is_some()
+}
+
 /// Erase refused storage and retain a failed path for the next opt-out.
 fn erase_refused_storage(storage_dir: Option<&str>) {
     if let Some(dir) = storage_dir {
@@ -220,15 +266,49 @@ fn erase_refused_storage(storage_dir: Option<&str>) {
 /// Returns whether opt-out refuses configuration, not whether erasure completed. Failed
 /// erasure stays registered for the next opt-out. This bridge helper keeps admission outside
 /// cache construction and uses the same configured-directory policy as [`install`].
+///
+/// [`admit_failed_configuration`] also tells an admitted configuration from one that found
+/// another pipeline installed.
 #[doc(hidden)]
 pub fn refuse_configuration(storage_dir: Option<&str>) -> bool {
+    admit_failed_configuration(storage_dir) == FailedConfiguration::Disabled
+}
+
+/// What [`admit_failed_configuration`] did with the storage directory of a configuration that
+/// failed before it built a pipeline.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailedConfiguration {
+    /// The process is opted out. The directory is erased now. What could not be erased stays
+    /// registered, and the next [`disable`] erases it.
+    Disabled,
+    /// No pipeline is installed. The directory is registered, as [`install`] registers it, so
+    /// a later [`disable`] erases it.
+    Admitted,
+    /// Another pipeline is installed. The configuration never owned the directory, and nothing
+    /// is registered.
+    Occupied,
+}
+
+/// Handle a configuration that failed before it built a pipeline, for example without an HTTP
+/// client, and say which of the three cases of [`FailedConfiguration`] applied. The opt-out and
+/// the slot are read under the lifecycle lock, so a pipeline that another caller installs at
+/// the same time is either seen here or installed after the directory was registered.
+#[doc(hidden)]
+pub fn admit_failed_configuration(storage_dir: Option<&str>) -> FailedConfiguration {
     let lifecycle = lifecycle();
     if !is_disabled() {
-        return false;
+        if current().is_some() {
+            return FailedConfiguration::Occupied;
+        }
+        if let Some(dir) = storage_dir {
+            GENERATIONS.lock().unwrap_or_else(|e| e.into_inner()).stored.insert(PathBuf::from(dir));
+        }
+        return FailedConfiguration::Admitted;
     }
     drop(lifecycle);
     erase_refused_storage(storage_dir);
-    true
+    FailedConfiguration::Disabled
 }
 
 /// Stop the instruments and remove the process pipeline; the caller shuts it down. With
@@ -438,7 +518,7 @@ pub async fn shutdown() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::telemetry::tests::{test_config, FakeTransport};
+    use crate::telemetry::tests::{bounded, test_config, FakeTransport};
     use std::{fs, future::Future};
 
     #[tokio::test(start_paused = true)]
@@ -813,5 +893,76 @@ mod tests {
         assert!(!replaced_first, "the first install replaced something");
         assert_eq!((handed_back, registered, installed), (0, 1, true));
         assert!(purged && released, "purged {purged}, released {released}");
+    }
+
+    /// A configuration that the opt-out admits can still fail before it installs, for example
+    /// without an HTTP client. An opt-out that comes after it still erases what an earlier launch
+    /// left in its storage directory.
+    #[tokio::test]
+    async fn an_opt_out_after_an_admitted_configuration_erases_its_storage() {
+        let _global = TEST_LOCK.lock().await;
+        reset_for_test();
+        let dir = crate::cache::temp_dir("admitted-then-failed");
+        fs::create_dir_all(&dir).unwrap();
+        let batch = dir.join("00000000000000000001-000001-1-l.otlp");
+        fs::write(&batch, b"from an earlier launch").unwrap();
+        let admitted = admit_failed_configuration(Some(&dir.to_string_lossy()));
+        assert_eq!(admitted, FailedConfiguration::Admitted);
+        let erased = disable().await;
+        let left = batch.exists();
+        reset_for_test();
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(erased && !left, "erased {erased}, the batch left {left}");
+    }
+
+    /// A configuration that finds another pipeline installed never owned its storage directory:
+    /// nothing is registered, so a later opt-out leaves the directory alone.
+    #[tokio::test]
+    async fn an_opt_out_spares_the_storage_of_a_configuration_that_found_the_slot_taken() {
+        let _global = TEST_LOCK.lock().await;
+        reset_for_test();
+        let dir = crate::cache::temp_dir("slot-taken");
+        fs::create_dir_all(&dir).unwrap();
+        let kept = dir.join("kept");
+        fs::write(&kept, b"not telemetry").unwrap();
+        let (owner, owner_exporter) = Telemetry::new(test_config(), FakeTransport::scripted([]));
+        assert!(install(owner, Vec::new()).is_none());
+        let occupied = admit_failed_configuration(Some(&dir.to_string_lossy()));
+        assert_eq!(occupied, FailedConfiguration::Occupied);
+        assert!(!refuse_configuration(Some(&dir.to_string_lossy())), "not opted out");
+        // The opt-out would wait for an exporter that is held but never runs.
+        drop(owner_exporter);
+        let erased = bounded(disable()).await;
+        let left = kept.exists();
+        reset_for_test();
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(erased && left, "erased {erased}, the unowned file left {left}");
+    }
+
+    /// The pipeline is built only into a vacant slot of a process that did not opt out, and the
+    /// build and the install are one step.
+    #[tokio::test]
+    async fn install_new_if_vacant_builds_only_once_it_owns_the_slot() {
+        let _global = TEST_LOCK.lock().await;
+        reset_for_test();
+        let build = || Telemetry::new(test_config(), FakeTransport::scripted([]));
+        let (first, _first_exporter) =
+            install_new_if_vacant(build, Vec::new()).expect("a vacant slot");
+        let installed = current().expect("installed");
+        assert!(Arc::ptr_eq(&installed.shared, &first.shared));
+
+        fn unbuilt() -> (Telemetry, Exporter) {
+            panic!("built without the slot")
+        }
+        let occupied = install_new_if_vacant(unbuilt, Vec::new()).map(drop);
+        assert_eq!(occupied, Err(NotInstalled::Occupied));
+        let installed = current().expect("still installed");
+        assert!(Arc::ptr_eq(&installed.shared, &first.shared));
+
+        drop(disable());
+        let disabled = install_new_if_vacant(unbuilt, Vec::new()).map(drop);
+        assert_eq!(disabled, Err(NotInstalled::Disabled));
+        assert!(!is_installed());
+        reset_for_test();
     }
 }

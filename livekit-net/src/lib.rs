@@ -215,6 +215,10 @@ pub fn http_client() -> Option<Arc<dyn HttpClient>> {
 
 /// Resolve an opt-in client view with an inclusive decoded response-body byte limit.
 ///
+/// Without a registered client, each call builds a native client of its own, with connections
+/// that no other caller shares: they run on the runtime that uses the view, never on one that
+/// an [`http_client`] request opened them on.
+///
 /// Without a registered client, the native fallback stops reading on overflow (including gzip), returning
 /// [`TransportError::ResponseTooLarge`] with the received headers. Ordinary [`http_client`]
 /// requests keep their existing behavior. A registered host client is checked only after its
