@@ -50,10 +50,6 @@ compile_error!(
      for host-provided clients select `room-apis-host-transport` instead."
 );
 
-// Each surface owns everything specific to it, including its own types and
-// statics; the globs republish it at the crate root. That keeps the public API
-// (`livekit_ffi::{cabi, proto, server, FfiError, FFI_SERVER, ...}`) and the
-// crate-internal `crate::` paths identical to before the modules existed.
 #[cfg(feature = "room-apis")]
 mod migration;
 #[cfg(all(test, feature = "room-apis"))]
@@ -61,13 +57,16 @@ mod migration_tests;
 
 #[cfg(feature = "room-apis")]
 mod room_apis;
-#[cfg(feature = "room-apis")]
-pub use room_apis::*;
 
-// `conversion` is not part of the public API, so the glob above does not reach
-// it. Re-export it for this crate, which keeps the `crate::conversion` paths
-// that the surface used before it moved into `room_apis`.
+// Keep the public paths explicit so the private uniffi module doesn't
+// shadow the uniffi crate used by the generated scaffolding.
 #[cfg(feature = "room-apis")]
+pub use room_apis::{
+    access_token, cabi, proto, server, FfiCallbackFn, FfiError, FfiHandleId, FfiResult, FFI_SERVER,
+    INVALID_HANDLE,
+};
+
+#[cfg(feature = "capture")]
 pub(crate) use room_apis::conversion;
 
 #[cfg(feature = "core-modules")]
@@ -80,12 +79,7 @@ pub use core_modules::*;
 #[path = "core_modules/data_stream/mod.rs"]
 pub mod data_stream;
 
-/// Information about the build such as version.
-///
-/// Compiled under both the `room-apis` and `core-modules` features, and
-/// unconditional for that reason: a room-apis-only build would otherwise ship
-/// a UniFFI component with no exports at all (ffi-builds.yml greps the
-/// generated Python for it).
+/// Build metadata shared by both FFI surfaces.
 pub mod build_info;
 
 /// Shared UniFFI type registrations.
@@ -105,11 +99,18 @@ pub mod data_track;
 // symbols and metadata reach the artifact without a path that names it.
 // Checked on the macos-arm64 cdylib: 31 `uniffi_livekit_net_*` exports.
 
-// Must sit at the crate root: this defines `crate::UniFfiTag`, which every
-// `#[uniffi::export]` in the surface modules resolves against. Only one call
-// may exist per crate, which is why the two surfaces are mutually exclusive;
-// they are kept separate so either can pin its own namespace later.
+// The UDL resolves its types and extension traits at the crate root.
 #[cfg(feature = "room-apis")]
-uniffi::setup_scaffolding!("livekit_ffi");
+use {
+    data_stream::{common::*, outgoing::*},
+    data_track::{common::DataTrackSchemaId, local::*},
+    livekit::id::{ParticipantIdentity, TrackSid},
+    livekit_datatrack::api::PublishError,
+    room_apis::uniffi::*,
+};
+
+// Each build defines one crate::UniFfiTag at the crate root.
+#[cfg(feature = "room-apis")]
+uniffi::include_scaffolding!("core_objects");
 #[cfg(feature = "core-modules")]
 uniffi::setup_scaffolding!("livekit_ffi");

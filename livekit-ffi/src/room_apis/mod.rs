@@ -12,15 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The protobuf / C-ABI room surface.
+//! Room APIs for SDKs that use the Rust WebRTC stack.
 //!
-//! This is the FFI interface used by the Python, Node and Unity SDKs, which
-//! have no WebRTC stack of their own: requests arrive as encoded
-//! [`proto::FfiRequest`] messages through [`cabi`] and are dispatched by
-//! [`server`]. It depends on `livekit` and, through it, on libwebrtc.
-//!
-//! Gated behind the `room-apis` feature, which is mutually exclusive with
-//! `core-modules`.
+//! The C ABI accepts protobuf requests through [`cabi`] and dispatches them
+//! through [`server`]. The UniFFI bindings expose core room objects directly.
+//! Both use the same runtime. Each connection owns its own room state.
 
 use std::borrow::Cow;
 
@@ -33,6 +29,7 @@ pub(crate) mod conversion;
 pub mod cabi;
 pub mod proto;
 pub mod server;
+pub(crate) mod uniffi;
 
 /// Access tokens. The file is shared with the `core-modules` surface, so both
 /// surfaces export the same names and shapes.
