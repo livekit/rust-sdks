@@ -34,6 +34,11 @@ pub mod cabi;
 pub mod proto;
 pub mod server;
 
+/// Access tokens. The file is shared with the `core-modules` surface, so both
+/// surfaces export the same names and shapes.
+#[path = "../core_modules/access_token.rs"]
+pub mod access_token;
+
 #[derive(Error, Debug)]
 pub enum FfiError {
     #[error("the server is not configured")]

@@ -75,6 +75,11 @@ mod core_modules;
 #[cfg(feature = "core-modules")]
 pub use core_modules::*;
 
+// Shared stream value/handle wrappers; the managers remain exclusive to core-modules.
+#[cfg(feature = "room-apis")]
+#[path = "core_modules/data_stream/mod.rs"]
+pub mod data_stream;
+
 /// Information about the build such as version.
 ///
 /// Compiled under both the `room-apis` and `core-modules` features, and
@@ -94,6 +99,11 @@ pub(crate) mod runtime;
 /// Compiled under both the `room-apis` and `core-modules` features, so client SDKs get the same
 /// track and stream objects whichever FFI surface they build against.
 pub mod data_track;
+
+// The host-transport build needs no `extern crate livekit_net` here, unlike
+// `core_modules`. livekit-net is linked through `livekit`, and its UniFFI
+// symbols and metadata reach the artifact without a path that names it.
+// Checked on the macos-arm64 cdylib: 31 `uniffi_livekit_net_*` exports.
 
 // Must sit at the crate root: this defines `crate::UniFfiTag`, which every
 // `#[uniffi::export]` in the surface modules resolves against. Only one call
