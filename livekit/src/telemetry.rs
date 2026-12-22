@@ -446,18 +446,16 @@ impl Runner {
         !matches!(self.exited.try_recv(), Err(oneshot::error::TryRecvError::Empty))
     }
 
-    /// Stops the task, and waits up to [`JOIN_GRACE`] for its thread to end. A thread that takes
-    /// longer stays with its [`Keeper`].
-    async fn stop(mut self) {
+    /// Stops the task, and waits up to [`JOIN_GRACE`] for its thread to end. Returns whether it
+    /// did: a thread that takes longer stays with its [`Keeper`].
+    async fn stop(mut self) -> bool {
         drop(self.stop.take());
         // Already seen by `has_exited`, which a second wait must not poll again.
         if self.exited.is_terminated() {
-            return;
+            return true;
         }
         // An error means that the keeper is gone, which it is only once the thread ended.
-        if tokio::time::timeout(JOIN_GRACE, &mut self.exited).await.is_err() {
-            log::warn!("telemetry: its upload task did not stop within {JOIN_GRACE:?}");
-        }
+        tokio::time::timeout(JOIN_GRACE, &mut self.exited).await.is_ok()
     }
 }
 
@@ -632,6 +630,8 @@ impl TelemetryHandle {
             if matches!(*handover, Handover::Closed) {
                 return;
             }
+            // Dropped once the wait ended, also when it panicked.
+            let (stopped, returns) = oneshot::channel::<()>();
             let stopping = on_own_runtime("livekit-telemetry-shutdown", runner, |mut runner| {
                 async move {
                     // An opt-out already stopped the exporter, and a drain would wait for it in
@@ -639,20 +639,29 @@ impl TelemetryHandle {
                     if !runner.has_exited() {
                         telemetry.shutdown().await;
                     }
-                    runner.stop().await;
+                    let ended = runner.stop().await;
+                    // The caller returns first, and nothing of the pipeline is held: the host
+                    // logger can block.
+                    drop((stopped, telemetry));
+                    if !ended {
+                        log::warn!("telemetry: its upload task did not stop within {JOIN_GRACE:?}");
+                    }
                 }
             });
             // The keeper joins this thread too, also when the caller drops this future.
-            stopping.map(|(stopped, thread)| {
+            stopping.map(|(_, thread)| {
                 *handover = Handover::Handed(thread);
-                stopped
+                returns
             })
         };
         match stopping {
-            Ok(stopped) => drop(stopped.await),
-            // Without a thread for the wait, the runner drops with the error, which stops the
-            // task.
-            Err((_runner, warning)) => log::warn!("telemetry: {warning}"),
+            Ok(returns) => drop(returns.await),
+            // Without a thread for the wait, the runner drops, which stops the task. It drops
+            // first: the host logger can block.
+            Err((runner, warning)) => {
+                drop(runner);
+                log::warn!("telemetry: {warning}");
+            }
         }
     }
 
@@ -769,7 +778,12 @@ pub(crate) mod tests {
         Ok(runtime)
     }
 
-    /// The host logger of these tests. It logs nothing, and runs [`ON_WARNING`].
+    /// A text, and what runs from inside the next warning that contains it.
+    type TextHook = (&'static str, Box<dyn FnOnce() + Send>);
+    /// Runs once, from inside the next warning with its text that any thread logs.
+    static ON_TEXT: Mutex<Option<TextHook>> = Mutex::new(None);
+
+    /// The host logger of these tests. It logs nothing, and runs [`ON_WARNING`] and [`ON_TEXT`].
     struct HostLogger;
 
     impl log::Log for HostLogger {
@@ -784,19 +798,36 @@ pub(crate) mod tests {
             if let Some(hook) = ON_WARNING.take() {
                 hook();
             }
+            let text = record.args().to_string();
+            let mut on_text = ON_TEXT.lock().unwrap_or_else(|e| e.into_inner());
+            let hook = on_text.take_if(|(wanted, _)| text.contains(*wanted));
+            drop(on_text);
+            if let Some((_, hook)) = hook {
+                hook();
+            }
         }
 
         fn flush(&self) {}
     }
 
-    /// Has `hook` run once, from inside the next warning that this thread logs.
-    fn on_the_next_warning(hook: impl FnOnce() + 'static) {
+    fn install_the_host_logger() {
         static INSTALL: std::sync::Once = std::sync::Once::new();
         INSTALL.call_once(|| {
             log::set_logger(&HostLogger).expect("the only logger of these tests");
             log::set_max_level(log::LevelFilter::Warn);
         });
+    }
+
+    /// Has `hook` run once, from inside the next warning that this thread logs.
+    fn on_the_next_warning(hook: impl FnOnce() + 'static) {
+        install_the_host_logger();
         ON_WARNING.set(Some(Box::new(hook)));
+    }
+
+    /// Has `hook` run once, from inside the next warning with `text` that any thread logs.
+    fn on_the_next_warning_with(text: &'static str, hook: impl FnOnce() + Send + 'static) {
+        install_the_host_logger();
+        *ON_TEXT.lock().unwrap_or_else(|e| e.into_inner()) = Some((text, Box::new(hook)));
     }
 
     /// `thread`, or the failure to start one once [`THREADS_LEFT`] ran out. The thread then gets
@@ -1131,6 +1162,13 @@ pub(crate) mod tests {
         // call.
         let telemetry = start(TelemetryOptions::default()).expect("start");
         let exporter = telemetry.transport_probe.clone();
+        // The task stops before the warning about the missing thread reaches the host logger,
+        // which can block.
+        on_the_next_warning(|| {
+            wait_until("the task did not stop before the host logged the missing thread", || {
+                !EXPORTING.load(Ordering::SeqCst)
+            });
+        });
         THREADS_LEFT.set(Some(0));
         telemetry.shutdown().await;
         THREADS_LEFT.set(None);
@@ -1176,6 +1214,53 @@ pub(crate) mod tests {
             assert!(exporter.upgrade().is_none(), "the thread dropped the exporter");
             let restarted = start(TelemetryOptions::default()).expect("start once the poll ended");
             block_on(restarted.shutdown());
+        });
+
+        // The same blocked poll, and a host logger that blocks on the warning that the thread
+        // did not stop in time. The shutdown still returns at its bound, while the logger
+        // blocks. Once the poll returns, the thread ends and a start succeeds, also while the
+        // logger blocks. Once the logger returns, every thread ends, with no further call.
+        on_a_thread("a host logger that blocks on the warning of the shutdown", || {
+            wait_until("the threads of the earlier pipelines did not end", threads_ended);
+            let (entered, uploading) = std::sync::mpsc::channel();
+            let (release_poll, poll_released) = std::sync::mpsc::channel();
+            let blocking =
+                Blocking { entered: Mutex::new(entered), released: Mutex::new(poll_released) };
+            TRANSPORT.set(Some(Arc::new(blocking)));
+            let config = TelemetryConfig { export_timeout_ms: 1000, ..Default::default() };
+            let telemetry = start_with(TelemetryOptions::default(), config).expect("start");
+            let bound = telemetry.started.telemetry.shutdown_bound() + JOIN_GRACE;
+            RoomTelemetry::new("wss://a.livekit.cloud", &uploading_token())
+                .disconnected(proto::DisconnectReason::ClientInitiated);
+            let (logging, logs) = std::sync::mpsc::channel();
+            let (release_logger, logger_released) = std::sync::mpsc::channel::<()>();
+            on_the_next_warning_with("did not stop within", move || {
+                let _ = logging.send(());
+                let _ = logger_released.recv();
+            });
+
+            let (done, returned) = std::sync::mpsc::channel();
+            let waiter = std::thread::spawn(move || {
+                block_on(telemetry.shutdown());
+                let _ = done.send(());
+            });
+            let returned = returned.recv_timeout(bound + Duration::from_secs(2));
+            assert!(returned.is_ok(), "the shutdown waited for the host logger");
+            waiter.join().expect("the thread that awaited the shutdown");
+            logs.recv_timeout(Duration::from_secs(5)).expect("the warning reached the logger");
+            assert!(uploading.try_recv().is_ok(), "the drain polled the transport");
+            assert!(already_started(start(TelemetryOptions::default())));
+
+            release_poll.send(()).expect("the poll waits");
+            drop(release_poll);
+            wait_until("the thread did not end once the poll returned", || {
+                !EXPORTING.load(Ordering::SeqCst)
+            });
+            let restarted =
+                start(TelemetryOptions::default()).expect("start while the logger blocks");
+            block_on(restarted.shutdown());
+            release_logger.send(()).expect("the logger waits");
+            wait_until("the keeper joined the threads once the logger returned", threads_ended);
         });
 
         // A dropped handle stops its task without the last upload, and so does a shutdown that
