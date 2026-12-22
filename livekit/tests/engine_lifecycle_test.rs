@@ -62,6 +62,19 @@ async fn test_drop_without_close_releases_engine() -> Result<()> {
 #[cfg(feature = "__lk-e2e-test")]
 #[test_log::test(tokio::test)]
 async fn test_cancelled_connect_leaves_the_room() -> Result<()> {
+    cancelled_join(None).await
+}
+
+/// A cooperative cancel must stop the ICE wait and suppress join retries.
+#[cfg(feature = "__lk-e2e-test")]
+#[test_log::test(tokio::test)]
+async fn test_join_token_cancels_pending_ice() -> Result<()> {
+    cancelled_join(Some(tokio_util::sync::CancellationToken::new())).await
+}
+
+/// Cancels a real join after signaling but before ICE can connect.
+#[cfg(feature = "__lk-e2e-test")]
+async fn cancelled_join(cancel: Option<tokio_util::sync::CancellationToken>) -> Result<()> {
     let test_env = TestEnvironment::from_env_or_defaults();
     let room_name = format!("test_room_{}", create_random_uuid());
     let token = AccessToken::with_api_key(&test_env.api_key, &test_env.api_secret)
@@ -73,7 +86,8 @@ async fn test_cancelled_connect_leaves_the_room() -> Result<()> {
     let mut options = RoomOptions::default();
     // Relay only, and the dev server offers no TURN: ICE can never connect.
     options.rtc_config.ice_transport_type = IceTransportsType::Relay;
-    options.join_retries = 0;
+    options.join_retries = u32::from(cancel.is_some());
+    options.connect_cancellation = cancel.clone();
     let server_url = test_env.server_url.clone();
     let connect = tokio::spawn(async move { Room::connect(&server_url, &token, options).await });
 
@@ -92,8 +106,19 @@ async fn test_cancelled_connect_leaves_the_room() -> Result<()> {
     if connect.is_finished() {
         bail!("connect finished before it could be cancelled");
     }
-    connect.abort();
-    assert!(connect.await.is_err_and(|err| err.is_cancelled()));
+    if let Some(cancel) = cancel {
+        cancel.cancel();
+        let result = timeout(Duration::from_secs(5), connect).await??;
+        assert!(matches!(
+            result,
+            Err(livekit::RoomError::Engine(livekit::rtc_engine::EngineError::Signal(
+                livekit_signaling::SignalError::Cancelled
+            )))
+        ));
+    } else {
+        connect.abort();
+        assert!(connect.await.is_err_and(|err| err.is_cancelled()));
+    }
 
     // Well under the time the server takes to give up on a participant on its own.
     timeout(Duration::from_secs(5), async {

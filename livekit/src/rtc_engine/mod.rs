@@ -602,10 +602,11 @@ impl EngineInner {
     )> {
         let lk_runtime = LkRuntime::instance();
         let max_retries = options.join_retries;
+        let initial_cancel = &options.signal_options.cancellation_token;
 
         let try_connect = {
-            move || {
-                let options = options.clone();
+            || {
+                let mut options = options.clone();
                 let lk_runtime = lk_runtime.clone();
                 let e2ee_manager = e2ee_manager.clone();
                 async move {
@@ -618,7 +619,14 @@ impl EngineInner {
                             publish_tracks,
                         )
                         .await?;
-                    if let Err(err) = session.wait_pc_connection().await {
+                    // A full reconnect reuses these options after the initial join.
+                    let cancel = std::mem::take(&mut options.signal_options.cancellation_token);
+                    let established = tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => Err(EngineError::Signal(SignalError::Cancelled)),
+                        ready = session.wait_pc_connection() => ready,
+                    };
+                    if let Err(err) = established {
                         session.close(DisconnectReason::JoinFailure).await;
                         for (track, _) in publish_tracks {
                             track.set_transceiver(None);
@@ -674,9 +682,15 @@ impl EngineInner {
 
         let mut last_error = None;
         for i in 0..(max_retries + 1) {
+            if initial_cancel.is_cancelled() {
+                return Err(EngineError::Signal(SignalError::Cancelled));
+            }
             match try_connect().await {
                 Ok(res) => return Ok(res),
                 Err(e) => {
+                    if matches!(e, EngineError::Signal(SignalError::Cancelled)) {
+                        return Err(e);
+                    }
                     // A validated auth failure (401/403) will not succeed on
                     // retry with the same token — surface it immediately instead
                     // of burning the remaining join attempts. Same classification

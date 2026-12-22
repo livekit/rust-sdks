@@ -125,7 +125,12 @@ async fn test_signal_reconnect_resumes() -> Result<()> {
 #[cfg(feature = "__lk-e2e-test")]
 #[test_log::test(tokio::test)]
 async fn test_full_reconnect_recovers() -> Result<()> {
-    let (room, events) = test_rooms(1).await?.pop().unwrap();
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let mut options = RoomOptions::default();
+    options.connect_cancellation = Some(cancel.clone());
+    let (room, events) = common::test_rooms_with_options([options.into()]).await?.pop().unwrap();
+    // A caller can cancel its join after Rust has already returned the room.
+    cancel.cancel();
     assert_recovers(room, events, SimulateScenario::FullReconnect).await
 }
 

@@ -486,6 +486,9 @@ pub struct RoomOptions {
     pub single_peer_connection: bool,
     /// Timeout for each individual signal connection attempt
     pub connect_timeout: Duration,
+    /// Cancels initial signaling and ICE, including join retries. Once ICE connects,
+    /// cancelling this token leaves the room and any subsequent reconnects alone.
+    pub connect_cancellation: Option<tokio_util::sync::CancellationToken>,
     pub data_stream: RoomDataStreamOptions,
     /// Tracks to publish while connecting, with their publish options.
     ///
@@ -512,6 +515,7 @@ impl Default for RoomOptions {
             sdk_options: RoomSdkOptions::default(),
             single_peer_connection: true,
             connect_timeout: SIGNAL_CONNECT_TIMEOUT,
+            connect_cancellation: None,
             data_stream: Default::default(),
             publish_tracks: Vec::new(),
         }
@@ -739,6 +743,9 @@ impl Room {
         signal_options.adaptive_stream = options.adaptive_stream;
         signal_options.single_peer_connection = options.single_peer_connection;
         signal_options.connect_timeout = options.connect_timeout;
+        if let Some(cancel) = options.connect_cancellation {
+            signal_options.cancellation_token = cancel;
+        }
 
         let encryption_type = e2ee_manager.encryption_type();
         let mut publish_tracks = options.publish_tracks;

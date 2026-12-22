@@ -597,19 +597,24 @@ impl RtcSession {
             None
         };
 
-        // A token of this session's own, cancelled by `close`: the engine reuses its options for
-        // the next session of a full reconnect. It replaces any configured token, because a
-        // cancel from outside would end signalling without the engine noticing. The engine
-        // ends with `close` instead.
-        let mut signal_options = options.signal_options.clone();
-        signal_options.cancellation_token = Default::default();
-        let connected = SignalClient::connect(
+        // A session owns its signaling lifetime. Forward cancellation only while joining,
+        // so cancelling a completed attempt cannot tear down an active signal connection.
+        let join_cancel = std::mem::take(&mut options.signal_options.cancellation_token);
+        let connecting = SignalClient::connect(
             url,
             token,
-            signal_options,
+            options.signal_options.clone(),
             early_publisher.as_ref().map(|early| early.initial_publish.clone()),
-        )
-        .await;
+        );
+        tokio::pin!(connecting);
+        let connected = tokio::select! {
+            result = &mut connecting => result,
+            () = join_cancel.cancelled() => {
+                // Let signaling finish any transport cleanup before unwinding the publisher.
+                options.signal_options.cancellation_token.cancel();
+                connecting.await
+            }
+        };
         let (signal_client, mut join_response, signal_events) = match connected {
             Ok(connected) => connected,
             Err(err) => {
