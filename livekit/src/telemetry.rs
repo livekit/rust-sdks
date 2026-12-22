@@ -654,14 +654,11 @@ impl TelemetryHandle {
                 returns
             })
         };
-        match stopping {
-            Ok(returns) => drop(returns.await),
-            // Without a thread for the wait, the runner drops, which stops the task. It drops
-            // first: the host logger can block.
-            Err((runner, warning)) => {
-                drop(runner);
-                log::warn!("telemetry: {warning}");
-            }
+        // Without a thread for the wait, the runner drops with the error, which stops the task,
+        // as at a drop of the handle. Nothing is logged: the host logger can block, and the
+        // caller would then wait for it, with the retired pipeline.
+        if let Ok(returns) = stopping {
+            drop(returns.await);
         }
     }
 
@@ -1158,20 +1155,34 @@ pub(crate) mod tests {
         });
 
         // No thread starts for the wait of a shutdown. It returns at once, and the task stops
-        // without its last upload, as at a drop. The keeper joins its thread, with no further
-        // call.
+        // without its last upload, as at a drop. It logs nothing, so a host logger that blocks
+        // holds neither the caller nor the retired pipeline. The keeper joins the thread of the
+        // task, with no further call.
         let telemetry = start(TelemetryOptions::default()).expect("start");
         let exporter = telemetry.transport_probe.clone();
-        // The task stops before the warning about the missing thread reaches the host logger,
-        // which can block.
-        on_the_next_warning(|| {
-            wait_until("the task did not stop before the host logged the missing thread", || {
-                !EXPORTING.load(Ordering::SeqCst)
+        let retired = Arc::downgrade(&telemetry.started);
+        let (entered, logging) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let (done, returned) = std::sync::mpsc::channel();
+        let caller = std::thread::spawn(move || {
+            // The host logger blocks the next warning of this thread until the test releases it.
+            on_the_next_warning(move || {
+                let _ = entered.send(());
+                let _ = released.recv();
             });
+            THREADS_LEFT.set(Some(0));
+            block_on(telemetry.shutdown());
+            let _ = done.send(());
         });
-        THREADS_LEFT.set(Some(0));
-        telemetry.shutdown().await;
-        THREADS_LEFT.set(None);
+        let returned = returned.recv_timeout(Duration::from_secs(5)).is_ok();
+        let expired = retired.upgrade().is_none();
+        let logged = logging.try_recv().is_ok();
+        // The logger returns only now, also when the shutdown waits for it.
+        drop(release);
+        caller.join().expect("the thread that awaited the shutdown");
+        assert!(returned, "the shutdown waited for the host logger");
+        assert!(!logged, "the shutdown logged on the thread of its caller");
+        assert!(expired, "the shutdown kept the retired pipeline");
         assert!(!global::is_installed(), "the shutdown removed the pipeline");
         wait_until("the keeper joined the thread that the shutdown stopped", threads_ended);
         assert!(exporter.upgrade().is_none(), "the thread dropped the exporter");
