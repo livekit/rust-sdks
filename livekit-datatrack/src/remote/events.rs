@@ -21,7 +21,7 @@ use crate::{
 };
 use bytes::Bytes;
 use from_variants::FromVariants;
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
 use tokio::sync::{broadcast, oneshot};
 
 /// An external event handled by [`Manager`](super::manager::Manager).
@@ -79,8 +79,10 @@ pub struct SubscribeRequest {
 /// Client requested to unsubscribe from a data track.
 #[derive(Debug)]
 pub struct UnsubscribeRequest {
-    /// Identifier of the track to unsubscribe from.
-    pub(super) sid: DataTrackSid,
+    /// Keep publication identity across SID reassignment while this request is queued.
+    pub(super) info: Arc<DataTrackInfo>,
+    /// The manager resumes the pipeline if a new reader has already subscribed.
+    pub(super) resume: oneshot::Sender<()>,
 }
 
 /// Client requested to update the pipeline options for a data track.
