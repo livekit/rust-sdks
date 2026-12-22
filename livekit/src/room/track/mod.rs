@@ -157,7 +157,8 @@ impl Track {
         true
     }
 
-    pub(crate) fn same_instance(&self, other: &Self) -> bool {
+    /// Whether both handles refer to the same core track instance.
+    pub fn same_instance(&self, other: &Self) -> bool {
         std::ptr::eq(self.observation_inner(), other.observation_inner())
     }
 

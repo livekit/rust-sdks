@@ -15,6 +15,7 @@ interface Participant {
 // `is_muted` reads the track of a local publication. `values().muted` is the stored value.
 [Remote]
 interface TrackPublication {
+    boolean same_instance([ByRef] TrackPublication other);
     /// The values of this publication, read together.
     PublicationValues values();
     /// The subscribed track of a remote publication, or the track of a local one.
@@ -36,10 +37,19 @@ interface TrackPublication {
     void set_video_quality(VideoQuality quality);
     [Async, Self=ByArc, Throws=RoomError]
     void set_video_dimensions(u32 width, u32 height);
+    [Async, Self=ByArc, Throws=RoomError]
+    sequence<RtcStats> statistics();
+    /// Decoded 48 kHz PCM of a subscribed remote audio track.
+    [Async, Self=ByArc, Throws=RoomError]
+    AudioFrames audio_frames(u32 channels, u32 capacity);
+    /// Decoded video of a subscribed remote video track.
+    [Async, Self=ByArc, Throws=RoomError]
+    VideoFrames video_frames(u32 capacity);
 };
 // `is_enabled` is a live WebRTC query. It signals no change.
 [Remote]
 interface Track {
+    boolean same_instance([ByRef] Track other);
     /// The values that the core owns for this track, read together.
     TrackValues values();
     /// The changes of `values`, for one reader. A local track does not end with its room.
@@ -139,6 +149,7 @@ interface Room {
 [External="livekit_ffi"] typedef record DataTrackOptions;
 [External="livekit_ffi"] typedef record DataTrackSchemaId;
 [External="livekit_ffi"] typedef record PerformRpcData;
+[External="livekit_ffi"] typedef record RtcStats;
 [External="livekit_ffi"] typedef enum RoomError;
 [External="livekit_ffi"] typedef enum DataStreamError;
 [External="livekit_datatrack"] typedef enum PublishError;
@@ -148,6 +159,8 @@ interface Room {
 [External="livekit_ffi"] typedef interface ByteStreamWriter;
 [External="livekit_ffi"] typedef interface LocalDataTrack;
 [External="livekit_ffi"] typedef interface RoomEvents;
+[External="livekit_ffi"] typedef interface AudioFrames;
+[External="livekit_ffi"] typedef interface VideoFrames;
 
 [Custom="livekit_ffi"] typedef string ParticipantSid;
 [Custom="livekit_ffi"] typedef string ParticipantIdentity;

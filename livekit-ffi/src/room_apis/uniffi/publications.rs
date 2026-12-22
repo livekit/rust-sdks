@@ -22,14 +22,14 @@ use std::sync::Arc;
 ///
 /// The core ignores a command after the end of a publication. This check turns that into an
 /// error. The core guard still covers a publication that ends after this check.
-fn remote(publication: &TrackPublication) -> Result<&RemoteTrackPublication, RoomError> {
+pub(super) fn remote(publication: &TrackPublication) -> Result<&RemoteTrackPublication, RoomError> {
     match published(publication)? {
         TrackPublication::Remote(value) => Ok(value),
         TrackPublication::Local(_) => Err(invalid("operation requires a remote publication")),
     }
 }
 
-fn published(publication: &TrackPublication) -> Result<&TrackPublication, RoomError> {
+pub(super) fn published(publication: &TrackPublication) -> Result<&TrackPublication, RoomError> {
     match publication.is_ended() {
         true => Err(RoomError::Closed),
         false => Ok(publication),

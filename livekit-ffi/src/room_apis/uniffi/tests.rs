@@ -108,8 +108,13 @@ fn connect_options() -> RoomOptions {
 }
 
 /// Connects with a cancel object that nobody cancels.
-fn connect(url: String, token: String, options: RoomOptions) -> Result<RoomConnection, RoomError> {
-    block_on(connect_room(url, token, options, Cancellation::new()))
+fn connect(
+    url: String,
+    token: String,
+    options: RoomOptions,
+    tracks: Vec<StartupTrack>,
+) -> Result<RoomConnection, RoomError> {
+    block_on(connect_room(url, token, options, tracks, Cancellation::new()))
 }
 
 fn token_event(token: &str) -> RoomEvent {
@@ -138,7 +143,7 @@ fn connect_failure_reports_the_cause_and_finishes() {
     let port = TcpListener::bind("127.0.0.1:0").expect("bind").local_addr().expect("addr").port();
 
     // There is no room before the connection, so the failure leaves nothing to finish.
-    let error = connect(format!("ws://127.0.0.1:{port}"), "t".into(), connect_options())
+    let error = connect(format!("ws://127.0.0.1:{port}"), "t".into(), connect_options(), vec![])
         .err()
         .expect("connected to a closed port");
     assert!(matches!(error, RoomError::Connection { .. } | RoomError::Signal { .. }), "{error:?}");
@@ -158,7 +163,7 @@ fn connect_without_host_transport_is_not_configured() {
     use super::errors::SignalFailure;
 
     assert!(!livekit_net::has_ws_client() && !livekit_net::has_http_client());
-    let error = connect("ws://127.0.0.1:1".to_owned(), "t".into(), connect_options())
+    let error = connect("ws://127.0.0.1:1".to_owned(), "t".into(), connect_options(), vec![])
         .err()
         .expect("connected without a transport");
     assert_eq!(error, RoomError::Signal { failure: SignalFailure::TransportNotConfigured });
@@ -181,7 +186,7 @@ fn cancel_during_connect_returns_at_once() {
         let cancel = cancel.clone();
         thread::spawn(move || {
             let url = format!("ws://127.0.0.1:{port}");
-            block_on(connect_room(url, "t".into(), connect_options(), cancel)).err()
+            block_on(connect_room(url, "t".into(), connect_options(), vec![], cancel)).err()
         })
     };
     listener.set_nonblocking(true).unwrap();
@@ -218,7 +223,7 @@ fn cancel_during_connect_returns_at_once() {
     unused.set_nonblocking(true).expect("nonblocking");
     let started = Instant::now();
     let url = format!("ws://127.0.0.1:{}", unused.local_addr().expect("addr").port());
-    let again = block_on(connect_room(url, "t".into(), connect_options(), cancel)).err();
+    let again = block_on(connect_room(url, "t".into(), connect_options(), vec![], cancel)).err();
     assert_eq!(again, Some(RoomError::Cancelled));
     assert!(started.elapsed() < Duration::from_secs(1));
     thread::sleep(Duration::from_secs(1));
@@ -349,6 +354,7 @@ struct Peer {
     events: Arc<RoomEvents>,
     /// Membership at connect; its participant and publication handles remain live.
     remote_participants: Vec<ParticipantWithTracks>,
+    local_publications: Vec<Arc<TrackPublication>>,
     seen: Vec<RoomEvent>,
 }
 
@@ -362,19 +368,28 @@ impl Peer {
     }
 
     fn join_options(room: &str, identity: &str, options: RoomOptions) -> Self {
+        Self::join_tracks(room, identity, options, Vec::new())
+    }
+
+    fn join_tracks(
+        room: &str,
+        identity: &str,
+        options: RoomOptions,
+        tracks: Vec<StartupTrack>,
+    ) -> Self {
         let RoomConnection { room: connected, events, remote_participants, local_publications } =
-            connect(url(), token(room, identity), options).expect("connect");
+            connect(url(), token(room, identity), options, tracks).expect("connect");
 
         assert_eq!(connected.info().state, ConnectionState::Connected);
         assert_eq!(connected.info().name, room);
         assert_eq!(connected.local().identity().as_str(), identity);
         assert!(connected.local().is_local());
-        assert!(local_publications.is_empty());
         Self {
             identity: identity.to_owned(),
             room: connected,
             events,
             remote_participants,
+            local_publications,
             seen: Vec::new(),
         }
     }
@@ -1015,7 +1030,9 @@ fn cancel_races_a_real_connect() {
         let cancel = Cancellation::new();
         let connecting = {
             let (cancel, token) = (cancel.clone(), token(&room, &format!("victim-{round}")));
-            thread::spawn(move || block_on(connect_room(url(), token, connect_options(), cancel)))
+            thread::spawn(move || {
+                block_on(connect_room(url(), token, connect_options(), Vec::new(), cancel))
+            })
         };
         // Cancel at a different point of the connection in each round.
         thread::sleep(Duration::from_millis(round * 40));
@@ -1471,7 +1488,7 @@ fn structured_error_codes_are_not_derived_from_text() {
 fn real_structured_connection_and_stream_errors() {
     use super::errors::*;
     use crate::data_stream::common::{DataStreamError, StreamByteOptions, StreamIoErrorKind};
-    let error = connect(url(), "not-a-valid-token".into(), connect_options())
+    let error = connect(url(), "not-a-valid-token".into(), connect_options(), Vec::new())
         .err()
         .expect("invalid token accepted");
     assert!(
@@ -1500,7 +1517,7 @@ fn real_structured_connection_and_stream_errors() {
     })
     .to_jwt()
     .unwrap();
-    let restricted = connect(url(), token, connect_options()).expect("connect").room;
+    let restricted = connect(url(), token, connect_options(), Vec::new()).expect("connect").room;
     let error = block_on(restricted.clone().set_name("not-allowed".into())).unwrap_err();
     assert!(
         matches!(error, RoomError::RequestFailure { code: RequestFailureCode::NotAllowed, .. }),

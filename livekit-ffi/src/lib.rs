@@ -106,6 +106,7 @@ use {
     data_track::{common::DataTrackSchemaId, local::*},
     livekit::id::{ParticipantIdentity, TrackSid},
     livekit_datatrack::api::PublishError,
+    proto::RtcStats,
     room_apis::uniffi::*,
 };
 

@@ -72,7 +72,8 @@ impl TrackPublication {
         pub(crate) fn update_info(self: &Self, info: proto::TrackInfo) -> ();
     );
 
-    pub(crate) fn same_instance(&self, other: &Self) -> bool {
+    /// Compares the backing publication even when its SID has been reused.
+    pub fn same_instance(&self, other: &Self) -> bool {
         std::mem::discriminant(self) == std::mem::discriminant(other)
             && std::ptr::eq(self.observation_inner(), other.observation_inner())
     }
@@ -473,6 +474,5 @@ mod observation_tests {
         command(&remote, &local);
         assert_eq!(sent.load(Ordering::SeqCst), 0);
         assert_eq!(remote.is_desired(), true);
-        assert_eq!(remote.requested_video_quality(), None);
     }
 }

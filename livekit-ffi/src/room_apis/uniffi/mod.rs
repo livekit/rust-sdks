@@ -43,6 +43,9 @@ mod events;
 pub use events::RoomEvents;
 mod helpers;
 pub(crate) use helpers::*;
+mod media;
+pub use media::*;
+mod media_frames;
 mod publications;
 pub(crate) use publications::*;
 mod rpc;
@@ -100,7 +103,7 @@ pub struct RoomConnection {
     pub local_publications: Vec<Arc<TrackPublication>>,
 }
 
-/// Connects to a room.
+/// Connects to a room. `tracks` are published with the join.
 ///
 /// `cancel` ends the wait at once with [`RoomError::Cancelled`] and interrupts initial
 /// signaling and ICE. If a connection still completes, the core closes the unclaimed room.
@@ -109,9 +112,13 @@ pub async fn connect_room(
     url: String,
     token: String,
     options: RoomOptions,
+    tracks: Vec<StartupTrack>,
     cancel: Arc<Cancellation>,
 ) -> Result<RoomConnection, RoomError> {
     let mut options: CoreRoomOptions = options.try_into()?;
+    for entry in tracks {
+        options.publish_tracks.push((entry.local()?, entry.options));
+    }
     options.connect_cancellation = Some(cancel.0.clone());
     let (room, mut events) = cancel
         .until_cancelled(async move {
