@@ -315,13 +315,26 @@ async fn test_close_while_a_reconnect_ends_its_span_reports_after_it() -> Result
 }
 
 /// A task that runs at once when an event of the room wakes it, on the thread that sends the
-/// event, as some executors poll a task. It subscribes to the room right away. It holds the room
-/// weakly: the room holds it, through the receiver that it waits on, until it wakes.
+/// event, as some executors poll a task. It subscribes to the room right away, and has another
+/// thread read the state of the room meanwhile. It holds the room weakly: the room holds it,
+/// through the receiver that it waits on, until it wakes.
 #[cfg(feature = "__lk-e2e-test")]
+#[derive(Default)]
 struct Subscribing {
     room: std::sync::Weak<Room>,
-    subscribed: std::sync::atomic::AtomicUsize,
+    /// For each wake, in order, whether the other thread read the state within two seconds:
+    /// not when the room sent the event under the lock of its state.
+    state_read: std::sync::Mutex<Vec<bool>>,
+    /// How many wakes there were when the task last found no event, while it waits.
+    waiting_since: std::sync::Mutex<Option<usize>>,
     woken: tokio::sync::Notify,
+}
+
+#[cfg(feature = "__lk-e2e-test")]
+impl Subscribing {
+    fn wakes(&self) -> usize {
+        self.state_read.lock().unwrap().len()
+    }
 }
 
 #[cfg(feature = "__lk-e2e-test")]
@@ -333,32 +346,57 @@ impl std::task::Wake for Subscribing {
     fn wake_by_ref(self: &Arc<Self>) {
         if let Some(room) = self.room.upgrade() {
             drop(room.subscribe());
-            self.subscribed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let (read, state) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = read.send(room.connection_state());
+            });
+            let read = state.recv_timeout(Duration::from_secs(2)).is_ok();
+            self.state_read.lock().unwrap().push(read);
         }
         self.woken.notify_one();
     }
 }
 
 /// The events that `events` holds, polled by `task`, until `last` holds for one of them or the
-/// events end. Each label of a lifecycle event goes to `lifecycle`.
+/// events end. Each label of a lifecycle event goes to `lifecycle`. Fails when the room sent a
+/// lifecycle event under the lock of its state, and the event woke the task.
 #[cfg(feature = "__lk-e2e-test")]
 async fn poll_as(
     task: &Arc<Subscribing>,
     events: &mut UnboundedReceiver<RoomEvent>,
     lifecycle: &mut Vec<String>,
     last: impl Fn(&RoomEvent) -> bool,
-) {
+) -> Result<()> {
     let waker = std::task::Waker::from(task.clone());
     loop {
+        // Counted before the poll, so a wake right after it counts as one that came later.
+        let wakes = task.wakes();
         match events.poll_recv(&mut std::task::Context::from_waker(&waker)) {
             std::task::Poll::Ready(Some(event)) => {
-                lifecycle.extend(self::lifecycle(&event));
+                let label = self::lifecycle(&event);
+                let since = task.waiting_since.lock().unwrap().take();
+                // The first event after a wait is the one that woke the task.
+                if let (Some(since), Some(label)) = (since, &label) {
+                    let woke = timeout(Duration::from_secs(5), async {
+                        while task.wakes() <= since {
+                            time::sleep(Duration::from_millis(10)).await;
+                        }
+                    });
+                    woke.await.map_err(|_| anyhow!("{label} came without a wake"))?;
+                    if !task.state_read.lock().unwrap()[since] {
+                        bail!("the room sent {label} under the lock of its state");
+                    }
+                }
+                lifecycle.extend(label);
                 if last(&event) {
-                    return;
+                    return Ok(());
                 }
             }
-            std::task::Poll::Ready(None) => return,
-            std::task::Poll::Pending => task.woken.notified().await,
+            std::task::Poll::Ready(None) => return Ok(()),
+            std::task::Poll::Pending => {
+                *task.waiting_since.lock().unwrap() = Some(wakes);
+                task.woken.notified().await;
+            }
         }
     }
 }
@@ -376,35 +414,31 @@ fn test_a_task_that_an_event_wakes_can_use_the_room_at_once() -> Result<()> {
     let observe = async {
         let (room, mut events) = test_rooms(1).await?.pop().unwrap();
         let room = Arc::new(room);
-        let task = Arc::new(Subscribing {
-            room: Arc::downgrade(&room),
-            subscribed: Default::default(),
-            woken: Default::default(),
-        });
+        let task = Arc::new(Subscribing { room: Arc::downgrade(&room), ..Default::default() });
         let mut lifecycle = Vec::new();
         // The task waits on the events from here on.
-        poll_as(&task, &mut events, &mut lifecycle, |_| false).now_or_never();
+        poll_as(&task, &mut events, &mut lifecycle, |_| false).now_or_never().transpose()?;
 
         room.simulate_scenario(SimulateScenario::SignalReconnect)
             .await
             .map_err(|e| anyhow!("simulate_scenario failed: {e:?}"))?;
         let reconnected = |event: &RoomEvent| matches!(event, RoomEvent::Reconnected);
-        poll_as(&task, &mut events, &mut lifecycle, reconnected).await;
-        poll_as(&task, &mut events, &mut lifecycle, |_| false).now_or_never();
+        poll_as(&task, &mut events, &mut lifecycle, reconnected).await?;
+        poll_as(&task, &mut events, &mut lifecycle, |_| false).now_or_never().transpose()?;
 
         let close = tokio::spawn({
             let room = room.clone();
             async move { room.close().await }
         });
         // The close ends the events.
-        poll_as(&task, &mut events, &mut lifecycle, |_| false).await;
+        poll_as(&task, &mut events, &mut lifecycle, |_| false).await?;
         close.await??;
         assert_eq!(
             after_the_last_reconnecting(&lifecycle)?,
             ["state Connected", "Reconnected", "state Disconnected", "Disconnected"],
             "{lifecycle:?}"
         );
-        assert!(task.subscribed.load(std::sync::atomic::Ordering::SeqCst) > 0, "no event woke it");
+        assert!(task.wakes() > 0, "no event woke the task");
         anyhow::Ok(())
     };
     let observed = runtime.block_on(async { timeout(Duration::from_secs(60), observe).await });
