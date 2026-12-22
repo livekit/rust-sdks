@@ -157,23 +157,36 @@ cargo make dart-package
 
 See [support/dart/README.md](./support/dart/README.md).
 
-## Typed room boundary
+## Typed room and media
 
-The typed UniFFI surface exports the core room: room, participant, publication and track
-observation, publication controls, data, streams, RPC and encryption. Capture devices, raw
-frames, source and sink adapters, and startup media inputs are in the separate media stack.
-The legacy protobuf and C API does not change.
+The typed UniFFI surface exports the core room, its participants, publications and tracks,
+and the media objects that the caller owns. The legacy protobuf and C API does not change.
 
-`connect_room(url, token, options, cancel)` returns a `RoomConnection` with the room,
+`connect_room(url, token, options, tracks, cancel)` returns a `RoomConnection` with the room,
 its events, local publications and remote participants. Each `ParticipantWithTracks`
 pairs a participant with its publications from the same core `Connected` event.
 This record is only needed at join. Consumers can keep the core objects directly.
 The room and its events are the two values of the core `Room::connect`. Every event comes
-after that membership. No struct of this crate wraps the room.
+after that membership. `tracks` are local tracks that the core publishes during the join.
+No struct of this crate wraps the room.
 
-`tests/swift-room-only` is a standalone consumer of the generated bindings. It does not
-depend on the Swift v2 SDK or its media adapters, so it does not show full v2
-compatibility.
+A manual PCM source, a device microphone and a CPU video source are objects that the caller
+owns. They need no room. `publish(room, options)` returns the `TrackPublication`. Call
+`audio_frames` or `video_frames` on a remote publication from the connection or from an
+event. A frame reader has a bounded queue, a `next()` that returns `None` at the end, and a
+synchronous `cancel()`. It ends when its subscription ends. A subscription to audio and an
+injection of PCM do not start a microphone.
+
+The Swift SDK uses the host-transport package. On Apple silicon, build it from
+`livekit-ffi` with the pinned cargo-swift generator:
+
+```sh
+SPM_PLATFORMS=macos SPM_TARGET_FLAG="--target aarch64-apple-darwin" cargo make swift-room-host-package
+export LIVEKIT_FFI_PACKAGE_PATH="$PWD/packages/swift/LiveKitFFI"
+```
+
+`tests/swift-room-only` is a standalone consumer of the generated bindings. It uses the
+observation and command APIs only.
 
 ### Names
 
@@ -263,7 +276,7 @@ first call returns at once. All changes between two calls give one result. The e
 object is one last change, and then `next()` returns `false`. `cancel()` is synchronous and
 ends the reader.
 
-The readers (`next()` of events, `closed()`, `next()` of changes) are polled in
+The readers (`next()` of events and frames, `closed()`, `next()` of changes) are polled in
 place, on the thread of the caller. No task holds a value that a dropped call can lose. The
 core sends an event only after it releases its state lock, so a waker can read the room.
 Each command runs on the FFI runtime, because WebRTC can block during a poll and the
