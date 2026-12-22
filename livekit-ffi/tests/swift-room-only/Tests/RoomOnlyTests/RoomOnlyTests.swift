@@ -34,7 +34,7 @@ struct RoomOnlyTests {
         let cancel = Cancellation()
         cancel.cancel()
         await #expect(throws: RoomError.Cancelled) {
-            _ = try await connectRoom(url: Self.url, token: "unused", options: defaultRoomOptions(), cancel: cancel)
+            _ = try await connectRoom(url: Self.url, token: "unused", options: defaultRoomOptions(), tracks: [], cancel: cancel)
         }
     }
 
@@ -163,7 +163,7 @@ struct RoomOnlyTests {
     }
 
     private func connect(name: String) async throws -> RoomConnection {
-        try await connectRoom(url: Self.url, token: token(name: name), options: defaultRoomOptions(), cancel: Cancellation())
+        try await connectRoom(url: Self.url, token: token(name: name), options: defaultRoomOptions(), tracks: [], cancel: Cancellation())
     }
 
     private func token(name: String) throws -> String {
