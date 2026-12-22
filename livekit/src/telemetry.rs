@@ -888,31 +888,89 @@ pub(crate) mod tests {
 
     /// A collector on a local port. It keeps each connection open after its answer, as an
     /// HTTP/1.1 server does, and records each request line with the number of its connection.
+    /// It owns its threads: [`KeepAlive::stop`] ends and joins each of them, also from the drop
+    /// of the collector when a test panics.
     #[cfg(feature = "native")]
     struct KeepAlive {
         origin: String,
+        address: std::net::SocketAddr,
         requests: Arc<Mutex<Vec<(usize, String)>>>,
+        stopping: Arc<AtomicBool>,
+        connections: Arc<Mutex<Vec<Accepted>>>,
+        /// How many threads of the collector run.
+        running: Arc<std::sync::atomic::AtomicUsize>,
+        /// The thread that accepts the connections, until the stop joined it.
+        accept: Option<std::thread::JoinHandle<()>>,
+    }
+
+    /// A connection that a collector accepted: a handle that shuts it down, and the thread that
+    /// answers it.
+    #[cfg(feature = "native")]
+    type Accepted = (std::net::TcpStream, std::thread::JoinHandle<()>);
+
+    /// Counts a thread of a collector until it ends, also by a panic.
+    #[cfg(feature = "native")]
+    struct Running(Arc<std::sync::atomic::AtomicUsize>);
+
+    #[cfg(feature = "native")]
+    impl Running {
+        fn count(running: &Arc<std::sync::atomic::AtomicUsize>) -> Self {
+            running.fetch_add(1, Ordering::SeqCst);
+            Self(running.clone())
+        }
+    }
+
+    #[cfg(feature = "native")]
+    impl Drop for Running {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
     }
 
     #[cfg(feature = "native")]
     impl KeepAlive {
         fn start() -> Self {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a local port");
-            let origin = format!("http://{}", listener.local_addr().expect("its address"));
+            let address = listener.local_addr().expect("its address");
             let requests = Arc::new(Mutex::new(Vec::new()));
-            let recorded = requests.clone();
-            // Ends with the process: a connection thread ends once its client closes.
-            std::thread::spawn(move || {
-                for (connection, stream) in listener.incoming().enumerate() {
-                    let Ok(stream) = stream else { return };
-                    let recorded = recorded.clone();
-                    std::thread::spawn(move || Self::answer(connection, stream, &recorded));
-                }
-            });
-            Self { origin, requests }
+            let stopping = Arc::new(AtomicBool::new(false));
+            let connections = Arc::new(Mutex::new(Vec::new()));
+            let running = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let accept = {
+                let (requests, stopping) = (requests.clone(), stopping.clone());
+                let (connections, running) = (connections.clone(), running.clone());
+                let counted = Running::count(&running);
+                std::thread::spawn(move || {
+                    let _counted = counted;
+                    for (connection, stream) in listener.incoming().enumerate() {
+                        // The stop wakes this accept with a connection of its own.
+                        if stopping.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        let Ok(stream) = stream else { return };
+                        let Ok(handle) = stream.try_clone() else { continue };
+                        let (requests, counted) = (requests.clone(), Running::count(&running));
+                        let answering = std::thread::spawn(move || {
+                            let _counted = counted;
+                            Self::answer(connection, stream, &requests);
+                        });
+                        let mut connections = connections.lock().unwrap_or_else(|e| e.into_inner());
+                        connections.push((handle, answering));
+                    }
+                })
+            };
+            Self {
+                origin: format!("http://{address}"),
+                address,
+                requests,
+                stopping,
+                connections,
+                running,
+                accept: Some(accept),
+            }
         }
 
-        /// Answers each request on `stream` with an empty `200`, until the client closes it.
+        /// Answers each request on `stream` with an empty `200`, until the connection closes.
         fn answer(
             connection: usize,
             stream: std::net::TcpStream,
@@ -948,7 +1006,7 @@ pub(crate) mod tests {
                     return;
                 }
                 let line = request.trim_end().to_owned();
-                recorded.lock().expect("lock").push((connection, line));
+                recorded.lock().unwrap_or_else(|e| e.into_inner()).push((connection, line));
                 let answered = writer.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n");
                 if answered.is_err() {
                     return;
@@ -957,7 +1015,85 @@ pub(crate) mod tests {
         }
 
         fn requests(&self) -> Vec<(usize, String)> {
-            self.requests.lock().expect("lock").clone()
+            self.requests.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        }
+
+        /// How many connections the collector accepted.
+        fn accepted(&self) -> usize {
+            self.connections.lock().unwrap_or_else(|e| e.into_inner()).len()
+        }
+
+        /// Ends the threads of the collector and joins them. Its port then refuses connections,
+        /// and each connection that it accepted is closed. Returns how many connection threads
+        /// it joined: none once it stopped.
+        fn stop(&mut self) -> usize {
+            let Some(accept) = self.accept.take() else { return 0 };
+            self.stopping.store(true, Ordering::SeqCst);
+            // Wakes the accept. Once the accept thread ended by itself, nothing listens, and
+            // the connect fails.
+            drop(std::net::TcpStream::connect(self.address));
+            let _ = accept.join();
+            // The accept thread registered each connection before it accepted the next one.
+            let connections = {
+                let mut connections = self.connections.lock().unwrap_or_else(|e| e.into_inner());
+                std::mem::take(&mut *connections)
+            };
+            let joined = connections.len();
+            for (handle, answering) in connections {
+                // Wakes a read or a write that blocks on the connection.
+                let _ = handle.shutdown(std::net::Shutdown::Both);
+                let _ = answering.join();
+            }
+            joined
+        }
+    }
+
+    #[cfg(feature = "native")]
+    impl Drop for KeepAlive {
+        fn drop(&mut self) {
+            self.stop();
+        }
+    }
+
+    /// Three connections to `collector` that stay open and idle: one that sent nothing, one that
+    /// sent part of its request headers, and one whose request was answered. The collector
+    /// accepted each of them, and each of its threads waits in a read.
+    #[cfg(feature = "native")]
+    fn idle_connections(collector: &KeepAlive) -> Vec<std::net::TcpStream> {
+        use std::io::{Read, Write};
+        let connect = || std::net::TcpStream::connect(collector.address).expect("a connection");
+        let silent = connect();
+        let mut partial = connect();
+        partial.write_all(b"GET /partial HTTP/1.1\r\nhost: collector\r\n").expect("a write");
+        let mut answered = connect();
+        answered.write_all(b"GET /answered HTTP/1.1\r\n\r\n").expect("a write");
+        answered.set_read_timeout(Some(Duration::from_secs(5))).expect("a read timeout");
+        let mut answer = Vec::new();
+        while !answer.ends_with(b"\r\n\r\n") {
+            let mut byte = [0; 1];
+            assert_eq!(answered.read(&mut byte).expect("the answer"), 1, "the answer ended");
+            answer.push(byte[0]);
+        }
+        assert!(answer.starts_with(b"HTTP/1.1 200"), "{}", String::from_utf8_lossy(&answer));
+        wait_until("the collector did not accept the three connections", || {
+            collector.accepted() == 3
+        });
+        vec![silent, partial, answered]
+    }
+
+    /// Fails unless nothing listens on `address`, and each of `connections` reads its end.
+    #[cfg(feature = "native")]
+    fn assert_closed(address: std::net::SocketAddr, connections: Vec<std::net::TcpStream>) {
+        use std::io::Read;
+        let connected = std::net::TcpStream::connect_timeout(&address, Duration::from_secs(1));
+        assert!(connected.is_err(), "the port of the stopped collector accepts connections");
+        for (i, mut connection) in connections.into_iter().enumerate() {
+            connection.set_read_timeout(Some(Duration::from_secs(2))).expect("a read timeout");
+            let read = connection.read(&mut [0; 1]);
+            let waited = read.as_ref().is_err_and(|e| {
+                matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut)
+            });
+            assert!(!waited && !matches!(read, Ok(1..)), "connection {i} stays open: {read:?}");
         }
     }
 
@@ -1033,6 +1169,41 @@ pub(crate) mod tests {
         bounded("the shutdown after the failed connect", telemetry.shutdown()).await;
         // A room on a self-hosted server sends nothing, so each record is dropped.
         pipeline.stats().dropped
+    }
+
+    /// The collector of the tests stops every thread that it started, with connections that
+    /// stay open and idle, and also from its drop when a test panics. Its port then refuses
+    /// connections, and each client reads the end of its connection, while the process runs on.
+    #[cfg(feature = "native")]
+    #[test]
+    fn a_keep_alive_collector_joins_its_threads_and_closes_its_connections() {
+        on_a_thread("the collector that stops", || {
+            let mut collector = KeepAlive::start();
+            let (address, running) = (collector.address, collector.running.clone());
+            let connections = idle_connections(&collector);
+            assert_eq!(running.load(Ordering::SeqCst), 4, "the accept and three connections");
+            let began = std::time::Instant::now();
+            assert_eq!(collector.stop(), 3, "the stop joined each connection thread");
+            assert!(began.elapsed() < Duration::from_secs(2), "{:?}", began.elapsed());
+            assert_eq!(running.load(Ordering::SeqCst), 0, "a thread of the collector runs");
+            assert_closed(address, connections);
+            assert_eq!(collector.stop(), 0, "a second stop has nothing to join");
+            drop(collector);
+        });
+
+        on_a_thread("the collector of a test that panics", || {
+            let mut kept = None;
+            let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let collector = KeepAlive::start();
+                let connections = idle_connections(&collector);
+                kept = Some((collector.address, collector.running.clone(), connections));
+                panic!("an assertion of the test fails");
+            }));
+            assert!(unwound.is_err(), "the test panicked");
+            let (address, running, connections) = kept.expect("the collector started");
+            assert_eq!(running.load(Ordering::SeqCst), 0, "the drop left a thread running");
+            assert_closed(address, connections);
+        });
     }
 
     /// One test, because the pipeline is one per process and the opt-out cannot be undone.
@@ -1232,9 +1403,16 @@ pub(crate) mod tests {
                 .disconnected(proto::DisconnectReason::ClientInitiated);
             block_on(telemetry.shutdown());
             let requests = collector.requests();
+            let connections_of = |method: &str| -> Vec<usize> {
+                let sent = requests.iter().filter(|(_, request)| request.starts_with(method));
+                sent.map(|(connection, _)| *connection).collect()
+            };
+            let (lookups, uploads) = (connections_of("GET "), connections_of("POST "));
+            assert_eq!(lookups.len(), 1, "one lookup: {requests:?}");
+            assert!(!uploads.is_empty(), "the collector did not receive the batch: {requests:?}");
             assert!(
-                requests.iter().any(|(_, request)| request.starts_with("POST ")),
-                "the collector did not receive the batch: {requests:?}"
+                uploads.iter().all(|upload| !lookups.contains(upload)),
+                "an upload used the connection of the lookup: {requests:?}"
             );
             drop(parked);
         });
