@@ -235,14 +235,12 @@ impl TryFrom<RoomOptions> for CoreRoomOptions {
         core.sdk_options.sdk_version = value.sdk_version;
         core.sdk_options.other_sdks = value.other_sdks;
         core.data_stream = stream_options(value.max_stream_payload_bytes)?;
-        #[allow(deprecated)]
-        {
-            core.e2ee = None;
-            core.encryption = None;
-            let encryption = value.key_provider.map(|provider| livekit::e2ee::E2eeOptions {
+        if let Some(provider) = value.key_provider {
+            let encryption = Some(livekit::e2ee::E2eeOptions {
                 encryption_type: livekit::e2ee::EncryptionType::Gcm,
                 key_provider: (*provider).clone(),
             });
+            #[allow(deprecated)]
             if value.legacy_media_only {
                 core.e2ee = encryption;
             } else {

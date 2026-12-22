@@ -894,17 +894,17 @@ fn an_abandoned_next_loses_no_event() {
 #[serial_test::serial]
 #[test]
 #[ignore = "needs a local livekit-server"]
-fn rpc_request_fails_after_the_callee_cancelled_its_events() {
+fn rpc_distinguishes_an_unanswered_request_from_a_disconnected_reader() {
     let name = unique("rpc-cancel");
     let caller = Peer::join(&name, "caller");
     let mut callee = Peer::join(&name, "callee");
     block_on(callee.room.clone().register_rpc_method("parked".into(), callee.events.clone()))
         .expect("register RPC");
-    let call = |room: &Arc<Room>| {
-        let room = room.clone();
+    let call = |destination: &'static str| {
+        let room = caller.room.clone();
         thread::spawn(move || {
             block_on(room.perform_rpc(PerformRpcData {
-                destination_identity: "callee".into(),
+                destination_identity: destination.into(),
                 method: "parked".into(),
                 payload: String::new(),
                 response_timeout: Duration::from_millis(10_000),
@@ -914,10 +914,22 @@ fn rpc_request_fails_after_the_callee_cancelled_its_events() {
     };
     let gone = RpcErrorCode::RecipientDisconnected as u32;
 
+    // A live consumer that releases a delivered reply is an application error.
+    let unanswered = call("callee");
+    callee.expect(|event| matches!(event, RoomEvent::RpcRequested { .. }).then_some(()));
+    callee.seen.clear();
+    let error = unanswered.join().expect("caller").expect_err("no reply");
+    assert!(
+        matches!(&error, RpcError::Failed { code, data, .. }
+        if *code == RpcErrorCode::ApplicationError as u32
+            && data.as_deref() == Some("Reply handle released")),
+        "{error:?}"
+    );
+
     // A request that waits for its reply ends with the events.
-    let waiting = call(&caller.room);
-    let invocation = callee.expect(|event| match event {
-        RoomEvent::RpcRequested { invocation } => Some(invocation.clone()),
+    let waiting = call("callee");
+    let handle = callee.expect(|event| match event {
+        RoomEvent::RpcRequested { reply, .. } => Some(reply.clone()),
         _ => None,
     });
     let reader = {
@@ -933,10 +945,10 @@ fn rpc_request_fails_after_the_callee_cancelled_its_events() {
     let error = waiting.join().expect("caller").expect_err("a reply without a consumer");
     assert!(matches!(&error, RpcError::Failed { code, .. } if *code == gone), "{error:?}");
     assert!(started.elapsed() < Duration::from_secs(5), "the caller waited for its timeout");
-    assert!(!invocation.respond("late".into()));
+    assert!(!handle.respond("late".into()));
 
     // A request that arrives after the cancel fails in the same way, and the stream stays ended.
-    let error = call(&caller.room).join().expect("caller").expect_err("no consumer");
+    let error = call("callee").join().expect("caller").expect_err("no consumer");
     assert!(matches!(&error, RpcError::Failed { code, .. } if *code == gone), "{error:?}");
     assert!(block_on(callee.events.clone().next()).is_none());
 
@@ -950,21 +962,15 @@ fn rpc_request_fails_after_the_callee_cancelled_its_events() {
     block_on(third.room.clone().register_rpc_method("parked".into(), third.events.clone()))
         .expect("register RPC");
     let Peer { room: third, events, .. } = third;
-    let events = Arc::into_inner(events).expect("the handler keeps no events");
-    drop(events);
-    let released = thread::spawn({
-        let room = caller.room.clone();
-        move || {
-            block_on(room.perform_rpc(PerformRpcData {
-                destination_identity: "third".into(),
-                method: "parked".into(),
-                payload: String::new(),
-                response_timeout: Duration::from_millis(10_000),
-                max_round_trip_latency: Duration::from_millis(1_000),
-            }))
-        }
-    });
-    let error = released.join().expect("caller").expect_err("no consumer");
+    let queued = call("third");
+    let requests = events.rpc().0;
+    assert!(wait_until(|| requests.capacity() < requests.max_capacity()));
+    // Dropping the reader closes the reply channel before the app sees the request.
+    drop(Arc::into_inner(events).expect("the handler keeps no events"));
+    let error = queued.join().expect("caller").expect_err("queued without a consumer");
+    assert!(matches!(&error, RpcError::Failed { code, .. } if *code == gone), "{error:?}");
+
+    let error = call("third").join().expect("caller").expect_err("no consumer");
     assert!(matches!(&error, RpcError::Failed { code, .. } if *code == gone), "{error:?}");
 
     end(third);
@@ -996,10 +1002,10 @@ fn rpc_requests_that_wait_for_a_reply_are_capped_and_end_with_the_room() {
     }
 
     // The consumer reads each request at once and never replies: 64 wait, and one more fails.
-    let invocations: Vec<_> = (0..64)
+    let replies: Vec<_> = (0..64)
         .map(|_| {
             callee.expect(|event| match event {
-                RoomEvent::RpcRequested { invocation } => Some(invocation.clone()),
+                RoomEvent::RpcRequested { reply, .. } => Some(reply.clone()),
                 _ => None,
             })
         })
@@ -1011,9 +1017,9 @@ fn rpc_requests_that_wait_for_a_reply_are_capped_and_end_with_the_room() {
     // The end of the room releases the waits at once, so a late reply goes nowhere.
     end(callee.room.clone());
     let started = Instant::now();
-    assert!(wait_until(|| invocations.iter().all(|invocation| !invocation.is_answerable())));
+    assert!(wait_until(|| replies.iter().all(|reply| !reply.is_answerable())));
     assert!(started.elapsed() < Duration::from_secs(2), "the waits lasted until their timeout");
-    assert!(!invocations[0].respond("late".into()));
+    assert!(!replies[0].respond("late".into()));
     caller.leave();
 }
 
@@ -1268,15 +1274,17 @@ fn real_room_helpers_streams_tracks_schema_and_rpc() {
                     max_round_trip_latency: Duration::from_millis(100),
                 }))
             });
-            let invocation = receiver.expect(|event| match event {
-                RoomEvent::RpcRequested { invocation } => Some(invocation.clone()),
+            let handle = receiver.expect(|event| match event {
+                RoomEvent::RpcRequested { method, data, reply } => {
+                    assert_eq!(method, "echo");
+                    assert_eq!(data.payload, "rpc payload");
+                    assert_eq!(data.caller_identity.as_str(), "sender");
+                    Some(reply.clone())
+                }
                 _ => None,
             });
-            assert_eq!(invocation.method(), "echo");
-            assert_eq!(invocation.data().payload, "rpc payload");
-            assert_eq!(invocation.data().caller_identity.as_str(), "sender");
             if reply {
-                assert!(invocation.respond("answer".into()));
+                assert!(handle.respond("answer".into()));
             }
             let result = call.join().expect("RPC caller");
             if reply {
@@ -1285,7 +1293,7 @@ fn real_room_helpers_streams_tracks_schema_and_rpc() {
                 assert!(result.is_err());
                 thread::sleep(Duration::from_millis(250));
             }
-            assert!(!invocation.respond("late".into()));
+            assert!(!handle.respond("late".into()));
         }
         block_on(receiver.room.clone().unregister_rpc_method("echo".into())).expect("unregister");
         block_on(
@@ -1302,13 +1310,13 @@ fn real_room_helpers_streams_tracks_schema_and_rpc() {
                 max_round_trip_latency: Duration::from_millis(100),
             }))
         });
-        let invocation = receiver.expect(|event| match event {
-            RoomEvent::RpcRequested { invocation } => Some(invocation.clone()),
+        let handle = receiver.expect(|event| match event {
+            RoomEvent::RpcRequested { reply, .. } => Some(reply.clone()),
             _ => None,
         });
         end(receiver.room.clone());
         assert!(pending.join().expect("pending caller").is_err());
-        assert!(!invocation.respond("after disconnect".into()));
+        assert!(!handle.respond("after disconnect".into()));
 
         // A command that the caller released does not keep the room.
         let held_room = sender.room.clone();

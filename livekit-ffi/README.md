@@ -170,6 +170,14 @@ The room and its events are the two values of the core `Room::connect`. Every ev
 after that membership. `tracks` are local tracks that the core publishes during the join.
 No struct of this crate wraps the room.
 
+Live resources cross the boundary as handles. Immutable information travels by value.
+Each reader tracks its own progress. For example, each call to `observe()` starts an
+independent reader, while callers sharing one `RoomEvents` take turns on the same queue.
+
+An incoming RPC illustrates the split. `RpcRequested` carries the method and request data
+by value. Only `RpcReply` is a handle. Call `respond` or `reject` once before the deadline.
+Cancelling the reader disconnects pending callers, including requests still in the queue.
+
 A manual PCM source, a device microphone and a CPU video source are objects that the caller
 owns. They need no room. `publish(room, options)` returns the `TrackPublication`. Call
 `audio_frames` or `video_frames` on a remote publication from the connection or from an

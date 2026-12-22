@@ -24,7 +24,7 @@ use tokio::sync::{
 };
 use tokio_util::sync::CancellationToken;
 
-use super::{RoomEvent, RpcInvocation};
+use super::{RoomEvent, RpcInvocationData, RpcReply};
 use crate::data_track::remote::RemoteDataTrack;
 
 /// Most incoming RPC requests that wait for the consumer or for its reply.
@@ -52,7 +52,7 @@ struct Streams {
     data_tracks: HashMap<DataTrackSid, Arc<RemoteDataTrack>>,
 }
 
-type RpcRequest = Arc<RpcInvocation>;
+type RpcRequest = (String, RpcInvocationData, Arc<RpcReply>);
 
 #[uniffi::export]
 impl RoomEvents {
@@ -68,8 +68,8 @@ impl RoomEvents {
                 return Poll::Ready(None);
             };
             while !self.cancelled.is_cancelled() {
-                if let Poll::Ready(Some(invocation)) = rpc.poll_recv(cx) {
-                    return Poll::Ready(Some(RoomEvent::RpcRequested { invocation }));
+                if let Poll::Ready(Some((method, data, reply))) = rpc.poll_recv(cx) {
+                    return Poll::Ready(Some(RoomEvent::RpcRequested { method, data, reply }));
                 }
                 let Some(event) = ready!(core.poll_recv(cx)) else {
                     return Poll::Ready(None);
