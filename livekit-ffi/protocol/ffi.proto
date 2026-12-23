@@ -199,11 +199,12 @@ message FfiRequest {
     PrepareConnectionRequest prepare_connection = 93;
 
     SetRemoteTrackPublicationFecProtectionRequest set_remote_track_publication_fec_protection = 94;
+    SetLocalTrackPublicationFecProtectionRequest set_local_track_publication_fec_protection = 96;
 
     // Shared native WebRTC runtime configuration
-    EnableZeroPlayoutDelayRequest enable_zero_playout_delay = 96;
+    EnableZeroPlayoutDelayRequest enable_zero_playout_delay = 97;
 
-    // NEXT_ID: 97
+    // NEXT_ID: 98
   }
 }
 
@@ -346,11 +347,12 @@ message FfiResponse {
     PrepareConnectionResponse prepare_connection = 93;
 
     SetRemoteTrackPublicationFecProtectionResponse set_remote_track_publication_fec_protection = 94;
+    SetLocalTrackPublicationFecProtectionResponse set_local_track_publication_fec_protection = 96;
 
     // Shared native WebRTC runtime configuration
-    EnableZeroPlayoutDelayResponse enable_zero_playout_delay = 96;
+    EnableZeroPlayoutDelayResponse enable_zero_playout_delay = 97;
 
-    // NEXT_ID: 97
+    // NEXT_ID: 98
   }
 }
 

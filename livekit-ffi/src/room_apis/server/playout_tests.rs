@@ -21,7 +21,7 @@ use prost::Message;
 
 use crate::{cabi, proto, FFI_SERVER, INVALID_HANDLE};
 
-const ENABLE_REQUEST: &[u8] = &[0x82, 0x06, 0x00]; // FfiRequest field 96, empty message.
+const ENABLE_REQUEST: &[u8] = &[0x8a, 0x06, 0x00]; // FfiRequest field 97, empty message.
 const CHILD_TEST: &str = "LIVEKIT_FFI_PLAYOUT_TEST";
 
 fn isolated(test: &str) -> bool {
@@ -126,6 +126,22 @@ fn wire_contract() {
     };
     assert_eq!(subscribers.encode_to_vec(), subscribers_bytes);
     assert_eq!(proto::FfiResponse::decode(subscribers_bytes.as_slice()).unwrap(), subscribers);
+
+    // Released FlexFEC still owns field 96 in both envelopes.
+    let fec_request = [0x82, 0x06, 0x06, 0x08, 0x01, 0x12, 0x02, 0x08, 0x01];
+    let request = proto::FfiRequest::decode(fec_request.as_slice()).unwrap();
+    assert!(matches!(
+        &request.message,
+        Some(proto::ffi_request::Message::SetLocalTrackPublicationFecProtection(_))
+    ));
+    assert_eq!(request.encode_to_vec(), fec_request);
+    let fec_response = [0x82, 0x06, 0x00];
+    let response = proto::FfiResponse::decode(fec_response.as_slice()).unwrap();
+    assert!(matches!(
+        &response.message,
+        Some(proto::ffi_response::Message::SetLocalTrackPublicationFecProtection(_))
+    ));
+    assert_eq!(response.encode_to_vec(), fec_response);
 
     // The existing synchronous disposal request retains its wire contract.
     let dispose =

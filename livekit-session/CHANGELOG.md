@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.1.3
+
+### Patch Changes
+
+- Updated dependencies: livekit@0.15.0, livekit-api@0.12.3, livekit-protocol@0.13.0, livekit-token@0.6.3
+
+## 0.1.2
+
+### Patch Changes
+
+- Add `Session::set_encryption_enabled` to turn the media encryption of the session's room on or off, matching `setEncryptionEnabled` of the other Session SDKs. - [#1799](https://github.com/livekit/rust-sdks/pull/1799) ([@MaxHeimbrock](https://github.com/MaxHeimbrock))
+- Updated dependencies: livekit@0.14.0, livekit-api@0.12.2, livekit-protocol@0.12.0, livekit-token@0.6.2, livekit-token-source@0.2.2
+
 ## 0.1.1
 
 ### Patch Changes

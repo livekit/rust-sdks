@@ -25,7 +25,7 @@ import type { CaptureEncodedVideoFrameRequest, CaptureEncodedVideoFrameResponse,
 import type { ApmProcessReverseStreamRequest, ApmProcessReverseStreamResponse, ApmProcessStreamRequest, ApmProcessStreamResponse, ApmSetStreamDelayRequest, ApmSetStreamDelayResponse, AudioStreamEvent, AudioStreamFromParticipantRequest, AudioStreamFromParticipantResponse, CaptureAudioFrameCallback, CaptureAudioFrameRequest, CaptureAudioFrameResponse, ClearAudioBufferRequest, ClearAudioBufferResponse, FlushSoxResamplerRequest, FlushSoxResamplerResponse, GetAudioDevicesRequest, GetAudioDevicesResponse, LoadAudioFilterPluginRequest, LoadAudioFilterPluginResponse, NewApmRequest, NewApmResponse, NewAudioResamplerRequest, NewAudioResamplerResponse, NewAudioSourceRequest, NewAudioSourceResponse, NewAudioStreamRequest, NewAudioStreamResponse, NewPlatformAudioRequest, NewPlatformAudioResponse, NewSoxResamplerRequest, NewSoxResamplerResponse, PushSoxResamplerRequest, PushSoxResamplerResponse, RemixAndResampleRequest, RemixAndResampleResponse, SetPlayoutDeviceRequest, SetPlayoutDeviceResponse, SetRecordingDeviceRequest, SetRecordingDeviceResponse, StartRecordingRequest, StartRecordingResponse, StopRecordingRequest, StopRecordingResponse } from "./audio_frame_pb.js";
 import type { E2eeRequest, E2eeResponse } from "./e2ee_pb.js";
 import type { PerformRpcCallback, PerformRpcRequest, PerformRpcResponse, RegisterRpcMethodRequest, RegisterRpcMethodResponse, RpcMethodInvocationEvent, RpcMethodInvocationResponseRequest, RpcMethodInvocationResponseResponse, UnregisterRpcMethodRequest, UnregisterRpcMethodResponse } from "./rpc_pb.js";
-import type { EnableRemoteTrackPublicationRequest, EnableRemoteTrackPublicationResponse, SetRemoteTrackPublicationFecProtectionRequest, SetRemoteTrackPublicationFecProtectionResponse, SetRemoteTrackPublicationQualityRequest, SetRemoteTrackPublicationQualityResponse, UpdateRemoteTrackPublicationDimensionRequest, UpdateRemoteTrackPublicationDimensionResponse } from "./track_publication_pb.js";
+import type { EnableRemoteTrackPublicationRequest, EnableRemoteTrackPublicationResponse, SetLocalTrackPublicationFecProtectionRequest, SetLocalTrackPublicationFecProtectionResponse, SetRemoteTrackPublicationFecProtectionRequest, SetRemoteTrackPublicationFecProtectionResponse, SetRemoteTrackPublicationQualityRequest, SetRemoteTrackPublicationQualityResponse, UpdateRemoteTrackPublicationDimensionRequest, UpdateRemoteTrackPublicationDimensionResponse } from "./track_publication_pb.js";
 import type { ByteStreamOpenCallback, ByteStreamOpenRequest, ByteStreamOpenResponse, ByteStreamReaderEvent, ByteStreamReaderReadAllCallback, ByteStreamReaderReadAllRequest, ByteStreamReaderReadAllResponse, ByteStreamReaderReadIncrementalRequest, ByteStreamReaderReadIncrementalResponse, ByteStreamReaderWriteToFileCallback, ByteStreamReaderWriteToFileRequest, ByteStreamReaderWriteToFileResponse, ByteStreamWriterCloseCallback, ByteStreamWriterCloseRequest, ByteStreamWriterCloseResponse, ByteStreamWriterWriteCallback, ByteStreamWriterWriteRequest, ByteStreamWriterWriteResponse, StreamSendBytesCallback, StreamSendBytesRequest, StreamSendBytesResponse, StreamSendFileCallback, StreamSendFileRequest, StreamSendFileResponse, StreamSendTextCallback, StreamSendTextRequest, StreamSendTextResponse, TextStreamOpenCallback, TextStreamOpenRequest, TextStreamOpenResponse, TextStreamReaderEvent, TextStreamReaderReadAllCallback, TextStreamReaderReadAllRequest, TextStreamReaderReadAllResponse, TextStreamReaderReadIncrementalRequest, TextStreamReaderReadIncrementalResponse, TextStreamWriterCloseCallback, TextStreamWriterCloseRequest, TextStreamWriterCloseResponse, TextStreamWriterWriteCallback, TextStreamWriterWriteRequest, TextStreamWriterWriteResponse } from "./data_stream_pb.js";
 import type { DataTrackStreamEvent, DataTrackStreamReadRequest, DataTrackStreamReadResponse, DefineSchemaCallback, DefineSchemaRequest, DefineSchemaResponse, GetSchemaCallback, GetSchemaRequest, GetSchemaResponse, LocalDataTrackHasSubscribersRequest, LocalDataTrackHasSubscribersResponse, LocalDataTrackIsPublishedRequest, LocalDataTrackIsPublishedResponse, LocalDataTrackTryPushRequest, LocalDataTrackTryPushResponse, LocalDataTrackUnpublishRequest, LocalDataTrackUnpublishResponse, PublishDataTrackCallback, PublishDataTrackRequest, PublishDataTrackResponse, RemoteDataTrackIsPublishedRequest, RemoteDataTrackIsPublishedResponse, RemoteDataTrackSetPipelineOptionsRequest, RemoteDataTrackSetPipelineOptionsResponse, SubscribeDataTrackRequest, SubscribeDataTrackResponse } from "./data_track_pb.js";
 import type { JoinCaptureCallback, JoinCaptureRequest, JoinCaptureResponse, NewCaptureSourceCallback, NewCaptureSourceRequest, NewCaptureSourceResponse, StartCaptureRequest, StartCaptureResponse, StopCaptureRequest, StopCaptureResponse } from "./capture_pb.js";
@@ -672,9 +672,15 @@ export declare class FfiRequest extends Message<FfiRequest> {
     case: "setRemoteTrackPublicationFecProtection";
   } | {
     /**
+     * @generated from field: livekit.proto.SetLocalTrackPublicationFecProtectionRequest set_local_track_publication_fec_protection = 96;
+     */
+    value: SetLocalTrackPublicationFecProtectionRequest;
+    case: "setLocalTrackPublicationFecProtection";
+  } | {
+    /**
      * Shared native WebRTC runtime configuration
      *
-     * @generated from field: livekit.proto.EnableZeroPlayoutDelayRequest enable_zero_playout_delay = 96;
+     * @generated from field: livekit.proto.EnableZeroPlayoutDelayRequest enable_zero_playout_delay = 97;
      */
     value: EnableZeroPlayoutDelayRequest;
     case: "enableZeroPlayoutDelay";
@@ -1300,9 +1306,15 @@ export declare class FfiResponse extends Message<FfiResponse> {
     case: "setRemoteTrackPublicationFecProtection";
   } | {
     /**
+     * @generated from field: livekit.proto.SetLocalTrackPublicationFecProtectionResponse set_local_track_publication_fec_protection = 96;
+     */
+    value: SetLocalTrackPublicationFecProtectionResponse;
+    case: "setLocalTrackPublicationFecProtection";
+  } | {
+    /**
      * Shared native WebRTC runtime configuration
      *
-     * @generated from field: livekit.proto.EnableZeroPlayoutDelayResponse enable_zero_playout_delay = 96;
+     * @generated from field: livekit.proto.EnableZeroPlayoutDelayResponse enable_zero_playout_delay = 97;
      */
     value: EnableZeroPlayoutDelayResponse;
     case: "enableZeroPlayoutDelay";

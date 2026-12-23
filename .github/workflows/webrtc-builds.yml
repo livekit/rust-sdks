@@ -19,6 +19,9 @@ on:
       - "webrtc-*"
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   build:
     strategy:
