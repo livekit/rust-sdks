@@ -314,6 +314,13 @@ message VideoEncoding {
   required double max_framerate = 2;
 }
 
+// A video resolution with the encoding limits to use at that resolution.
+message VideoPreset {
+  required uint32 width = 1;
+  required uint32 height = 2;
+  required VideoEncoding encoding = 3;
+}
+
 message AudioEncoding {
   required uint64 max_bitrate = 1;
 }
@@ -342,6 +349,10 @@ message TrackPublishOptions {
   // Proactive FlexFEC protection for a video track. Defaults to adaptive.
   // Ignored when the room disables FlexFEC, see RoomOptions.flex_fec.
   optional FecProtection fec = 14;
+  // Simulcast layers published below the full resolution layer, lowest
+  // quality first. Up to two are used. When empty, the SDK picks default
+  // layers from the track resolution.
+  repeated VideoPreset simulcast_layers = 15;
 }
 
 enum VideoEncoderBackend {
