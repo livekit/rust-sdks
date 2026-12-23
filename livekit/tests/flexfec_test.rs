@@ -62,8 +62,20 @@ const MEASURE: Duration = Duration::from_secs(6);
 #[cfg(feature = "__lk-e2e-test")]
 const FLEXFEC: &str = "flexfec-03";
 
-/// A published noise video track; noise frames span several packets, so FEC rounding does not
-/// hide the repairs. Capturing stops when this is dropped.
+/// What a published test track shows.
+#[cfg(feature = "__lk-e2e-test")]
+#[derive(Clone, Copy)]
+enum Picture {
+    /// White noise: its frames span several packets, so FEC rounding does not hide the repairs.
+    Noise,
+    /// One brightness for the whole frame, another for the next. Noise costs a simulcast encoder
+    /// more than it has: it drops most frames and a layer delivers one every second or two, so
+    /// the layer a subscriber is on after a few seconds is chance. These frames keep every layer
+    /// at the full frame rate.
+    Flat,
+}
+
+/// A published test video track. Capturing stops when this is dropped.
 #[cfg(feature = "__lk-e2e-test")]
 struct NoiseTrack {
     track: LocalVideoTrack,
@@ -71,9 +83,20 @@ struct NoiseTrack {
     _close: oneshot::Sender<()>,
 }
 
+/// Publishes a [`Picture::Noise`] track.
 #[cfg(feature = "__lk-e2e-test")]
 async fn publish_noise(
     room: &Room,
+    simulcast: bool,
+    fec: Option<FecProtection>,
+) -> Result<NoiseTrack> {
+    publish_video(room, Picture::Noise, simulcast, fec).await
+}
+
+#[cfg(feature = "__lk-e2e-test")]
+async fn publish_video(
+    room: &Room,
+    picture: Picture,
     simulcast: bool,
     fec: Option<FecProtection>,
 ) -> Result<NoiseTrack> {
@@ -91,11 +114,19 @@ async fn publish_noise(
             }
             let mut buffer = I420Buffer::new(WIDTH, HEIGHT);
             let (y, u, v) = buffer.data_mut();
-            for p in y.iter_mut() {
-                seed ^= seed << 13;
-                seed ^= seed >> 17;
-                seed ^= seed << 5;
-                *p = seed as u8;
+            match picture {
+                Picture::Noise => {
+                    for p in y.iter_mut() {
+                        seed ^= seed << 13;
+                        seed ^= seed >> 17;
+                        seed ^= seed << 5;
+                        *p = seed as u8;
+                    }
+                }
+                Picture::Flat => {
+                    seed = seed.wrapping_add(1);
+                    y.fill(seed as u8);
+                }
             }
             u.fill(128);
             v.fill(128);
@@ -503,7 +534,7 @@ async fn default_fec_keeps_the_adaptive_stream_layer() -> Result<()> {
         let (_sub_room, mut sub_events) = rooms.pop().unwrap();
         let (pub_room, _pub_events) = rooms.pop().unwrap();
 
-        let _noise = publish_noise(&pub_room, true, None).await?;
+        let _video = publish_video(&pub_room, Picture::Flat, true, None).await?;
         let (track, _publication) = wait_subscribed(&mut sub_events).await?;
         let width = received_width(&track).await?;
         log::info!("adaptive stream, flex_fec={flex_fec}: width={width}");

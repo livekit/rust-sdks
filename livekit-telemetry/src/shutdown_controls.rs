@@ -682,6 +682,9 @@ async fn a_write_that_crosses_the_deadline_finishes_but_no_turn_follows() {
     let config = TelemetryConfig { export_timeout_ms: 1000, ..quiet(100) };
     let rig = Rig::start(Mode::FileReopen, "crossing", config).await;
     let deadline = rig.telemetry.shared.config.export_timeout();
+    // The exporter's first tick is a timer that can still be pending here. Let it run now, with
+    // nothing queued, so that the shutdown's turn is the one that writes `app.initial`.
+    tokio::time::sleep(Duration::from_millis(10)).await;
     rig.scope.emit(TelemetryEvent::new("app.initial"));
     rig.cache.arm(once(Arc::downgrade(&rig.scope), move |scope| {
         scope.emit(TelemetryEvent::new("app.late"));
