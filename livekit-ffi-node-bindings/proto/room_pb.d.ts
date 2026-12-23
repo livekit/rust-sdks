@@ -1982,6 +1982,42 @@ export declare class VideoEncoding extends Message<VideoEncoding> {
 }
 
 /**
+ * A video resolution with the encoding limits to use at that resolution.
+ *
+ * @generated from message livekit.proto.VideoPreset
+ */
+export declare class VideoPreset extends Message<VideoPreset> {
+  /**
+   * @generated from field: required uint32 width = 1;
+   */
+  width?: number;
+
+  /**
+   * @generated from field: required uint32 height = 2;
+   */
+  height?: number;
+
+  /**
+   * @generated from field: required livekit.proto.VideoEncoding encoding = 3;
+   */
+  encoding?: VideoEncoding;
+
+  constructor(data?: PartialMessage<VideoPreset>);
+
+  static readonly runtime: typeof proto2;
+  static readonly typeName = "livekit.proto.VideoPreset";
+  static readonly fields: FieldList;
+
+  static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): VideoPreset;
+
+  static fromJson(jsonValue: JsonValue, options?: Partial<JsonReadOptions>): VideoPreset;
+
+  static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): VideoPreset;
+
+  static equals(a: VideoPreset | PlainMessage<VideoPreset> | undefined, b: VideoPreset | PlainMessage<VideoPreset> | undefined): boolean;
+}
+
+/**
  * @generated from message livekit.proto.AudioEncoding
  */
 export declare class AudioEncoding extends Message<AudioEncoding> {
@@ -2092,6 +2128,15 @@ export declare class TrackPublishOptions extends Message<TrackPublishOptions> {
    * @generated from field: optional livekit.proto.FecProtection fec = 14;
    */
   fec?: FecProtection;
+
+  /**
+   * Simulcast layers published below the full resolution layer, lowest
+   * quality first. Up to two are used. When empty, the SDK picks default
+   * layers from the track resolution.
+   *
+   * @generated from field: repeated livekit.proto.VideoPreset simulcast_layers = 15;
+   */
+  simulcastLayers: VideoPreset[];
 
   constructor(data?: PartialMessage<TrackPublishOptions>);
 
