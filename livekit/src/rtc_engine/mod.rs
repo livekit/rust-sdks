@@ -144,6 +144,7 @@ pub struct EngineOptions {
 impl Default for EngineOptions {
     fn default() -> Self {
         Self {
+            publisher_bitrate: None,
             rtc_config: Default::default(),
             signal_options: Default::default(),
             join_retries: Default::default(),
