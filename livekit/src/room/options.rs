@@ -561,13 +561,7 @@ pub(crate) fn disable_unsupported_svc_simulcast(
     if !is_svc_simulcast(options) || server_supports_svc_simulcast(server_version) {
         return;
     }
-    // An old server is expected; a version that cannot be read is worth a warning.
-    let level = match server_version.and_then(ServerVersion::parse) {
-        Some(_) => log::Level::Info,
-        None => log::Level::Warn,
-    };
-    log::log!(
-        level,
+    log::warn!(
         "{} simulcast needs server {} or newer (server version: {}); publishing a single encoding",
         options.video_codec.as_str(),
         MIN_SVC_SIMULCAST_SERVER_VERSION,
@@ -1110,9 +1104,17 @@ mod tests {
 
     #[test]
     fn svc_simulcast_needs_server_newer_than_1_13_6() {
-        for version in
-            ["1.13.7", "1.14.0", "2.0.0", "1.14", "2", "v1.13.7", "1.13.7-rc1", "1.13.7+build.5"]
-        {
+        for version in [
+            "1.13.7",
+            "1.14.0",
+            "1.14.1",
+            "2.0.0",
+            "1.14",
+            "2",
+            "v1.13.7",
+            "1.13.7-rc1",
+            "1.13.7+build.5",
+        ] {
             assert!(server_supports_svc_simulcast(Some(version)), "{version}");
         }
         for version in
