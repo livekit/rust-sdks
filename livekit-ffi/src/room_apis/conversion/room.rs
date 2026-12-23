@@ -330,6 +330,7 @@ impl From<proto::RoomOptions> for RoomOptions {
         options.connect_timeout =
             value.connect_timeout_ms.map(Duration::from_millis).unwrap_or(options.connect_timeout);
         options.sdk_options.other_sdks = value.other_sdks;
+        options.flex_fec = value.flex_fec.unwrap_or(options.flex_fec);
         if let Some(data_stream) = value.data_stream {
             let mut data_stream_options = RoomDataStreamOptions::default();
             if let Some(max_payload_byte_length) = data_stream.max_payload_byte_length {
@@ -480,10 +481,11 @@ mod tests {
     #[test]
     fn publisher_bitrate_decodes_the_public_wire_tag() {
         use prost::Message;
-        // RoomOptions field 12, nested max_bitrate_bps field 3 = 1000 bps.
-        // Kept literal to catch an accidental return to the deployment overlay's tag 1000.
-        let wire = [0x62, 0x03, 0x18, 0xe8, 0x07];
+        // Released FlexFEC field 12 = false, then publisher bitrate at field 13
+        // with nested max_bitrate_bps field 3 = 1000 bps.
+        let wire = [0x60, 0x00, 0x6a, 0x03, 0x18, 0xe8, 0x07];
         let options = RoomOptions::from(proto::RoomOptions::decode(&wire[..]).unwrap());
+        assert!(!options.flex_fec);
         let bitrate = options.publisher_bitrate.unwrap();
         assert_eq!(bitrate.max_bitrate_bps, Some(1_000));
         assert_eq!(bitrate.start_bitrate_bps, None);
@@ -526,6 +528,14 @@ mod tests {
     }
 
     #[test]
+    fn flex_fec_defaults_to_enabled() {
+        assert!(RoomOptions::from(proto::RoomOptions::default()).flex_fec);
+        let disabled =
+            RoomOptions::from(proto::RoomOptions { flex_fec: Some(false), ..Default::default() });
+        assert!(!disabled.flex_fec);
+    }
+
+    #[test]
     fn video_encoder_defaults_to_auto() {
         let options = TrackPublishOptions::from(proto::TrackPublishOptions::default());
 
@@ -553,9 +563,9 @@ mod tests {
     }
 
     #[test]
-    fn fec_defaults_to_disabled() {
+    fn fec_defaults_to_adaptive() {
         let options = TrackPublishOptions::from(proto::TrackPublishOptions::default());
-        assert_eq!(options.fec, FecProtection::DISABLED);
+        assert_eq!(options.fec, FecProtection::adaptive());
 
         let empty = FecProtection::from(proto::FecProtection::default());
         assert_eq!(empty, FecProtection::DISABLED);

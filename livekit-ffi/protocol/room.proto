@@ -339,7 +339,8 @@ message TrackPublishOptions {
   // Controls how the encoder trades off between resolution and framerate
   // when bandwidth is constrained. Default is MAINTAIN_RESOLUTION.
   optional DegradationPreference degradation_preference = 13;
-  // Proactive FlexFEC protection for a video track. Defaults to disabled.
+  // Proactive FlexFEC protection for a video track. Defaults to adaptive.
+  // Ignored when the room disables FlexFEC, see RoomOptions.flex_fec.
   optional FecProtection fec = 14;
 }
 
@@ -460,8 +461,12 @@ message RoomOptions {
   // Comma separated list of additional LiveKit SDKs layered on top of this one, with versions,
   // e.g. "components-js:1.2.3,track-processors-js:1.2.3". Forwarded to ClientInfo.other_sdks.
   optional string other_sdks = 11;
+  // Negotiate FlexFEC for video (default: true). When enabled, published video tracks without
+  // simulcast use TrackPublishOptions.fec and subscribed video tracks request adaptive repairs
+  // until changed per track. When disabled, flexfec-03 is not negotiated in either direction.
+  optional bool flex_fec = 12;
   // Omit to preserve automatic startup. Applied once per new publisher connection.
-  optional PublisherBitrate publisher_bitrate = 12;
+  optional PublisherBitrate publisher_bitrate = 13;
 }
 
 //

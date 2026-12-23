@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.13.0
+
+### Minor Changes
+
+- Update the protocol to livekit/protocol#2063, which adds `thread_id` and `thread_session_channel` to `UpdateJobStatus`, `thread_id` to `SIPCallInfo`, and the `Watch` request to the AgentDB wire `ClientMessage`. - [#1853](https://github.com/livekit/rust-sdks/pull/1853) ([@chenghao-mou](https://github.com/chenghao-mou))
+
+## 0.12.0
+
+### Minor Changes
+
+- AgentDB wire exec, query and batch requests and column batches of 1 KiB or more may travel zstd-compressed, as a `CompressedRequest` or `CompressedAnswer` in the new `zstd` member of `ClientMessage` and `ServerMessage`, with `request_id` kept on the outer message. - [#1790](https://github.com/livekit/rust-sdks/pull/1790) ([@theomonnom](https://github.com/theomonnom))
+- Update the protocol to 1.56.0, which adds `last_pong_timestamp` to `JoinRequest` and `StartSession`, sensitive-input messages for SIP and connectors, v2 auto-egress configuration, a weighted agent split in SIP dispatch rules, join report fields on `JobState`, and `metadata` on `DataPacket`. - [#1805](https://github.com/livekit/rust-sdks/pull/1805) ([@lukasIO](https://github.com/lukasIO))
+
 ## 0.11.0
 
 ### Minor Changes

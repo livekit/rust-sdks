@@ -128,7 +128,7 @@ pub enum EngineError {
     Internal(Cow<'static, str>), // Unexpected error, generally we can't recover
 }
 
-#[derive(Default, Debug, Clone)]
+#[derive(Debug, Clone)]
 pub struct EngineOptions {
     /// Optional constraints applied before a new publisher connection creates its first offer.
     pub publisher_bitrate: Option<crate::PublisherBitrate>,
@@ -137,6 +137,20 @@ pub struct EngineOptions {
     pub join_retries: u32,
     /// Enable single peer connection mode
     pub single_peer_connection: bool,
+    /// Negotiate `flexfec-03` for video, see [`crate::RoomOptions::flex_fec`].
+    pub flex_fec: bool,
+}
+
+impl Default for EngineOptions {
+    fn default() -> Self {
+        Self {
+            rtc_config: Default::default(),
+            signal_options: Default::default(),
+            join_retries: Default::default(),
+            single_peer_connection: Default::default(),
+            flex_fec: true,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -528,6 +542,11 @@ impl RtcEngine {
 
     pub fn session(&self) -> Arc<RtcSession> {
         self.inner.running_handle.read().session.clone()
+    }
+
+    /// Whether FlexFEC is negotiated for video, see [`crate::RoomOptions::flex_fec`].
+    pub(crate) fn flex_fec(&self) -> bool {
+        self.inner.options.flex_fec
     }
 
     /// Test-only: force the next `count` resume attempts to fail, so tests can

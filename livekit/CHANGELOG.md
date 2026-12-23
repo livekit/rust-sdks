@@ -5,6 +5,33 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.15.0
+
+### Minor Changes
+
+- Add `RoomOptions::flex_fec`, on by default, which negotiates FlexFEC and changes the default for published and subscribed video to adaptive FEC protection, also for every SDK built on `livekit-ffi` (set `RoomOptions::flex_fec = false` to opt out); add `LocalTrackPublication::set_fec_protection` to change a published track's protection without renegotiation, and keep subscriber FEC protection across full reconnects. - [#1846](https://github.com/livekit/rust-sdks/pull/1846) ([@cloudwebrtc](https://github.com/cloudwebrtc))
+
+### Patch Changes
+
+- Fix data track frames on different tracks evicting each other when sent together. - [#1792](https://github.com/livekit/rust-sdks/pull/1792) ([@ladvoc](https://github.com/ladvoc))
+- Stop Debug-formatting every engine event (including each data stream chunk's payload) just for the slow-handler warning. - [#1817](https://github.com/livekit/rust-sdks/pull/1817) ([@pablovela5620](https://github.com/pablovela5620))
+- Serialize remote track settings updates and read the latest subscription state before sending so queued FEC updates cannot overwrite newer quality, dimensions, or enabled state. Keep SFU forwarding preferences independent of local playback so quality updates do not pause forwarding before subscription or during a local-only pause. - [#1846](https://github.com/livekit/rust-sdks/pull/1846) ([@cloudwebrtc](https://github.com/cloudwebrtc))
+- Updated dependencies: libwebrtc@0.5.2, livekit-api@0.12.3, livekit-common@0.2.4, livekit-data-stream@0.3.4, livekit-datatrack@0.5.0, livekit-protocol@0.13.0, livekit-rpc@0.4.4, livekit-signaling@0.4.3, livekit-token@0.6.3
+
+## 0.14.0
+
+### Minor Changes
+
+- Data track dynacast: with `dynacast` enabled in the room options, when the SFU reports that a local data track has no subscribers, `try_push` drops frames instead of sending them, and the new `has_subscribers` returns false - [#1696](https://github.com/livekit/rust-sdks/pull/1696) ([@ladvoc](https://github.com/ladvoc))
+
+### Patch Changes
+
+- Stop encrypting outgoing data packets while `E2eeManager::set_enabled(false)` is in effect, so that a participant without end-to-end encryption can read them after a downgrade. - [#1798](https://github.com/livekit/rust-sdks/pull/1798) ([@MaxHeimbrock](https://github.com/MaxHeimbrock))
+- fix: resume instead of full reconnect when the server moves a participant - [#1820](https://github.com/livekit/rust-sdks/pull/1820) ([@jtestard](https://github.com/jtestard))
+- Allow a `KeyProvider` key ring of up to 256 keys again, so key index 255 can be set and read, as in the JavaScript SDK and LiveKit's WebRTC fork. - [#1779](https://github.com/livekit/rust-sdks/pull/1779) ([@NabiBukhsh-AI](https://github.com/NabiBukhsh-AI))
+- `Room::prepare_connection` now opens the TCP and TLS connection that the signal WebSocket uses, to the region or URL that the next connect dials. That connect sends its WebSocket upgrade on it at once. One connection is kept per process, for at most 30 s from the prepare. It is not used once the server closed it or sent anything on it, when the connect runs on another Tokio runtime, when the process installed another default crypto provider since, or when a proxy is set. `Room::cancel_prepared_connection` keeps a connection from being kept. A `wss` URL is prepared only when `rustls-tls-native-roots` is the only TLS feature of `livekit-net` and no crate in the build enables the `native-tls` feature of `tokio-tungstenite`. Otherwise the prepare skips a `wss` URL, and the connect is unchanged. The prepared connection uses the SDK's rustls with the platform's native roots (`rustls-native-certs`, which reads `SSL_CERT_FILE`). A connect without a prepared connection is unchanged. `livekit_net::begin_ws_preparation` and `livekit_net::cancel_prepared_ws_connection` are the new entry points in the transport. - [#1815](https://github.com/livekit/rust-sdks/pull/1815) ([@pblazej](https://github.com/pblazej))
+- Updated dependencies: libwebrtc@0.5.1, livekit-api@0.12.2, livekit-common@0.2.3, livekit-data-stream@0.3.3, livekit-datatrack@0.4.0, livekit-protocol@0.12.0, livekit-rpc@0.4.3, livekit-signaling@0.4.2, livekit-token@0.6.2
+
 ## 0.13.0
 
 ### Minor Changes
