@@ -31,6 +31,7 @@ use livekit::webrtc::{
 use parking_lot::{deadlock, Mutex};
 use tokio::{sync::oneshot, task::JoinHandle};
 
+use self::event_dispatcher::EventDispatcher;
 use crate::{proto, proto::FfiEvent, FfiError, FfiHandleId, FfiResult, INVALID_HANDLE};
 
 pub mod audio_plugin;
@@ -41,6 +42,7 @@ pub mod capture;
 pub mod colorcvt;
 pub mod data_stream;
 pub mod data_track;
+mod event_dispatcher;
 pub mod logger;
 pub mod participant;
 pub mod platform_audio;
@@ -100,6 +102,8 @@ pub struct FfiServer {
     /// The URL and task of each prepare request, so that [`Self::dispose`] can undo them: a
     /// prepare leaves a region refresh running that no room or handle owns.
     prepared_connections: Mutex<Vec<(String, JoinHandle<()>)>>,
+    /// Calls the host callback, so that a slow host does not hold a tokio worker.
+    events: EventDispatcher,
 }
 
 impl Default for FfiServer {
@@ -149,6 +153,7 @@ impl Default for FfiServer {
             logger,
             handle_dropped_txs: Default::default(),
             prepared_connections: Default::default(),
+            events: EventDispatcher::new(),
         }
     }
 }
@@ -157,6 +162,7 @@ impl Default for FfiServer {
 // It simplifies the code a lot tho. In most cases the server is used until the end of the process
 impl FfiServer {
     pub fn setup(&self, config: FfiConfig) {
+        self.events.start();
         *self.config.lock() = Some(config.clone());
         self.logger.set_capture_logs(config.capture_logs);
 
@@ -206,6 +212,8 @@ impl FfiServer {
         // Cancel handle watchers first, then drop handles one by one so Drop
         // impls can call drop_handle without re-entering DashMap::clear().
         *self.config.lock() = None;
+        // Deliver the events sent until now, such as those of the rooms closed above.
+        self.events.stop();
         self.handle_dropped_txs.clear();
         let leftover: Vec<_> = self.ffi_handles.iter().map(|entry| *entry.key()).collect();
         for id in leftover {
@@ -221,6 +229,9 @@ impl FfiServer {
         prepared.push((url, task));
     }
 
+    /// Queues an event for the host callback and returns without waiting for the host.
+    ///
+    /// Events are delivered on a dedicated thread, in the order they were sent.
     pub fn send_event(&self, message: proto::ffi_event::Message) -> FfiResult<()> {
         let cb = self
             .config
@@ -228,8 +239,9 @@ impl FfiServer {
             .as_ref()
             .map_or_else(|| Err(FfiError::NotConfigured), |c| Ok(c.callback_fn.clone()))?;
 
-        cb(proto::FfiEvent { message: Some(message) });
-        Ok(())
+        self.events
+            .dispatch(cb, proto::FfiEvent { message: Some(message) })
+            .map_err(|_| FfiError::NotConfigured)
     }
 
     pub fn next_id(&self) -> FfiHandleId {
