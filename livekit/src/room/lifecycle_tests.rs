@@ -214,6 +214,12 @@ async fn signal_restarted_removes_participants_of_a_failed_attempt() {
     room.inner.handle_restarting(tx);
     attempt(vec![remote_info(), stays.clone()]);
     assert_eq!(room.remote_participants().len(), 2);
+    let left = room.remote_participants().remove(&"remote".to_string().into()).unwrap();
+    let publication = left.track_publications().into_values().next().unwrap();
+    let left_dropped = left.drop_probe();
+    let publication_dropped = publication.drop_probe();
+    drop(left);
+    drop(publication);
     while events.try_recv().is_ok() {}
 
     // "remote" left before the second attempt.
@@ -227,5 +233,6 @@ async fn signal_restarted_removes_participants_of_a_failed_attempt() {
         }
     }
     assert_eq!(disconnected, ["remote"]);
+    assert_released(&[&left_dropped, &publication_dropped]).await;
     room.close().await.unwrap();
 }
