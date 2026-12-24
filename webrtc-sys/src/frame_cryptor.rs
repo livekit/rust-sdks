@@ -27,6 +27,9 @@ pub mod ffi {
         pub failure_tolerance: i32,
         pub key_ring_size: i32,
         pub key_derivation_algorithm: KeyDerivationAlgorithm,
+        /// Length in bits of the derived AES frame key: 128 or 256. Any other value is treated
+        /// as 128.
+        pub key_size: i32,
     }
 
     #[derive(Debug)]
@@ -269,6 +272,7 @@ mod tests {
             failure_tolerance: -1,
             key_ring_size: 16,
             key_derivation_algorithm: ffi::KeyDerivationAlgorithm::HKDF,
+            key_size: 128,
         };
 
         let key_provider = ffi::new_key_provider(options);
@@ -284,6 +288,7 @@ mod tests {
             failure_tolerance: -1,
             key_ring_size: 16,
             key_derivation_algorithm: ffi::KeyDerivationAlgorithm::HKDF,
+            key_size: 128,
         };
 
         let kp = ffi::new_key_provider(options);
@@ -317,6 +322,7 @@ mod tests {
             failure_tolerance: -1,
             key_ring_size: 512,
             key_derivation_algorithm: ffi::KeyDerivationAlgorithm::PBKDF2,
+            key_size: 128,
         };
         let kp_large = ffi::new_key_provider(options_large);
         assert_eq!(kp_large.key_ring_size(), 256);
@@ -332,9 +338,37 @@ mod tests {
             failure_tolerance: -1,
             key_ring_size: 0,
             key_derivation_algorithm: ffi::KeyDerivationAlgorithm::PBKDF2,
+            key_size: 128,
         };
         let kp_zero = ffi::new_key_provider(options_zero);
         assert_eq!(kp_zero.key_ring_size(), 1);
         assert!(!kp_zero.set_key("user1".into(), 1, vec![0u8; 32]));
+    }
+
+    #[test]
+    fn test_key_size_reaches_the_cryptor() {
+        let cryptor = |key_size: i32| {
+            let options = ffi::KeyProviderOptions {
+                shared_key: true,
+                ratchet_window_size: 0,
+                ratchet_salt: b"salt".to_vec(),
+                failure_tolerance: -1,
+                key_ring_size: 16,
+                key_derivation_algorithm: ffi::KeyDerivationAlgorithm::HKDF,
+                key_size,
+            };
+            let kp = ffi::new_key_provider(options);
+            assert!(kp.set_shared_key(0, vec![7u8; 32]));
+            DataPacketCryptor::new(ffi::Algorithm::AesGcm, kp)
+        };
+        let (aes128, aes256) = (cryptor(128), cryptor(256));
+
+        let sealed = aes256.encrypt("user1", 0, b"payload").unwrap();
+        assert_eq!(aes256.decrypt("user1", &sealed).unwrap(), b"payload");
+        assert!(aes128.decrypt("user1", &sealed).is_err());
+
+        let sealed = aes128.encrypt("user1", 0, b"payload").unwrap();
+        assert_eq!(aes128.decrypt("user1", &sealed).unwrap(), b"payload");
+        assert!(aes256.decrypt("user1", &sealed).is_err());
     }
 }
