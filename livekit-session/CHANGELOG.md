@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.4
+
+### Patch Changes
+
+- Updated dependencies: livekit@0.16.0
+
 ## 0.1.3
 
 ### Patch Changes

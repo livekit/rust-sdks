@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.21.0
+
+### Minor Changes
+
+- Publish VP9 and AV1 as simulcast when `simulcast` is enabled and `scalability_mode` is a single spatial layer mode such as `L1T3`, so each layer is an independent stream with its own bitrate; this needs a server newer than 1.13.6, and such tracks previously published a single encoding. - [#1870](https://github.com/livekit/rust-sdks/pull/1870) ([@changt](https://github.com/changt))
+
+### Patch Changes
+
+- Updated dependencies: livekit@0.16.0, livekit-capture@0.3.6, webrtc-sys@0.4.3
+
 ## 0.20.0
 
 ### Minor Changes
