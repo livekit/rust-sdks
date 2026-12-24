@@ -1261,7 +1261,7 @@ impl EngineInner {
                     let _ = rx.await;
                 }
 
-                log::error!("restarting connection... attempt: {}", i);
+                log::warn!("restarting connection... attempt: {}", i);
                 match self
                     .try_restart_connection(
                         &project_url,
@@ -1307,7 +1307,7 @@ impl EngineInner {
                     let _ = rx.await;
                 }
 
-                log::error!("resuming connection... attempt: {}", i);
+                log::warn!("resuming connection... attempt: {}", i);
                 self.running_handle.write().signal_reopened = false;
                 match self.try_resume_connection().await {
                     Ok(()) => {
