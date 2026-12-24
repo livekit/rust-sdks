@@ -794,8 +794,14 @@ impl LocalParticipant {
         publication: &LocalTrackPublication,
         track: &LocalTrack,
     ) -> EngineResult<()> {
-        let sender = track.transceiver().unwrap().sender();
-        let remove_result = self.inner.rtc_engine.remove_track(sender);
+        let transceiver = track.transceiver().unwrap();
+        let remove_result = self.inner.rtc_engine.remove_track(transceiver.sender());
+        if remove_result.is_ok() {
+            // `remove_track` only detaches the sender. Stop the transceiver too, otherwise every
+            // publish/unpublish cycle leaves it (and its sender) attached to the publisher peer
+            // connection for the lifetime of the session.
+            let _ = transceiver.stop();
+        }
 
         // Release the local publication and track even if the peer connection already closed.
         track.set_transceiver(None);
