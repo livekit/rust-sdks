@@ -56,6 +56,7 @@ fn main() {
         "src/apm.rs",
         "src/audio_mixer.rs",
         "src/packet_trailer.rs",
+        "src/encoded_video_sink.rs",
     ];
 
     if is_desktop {
@@ -99,6 +100,7 @@ fn main() {
         "src/av1_bitstream.cpp",
         "src/packet_trailer.cpp",
         "src/packet_trailer_av1.cpp",
+        "src/encoded_video_sink.cpp",
     ]);
 
     if is_desktop {
