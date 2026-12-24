@@ -769,6 +769,10 @@ const GetSessionStatsCallback = /*@__PURE__*/ proto2.makeMessageType(
 );
 
 /**
+ * With a single peer connection, its report is split by direction, and the
+ * stats both directions share (transport, candidates, certificates, data
+ * channels, the peer connection) appear in both lists.
+ *
  * @generated from message livekit.proto.GetSessionStatsCallback.Result
  */
 const GetSessionStatsCallback_Result = /*@__PURE__*/ proto2.makeMessageType(
