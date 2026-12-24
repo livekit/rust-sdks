@@ -313,6 +313,11 @@ impl From<proto::RoomOptions> for RoomOptions {
             value.rtc_config.map(Into::into).unwrap_or(RoomOptions::default().rtc_config);
 
         let mut options = RoomOptions::default();
+        options.publisher_bitrate = value.publisher_bitrate.map(|v| livekit::PublisherBitrate {
+            start_bitrate_bps: v.start_bitrate_bps,
+            min_bitrate_bps: v.min_bitrate_bps,
+            max_bitrate_bps: v.max_bitrate_bps,
+        });
         options.adaptive_stream = value.adaptive_stream.unwrap_or(options.adaptive_stream);
         options.auto_subscribe = value.auto_subscribe.unwrap_or(options.auto_subscribe);
         options.dynacast = value.dynacast.unwrap_or(options.dynacast);
@@ -435,6 +440,74 @@ mod tests {
 
         assert!(features.user_timestamp);
         assert!(features.frame_id);
+    }
+
+    #[test]
+    fn publisher_bitrate_wire_round_trip_preserves_presence_and_values() {
+        use prost::Message;
+        for config in [
+            None,
+            Some(proto::PublisherBitrate {
+                start_bitrate_bps: Some(7_500_000),
+                min_bitrate_bps: Some(1_234_000),
+                max_bitrate_bps: Some(16_789_000),
+            }),
+            Some(proto::PublisherBitrate {
+                max_bitrate_bps: Some(16_789_000),
+                ..Default::default()
+            }),
+            Some(proto::PublisherBitrate::default()),
+            Some(proto::PublisherBitrate {
+                start_bitrate_bps: Some(10_000_000),
+                max_bitrate_bps: Some(5_000_000),
+                ..Default::default()
+            }),
+        ] {
+            let expected = config.as_ref().map(|v| livekit::PublisherBitrate {
+                start_bitrate_bps: v.start_bitrate_bps,
+                min_bitrate_bps: v.min_bitrate_bps,
+                max_bitrate_bps: v.max_bitrate_bps,
+            });
+            let wire = proto::RoomOptions { publisher_bitrate: config, ..Default::default() };
+            let decoded = proto::RoomOptions::decode(wire.encode_to_vec().as_slice()).unwrap();
+            let options = RoomOptions::from(decoded);
+            assert_eq!(options.publisher_bitrate, expected);
+            if let Some(actual) = options.publisher_bitrate {
+                assert_eq!(actual.validate().is_ok(), expected.unwrap().validate().is_ok());
+            }
+        }
+    }
+
+    #[test]
+    fn publisher_bitrate_decodes_the_public_wire_tag() {
+        use prost::Message;
+        // Released FlexFEC field 12 = false, then publisher bitrate at field 13
+        // with nested max_bitrate_bps field 3 = 1000 bps.
+        let wire = [0x60, 0x00, 0x6a, 0x03, 0x18, 0xe8, 0x07];
+        let options = RoomOptions::from(proto::RoomOptions::decode(&wire[..]).unwrap());
+        assert!(!options.flex_fec);
+        let bitrate = options.publisher_bitrate.unwrap();
+        assert_eq!(bitrate.max_bitrate_bps, Some(1_000));
+        assert_eq!(bitrate.start_bitrate_bps, None);
+        assert_eq!(bitrate.min_bitrate_bps, None);
+        assert!(bitrate.validate().is_err());
+    }
+
+    #[test]
+    fn publisher_bitrate_wire_preserves_native_floor_validation() {
+        use prost::Message;
+        for rate in [1_000, 4_000, 4_999, 5_000] {
+            for config in [
+                proto::PublisherBitrate { start_bitrate_bps: Some(rate), ..Default::default() },
+                proto::PublisherBitrate { max_bitrate_bps: Some(rate), ..Default::default() },
+            ] {
+                let wire =
+                    proto::RoomOptions { publisher_bitrate: Some(config), ..Default::default() };
+                let decoded = proto::RoomOptions::decode(wire.encode_to_vec().as_slice()).unwrap();
+                let options = RoomOptions::from(decoded);
+                assert_eq!(options.publisher_bitrate.unwrap().validate().is_ok(), rate >= 5_000);
+            }
+        }
     }
 
     #[test]

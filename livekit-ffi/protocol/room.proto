@@ -437,6 +437,17 @@ message RoomDataStreamOptions {
   optional bool use_legacy_client_implementation = 2 [deprecated = true];
 }
 
+// Publisher connection bandwidth estimates and constraints, in bits per second.
+// At least one field is required; values must be 1,000..=2,147,483,647 with
+// min <= start <= max. Explicit start and max must be at least 5,000, WebRTC's
+// native congestion-controller floor; a lower min does not reduce that floor.
+// Start must be a multiple of 1,000.
+message PublisherBitrate {
+  optional uint64 start_bitrate_bps = 1;
+  optional uint64 min_bitrate_bps = 2;
+  optional uint64 max_bitrate_bps = 3;
+}
+
 message RoomOptions {
   optional bool auto_subscribe = 1;
   optional bool adaptive_stream = 2;
@@ -455,6 +466,8 @@ message RoomOptions {
   // simulcast use TrackPublishOptions.fec and subscribed video tracks request adaptive repairs
   // until changed per track. When disabled, flexfec-03 is not negotiated in either direction.
   optional bool flex_fec = 12;
+  // Omit to preserve automatic startup. Applied once per new publisher connection.
+  optional PublisherBitrate publisher_bitrate = 13;
 }
 
 //

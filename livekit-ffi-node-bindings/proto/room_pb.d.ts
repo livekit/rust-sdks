@@ -2255,6 +2255,46 @@ export declare class RoomDataStreamOptions extends Message<RoomDataStreamOptions
 }
 
 /**
+ * Publisher connection bandwidth estimates and constraints, in bits per second.
+ * At least one field is required; values must be 1,000..=2,147,483,647 with
+ * min <= start <= max. Explicit start and max must be at least 5,000, WebRTC's
+ * native congestion-controller floor; a lower min does not reduce that floor.
+ * Start must be a multiple of 1,000.
+ *
+ * @generated from message livekit.proto.PublisherBitrate
+ */
+export declare class PublisherBitrate extends Message<PublisherBitrate> {
+  /**
+   * @generated from field: optional uint64 start_bitrate_bps = 1;
+   */
+  startBitrateBps?: bigint;
+
+  /**
+   * @generated from field: optional uint64 min_bitrate_bps = 2;
+   */
+  minBitrateBps?: bigint;
+
+  /**
+   * @generated from field: optional uint64 max_bitrate_bps = 3;
+   */
+  maxBitrateBps?: bigint;
+
+  constructor(data?: PartialMessage<PublisherBitrate>);
+
+  static readonly runtime: typeof proto2;
+  static readonly typeName = "livekit.proto.PublisherBitrate";
+  static readonly fields: FieldList;
+
+  static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): PublisherBitrate;
+
+  static fromJson(jsonValue: JsonValue, options?: Partial<JsonReadOptions>): PublisherBitrate;
+
+  static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): PublisherBitrate;
+
+  static equals(a: PublisherBitrate | PlainMessage<PublisherBitrate> | undefined, b: PublisherBitrate | PlainMessage<PublisherBitrate> | undefined): boolean;
+}
+
+/**
  * @generated from message livekit.proto.RoomOptions
  */
 export declare class RoomOptions extends Message<RoomOptions> {
@@ -2333,6 +2373,13 @@ export declare class RoomOptions extends Message<RoomOptions> {
    * @generated from field: optional bool flex_fec = 12;
    */
   flexFec?: boolean;
+
+  /**
+   * Omit to preserve automatic startup. Applied once per new publisher connection.
+   *
+   * @generated from field: optional livekit.proto.PublisherBitrate publisher_bitrate = 13;
+   */
+  publisherBitrate?: PublisherBitrate;
 
   constructor(data?: PartialMessage<RoomOptions>);
 
