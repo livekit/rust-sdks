@@ -85,6 +85,27 @@ impl Debug for PeerConnectionFactory {
 }
 
 impl PeerConnectionFactory {
+    /// Creates a factory whose Android hardware decoders can output shared GL textures.
+    ///
+    /// This opt-in affects only video decoding in this factory. Software decoders
+    /// can still produce CPU buffers; inspect each received buffer. No playout,
+    /// congestion-control or queue policy is changed by supplying the context.
+    /// Keep the context's EGL share group alive through factory/track/frame teardown.
+    #[cfg(target_os = "android")]
+    pub fn with_android_egl_context(
+        context: &crate::android::AndroidEglContext,
+        zero_playout_delay: bool,
+        enable_warp: bool,
+    ) -> Result<Self, crate::android::AndroidVideoError> {
+        Ok(Self {
+            handle: imp_pcf::PeerConnectionFactory::with_android_egl_context(
+                context,
+                zero_playout_delay,
+                enable_warp,
+            )?,
+        })
+    }
+
     /// Creates a native peer connection factory that renders received video as soon as possible.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn with_zero_playout_delay() -> Self {

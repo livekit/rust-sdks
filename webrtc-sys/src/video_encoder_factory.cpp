@@ -363,10 +363,10 @@ VideoEncoderFactory::InternalFactory::InternalFactory() {
 #endif
 
 #ifdef WEBRTC_ANDROID
-  AddBackendFactory(
-      factories_,
-      VideoEncoderBackend::Hardware,
-      CreateAndroidVideoEncoderFactory());
+  if (auto factory = CreateAndroidVideoEncoderFactory()) {
+    AddBackendFactory(factories_, VideoEncoderBackend::Hardware,
+                      std::move(factory));
+  }
 #endif
 
   AddJetsonFactory(factories_);

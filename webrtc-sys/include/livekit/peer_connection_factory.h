@@ -51,7 +51,15 @@ class PeerConnectionFactory {
   PeerConnectionFactory(std::shared_ptr<RtcRuntime> rtc_runtime,
                         bool zero_playout_delay,
                         bool enable_warp);
+  PeerConnectionFactory(
+      std::shared_ptr<RtcRuntime> rtc_runtime,
+      bool zero_playout_delay,
+      bool enable_warp,
+      std::unique_ptr<webrtc::VideoDecoderFactory> video_decoder_factory);
   ~PeerConnectionFactory();
+
+  // A constructor can finish after WebRTC rejects its dependencies.
+  bool is_initialized() const { return peer_factory_ != nullptr; }
 
   std::shared_ptr<PeerConnection> create_peer_connection(
       RtcConfiguration config,

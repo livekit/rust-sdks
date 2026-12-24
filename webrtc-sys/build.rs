@@ -16,6 +16,8 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::{env, path, process::Command};
 
+mod android_jar;
+
 fn main() {
     if env::var("DOCS_RS").is_ok() {
         return;
@@ -386,6 +388,8 @@ fn main() {
             configure_android_sysroot(&mut builder);
             builder
                 .file("src/android.cpp")
+                .file("src/android_codec_factory.cpp")
+                .file("src/android_texture.cpp")
                 // Provides a weak stub for std::__ndk1::__hash_memory, which
                 // was removed from libc++_static.a exports in NDK r28.
                 .file("src/ndk_compat.cpp")
@@ -413,27 +417,28 @@ fn main() {
     }
 
     if target_os.as_str() == "android" {
-        copy_libwebrtc_jar(&PathBuf::from(Path::new(&webrtc_dir)));
+        package_libwebrtc_jar(&webrtc_dir).expect("failed to package Android WebRTC JAR");
     }
 }
 
-fn copy_libwebrtc_jar(webrtc_dir: &PathBuf) {
-    let jar_path = webrtc_dir.join("libwebrtc.jar");
-    let output_path = get_output_path();
-    let output_jar_path = output_path.join("libwebrtc.jar");
-    let res = std::fs::copy(jar_path, output_jar_path);
-    if let Err(e) = res {
-        println!("Failed to copy libwebrtc.jar: {}", e);
+/// Include JNI keep rules even for prebuilt WebRTC bundles. Leave the input
+/// untouched and copy compressed entries without decoding their contents.
+fn package_libwebrtc_jar(webrtc_dir: &Path) -> zip::result::ZipResult<()> {
+    let jar = webrtc_dir.join("libwebrtc.jar");
+    println!("cargo:rerun-if-changed={}", jar.display());
+    // Cargo places OUT_DIR under <profile>/build/<package-hash>/out.
+    let out = PathBuf::from(env::var_os("OUT_DIR").expect("missing Cargo OUT_DIR"));
+    let profile = out.ancestors().nth(3).expect("missing Cargo profile directory");
+    let packaged = android_jar::package(
+        &jar,
+        &profile.join("libwebrtc.jar"),
+        env::var_os("LK_CUSTOM_WEBRTC").is_some(),
+    )?;
+    if !packaged {
+        // Some embedders provide the Java classes separately.
+        println!("cargo:warning=Custom WebRTC has no JAR. Apply webrtc-sys/android/consumer-rules.pro in the app.");
     }
-}
-
-fn get_output_path() -> PathBuf {
-    let manifest_dir_string = env::var("CARGO_MANIFEST_DIR").unwrap();
-    let build_type = env::var("PROFILE").unwrap();
-    let build_target = env::var("TARGET").unwrap();
-    let path =
-        Path::new(&manifest_dir_string).join("../target").join(build_target).join(build_type);
-    return PathBuf::from(path);
+    Ok(())
 }
 
 fn configure_darwin_sysroot(builder: &mut cc::Build) {

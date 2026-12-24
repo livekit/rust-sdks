@@ -8865,6 +8865,7 @@ dependencies = [
  "log",
  "pkg-config",
  "webrtc-sys-build",
+ "zip",
 ]
 
 [[package]]

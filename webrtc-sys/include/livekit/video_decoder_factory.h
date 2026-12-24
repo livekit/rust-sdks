@@ -16,14 +16,21 @@
 
 #pragma once
 
+#include <cstdint>
+
+#include "absl/strings/match.h"
 #include "api/video_codecs/video_decoder.h"
 #include "api/video_codecs/video_decoder_factory.h"
-#include "absl/strings/match.h"
 
 namespace livekit_ffi {
 class VideoDecoderFactory : public webrtc::VideoDecoderFactory {
  public:
   VideoDecoderFactory();
+
+#ifdef WEBRTC_ANDROID
+  // Borrows a global JNI reference for this synchronous constructor.
+  explicit VideoDecoderFactory(uintptr_t android_egl_context);
+#endif
 
   std::vector<webrtc::SdpVideoFormat> GetSupportedFormats() const override;
 
