@@ -792,6 +792,20 @@ const VideoEncoding = /*@__PURE__*/ proto2.makeMessageType(
 );
 
 /**
+ * A video resolution with the encoding limits to use at that resolution.
+ *
+ * @generated from message livekit.proto.VideoPreset
+ */
+const VideoPreset = /*@__PURE__*/ proto2.makeMessageType(
+  "livekit.proto.VideoPreset",
+  () => [
+    { no: 1, name: "width", kind: "scalar", T: 13 /* ScalarType.UINT32 */, req: true },
+    { no: 2, name: "height", kind: "scalar", T: 13 /* ScalarType.UINT32 */, req: true },
+    { no: 3, name: "encoding", kind: "message", T: VideoEncoding, req: true },
+  ],
+);
+
+/**
  * @generated from message livekit.proto.AudioEncoding
  */
 const AudioEncoding = /*@__PURE__*/ proto2.makeMessageType(
@@ -821,6 +835,7 @@ const TrackPublishOptions = /*@__PURE__*/ proto2.makeMessageType(
     { no: 12, name: "video_encoder", kind: "enum", T: proto2.getEnumType(VideoEncoderBackend), opt: true },
     { no: 13, name: "degradation_preference", kind: "enum", T: proto2.getEnumType(DegradationPreference), opt: true },
     { no: 14, name: "fec", kind: "message", T: FecProtection, opt: true },
+    { no: 15, name: "simulcast_layers", kind: "message", T: VideoPreset, repeated: true },
   ],
 );
 
@@ -1810,6 +1825,7 @@ exports.GetSessionStatsResponse = GetSessionStatsResponse;
 exports.GetSessionStatsCallback = GetSessionStatsCallback;
 exports.GetSessionStatsCallback_Result = GetSessionStatsCallback_Result;
 exports.VideoEncoding = VideoEncoding;
+exports.VideoPreset = VideoPreset;
 exports.AudioEncoding = AudioEncoding;
 exports.TrackPublishOptions = TrackPublishOptions;
 exports.FecProtection = FecProtection;
