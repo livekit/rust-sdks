@@ -182,3 +182,50 @@ async fn reconnect_claim_respects_explicit_unpublish() {
     }
     room.close().await.unwrap();
 }
+
+/// A full reconnect attempt that receives its join response and then fails leaves the participants
+/// of that response in the room. Those missing from the next attempt's response must be removed.
+#[tokio::test]
+async fn signal_restarted_removes_participants_of_a_failed_attempt() {
+    let (room, mut events) = test_room().await;
+    let stays = proto::ParticipantInfo {
+        sid: "PA_stays".into(),
+        identity: "stays".into(),
+        state: proto::participant_info::State::Active as i32,
+        ..Default::default()
+    };
+    let local = proto::ParticipantInfo {
+        sid: room.local_participant().sid().to_string(),
+        identity: "local".into(),
+        ..Default::default()
+    };
+    // The engine emits `Restarting` once, then `SignalRestarted` for every attempt that joins.
+    let attempt = |other_participants| {
+        let (tx, _rx) = oneshot::channel();
+        let join_response = proto::JoinResponse {
+            participant: Some(local.clone()),
+            room: Some(proto::Room::default()),
+            other_participants,
+            ..Default::default()
+        };
+        room.inner.handle_signal_restarted(join_response, tx);
+    };
+    let (tx, _rx) = oneshot::channel();
+    room.inner.handle_restarting(tx);
+    attempt(vec![remote_info(), stays.clone()]);
+    assert_eq!(room.remote_participants().len(), 2);
+    while events.try_recv().is_ok() {}
+
+    // "remote" left before the second attempt.
+    attempt(vec![stays]);
+    let remaining: Vec<_> = room.remote_participants().into_keys().collect();
+    assert_eq!(remaining, ["stays".to_string().into()]);
+    let mut disconnected = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        if let RoomEvent::ParticipantDisconnected(participant) = event {
+            disconnected.push(participant.identity().to_string());
+        }
+    }
+    assert_eq!(disconnected, ["remote"]);
+    room.close().await.unwrap();
+}
