@@ -325,6 +325,8 @@ impl Exporter {
                     self.allowance = self.shared.config.max_batches_per_upload as usize;
                     self.export_pending();
                     last_flush = Some(Instant::now());
+                    #[cfg(test)]
+                    self.shared.flush_ticks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
                 _ = sleep_until(next_window) => {
                     self.close_windows();
