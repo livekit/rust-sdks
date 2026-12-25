@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use bytes::{Bytes, BytesMut};
@@ -22,8 +23,8 @@ use tokio::sync::Mutex;
 use tokio_util::sync::{CancellationToken, DropGuard};
 
 use super::common::{
-    decode_data_packet, ByteStreamInfo, DataStreamError, EncryptionType, StreamProgress,
-    TextStreamInfo,
+    decode_data_packet, ByteStreamInfo, DataStreamError, EncryptionType, StreamHandlerError,
+    StreamProgress, TextStreamInfo,
 };
 use ds_api::StreamReader as _;
 
@@ -60,6 +61,81 @@ pub trait IncomingDataStreamManagerDelegate: Send + Sync {
     fn on_stream_closed(&self, stream_id: String, identity: String);
 }
 
+/// Handles the streams of an [`IncomingDataStreamManager`] made with
+/// [`IncomingDataStreamManager::with_handler`].
+///
+/// Unlike [`IncomingDataStreamManagerDelegate`], whose calls only announce a stream, each call
+/// here comes with an `ack` that the host completes once it has handled the stream. The manager
+/// uses calls and acknowledgments to keep wire order on each topic:
+///
+/// - Calls come in the order the streams opened.
+/// - A stream that opens after another stream closed is not handed over until the earlier
+///   stream's `ack` completes, so streams sent one after another are handled in the order they
+///   were sent.
+/// - Streams that overlap on the wire do not wait for each other's `ack`: a stream that stays
+///   open must not hold back the streams opened after it.
+///
+/// Return from a call at once and handle the stream elsewhere: the next call on the topic waits
+/// for this one to return. A host that wants a topic handled concurrently completes `ack` at once.
+///
+/// An error, including any exception the host does not convert, is logged and counts as handled.
+#[uniffi::export(with_foreign)]
+pub trait IncomingDataStreamHandler: Send + Sync {
+    /// Hands over a byte stream opened by `identity`. Complete `ack` once it is handled.
+    fn handle_byte_stream(
+        &self,
+        reader: Arc<ByteStreamReader>,
+        identity: String,
+        ack: Arc<IncomingStreamAck>,
+    ) -> Result<(), StreamHandlerError>;
+
+    /// Hands over a text stream opened by `identity`. Complete `ack` once it is handled.
+    fn handle_text_stream(
+        &self,
+        reader: Arc<TextStreamReader>,
+        identity: String,
+        ack: Arc<IncomingStreamAck>,
+    ) -> Result<(), StreamHandlerError>;
+}
+
+/// Reports that the host has handled a stream given to an [`IncomingDataStreamHandler`].
+///
+/// Released without [`Self::complete`], it reports the same, so a lost acknowledgment cannot
+/// stall a topic.
+#[derive(uniffi::Object)]
+pub struct IncomingStreamAck(Handled);
+
+#[uniffi::export]
+impl IncomingStreamAck {
+    /// Reports the stream as handled, letting the streams that wait for it through.
+    pub fn complete(&self) {
+        self.0.cancel();
+    }
+}
+
+impl Drop for IncomingStreamAck {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
+impl IncomingDataStreamManager {
+    fn start(sink: Sink, max_payload_byte_length: Option<u64>) -> Arc<Self> {
+        let token = CancellationToken::new();
+        let (manager, input, output) =
+            ds::incoming::Manager::new(max_payload_byte_length.map(|n| n as usize));
+
+        let rt = crate::runtime::runtime();
+        rt.spawn(shutdown_forward_task(input.clone(), token.clone()));
+        let delegate_forward =
+            DelegateForwardTask { output, sink, token: token.clone(), order: Default::default() };
+        rt.spawn(delegate_forward.run());
+        rt.spawn(manager.run());
+
+        Self { input, _guard: token.drop_guard() }.into()
+    }
+}
+
 #[uniffi::export(async_runtime = "tokio")]
 impl IncomingDataStreamManager {
     /// Creates a manager that surfaces opened streams to `delegate`.
@@ -77,17 +153,17 @@ impl IncomingDataStreamManager {
         delegate: Arc<dyn IncomingDataStreamManagerDelegate>,
         max_payload_byte_length: Option<u64>,
     ) -> Arc<Self> {
-        let token = CancellationToken::new();
-        let (manager, input, output) =
-            ds::incoming::Manager::new(max_payload_byte_length.map(|n| n as usize));
+        Self::start(Sink::Delegate(delegate), max_payload_byte_length)
+    }
 
-        let rt = crate::runtime::runtime();
-        rt.spawn(shutdown_forward_task(input.clone(), token.clone()));
-        let delegate_forward = DelegateForwardTask { output, delegate, token: token.clone() };
-        rt.spawn(delegate_forward.run());
-        rt.spawn(manager.run());
-
-        Self { input, _guard: token.drop_guard() }.into()
+    /// Creates a manager that hands opened streams to `handler` and keeps their wire order; see
+    /// [`IncomingDataStreamHandler`]. `max_payload_byte_length` is as for [`Self::new`].
+    #[uniffi::constructor]
+    pub fn with_handler(
+        handler: Arc<dyn IncomingDataStreamHandler>,
+        max_payload_byte_length: Option<u64>,
+    ) -> Arc<Self> {
+        Self::start(Sink::Handler(handler), max_payload_byte_length)
     }
 
     /// Handles an encoded [`livekit_protocol::DataPacket`] received over the data channel.
@@ -346,11 +422,85 @@ fn close_reader<R: Send + 'static>(
     });
 }
 
-/// Forwards manager output events to the foreign [`IncomingDataStreamManagerDelegate`].
+/// Where a manager's opened streams go.
+enum Sink {
+    /// Called in wire order and not awaited: the host orders its own handlers.
+    Delegate(Arc<dyn IncomingDataStreamManagerDelegate>),
+    /// Called in open order and acknowledged, which lets the forwarding task keep wire order.
+    Handler(Arc<dyn IncomingDataStreamHandler>),
+}
+
+/// Opens once: when a stream is handled, or when its handler call has returned.
+type Handled = CancellationToken;
+
+/// What a newly opened stream waits for, per topic.
+///
+/// Order is a wire *happens-before* relation: a stream that opened after another one closed comes
+/// after it, and waits for its acknowledgment. Streams that are open at the same time are
+/// concurrent, and wait only for each other's call, which keeps calls in open order.
+#[derive(Default)]
+struct HandlerOrder {
+    /// Streams still open, by stream id: their topic and the latch their acknowledgment opens.
+    open: HashMap<String, (String, Handled)>,
+    /// Per topic: opens once every stream that closed so far is handled.
+    closed: HashMap<String, Handled>,
+    /// Per topic: opens once the call for the stream opened last has returned.
+    called: HashMap<String, Handled>,
+}
+
+/// What one stream waits for before its handler call, and the latches it opens.
+struct Turn {
+    closed_before: Option<Handled>,
+    previous_call: Option<Handled>,
+    called: Handled,
+    handled: Handled,
+}
+
+impl HandlerOrder {
+    fn opened(&mut self, stream_id: String, topic: String) -> Turn {
+        let called = Handled::new();
+        let handled = Handled::new();
+        let turn = Turn {
+            closed_before: self.closed.get(&topic).cloned(),
+            previous_call: self.called.insert(topic.clone(), called.clone()),
+            called,
+            handled: handled.clone(),
+        };
+        self.open.insert(stream_id, (topic, handled));
+        turn
+    }
+
+    /// Adds the stream to its topic's checkpoint: later streams wait for it to be handled.
+    fn closed(&mut self, stream_id: &str) {
+        self.closed.retain(|_, checkpoint| !checkpoint.is_cancelled());
+        self.called.retain(|_, call| !call.is_cancelled());
+        let Some((topic, handled)) = self.open.remove(stream_id) else { return };
+        let checkpoint = match self.closed.remove(&topic) {
+            // One small task per close, and only while the topic has a backlog.
+            Some(earlier) => {
+                let joined = Handled::new();
+                let done = joined.clone();
+                crate::runtime::runtime().spawn(async move {
+                    earlier.cancelled().await;
+                    handled.cancelled().await;
+                    done.cancel();
+                });
+                joined
+            }
+            None => handled,
+        };
+        self.closed.insert(topic, checkpoint);
+    }
+}
+
+/// Forwards manager output events to the foreign side.
+///
+/// Only this task touches `order`, so it needs no lock.
 struct DelegateForwardTask {
     output: UnboundedReceiver<ds::incoming::OutputEvent>,
-    delegate: Arc<dyn IncomingDataStreamManagerDelegate>,
+    sink: Sink,
     token: CancellationToken,
+    order: HandlerOrder,
 }
 
 impl DelegateForwardTask {
@@ -366,21 +516,28 @@ impl DelegateForwardTask {
         }
     }
 
-    fn forward_event(&self, event: ds::incoming::OutputEvent) {
+    fn forward_event(&mut self, event: ds::incoming::OutputEvent) {
         match event {
             ds::incoming::OutputEvent::StreamOpened(ds::incoming::StreamOpened {
                 stream_reader,
                 participant_identity,
             }) => {
                 let identity = participant_identity.to_string();
+                let delegate = match &self.sink {
+                    Sink::Delegate(delegate) => delegate,
+                    Sink::Handler(handler) => {
+                        let handler = handler.clone();
+                        return self.hand_over(handler, stream_reader, identity);
+                    }
+                };
                 match stream_reader {
                     ds_api::AnyStreamReader::Byte(reader) => {
                         let reader = Arc::new(ByteStreamReader::new(reader));
-                        self.delegate.on_byte_stream_opened(reader, identity);
+                        delegate.on_byte_stream_opened(reader, identity);
                     }
                     ds_api::AnyStreamReader::Text(reader) => {
                         let reader = Arc::new(TextStreamReader::new(reader));
-                        self.delegate.on_text_stream_opened(reader, identity);
+                        delegate.on_text_stream_opened(reader, identity);
                     }
                 }
             }
@@ -388,15 +545,67 @@ impl DelegateForwardTask {
                 stream_id,
                 participant_identity,
                 topic: _,
-            }) => {
-                self.delegate
-                    .on_stream_closed(stream_id.to_string(), participant_identity.to_string());
-            }
+            }) => match &self.sink {
+                Sink::Delegate(delegate) => delegate
+                    .on_stream_closed(stream_id.to_string(), participant_identity.to_string()),
+                Sink::Handler(_) => self.order.closed(&stream_id.to_string()),
+            },
             // Deprecated v1 raw chunk/trailer notifications are not surfaced over the FFI boundary.
             ds::incoming::OutputEvent::ChunkReceived(_)
             | ds::incoming::OutputEvent::TrailerReceived(_) => {}
             _ => log::debug!("ignoring an unknown incoming data stream event"),
         }
+    }
+
+    /// Calls `handler` for an opened stream once the streams it comes after allow it.
+    fn hand_over(
+        &mut self,
+        handler: Arc<dyn IncomingDataStreamHandler>,
+        stream_reader: ds_api::AnyStreamReader,
+        identity: String,
+    ) {
+        let (stream_id, topic) = match &stream_reader {
+            ds_api::AnyStreamReader::Byte(reader) => (&reader.info().id, &reader.info().topic),
+            ds_api::AnyStreamReader::Text(reader) => (&reader.info().id, &reader.info().topic),
+        };
+        let Turn { closed_before, previous_call, called, handled } =
+            self.order.opened(stream_id.clone(), topic.clone());
+        let shutdown = self.token.clone();
+        crate::runtime::runtime().spawn(async move {
+            // Until the call, dropping these opens the latches; after it, the host holds `ack`.
+            let _called = called.drop_guard();
+            let ack = Arc::new(IncomingStreamAck(handled.clone()));
+            let turn = async move {
+                if let Some(checkpoint) = closed_before {
+                    checkpoint.cancelled().await;
+                }
+                if let Some(call) = previous_call {
+                    call.cancelled().await;
+                }
+            };
+            tokio::select! {
+                biased;
+                // No handler starts after the manager is gone. Dropping the reader ends the stream.
+                () = shutdown.cancelled() => return,
+                () = turn => {}
+            }
+            let result = match stream_reader {
+                ds_api::AnyStreamReader::Byte(reader) => handler.handle_byte_stream(
+                    Arc::new(ByteStreamReader::new(reader)),
+                    identity,
+                    ack,
+                ),
+                ds_api::AnyStreamReader::Text(reader) => handler.handle_text_stream(
+                    Arc::new(TextStreamReader::new(reader)),
+                    identity,
+                    ack,
+                ),
+            };
+            if let Err(error) = result {
+                handled.cancel();
+                log::warn!("incoming data stream handler failed: {error}");
+            }
+        });
     }
 }
 
