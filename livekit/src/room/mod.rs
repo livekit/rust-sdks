@@ -32,7 +32,8 @@ use livekit_rpc::backend::{
     HandleRequestOptions, RpcClientManager, RpcServerManager, RPC_REQUEST_TOPIC, RPC_RESPONSE_TOPIC,
 };
 use livekit_signaling::{
-    SignalOptions, SignalSdkOptions, CLIENT_PROTOCOL_DEFAULT, SIGNAL_CONNECT_TIMEOUT,
+    RegionUrlProvider, SignalOptions, SignalSdkOptions, CLIENT_PROTOCOL_DEFAULT,
+    SIGNAL_CONNECT_TIMEOUT,
 };
 use parking_lot::{Mutex, RwLock};
 pub use proto::DisconnectReason;
@@ -59,9 +60,12 @@ pub use self::{
     e2ee::{manager::E2eeManager, E2eeOptions},
     participant::{ClientCapability, ParticipantKind, ParticipantKindDetail, ParticipantState},
 };
+#[cfg(feature = "__lk-e2e-test")]
+pub use crate::rtc_engine::HoldSignalCloses;
 pub use crate::rtc_engine::SimulateScenario;
 use crate::{
     e2ee::data_track::{DataTrackDecryptionProvider, DataTrackEncryptionProvider},
+    options::FecProtection,
     participant::ConnectionQuality,
     prelude::*,
     registered_audio_filter_plugins,
@@ -437,6 +441,8 @@ impl RoomDataStreamOptions {
 pub struct RoomOptions {
     pub auto_subscribe: bool,
     pub adaptive_stream: bool,
+    /// Stops sending what no one subscribes to: simulcast video layers, and the frames of a
+    /// local data track that has no subscribers.
     pub dynacast: bool,
     // TODO: link to encryption docs in deprecation notice once available
     #[deprecated(note = "Use `encryption` field instead")]
@@ -455,11 +461,22 @@ pub struct RoomOptions {
     /// Tracks to publish while connecting, with their publish options.
     ///
     /// With `single_peer_connection`, they are sent with the join request, saving the round
-    /// trips of publishing after [`Room::connect`] returns. Otherwise, with end-to-end
-    /// encryption enabled, or if the server does not support it, they are published normally
-    /// before `connect` returns. If any of them fails to publish, the room is closed and
-    /// `connect` returns the error. Each track may be listed only once.
+    /// trips of publishing after [`Room::connect`] returns. Tracks that cannot be sent that
+    /// way are published normally before `connect` returns: every track when end-to-end
+    /// encryption is enabled or the server does not support it, and VP9/AV1 simulcast tracks
+    /// always. If any of them fails to publish, the room is closed and `connect` returns the
+    /// error. Each track may be listed only once.
     pub publish_tracks: Vec<(LocalTrack, TrackPublishOptions)>,
+    /// Negotiate FlexFEC for video, `true` by default.
+    ///
+    /// When enabled, published video tracks without simulcast send repair packets as set by
+    /// [`TrackPublishOptions::fec`], which defaults to adaptive, and subscribed video tracks
+    /// request adaptive repairs from the server until changed with
+    /// [`RemoteTrackPublication::set_fec_protection`]. With `adaptive_stream`, subscribed tracks
+    /// make no request until the app sets one, so the default does not change the video layer
+    /// the server picks. When disabled, `flexfec-03` is not
+    /// negotiated in either direction and per-track FEC protection is ignored.
+    pub flex_fec: bool,
 }
 
 impl Default for RoomOptions {
@@ -479,6 +496,7 @@ impl Default for RoomOptions {
             connect_timeout: SIGNAL_CONNECT_TIMEOUT,
             data_stream: Default::default(),
             publish_tracks: Vec::new(),
+            flex_fec: true,
         }
     }
 }
@@ -549,6 +567,10 @@ pub(crate) struct RoomSession {
     /// Publication events received while `connect` registers the join-time publications they
     /// may refer to; `None` once they are handled directly.
     deferred_publication_events: Mutex<Option<Vec<PublicationEvent>>>,
+    /// FEC protection the application requested for remote video tracks before a full
+    /// reconnect, keyed by track SID. The SFU forgets subscription settings with the old
+    /// session, so each entry is restored when the same track is published again.
+    fec_protections_to_restore: Arc<Mutex<HashMap<TrackSid, FecProtection>>>,
 }
 
 /// A server event about a local track publication.
@@ -629,6 +651,46 @@ impl Drop for CloseOnDrop {
 }
 
 impl Room {
+    /// Prepares the next [`Room::connect`] to `url`, so that it skips work it would otherwise
+    /// wait for.
+    ///
+    /// For a LiveKit Cloud project, picks the best region, so that the connect dials that
+    /// region directly. The region list is refreshed in the background until that connect,
+    /// until a later `prepare_connection` to the same project, or until `token` expires.
+    ///
+    /// Then opens the TCP and TLS connection that the connect's signal WebSocket uses, to that
+    /// region or to `url`. The connect sends its WebSocket upgrade on it at once, when it runs on
+    /// the same Tokio runtime. No URL gets this when a proxy is set.
+    ///
+    /// One connection is kept per process. A later `prepare_connection` closes the earlier
+    /// connection at once, also while its own region lookup or connection setup is still
+    /// pending. A connect takes the connection only within 30 s of this call, checked on both the
+    /// monotonic and the wall clock. An untaken connection closes on a monotonic timer that needs
+    /// the Tokio runtime to run, so in a suspended process it can close later.
+    ///
+    /// A `wss` URL gets this only when `rustls-tls-native-roots` is the only TLS feature enabled
+    /// on `livekit-net` and no crate in the build enables the `native-tls` feature of
+    /// `tokio-tungstenite`. Otherwise this skips the connection, and the connect is unchanged.
+    /// The prepared connection uses the SDK's rustls with the platform's native roots, from
+    /// `rustls-native-certs`, which reads `SSL_CERT_FILE` when it is set.
+    ///
+    /// Best effort: a failure is logged, and the next connect starts at `url` as usual.
+    pub async fn prepare_connection(url: &str, token: &str) {
+        if let Err(err) = RegionUrlProvider::prepare(url, token).await {
+            log::warn!("could not prepare the connection to {url}: {err}");
+        }
+    }
+
+    /// Undoes [`Room::prepare_connection`] for `url`: stops its background refresh, so the next
+    /// connect to `url` starts at `url`. Also keeps a socket from being parked: the prepared
+    /// connection is closed, whichever URL it is for, because the process keeps one, and a
+    /// `prepare_connection` that began before this call parks nothing. A TLS handshake in flight
+    /// is not stopped: it ends within 3 s, and its connection is then closed. A region lookup in
+    /// flight is not stopped either: its refresh still starts when it ends, as before.
+    pub fn cancel_prepared_connection(url: &str) {
+        RegionUrlProvider::cancel_prepared(url);
+    }
+
     pub async fn connect(
         url: &str,
         token: &str,
@@ -663,12 +725,18 @@ impl Room {
         }
 
         let restore_on_failure = RestoreOnDrop::new(&publish_tracks);
-        // A join-time sender can send media as soon as the connection is up, before the E2EE
-        // frame cryptor (which needs the identity from the join response) is attached. Encrypted
-        // rooms therefore publish these tracks normally instead.
-        let join_publish_tracks: &[(LocalTrack, TrackPublishOptions)] = match encryption_type {
-            EncryptionType::None => &publish_tracks,
-            _ => &[],
+        // Tracks that need the join response are published normally instead of with the join
+        // request. In an encrypted room that is every track: a join-time sender can send media
+        // as soon as the connection is up, before the E2EE frame cryptor (which needs the
+        // identity from the join response) is attached. For VP9/AV1 simulcast tracks, the
+        // encodings depend on the server version.
+        let join_publish_tracks: Vec<(LocalTrack, TrackPublishOptions)> = match encryption_type {
+            EncryptionType::None => publish_tracks
+                .iter()
+                .filter(|(_, options)| !crate::options::is_svc_simulcast(options))
+                .cloned()
+                .collect(),
+            _ => Vec::new(),
         };
         let (rtc_engine, join_response, engine_events, pre_publish_receivers) = RtcEngine::connect(
             url,
@@ -678,9 +746,10 @@ impl Room {
                 signal_options,
                 join_retries: options.join_retries,
                 single_peer_connection: options.single_peer_connection,
+                flex_fec: options.flex_fec,
             },
             Some(e2ee_manager.clone()),
-            join_publish_tracks,
+            &join_publish_tracks,
         )
         .await?;
         let rtc_engine = Arc::new(rtc_engine);
@@ -849,6 +918,7 @@ impl Room {
             disconnected: AtomicBool::new(false),
             closing: AtomicBool::new(false),
             deferred_publication_events: Mutex::new((!publish_tracks.is_empty()).then(Vec::new)),
+            fec_protections_to_restore: Default::default(),
         });
         inner.local_participant.set_session(Arc::downgrade(&inner));
 
@@ -1056,6 +1126,48 @@ impl Room {
         self.inner.rtc_engine.drop_disconnected_updates(enabled);
     }
 
+    /// Test-only: hold back every signal close from now on, so it reaches the engine late.
+    /// See [`HoldSignalCloses`].
+    #[cfg(feature = "__lk-e2e-test")]
+    pub fn hold_signal_closes(&self, until: HoldSignalCloses) {
+        self.inner.rtc_engine.hold_signal_closes(until);
+    }
+
+    /// Test-only: the current answer of every peer connection, which holds what was negotiated.
+    #[cfg(feature = "__lk-e2e-test")]
+    pub fn current_answers(&self) -> Vec<String> {
+        let session = self.inner.rtc_engine.session();
+        std::iter::once(session.publisher())
+            .chain(session.subscriber())
+            .flat_map(|transport| {
+                let pc = transport.peer_connection();
+                [pc.current_local_description(), pc.current_remote_description()]
+            })
+            .flatten()
+            .filter(|sdp| sdp.sdp_type() == libwebrtc::session_description::SdpType::Answer)
+            .map(|sdp| sdp.to_string())
+            .collect()
+    }
+
+    /// Test-only: how many signal closes are held.
+    #[cfg(feature = "__lk-e2e-test")]
+    pub fn held_signal_close_count(&self) -> usize {
+        self.inner.rtc_engine.held_signal_close_count()
+    }
+
+    /// Test-only: deliver the held signal closes now and stop holding.
+    #[cfg(feature = "__lk-e2e-test")]
+    pub fn release_held_signal_closes(&self) {
+        self.inner.rtc_engine.release_held_signal_closes();
+    }
+
+    /// Test-only: act as if the server sent `Leave{action: Resume}`, as it does when it
+    /// moves the participant to another server.
+    #[cfg(feature = "__lk-e2e-test")]
+    pub fn simulate_server_move(&self) {
+        self.inner.rtc_engine.simulate_server_move();
+    }
+
     /// Test-only: the publisher transport's current connection state. Lets a test assert
     /// that teardown really closed the transport, rather than inferring it from room-level
     /// state that can reach `Disconnected` while the transport is still open.
@@ -1183,7 +1295,6 @@ impl RoomSession {
         loop {
             tokio::select! {
                 Some(event) = engine_events.recv() => {
-                    let debug = format!("{:?}", event);
                     let inner = self.clone();
                     let (tx, rx) = oneshot::channel();
                     let task = tokio::spawn(async move {
@@ -1197,7 +1308,7 @@ impl RoomSession {
                     tokio::select! {
                         _ = rx => {},
                         _ = tokio::time::sleep(Duration::from_secs(10)) => {
-                            log::error!("engine_event is taking too much time: {}", debug);
+                            log::error!("engine_event is taking too much time");
                         }
                     }
 
@@ -1337,6 +1448,12 @@ impl RoomSession {
                 }
             }
             EngineEvent::LocalDataTrackInput(event) => {
+                if !self.options.dynacast
+                    && matches!(event, dt::local::InputEvent::SfuDemandUpdate(_))
+                {
+                    // without dynacast, local data tracks keep sending whatever the demand
+                    return Ok(());
+                }
                 _ = self.local_dt_input.send(event);
             }
             EngineEvent::RemoteDataTrackInput(event) => {
@@ -1949,6 +2066,18 @@ impl RoomSession {
 
         // Remove existing participants/subscriptions on full reconnect
         let participants = self.remote_participants.read().clone();
+
+        // Remember requested FEC protection, so it can be restored on the new session. Entries
+        // for tracks that do not come back are replaced on the next full reconnect.
+        let fec_protections = participants
+            .values()
+            .flat_map(|participant| participant.track_publications())
+            .filter_map(|(sid, publication)| {
+                publication.requested_fec_protection().map(|protection| (sid, protection))
+            })
+            .collect();
+        *self.fec_protections_to_restore.lock() = fec_protections;
+
         for (_, participant) in participants.iter() {
             self.clone().handle_participant_disconnect(participant.clone());
         }
@@ -1979,9 +2108,7 @@ impl RoomSession {
             async move {
                 let mut set = tokio::task::JoinSet::new();
 
-                for (_, publication) in published_tracks {
-                    let track = publication.track().unwrap();
-
+                for previous_sid in published_tracks.into_keys() {
                     let lp = session.local_participant.clone();
                     let republish_session = session.clone();
                     let republish = async move {
@@ -1992,9 +2119,11 @@ impl RoomSession {
                         // it through to the FFI layer / language bindings,
                         // which use it to find the existing publication
                         // object and update it in place.
-                        let previous_sid = publication.sid();
-                        let _ = lp.unpublish_track(&previous_sid).await;
-                        match lp.publish_track(track.clone(), publication.publish_options()).await {
+                        let Some((track, options)) = lp.take_track_for_republish(&previous_sid)
+                        else {
+                            return;
+                        };
+                        match lp.publish_track(track.clone(), options).await {
                             Ok(new_publication) => {
                                 republish_session.dispatcher.dispatch(
                                     &RoomEvent::LocalTrackRepublished {
@@ -2399,6 +2528,7 @@ impl RoomSession {
             attributes,
             joined_at,
             self.options.auto_subscribe,
+            self.options.adaptive_stream,
             permission,
             client_protocol,
             capabilities,
@@ -2406,7 +2536,18 @@ impl RoomSession {
 
         participant.on_track_published({
             let dispatcher = self.dispatcher.clone();
+            let fec_protections_to_restore = self.fec_protections_to_restore.clone();
+            let flex_fec = self.options.flex_fec;
             move |participant, publication| {
+                // Set before the subscription has a track, so it is sent once it does: the
+                // protection requested before a full reconnect, else the adaptive default.
+                let restored = fec_protections_to_restore.lock().remove(&publication.sid());
+                if flex_fec && publication.kind() == TrackKind::Video {
+                    match restored {
+                        Some(protection) => publication.set_fec_protection(protection),
+                        None => publication.set_default_fec_protection(FecProtection::adaptive()),
+                    }
+                }
                 dispatcher.dispatch(&RoomEvent::TrackPublished { participant, publication });
             }
         });

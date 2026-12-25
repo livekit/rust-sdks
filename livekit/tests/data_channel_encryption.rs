@@ -89,3 +89,50 @@ async fn test_data_channel_encryption() -> Result<()> {
     timeout(Duration::from_secs(5), async { try_join!(send_packets, receive_packets) }).await??;
     Ok(())
 }
+
+/// A receiver without E2EE gets nothing while the sender encrypts, and gets
+/// the sender's data once it turns encryption off.
+#[cfg(feature = "__lk-e2e-test")]
+#[tokio::test]
+async fn test_data_channel_encryption_follows_set_enabled() -> Result<()> {
+    let key_provider =
+        KeyProvider::with_shared_key(KeyProviderOptions::default(), "password".as_bytes().to_vec());
+    let mut encrypted_options = RoomOptions::default();
+    encrypted_options.encryption =
+        Some(E2eeOptions { key_provider, encryption_type: EncryptionType::Gcm });
+
+    let mut rooms =
+        test_rooms_with_options([encrypted_options.into(), RoomOptions::default().into()]).await?;
+    let (receiving_room, mut receiving_event_rx) = rooms.pop().unwrap();
+    let (sending_room, _) = rooms.pop().unwrap();
+    assert!(receiving_room.e2ee_manager().key_provider().is_none());
+
+    let local_participant = sending_room.local_participant();
+    let publish = |payload: &[u8]| {
+        let packet = DataPacket { reliable: true, payload: payload.to_vec(), ..Default::default() };
+        local_participant.publish_data(packet)
+    };
+    assert!(sending_room.e2ee_manager().is_dc_encryption_enabled());
+    publish(b"encrypted").await?;
+    sending_room.e2ee_manager().set_enabled(false);
+    assert!(!sending_room.e2ee_manager().is_dc_encryption_enabled());
+    publish(b"plain").await?;
+
+    // The reliable channel keeps the order, so had the encrypted packet been
+    // readable, it would arrive first.
+    let received = timeout(Duration::from_secs(5), async {
+        while let Some(event) = receiving_event_rx.recv().await {
+            if let RoomEvent::DataReceived { payload, .. } = event {
+                return Some(payload);
+            }
+        }
+        None
+    })
+    .await?
+    .expect("receiving room closed");
+    assert_eq!(received.as_slice(), b"plain");
+
+    sending_room.e2ee_manager().set_enabled(true);
+    assert!(sending_room.e2ee_manager().is_dc_encryption_enabled());
+    Ok(())
+}

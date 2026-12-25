@@ -50,7 +50,7 @@ use {
     livekit::{
         options::TrackPublishOptions,
         track::{LocalTrack, LocalVideoTrack},
-        ConnectionState, Room, RoomEvent, RoomOptions, SimulateScenario,
+        ConnectionState, HoldSignalCloses, Room, RoomEvent, RoomOptions, SimulateScenario,
     },
     livekit_api::services::room::RoomClient,
     livekit_token::{AccessToken, VideoGrants},
@@ -554,4 +554,167 @@ async fn test_room_deleted_disconnects_without_reconnect() -> Result<()> {
     .await
     .map_err(|_| anyhow!("published track retained the room session after server deletion"))?;
     Ok(())
+}
+
+/// A TCP proxy in front of the signalling server whose current connections can be cut.
+/// Each increment of the returned counter severs every open connection; new connections
+/// are still accepted, so the client can reopen the link. That close comes from the
+/// transport, as when the server closes the WebSocket.
+#[cfg(feature = "__lk-e2e-test")]
+async fn start_severable_proxy(target_host_port: String) -> (SocketAddr, watch::Sender<u64>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind proxy");
+    let addr = listener.local_addr().expect("proxy addr");
+    let (sever_tx, sever_rx) = watch::channel(0u64);
+
+    tokio::spawn(async move {
+        while let Ok((mut inbound, _)) = listener.accept().await {
+            let target = target_host_port.clone();
+            let mut sever = sever_rx.clone();
+            // Only a sever after this connection was accepted cuts it.
+            sever.borrow_and_update();
+            tokio::spawn(async move {
+                if let Ok(mut outbound) = TcpStream::connect(&target).await {
+                    tokio::select! {
+                        _ = sever.changed() => {}
+                        _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound) => {}
+                    }
+                }
+            });
+        }
+    });
+
+    (addr, sever_tx)
+}
+
+/// Waits for `Reconnecting` then `Reconnected`. Fails if the room reports any participant
+/// as disconnected, which a full reconnect does for every remote participant.
+#[cfg(feature = "__lk-e2e-test")]
+async fn expect_resumed(events: &mut UnboundedReceiver<RoomEvent>) -> Result<()> {
+    let observe = async {
+        let mut saw_reconnecting = false;
+        while let Some(event) = events.recv().await {
+            match event {
+                RoomEvent::Reconnecting => saw_reconnecting = true,
+                RoomEvent::Reconnected if saw_reconnecting => return Ok(()),
+                RoomEvent::Reconnected => bail!("Reconnected without a preceding Reconnecting"),
+                RoomEvent::ParticipantDisconnected(p) => {
+                    bail!("{} reported as disconnected, but never left", p.identity())
+                }
+                RoomEvent::Disconnected { reason } => bail!("room disconnected: {reason:?}"),
+                _ => {}
+            }
+        }
+        bail!("event stream ended before the room reconnected");
+    };
+    timeout(Duration::from_secs(30), observe).await?
+}
+
+/// The server moves a participant to another server: it sends `Leave{action: Resume}`
+/// and closes the signal WebSocket. The engine resumes, and the close of the old link
+/// reaches it late, at the point `until` sets. That close must not turn the resume into a
+/// full reconnect, nor start another recovery. A later failure of the new link must still
+/// be recovered, by resuming.
+#[cfg(feature = "__lk-e2e-test")]
+async fn assert_server_move_resumes_despite_late_close(until: HoldSignalCloses) -> Result<()> {
+    let api_key = env::var("LIVEKIT_API_KEY").unwrap_or_else(|_| "devkey".into());
+    let api_secret = env::var("LIVEKIT_API_SECRET").unwrap_or_else(|_| "secret".into());
+    let server_url = env::var("LIVEKIT_URL").unwrap_or_else(|_| "ws://localhost:7880".into());
+    let target = server_url
+        .split("://")
+        .last()
+        .and_then(|rest| rest.split('/').next())
+        .unwrap_or("localhost:7880")
+        .to_string();
+    let (proxy_addr, sever) = start_severable_proxy(target).await;
+
+    let room_name = format!("test_room_{}", create_random_uuid());
+    let token = |identity: &str| {
+        AccessToken::with_api_key(&api_key, &api_secret)
+            .with_ttl(Duration::from_secs(30 * 60))
+            .with_grants(VideoGrants {
+                room_join: true,
+                room: room_name.clone(),
+                ..Default::default()
+            })
+            .with_identity(identity)
+            .with_name(identity)
+            .to_jwt()
+    };
+
+    // The moved participant signals through the proxy; the peer stays in the room so a
+    // full reconnect would show up as the peer being reported disconnected.
+    let (moved, mut events) =
+        Room::connect(&format!("ws://{proxy_addr}"), &token("moved")?, RoomOptions::default())
+            .await?;
+    let (_peer, _peer_events) =
+        Room::connect(&server_url, &token("peer")?, RoomOptions::default()).await?;
+    let saw_peer = async {
+        while let Some(event) = events.recv().await {
+            if matches!(event, RoomEvent::ParticipantConnected(_)) {
+                return Ok(());
+            }
+        }
+        bail!("event stream ended before the peer joined");
+    };
+    timeout(Duration::from_secs(15), saw_peer).await??;
+    let sid_before = moved.local_participant().sid();
+
+    // The old link closes and its close is held back, so the engine sees the Leave first.
+    moved.hold_signal_closes(until);
+    sever.send_modify(|n| *n += 1);
+    timeout(Duration::from_secs(10), async {
+        while moved.held_signal_close_count() == 0 {
+            time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .map_err(|_| anyhow!("the old link's close was never reported"))?;
+    moved.simulate_server_move();
+    expect_resumed(&mut events).await?;
+
+    if until == HoldSignalCloses::UntilReleased {
+        // The close arrives after recovery finished: it must not start another recovery.
+        moved.release_held_signal_closes();
+        let quiet = async {
+            while let Some(event) = events.recv().await {
+                match event {
+                    RoomEvent::Reconnecting => bail!("a replaced link's close started a recovery"),
+                    RoomEvent::ParticipantDisconnected(p) => {
+                        bail!("{} reported as disconnected, but never left", p.identity())
+                    }
+                    _ => {}
+                }
+            }
+            Ok(())
+        };
+        if let Ok(result) = timeout(Duration::from_secs(2), quiet).await {
+            result?;
+        }
+    }
+    assert_eq!(moved.local_participant().sid(), sid_before, "the move was not a resume");
+
+    // A real failure of the new link is still recovered, and by resuming.
+    sever.send_modify(|n| *n += 1);
+    expect_resumed(&mut events).await?;
+    assert_eq!(
+        moved.local_participant().sid(),
+        sid_before,
+        "a later signal failure ended in a full reconnect"
+    );
+    Ok(())
+}
+
+// The old link's close reaches the engine after the resume reopened the link, while the
+// resume is still recovering.
+#[cfg(feature = "__lk-e2e-test")]
+#[test_log::test(tokio::test)]
+async fn test_server_move_close_after_reopen_resumes() -> Result<()> {
+    assert_server_move_resumes_despite_late_close(HoldSignalCloses::UntilSignalReopened).await
+}
+
+// The old link's close reaches the engine after recovery finished.
+#[cfg(feature = "__lk-e2e-test")]
+#[test_log::test(tokio::test)]
+async fn test_server_move_close_after_recovery_is_ignored() -> Result<()> {
+    assert_server_move_resumes_despite_late_close(HoldSignalCloses::UntilReleased).await
 }

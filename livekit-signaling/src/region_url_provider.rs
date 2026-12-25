@@ -20,11 +20,11 @@ use std::{
 };
 
 use parking_lot::Mutex;
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::{sync::Mutex as AsyncMutex, task::JoinHandle};
 
 use livekit_region::{is_cloud_host, parse_max_age, Cached, RegionCache, RegionsResponse};
 
-use super::{SignalError, SignalResult, REGION_FETCH_TIMEOUT};
+use super::{proto, SignalError, SignalResult, REGION_FETCH_TIMEOUT};
 use livekit_net::HttpClientExt;
 
 /// Process-wide region cache for the signaling path. Persisting it here (rather
@@ -49,6 +49,43 @@ fn fetch_lock(host: &str) -> Arc<AsyncMutex<()>> {
         .entry(host.to_string())
         .or_insert_with(|| Arc::new(AsyncMutex::new(())))
         .clone()
+}
+
+/// Whether a signal URL connects over TLS: `wss`, or `https`, which the connect turns into `wss`.
+fn uses_tls(url: &str) -> bool {
+    url.starts_with("wss://") || url.starts_with("https://")
+}
+
+/// The region refresh that [`RegionUrlProvider::prepare`] started, keyed by host. It runs until
+/// the next connect to the host takes it, a later `prepare` replaces it, or the server
+/// rejects the token, which happens once the token expires.
+fn prepared_refreshes() -> &'static Mutex<HashMap<String, JoinHandle<()>>> {
+    static PREPARED: OnceLock<Mutex<HashMap<String, JoinHandle<()>>>> = OnceLock::new();
+    PREPARED.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// The first region cached for `host`, fresh or stale.
+fn first_cached_region(host: &str) -> Option<String> {
+    match region_cache().get(host) {
+        Cached::Fresh(urls) | Cached::Stale(urls) => urls.into_iter().next(),
+        Cached::Miss => None,
+    }
+}
+
+/// The `ws` or `wss` URL that the next connect to `url` dials first: the region that
+/// [`RegionUrlProvider::prepare`] picked, or `url`, with the scheme the connect converts it to.
+fn first_signal_url(url: &str) -> Option<String> {
+    let host = region_host(url).ok()?;
+    let region =
+        prepared_refreshes().lock().contains_key(&host).then(|| first_cached_region(&host));
+    let mut first = url::Url::parse(region.flatten().as_deref().unwrap_or(url)).ok()?;
+    let scheme = match first.scheme() {
+        "https" => "wss",
+        "http" => "ws",
+        _ => return Some(first.into()),
+    };
+    first.set_scheme(scheme).ok()?;
+    Some(first.into())
 }
 
 fn region_host(url: &str) -> SignalResult<String> {
@@ -85,9 +122,10 @@ impl RegionUrlProvider {
     /// server's `Cache-Control: max-age` (or [`RegionCache::DEFAULT_TTL`] when
     /// absent); failures are never cached. Once an entry goes stale a re-fetch
     /// is attempted, but if it fails the stale entry is returned as a fallback
-    /// rather than surfacing the error. Concurrent calls for the same host are
-    /// de-duplicated: only one fetch runs at a time and the rest reuse its
-    /// result.
+    /// rather than surfacing the error. A 401 is the exception: the token is
+    /// rejected in every region, so it is returned. Concurrent calls for the
+    /// same host are de-duplicated: only one fetch runs at a time and the rest
+    /// reuse its result.
     pub async fn fetch_region_urls(url: &str, token: &str) -> SignalResult<Vec<String>> {
         let host = region_host(url)?;
         // Non-cloud (direct / self-hosted) hosts have no regions.
@@ -120,6 +158,7 @@ impl RegionUrlProvider {
                 cache.insert(host, urls.clone(), max_age);
                 Ok(urls)
             }
+            Err(err @ SignalError::Client(http::StatusCode::UNAUTHORIZED, _)) => Err(err),
             // The fresh fetch failed; fall back to the stale entry if we have
             // one rather than failing outright.
             Err(err) => match stale {
@@ -134,6 +173,61 @@ impl RegionUrlProvider {
         }
     }
 
+    /// Prepares the next [`SignalClient::connect`](crate::SignalClient::connect) to `url`.
+    ///
+    /// For a LiveKit Cloud `url`, fetches the region list and keeps it fresh, so that the
+    /// connect dials the best region directly instead of the project URL. The refresh runs
+    /// until that connect takes it over, a later `prepare` for the same host replaces it, or
+    /// the server rejects `token`, for example once it expires.
+    ///
+    /// For any `url`, then opens the connection that the connect's WebSocket uses, to the
+    /// region it dials or to `url`, with [`livekit_net::begin_ws_preparation`]. The
+    /// preparation begins before the region lookup, so a later `prepare` or a cancel during
+    /// the lookup outdates it. That part is best effort, and its failure is only logged.
+    pub async fn prepare(url: &str, token: &str) -> SignalResult<()> {
+        let preparation = livekit_net::begin_ws_preparation();
+        let regions = Self::prepare_regions(url, token).await;
+        if let Some(first_url) = first_signal_url(url) {
+            if let Err(err) = preparation.open(&first_url).await {
+                log::debug!("could not open the signal connection ahead of the connect: {err}");
+            }
+        }
+        regions
+    }
+
+    async fn prepare_regions(url: &str, token: &str) -> SignalResult<()> {
+        if Self::fetch_region_urls(url, token).await?.is_empty() {
+            return Ok(());
+        }
+        let host = region_host(url)?;
+        let (url, token) = (url.to_owned(), token.to_owned());
+        let refresh = tokio::spawn(async move { Self::keep_fresh(&url, || token.clone()).await });
+        if let Some(replaced) = prepared_refreshes().lock().insert(host, refresh) {
+            replaced.abort();
+        }
+        Ok(())
+    }
+
+    /// Undoes [`Self::prepare`] for `url`'s host: stops its refresh, so the next connect starts
+    /// at `url`. Also keeps a socket from being parked, for any `url`, with
+    /// [`livekit_net::cancel_prepared_ws_connection`]. A region lookup in flight still starts
+    /// its refresh when it ends, as before.
+    pub fn cancel_prepared(url: &str) {
+        livekit_net::cancel_prepared_ws_connection();
+        let Ok(host) = region_host(url) else { return };
+        if let Some(refresh) = prepared_refreshes().lock().remove(&host) {
+            refresh.abort();
+        }
+    }
+
+    /// Stops the refresh that [`Self::prepare`] started for `url`'s host, and returns the first
+    /// cached region, which the connect dials first. `None` when `url` was not prepared.
+    pub(crate) fn take_prepared(url: &str) -> Option<String> {
+        let host = region_host(url).ok()?;
+        prepared_refreshes().lock().remove(&host)?.abort();
+        first_cached_region(&host)
+    }
+
     /// Reports that `failed_url` (a region URL previously returned for `url`'s
     /// host) could not be connected to, dropping it from the cache so it is not
     /// handed out again. When the host's last region URL is dropped the whole
@@ -141,6 +235,56 @@ impl RegionUrlProvider {
     pub fn mark_failed(url: &str, failed_url: &str) {
         if let Ok(host) = region_host(url) {
             region_cache().mark_failed(&host, failed_url);
+        }
+    }
+
+    /// Caches the region list that the server sent on the session to
+    /// `session_url` for `project_url`'s host, for the default TTL. Ignores a
+    /// host outside LiveKit Cloud and an empty list.
+    ///
+    /// Only a TLS session is trusted, and only its TLS region URLs: the cache is
+    /// keyed by host, so a list planted on a plaintext session would reach a
+    /// later TLS connect to the same host, which sends its token there.
+    pub(crate) fn set_server_regions(
+        project_url: &str,
+        session_url: &str,
+        settings: &proto::RegionSettings,
+    ) {
+        if !uses_tls(session_url) {
+            return;
+        }
+        let Ok(host) = region_host(project_url) else { return };
+        let urls: Vec<String> = settings
+            .regions
+            .iter()
+            .filter(|region| uses_tls(&region.url))
+            .map(|region| region.url.clone())
+            .collect();
+        if is_cloud_host(&host) && !urls.is_empty() {
+            region_cache().insert(host, urls, None);
+        }
+    }
+
+    /// Refetches the region list for `url`'s host whenever it goes stale, but at
+    /// most every [`RegionCache::DEFAULT_TTL`], so a failover finds a fresh list.
+    /// `token` is read before each fetch, so a refreshed token is used. Returns
+    /// when `url` is not a LiveKit Cloud URL or the server rejects the token.
+    pub(crate) async fn keep_fresh(url: &str, token: impl Fn() -> String) {
+        let Ok(host) = region_host(url) else { return };
+        if !is_cloud_host(&host) {
+            return;
+        }
+        loop {
+            // The floor also paces the retries: a failed fetch leaves the entry stale.
+            tokio::time::sleep(region_cache().fresh_for(&host).max(RegionCache::DEFAULT_TTL)).await;
+            match Self::fetch_region_urls(url, &token()).await {
+                Ok(_) => {}
+                Err(SignalError::Client(http::StatusCode::UNAUTHORIZED, _)) => {
+                    log::debug!("token rejected, stopping the region refresh for {host}");
+                    return;
+                }
+                Err(err) => log::debug!("region refresh for {host} failed: {err}"),
+            }
         }
     }
 
@@ -396,6 +540,182 @@ mod tests {
             region_endpoint("https://myapp.livekit.cloud").unwrap(),
             "https://myapp.livekit.cloud/settings/regions"
         );
+    }
+
+    /// The refresh refetches a stale list, but waits at least the default TTL.
+    /// The cache ages on the real clock, so this test starts from a stale entry.
+    #[tokio::test(start_paused = true)]
+    async fn keep_fresh_refetches_a_stale_list() {
+        use crate::test_transport::HTTP_REQUESTS;
+        crate::test_transport::install_mock_transport();
+        const URL: &str = "wss://keep-fresh.livekit.cloud";
+        let endpoint = "https://keep-fresh.livekit.cloud/settings/regions".to_string();
+        let fetched = || HTTP_REQUESTS.lock().unwrap().contains(&endpoint);
+        let host = region_host(URL).unwrap();
+        region_cache().insert(host, vec!["wss://r.livekit.cloud".into()], Some(Duration::ZERO));
+
+        let refresh = tokio::spawn(RegionUrlProvider::keep_fresh(URL, || "tok".into()));
+        tokio::time::sleep(RegionCache::DEFAULT_TTL - Duration::from_secs(1)).await;
+        assert!(!fetched(), "refetched before the default TTL");
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(fetched(), "did not refetch the stale list");
+        refresh.abort();
+    }
+
+    /// `prepare` keeps the region list fresh until a connect takes the prepared region.
+    #[tokio::test(start_paused = true)]
+    async fn prepare_refreshes_until_a_connect_takes_over() {
+        crate::test_transport::install_mock_transport();
+        // The mock serves this host with a zero max-age, so every refresh fetches.
+        const URL: &str = "wss://maxage0-prepare-refresh.livekit.cloud";
+        let fetches = fetch_counter("maxage0-prepare-refresh.livekit.cloud");
+
+        RegionUrlProvider::prepare(URL, "tok").await.expect("prepare");
+        assert_eq!(fetches(), 1);
+        tokio::time::sleep(RegionCache::DEFAULT_TTL + Duration::from_secs(1)).await;
+        assert_eq!(fetches(), 2, "prepare did not refresh the region list");
+
+        assert_eq!(
+            RegionUrlProvider::take_prepared(URL).as_deref(),
+            Some("wss://us-mock.livekit.cloud")
+        );
+        tokio::time::sleep(RegionCache::DEFAULT_TTL * 4).await;
+        assert_eq!(fetches(), 2, "the refresh kept running after the connect took over");
+    }
+
+    /// `cancel_prepared` stops the refresh, and the next connect starts at the project URL.
+    #[tokio::test(start_paused = true)]
+    async fn cancel_prepared_stops_the_refresh() {
+        crate::test_transport::install_mock_transport();
+        const URL: &str = "wss://maxage0-prepare-cancel.livekit.cloud";
+        let fetches = fetch_counter("maxage0-prepare-cancel.livekit.cloud");
+
+        RegionUrlProvider::prepare(URL, "tok").await.expect("prepare");
+        RegionUrlProvider::cancel_prepared(URL);
+        tokio::time::sleep(RegionCache::DEFAULT_TTL * 4).await;
+
+        assert_eq!(fetches(), 1, "the refresh kept running after the cancel");
+        assert_eq!(RegionUrlProvider::take_prepared(URL), None, "the prepare was not undone");
+    }
+
+    /// The connection that `prepare` opens goes to the region it picked, or to the URL itself
+    /// when there is none, with the scheme the connect uses. `tests/prepare_connection.rs`
+    /// runs the real prepare and cancel: a registered client, as the mock is, turns them off.
+    #[tokio::test]
+    async fn the_prepared_connection_goes_where_the_connect_dials() {
+        const URL: &str = "https://prepare-first-url.livekit.cloud";
+        let host = region_host(URL).unwrap();
+
+        assert_eq!(
+            first_signal_url(URL).as_deref(),
+            Some("wss://prepare-first-url.livekit.cloud/")
+        );
+        region_cache().insert(host.clone(), vec!["wss://first-url.livekit.cloud".into()], None);
+        prepared_refreshes().lock().insert(host, tokio::spawn(std::future::pending()));
+        assert_eq!(first_signal_url(URL).as_deref(), Some("wss://first-url.livekit.cloud/"));
+        RegionUrlProvider::cancel_prepared(URL);
+        assert_eq!(
+            first_signal_url(URL).as_deref(),
+            Some("wss://prepare-first-url.livekit.cloud/")
+        );
+
+        assert_eq!(
+            first_signal_url("http://localhost:7880").as_deref(),
+            Some("ws://localhost:7880/")
+        );
+    }
+
+    /// A second `prepare` for a host replaces the first refresh instead of adding one.
+    #[tokio::test(start_paused = true)]
+    async fn a_second_prepare_replaces_the_refresh() {
+        crate::test_transport::install_mock_transport();
+        const URL: &str = "wss://maxage0-prepare-twice.livekit.cloud";
+        let fetches = fetch_counter("maxage0-prepare-twice.livekit.cloud");
+
+        RegionUrlProvider::prepare(URL, "tok").await.expect("first prepare");
+        RegionUrlProvider::prepare(URL, "tok").await.expect("second prepare");
+        assert_eq!(fetches(), 2);
+        tokio::time::sleep(RegionCache::DEFAULT_TTL + Duration::from_secs(1)).await;
+        assert_eq!(fetches(), 3, "expected one refresh, not two");
+        RegionUrlProvider::take_prepared(URL);
+    }
+
+    /// Counts the region fetches for `host` that the mock served.
+    fn fetch_counter(host: &str) -> impl Fn() -> usize {
+        let endpoint = format!("https://{host}/settings/regions");
+        move || {
+            crate::test_transport::HTTP_REQUESTS
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|url| **url == endpoint)
+                .count()
+        }
+    }
+
+    /// The refresh stops when the server rejects the token.
+    #[tokio::test(start_paused = true)]
+    async fn keep_fresh_stops_on_a_401() {
+        crate::test_transport::install_mock_transport();
+        // The mock answers a request without a token with a 401.
+        let refresh =
+            RegionUrlProvider::keep_fresh("wss://keep-fresh-401.livekit.cloud", String::new);
+        tokio::time::timeout(Duration::from_secs(60), refresh).await.expect("the refresh stopped");
+    }
+
+    #[tokio::test]
+    async fn stale_regions_are_not_served_after_a_401() {
+        crate::test_transport::install_mock_transport();
+        const URL: &str = "wss://stale-401.livekit.cloud";
+        let host = region_host(URL).unwrap();
+        // A zero max-age makes the entry stale at once.
+        region_cache().insert(host, vec!["wss://old.livekit.cloud".into()], Some(Duration::ZERO));
+
+        // The mock answers a request without a token with a 401.
+        let result = RegionUrlProvider::fetch_region_urls(URL, "").await;
+
+        assert!(
+            matches!(result, Err(SignalError::Client(http::StatusCode::UNAUTHORIZED, _))),
+            "expected a 401, got {result:?}"
+        );
+    }
+
+    /// Server regions are taken only from a `wss` session, and only `wss` ones.
+    #[test]
+    fn server_regions_need_tls() {
+        let settings = |urls: &[&str]| proto::RegionSettings {
+            regions: urls
+                .iter()
+                .map(|url| proto::RegionInfo { url: url.to_string(), ..Default::default() })
+                .collect(),
+        };
+        let cached = |host: &str| match region_cache().get(host) {
+            Cached::Fresh(urls) | Cached::Stale(urls) => urls,
+            Cached::Miss => vec![],
+        };
+
+        // A TLS project URL over a plaintext session.
+        RegionUrlProvider::set_server_regions(
+            "wss://plain-regions.livekit.cloud",
+            "ws://region.plain-regions.livekit.cloud",
+            &settings(&["wss://planted.livekit.cloud"]),
+        );
+        assert!(cached("plain-regions.livekit.cloud").is_empty(), "trusted a plaintext session");
+
+        RegionUrlProvider::set_server_regions(
+            "wss://tls-regions.livekit.cloud",
+            "wss://tls-regions.livekit.cloud",
+            &settings(&["ws://plain.livekit.cloud", "wss://secure.livekit.cloud"]),
+        );
+        assert_eq!(cached("tls-regions.livekit.cloud"), vec!["wss://secure.livekit.cloud"]);
+
+        // An `https` URL connects over `wss`.
+        RegionUrlProvider::set_server_regions(
+            "https://https-regions.livekit.cloud",
+            "https://https-regions.livekit.cloud",
+            &settings(&["https://secure.livekit.cloud"]),
+        );
+        assert_eq!(cached("https-regions.livekit.cloud"), vec!["https://secure.livekit.cloud"]);
     }
 
     #[tokio::test]

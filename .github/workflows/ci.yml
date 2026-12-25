@@ -51,6 +51,40 @@ jobs:
               - '!NOTICE'
               - '!renovate.json'
               - '!.vscode/**'
+              # Files that no build, test or feature-combination job reads.
+              # List a file here only if that holds: a file that is not
+              # listed runs these jobs, which is the safe default. Each push
+              # to main runs them without this filter.
+              # - Release configuration and the scripts of the release.
+              - '!verwalter.toml'
+              - '!.github/scripts/api_check.sh'
+              - '!.github/scripts/check_crates_published.sh'
+              # - Workflows that the three jobs do not call.
+              - '!.github/workflows/changeset-check.yml'
+              - '!.github/workflows/ffi-builds.yml'
+              - '!.github/workflows/format.yml'
+              - '!.github/workflows/gen-node-proto.yml'
+              - '!.github/workflows/gen-protocol.yaml'
+              - '!.github/workflows/license-check.yml'
+              - '!.github/workflows/node-builds.yml'
+              - '!.github/workflows/release-pr.yml'
+              - '!.github/workflows/release.yml'
+              - '!.github/workflows/test-api.yml'
+              - '!.github/workflows/uniffi-android.yml'
+              - '!.github/workflows/uniffi-cdylib.yml'
+              - '!.github/workflows/uniffi-dart-publish.yml'
+              - '!.github/workflows/uniffi-dart-test.yml'
+              - '!.github/workflows/uniffi-packages.yml'
+              - '!.github/workflows/uniffi-swift.yml'
+              - '!.github/workflows/webrtc-builds.yml'
+              # - Package files of the Node bindings. cargo reads none of them.
+              - '!livekit-ffi-node-bindings/pnpm-lock.yaml'
+              - '!livekit-ffi-node-bindings/pnpm-workspace.yaml'
+              - '!livekit-ffi-node-bindings/**/package.json'
+              # - Gradle files. Only `cargo make android-package` reads them,
+              #   and no job of this workflow runs it.
+              - '!**/*.gradle.kts'
+              - '!**/gradle/wrapper/**'
             dart:
               - 'livekit-ffi/src/core_modules/**'
               - 'livekit-ffi/src/lib.rs'

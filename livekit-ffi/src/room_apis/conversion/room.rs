@@ -19,8 +19,8 @@ use livekit::{
         E2eeOptions, EncryptionType,
     },
     options::{
-        AudioEncoding, DegradationPreference, FrameMetadataFeatures, TrackPublishOptions,
-        VideoEncoderBackend, VideoEncoding,
+        AudioEncoding, DegradationPreference, FecProtection, FecProtectionLevel, FecProtectionMode,
+        FrameMetadataFeatures, TrackPublishOptions, VideoEncoderBackend, VideoEncoding,
     },
     prelude::*,
     webrtc::{
@@ -81,6 +81,26 @@ fn degradation_preference_from_proto(pref: Option<i32>) -> Option<DegradationPre
         proto::DegradationPreference::MaintainFramerateAndResolution => {
             Some(DegradationPreference::MaintainFramerateAndResolution)
         }
+    }
+}
+
+impl From<proto::FecProtection> for FecProtection {
+    fn from(value: proto::FecProtection) -> Self {
+        // The generated getters fall back to the zero value for unset or
+        // unknown enum values, which is DISABLED and UNSPECIFIED respectively.
+        let mode = match value.mode() {
+            proto::FecProtectionMode::FecModeDisabled => FecProtectionMode::Disabled,
+            proto::FecProtectionMode::FecModeAdaptive => FecProtectionMode::Adaptive,
+            proto::FecProtectionMode::FecModeFixed => FecProtectionMode::Fixed,
+            proto::FecProtectionMode::FecModeMinimum => FecProtectionMode::Minimum,
+        };
+        let level = match value.level() {
+            proto::FecProtectionLevel::FecLevelUnspecified => FecProtectionLevel::default(),
+            proto::FecProtectionLevel::FecLevelLow => FecProtectionLevel::Low,
+            proto::FecProtectionLevel::FecLevelMedium => FecProtectionLevel::Medium,
+            proto::FecProtectionLevel::FecLevelHigh => FecProtectionLevel::High,
+        };
+        Self { mode, level }
     }
 }
 
@@ -305,6 +325,7 @@ impl From<proto::RoomOptions> for RoomOptions {
         options.connect_timeout =
             value.connect_timeout_ms.map(Duration::from_millis).unwrap_or(options.connect_timeout);
         options.sdk_options.other_sdks = value.other_sdks;
+        options.flex_fec = value.flex_fec.unwrap_or(options.flex_fec);
         if let Some(data_stream) = value.data_stream {
             let mut data_stream_options = RoomDataStreamOptions::default();
             if let Some(max_payload_byte_length) = data_stream.max_payload_byte_length {
@@ -365,6 +386,7 @@ impl From<proto::TrackPublishOptions> for TrackPublishOptions {
             ),
             video_encoder: video_encoder_from_proto(opts.video_encoder)
                 .unwrap_or(default_publish_options.video_encoder),
+            fec: opts.fec.map(Into::into).unwrap_or(default_publish_options.fec),
             scalability_mode: opts.scalability_mode,
             degradation_preference: degradation_preference_from_proto(opts.degradation_preference),
         }
@@ -386,7 +408,10 @@ impl From<proto::AudioEncoding> for AudioEncoding {
 #[cfg(test)]
 mod tests {
     use livekit::{
-        options::{TrackPublishOptions, VideoEncoderBackend},
+        options::{
+            FecProtection, FecProtectionLevel, FecProtectionMode, TrackPublishOptions,
+            VideoEncoderBackend,
+        },
         prelude::RoomOptions,
     };
 
@@ -430,6 +455,14 @@ mod tests {
     }
 
     #[test]
+    fn flex_fec_defaults_to_enabled() {
+        assert!(RoomOptions::from(proto::RoomOptions::default()).flex_fec);
+        let disabled =
+            RoomOptions::from(proto::RoomOptions { flex_fec: Some(false), ..Default::default() });
+        assert!(!disabled.flex_fec);
+    }
+
+    #[test]
     fn video_encoder_defaults_to_auto() {
         let options = TrackPublishOptions::from(proto::TrackPublishOptions::default());
 
@@ -454,6 +487,67 @@ mod tests {
         for (proto_backend, expected) in cases {
             assert_eq!(video_encoder_from_proto(Some(proto_backend as i32)), Some(expected));
         }
+    }
+
+    #[test]
+    fn fec_defaults_to_adaptive() {
+        let options = TrackPublishOptions::from(proto::TrackPublishOptions::default());
+        assert_eq!(options.fec, FecProtection::adaptive());
+
+        let empty = FecProtection::from(proto::FecProtection::default());
+        assert_eq!(empty, FecProtection::DISABLED);
+    }
+
+    #[test]
+    fn fec_maps_mode_and_level() {
+        use proto::{FecProtectionLevel as L, FecProtectionMode as M};
+        let cases = [
+            (
+                M::FecModeDisabled,
+                L::FecLevelHigh,
+                FecProtectionMode::Disabled,
+                FecProtectionLevel::High,
+            ),
+            (
+                M::FecModeAdaptive,
+                L::FecLevelUnspecified,
+                FecProtectionMode::Adaptive,
+                FecProtectionLevel::Low,
+            ),
+            (M::FecModeFixed, L::FecLevelLow, FecProtectionMode::Fixed, FecProtectionLevel::Low),
+            (
+                M::FecModeFixed,
+                L::FecLevelMedium,
+                FecProtectionMode::Fixed,
+                FecProtectionLevel::Medium,
+            ),
+            (
+                M::FecModeMinimum,
+                L::FecLevelHigh,
+                FecProtectionMode::Minimum,
+                FecProtectionLevel::High,
+            ),
+        ];
+
+        for (mode, level, expected_mode, expected_level) in cases {
+            let fec = FecProtection::from(proto::FecProtection {
+                mode: Some(mode as i32),
+                level: Some(level as i32),
+            });
+            assert_eq!(fec, FecProtection { mode: expected_mode, level: expected_level });
+        }
+    }
+
+    #[test]
+    fn fec_unknown_values_fall_back() {
+        let fec = FecProtection::from(proto::FecProtection { mode: Some(99), level: Some(99) });
+        assert_eq!(fec, FecProtection::DISABLED);
+
+        let fec = FecProtection::from(proto::FecProtection {
+            mode: Some(proto::FecProtectionMode::FecModeFixed as i32),
+            level: Some(99),
+        });
+        assert_eq!(fec, FecProtection::fixed(FecProtectionLevel::Low));
     }
 }
 

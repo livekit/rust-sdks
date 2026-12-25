@@ -327,6 +327,8 @@ pub struct ParticipantPermission {
     /// if a participant can manage an agent session via RemoteSession (control and access state)
     #[prost(bool, tag = "13")]
     pub can_manage_agent_session: bool,
+    #[prost(enumeration = "SensitivityClass", repeated, tag = "14")]
+    pub can_receive_sensitive_data: ::prost::alloc::vec::Vec<i32>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ParticipantInfo {
@@ -919,6 +921,51 @@ pub struct DataPacket {
     /// sid of the user that sent the message
     #[prost(string, tag = "17")]
     pub participant_sid: ::prost::alloc::string::String,
+    /// Set by LiveKit services only. LiveKit Cloud drops packets from other participants that set it.
+    #[prost(map = "string, bytes", tag = "19")]
+    pub metadata: ::std::collections::HashMap<::prost::alloc::string::String, ::prost::alloc::vec::Vec<u8>>,
+    /// Set exclusively by the SFU when an agent sends a packet "on behalf" of another participant, a
+    /// concept (as of late 2026) exclusively used with data streams / encrypted packets which may contain
+    /// data streams. These fields make it possible to validate (on the client end) that every packet in a
+    /// data stream is being sent consistently by the same participant.
+    ///
+    /// In server protocol versions <= 19:
+    /// - The SFU doesn't know about `data_stream_on_behalf_of_identity` or `data_stream_actual_sender_identity`,
+    ///    so it forwards whatever a client put in them. Receivers must ignore their contents by convention.
+    /// - For a text stream header sent on behalf of another participant, the SFU leaves `participant_identity`
+    ///    as that participant (instead of overwriting it with the agent's identity) and sets `generated` in the
+    ///    data stream header to signify this. Note that a data stream's chunks and trailer still are tagged with
+    ///    the agent's identity by the client.
+    /// - For an encrypted packet, the SFU can't see inside the payload, so `participant_identity` is always
+    ///    overwritten with the agent's identity.
+    ///
+    /// In server protocol versions >= 20:
+    /// - The SFU clears both `data_stream_*` fields on every packet it forwards, replacing anything a
+    ///    client sent, so they're empty unless the packet was sent on behalf of another participant.
+    /// - An agent names the participant it is sending on behalf of in `participant_identity`, or (if
+    ///    `participant_identity` is empty) in `data_stream_on_behalf_of_identity`. Either way the SFU
+    ///    validates it the same way and recomputes both `data_stream_*` fields; if both are set,
+    ///    `participant_identity` wins.
+    /// - If an agent sends a text stream header or encrypted packet on behalf of another participant:
+    ///    - For backwards compatibility, `participant_identity` keeps the same meaning as in protocol <= 19
+    ///      (the other participant for header, the agent for encrypted packets).
+    ///    - The participant it was sent on behalf of is written into `data_stream_on_behalf_of_identity`.
+    ///    - The agent that actually sent it is written into `data_stream_actual_sender_identity` ("" if the
+    ///      agent is hidden).
+    /// - Receivers that read these `data_stream_*` fields should ignore `participant_identity` whenever
+    ///    `data_stream_on_behalf_of_identity` is set, and should:
+    ///    - Check that a stream's chunks and trailer come from the same actual sender as its header.
+    ///    - For encrypted packets, only accept `data_stream_on_behalf_of_identity` after decrypting and
+    ///      confirming the payload is a data stream packet.
+    ///    - Only start relying on these fields once every server node is on protocol >= 20, since they're
+    ///      set on the publisher's node.
+    ///
+    /// The participant this packet was sent on behalf of.
+    #[prost(string, tag = "20")]
+    pub data_stream_on_behalf_of_identity: ::prost::alloc::string::String,
+    /// The participant that actually sent this packet ("" if it is hidden).
+    #[prost(string, tag = "21")]
+    pub data_stream_actual_sender_identity: ::prost::alloc::string::String,
     #[prost(oneof = "data_packet::Value", tags = "2, 3, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 18")]
     pub value: ::core::option::Option<data_packet::Value>,
 }
@@ -1805,6 +1852,25 @@ pub struct SubscribedAudioCodec {
     #[prost(bool, tag = "2")]
     pub enabled: bool,
 }
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct SensitiveInputInfo {
+    #[prost(string, tag = "1")]
+    pub sensitive_input_id: ::prost::alloc::string::String,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct StopSensitiveInputResponse {
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ListSensitiveInputsResponse {
+    #[prost(message, repeated, tag = "1")]
+    pub sensitive_inputs: ::prost::alloc::vec::Vec<SensitiveInputInfo>,
+}
+/// Why a sensitive input request failed, attached to the error.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct SensitiveInputError {
+    #[prost(enumeration = "SensitiveInputErrorReason", tag = "1")]
+    pub reason: i32,
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
 #[repr(i32)]
 pub enum AudioCodec {
@@ -1928,6 +1994,33 @@ impl BackupCodecPolicy {
             "PREFER_REGRESSION" => Some(Self::PreferRegression),
             "SIMULCAST" => Some(Self::Simulcast),
             "REGRESSION" => Some(Self::Regression),
+            _ => None,
+        }
+    }
+}
+/// LiveKit Cloud delivers data of a class only to participants whose can_receive_sensitive_data lists it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum SensitivityClass {
+    ScNone = 0,
+    ScCallInput = 1,
+}
+impl SensitivityClass {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::ScNone => "SC_NONE",
+            Self::ScCallInput => "SC_CALL_INPUT",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "SC_NONE" => Some(Self::ScNone),
+            "SC_CALL_INPUT" => Some(Self::ScCallInput),
             _ => None,
         }
     }
@@ -2383,6 +2476,52 @@ impl PacketTrailerFeature {
             "PTF_USER_TIMESTAMP" => Some(Self::PtfUserTimestamp),
             "PTF_FRAME_ID" => Some(Self::PtfFrameId),
             "PTF_USER_DATA" => Some(Self::PtfUserData),
+            _ => None,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum SensitiveInputErrorReason {
+    SieUnknown = 0,
+    /// Sensitive input is turned off. Start only.
+    SieDisabled = 1,
+    /// The sensitive input ID was already stopped. Start only.
+    SieInputStopped = 2,
+    SieCallNotAnswered = 3,
+    /// The call did not negotiate RFC 4733 telephone events, so its digits exist only in the audio.
+    SieNoTelephoneEvents = 4,
+    /// The project has no call with this ID in a room.
+    SieCallNotFound = 5,
+    /// The call has no sensitive input with this ID. Stop only.
+    SieInputNotFound = 6,
+}
+impl SensitiveInputErrorReason {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::SieUnknown => "SIE_UNKNOWN",
+            Self::SieDisabled => "SIE_DISABLED",
+            Self::SieInputStopped => "SIE_INPUT_STOPPED",
+            Self::SieCallNotAnswered => "SIE_CALL_NOT_ANSWERED",
+            Self::SieNoTelephoneEvents => "SIE_NO_TELEPHONE_EVENTS",
+            Self::SieCallNotFound => "SIE_CALL_NOT_FOUND",
+            Self::SieInputNotFound => "SIE_INPUT_NOT_FOUND",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "SIE_UNKNOWN" => Some(Self::SieUnknown),
+            "SIE_DISABLED" => Some(Self::SieDisabled),
+            "SIE_INPUT_STOPPED" => Some(Self::SieInputStopped),
+            "SIE_CALL_NOT_ANSWERED" => Some(Self::SieCallNotAnswered),
+            "SIE_NO_TELEPHONE_EVENTS" => Some(Self::SieNoTelephoneEvents),
+            "SIE_CALL_NOT_FOUND" => Some(Self::SieCallNotFound),
+            "SIE_INPUT_NOT_FOUND" => Some(Self::SieInputNotFound),
             _ => None,
         }
     }
@@ -3126,6 +3265,53 @@ pub mod auto_track_egress {
         AliOss(super::AliOssUpload),
     }
 }
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ParticipantEgressConfig {
+    #[prost(bool, tag = "1")]
+    pub prefer_screen_share: bool,
+    /// also record the participant's data tracks
+    #[prost(bool, tag = "2")]
+    pub capture_data: bool,
+    #[prost(message, repeated, tag = "5")]
+    pub outputs: ::prost::alloc::vec::Vec<Output>,
+    #[prost(message, optional, tag = "6")]
+    pub storage: ::core::option::Option<StorageConfig>,
+    #[prost(message, repeated, tag = "7")]
+    pub webhooks: ::prost::alloc::vec::Vec<WebhookConfig>,
+    #[prost(oneof = "participant_egress_config::Encoding", tags = "3, 4")]
+    pub encoding: ::core::option::Option<participant_egress_config::Encoding>,
+}
+/// Nested message and enum types in `ParticipantEgressConfig`.
+pub mod participant_egress_config {
+    #[derive(Clone, Copy, PartialEq, ::prost::Oneof)]
+    pub enum Encoding {
+        #[prost(enumeration = "super::EncodingOptionsPreset", tag = "3")]
+        Preset(i32),
+        #[prost(message, tag = "4")]
+        Advanced(super::EncodingOptions),
+    }
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct TrackEgressConfig {
+    #[prost(message, repeated, tag = "3")]
+    pub outputs: ::prost::alloc::vec::Vec<Output>,
+    #[prost(message, optional, tag = "4")]
+    pub storage: ::core::option::Option<StorageConfig>,
+    #[prost(message, repeated, tag = "5")]
+    pub webhooks: ::prost::alloc::vec::Vec<WebhookConfig>,
+    #[prost(oneof = "track_egress_config::Encoding", tags = "1, 2")]
+    pub encoding: ::core::option::Option<track_egress_config::Encoding>,
+}
+/// Nested message and enum types in `TrackEgressConfig`.
+pub mod track_egress_config {
+    #[derive(Clone, Copy, PartialEq, ::prost::Oneof)]
+    pub enum Encoding {
+        #[prost(enumeration = "super::EncodingOptionsPreset", tag = "1")]
+        Preset(i32),
+        #[prost(message, tag = "2")]
+        Advanced(super::EncodingOptions),
+    }
+}
 // --- Replay Export (message only — RPC defined in cloud_replay.proto) ---
 
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -3854,7 +4040,7 @@ pub mod signal_request {
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct SignalResponse {
-    #[prost(oneof = "signal_response::Message", tags = "1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31")]
+    #[prost(oneof = "signal_response::Message", tags = "1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 32, 30, 31")]
     pub message: ::core::option::Option<signal_response::Message>,
 }
 /// Nested message and enum types in `SignalResponse`.
@@ -3948,6 +4134,9 @@ pub mod signal_response {
         /// Sent to data track subscribers to provide mapping from track SIDs to handles.
         #[prost(message, tag = "29")]
         DataTrackSubscriberHandles(super::DataTrackSubscriberHandles),
+        /// Sent to data track publisher to indicate a change in demand.
+        #[prost(message, tag = "32")]
+        DataTrackDemandUpdate(super::DataTrackDemandUpdate),
         /// Sent in response to `StoreDataBlobRequest`.
         #[prost(message, tag = "30")]
         StoreDataBlobResponse(super::StoreDataBlobResponse),
@@ -4074,6 +4263,15 @@ pub mod data_track_subscriber_handles {
         #[prost(string, tag = "3")]
         pub track_sid: ::prost::alloc::string::String,
     }
+}
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct DataTrackDemandUpdate {
+    /// Publisher handle of the track.
+    #[prost(uint32, tag = "1")]
+    pub pub_handle: u32,
+    /// Whether or not the track currently has any subscribers.
+    #[prost(bool, tag = "2")]
+    pub has_subscribers: bool,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct TrickleRequest {
@@ -4233,6 +4431,14 @@ pub struct GetDataBlobResponse {
     #[prost(message, optional, tag = "2")]
     pub blob: ::core::option::Option<DataBlob>,
 }
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct FecProtection {
+    #[prost(enumeration = "FecProtectionMode", tag = "1")]
+    pub mode: i32,
+    /// Used by FEC_MODE_FIXED and FEC_MODE_MINIMUM; ignored otherwise.
+    #[prost(enumeration = "FecProtectionLevel", tag = "2")]
+    pub level: i32,
+}
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct UpdateTrackSettings {
     #[prost(string, repeated, tag = "1")]
@@ -4260,6 +4466,15 @@ pub struct UpdateTrackSettings {
     ///     higher priority tracks first. lowest priority tracks can be paused
     #[prost(uint32, tag = "8")]
     pub priority: u32,
+    /// Proactive FlexFEC protection for the subscribed video tracks in track_sids.
+    /// Ignored for audio tracks, and when the server has downstream FlexFEC
+    /// disabled or flexfec-03 was not negotiated with the subscriber.
+    /// Unlike the other fields, omitting this keeps the previous setting; the
+    /// initial setting is FEC_MODE_DISABLED.
+    /// Unknown modes are treated as FEC_MODE_DISABLED; an unknown level is treated
+    /// as FEC_LEVEL_UNSPECIFIED.
+    #[prost(message, optional, tag = "9")]
+    pub fec: ::core::option::Option<FecProtection>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct UpdateLocalAudioTrack {
@@ -4692,6 +4907,9 @@ pub struct ConnectionSettings {
     pub disable_ice_lite: bool,
     #[prost(bool, optional, tag = "5")]
     pub auto_subscribe_data_track: ::core::option::Option<bool>,
+    /// preferred ICE candidate protocol, UDP means no preference
+    #[prost(enumeration = "CandidateProtocol", tag = "6")]
+    pub candidate_protocol: i32,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct JoinRequest {
@@ -4719,6 +4937,9 @@ pub struct JoinRequest {
     pub participant_sid: ::prost::alloc::string::String,
     #[prost(message, optional, tag = "10")]
     pub sync_state: ::core::option::Option<SyncState>,
+    /// `timestamp` of the last Pong the client processed before a resume, 0 if not known
+    #[prost(int64, tag = "11")]
+    pub last_pong_timestamp: i64,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct WrappedJoinRequest {
@@ -4786,6 +5007,82 @@ impl SignalTarget {
         match value {
             "PUBLISHER" => Some(Self::Publisher),
             "SUBSCRIBER" => Some(Self::Subscriber),
+            _ => None,
+        }
+    }
+}
+/// How proactive video FEC protection is controlled for a subscribed track.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum FecProtectionMode {
+    /// No proactive FEC. Zero value, so an empty FECProtection disables FEC.
+    FecModeDisabled = 0,
+    /// Fully automatic: protection follows observed packet loss, aligned with the
+    /// libwebrtc algorithm. Level is ignored.
+    FecModeAdaptive = 1,
+    /// Constant protection at the given level, regardless of packet loss.
+    FecModeFixed = 2,
+    /// Protection never drops below the given level; it rises adaptively under
+    /// higher packet loss and returns to that floor once loss subsides.
+    FecModeMinimum = 3,
+}
+impl FecProtectionMode {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::FecModeDisabled => "FEC_MODE_DISABLED",
+            Self::FecModeAdaptive => "FEC_MODE_ADAPTIVE",
+            Self::FecModeFixed => "FEC_MODE_FIXED",
+            Self::FecModeMinimum => "FEC_MODE_MINIMUM",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "FEC_MODE_DISABLED" => Some(Self::FecModeDisabled),
+            "FEC_MODE_ADAPTIVE" => Some(Self::FecModeAdaptive),
+            "FEC_MODE_FIXED" => Some(Self::FecModeFixed),
+            "FEC_MODE_MINIMUM" => Some(Self::FecModeMinimum),
+            _ => None,
+        }
+    }
+}
+/// Proactive video FEC presets, matching the publish-track protection levels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum FecProtectionLevel {
+    /// Server default, currently FEC_LEVEL_LOW.
+    FecLevelUnspecified = 0,
+    /// approximately 15% repair packet overhead
+    FecLevelLow = 1,
+    /// approximately 25% repair packet overhead
+    FecLevelMedium = 2,
+    /// approximately 35% repair packet overhead
+    FecLevelHigh = 3,
+}
+impl FecProtectionLevel {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::FecLevelUnspecified => "FEC_LEVEL_UNSPECIFIED",
+            Self::FecLevelLow => "FEC_LEVEL_LOW",
+            Self::FecLevelMedium => "FEC_LEVEL_MEDIUM",
+            Self::FecLevelHigh => "FEC_LEVEL_HIGH",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "FEC_LEVEL_UNSPECIFIED" => Some(Self::FecLevelUnspecified),
+            "FEC_LEVEL_LOW" => Some(Self::FecLevelLow),
+            "FEC_LEVEL_MEDIUM" => Some(Self::FecLevelMedium),
+            "FEC_LEVEL_HIGH" => Some(Self::FecLevelHigh),
             _ => None,
         }
     }
@@ -4913,6 +5210,9 @@ pub struct Job {
     /// call reads and writes. Empty means the call keeps no durable thread.
     #[prost(string, tag = "15")]
     pub thread_id: ::prost::alloc::string::String,
+    /// The channel of the thread session the dispatched job's call runs on.
+    #[prost(enumeration = "ThreadSessionChannel", tag = "16")]
+    pub thread_session_channel: i32,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct JobState {
@@ -4955,6 +5255,15 @@ pub struct JobState {
     /// workers asked to take this attempt, the one that took it included
     #[prost(uint32, tag = "15")]
     pub workers_asked: u32,
+    /// when a room node wrote the job's join report as connected, cancelled or
+    /// failed, in Unix nanoseconds. Another room node does not write it again.
+    #[prost(int64, tag = "16")]
+    pub join_reported_at: i64,
+    /// when a room node wrote the job's join report as an abandoned join that
+    /// counts, in Unix nanoseconds. Another room node does not write a second
+    /// abandoned join, but still writes a connected one.
+    #[prost(int64, tag = "17")]
+    pub join_abandoned_at: i64,
 }
 /// from Worker to Server
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -5130,6 +5439,13 @@ pub struct UpdateJobStatus {
     /// set once the agent has connected to the room
     #[prost(message, optional, tag = "4")]
     pub join_timing: ::core::option::Option<JobJoinTiming>,
+    /// The agent thread (an AT_ id) and its channel, once the agent has resolved them; empty when
+    /// the job runs without a thread. Send them on an update that carries the job's actual status
+    /// (for example the JS_RUNNING update): every update sets the job's status.
+    #[prost(string, tag = "5")]
+    pub thread_id: ::prost::alloc::string::String,
+    #[prost(enumeration = "ThreadSessionChannel", tag = "6")]
+    pub thread_session_channel: i32,
 }
 /// Instants of one agent join on the worker host's monotonic clock, in microseconds. The
 /// clock origin is arbitrary, so only differences between these values carry meaning on
@@ -5498,6 +5814,50 @@ impl JobStatus {
         }
     }
 }
+/// The channel a thread session runs on. Servers reject values they don't know, except that JSON
+/// decoding (Twirp, token room configuration) drops an unknown name, which arrives as
+/// TSC_UNSPECIFIED.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum ThreadSessionChannel {
+    TscUnspecified = 0,
+    TscVoice = 1,
+    TscChat = 2,
+    TscPhone = 3,
+    TscSms = 4,
+    TscEmail = 5,
+    TscA2a = 6,
+}
+impl ThreadSessionChannel {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::TscUnspecified => "TSC_UNSPECIFIED",
+            Self::TscVoice => "TSC_VOICE",
+            Self::TscChat => "TSC_CHAT",
+            Self::TscPhone => "TSC_PHONE",
+            Self::TscSms => "TSC_SMS",
+            Self::TscEmail => "TSC_EMAIL",
+            Self::TscA2a => "TSC_A2A",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "TSC_UNSPECIFIED" => Some(Self::TscUnspecified),
+            "TSC_VOICE" => Some(Self::TscVoice),
+            "TSC_CHAT" => Some(Self::TscChat),
+            "TSC_PHONE" => Some(Self::TscPhone),
+            "TSC_SMS" => Some(Self::TscSms),
+            "TSC_EMAIL" => Some(Self::TscEmail),
+            "TSC_A2A" => Some(Self::TscA2a),
+            _ => None,
+        }
+    }
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
 #[repr(i32)]
 pub enum JobStateReason {
@@ -5556,6 +5916,9 @@ pub struct CreateAgentDispatchRequest {
     /// call reads and writes. Empty means the call keeps no durable thread.
     #[prost(string, tag = "7")]
     pub thread_id: ::prost::alloc::string::String,
+    /// The channel of the thread session the dispatched job's call runs on.
+    #[prost(enumeration = "ThreadSessionChannel", tag = "8")]
+    pub thread_session_channel: i32,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct RoomAgentDispatch {
@@ -5574,6 +5937,9 @@ pub struct RoomAgentDispatch {
     /// call reads and writes. Empty means the call keeps no durable thread.
     #[prost(string, tag = "6")]
     pub thread_id: ::prost::alloc::string::String,
+    /// The channel of the thread session the dispatched job's call runs on.
+    #[prost(enumeration = "ThreadSessionChannel", tag = "7")]
+    pub thread_session_channel: i32,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct DeleteAgentDispatchRequest {
@@ -5619,6 +5985,9 @@ pub struct AgentDispatch {
     /// call reads and writes. Empty means the call keeps no durable thread.
     #[prost(string, tag = "9")]
     pub thread_id: ::prost::alloc::string::String,
+    /// The channel of the thread session the dispatched job's call runs on.
+    #[prost(enumeration = "ThreadSessionChannel", tag = "10")]
+    pub thread_session_channel: i32,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct AgentDispatchState {
@@ -5750,6 +6119,13 @@ pub struct RoomEgress {
     pub participant: ::core::option::Option<AutoParticipantEgress>,
     #[prost(message, optional, tag = "2")]
     pub tracks: ::core::option::Option<AutoTrackEgress>,
+    /// room_name is replaced with the room's name
+    #[prost(message, optional, tag = "4")]
+    pub room_egress: ::core::option::Option<StartEgressRequest>,
+    #[prost(message, optional, tag = "5")]
+    pub participant_egress: ::core::option::Option<ParticipantEgressConfig>,
+    #[prost(message, optional, tag = "6")]
+    pub track_egress: ::core::option::Option<TrackEgressConfig>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct RoomAgent {
@@ -6987,6 +7363,24 @@ pub mod update_sip_dispatch_rule_request {
         Update(super::SipDispatchRuleUpdate),
     }
 }
+/// SIPAgentSplit divides calls between agents.
+/// Each call gets exactly one of the targets, selected at random by weight.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct SipAgentSplit {
+    #[prost(message, repeated, tag = "1")]
+    pub targets: ::prost::alloc::vec::Vec<SipAgentSplitTarget>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct SipAgentSplitTarget {
+    /// Agent to dispatch when this target is selected.
+    #[prost(message, optional, tag = "1")]
+    pub agent: ::core::option::Option<RoomAgentDispatch>,
+    /// Share of calls for this target, relative to the sum of all weights.
+    /// For example, weights 90 and 10 send 10% of calls to the second target.
+    /// A target with weight 0 gets no calls. At least one weight must be positive.
+    #[prost(uint32, tag = "2")]
+    pub weight: u32,
+}
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct SipDispatchRuleInfo {
     #[prost(string, tag = "1")]
@@ -7020,6 +7414,11 @@ pub struct SipDispatchRuleInfo {
     /// RoomConfiguration to use if the participant initiates the room
     #[prost(message, optional, tag = "10")]
     pub room_config: ::core::option::Option<RoomConfiguration>,
+    /// Sends each call to one agent, selected at random by weight.
+    /// Cannot be set together with agents in room_config.
+    /// Like room_config, it only applies if the participant initiates the room.
+    #[prost(message, optional, tag = "17")]
+    pub agent_split: ::core::option::Option<SipAgentSplit>,
     #[prost(message, optional, tag = "16")]
     pub media: ::core::option::Option<SipMediaConfig>,
     #[prost(bool, tag = "11")]
@@ -7271,6 +7670,26 @@ pub struct TransferSipParticipantResponse {
     #[prost(message, optional, tag = "4")]
     pub sip_status: ::core::option::Option<SipStatus>,
 }
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct StartSipSensitiveInputRequest {
+    /// SIPParticipantInfo.sip_call_id or the sip.callID participant attribute.
+    #[prost(string, tag = "1")]
+    pub sip_call_id: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct StopSipSensitiveInputRequest {
+    /// SIPParticipantInfo.sip_call_id or the sip.callID participant attribute.
+    #[prost(string, tag = "1")]
+    pub sip_call_id: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub sensitive_input_id: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ListSipSensitiveInputsRequest {
+    /// SIPParticipantInfo.sip_call_id or the sip.callID participant attribute.
+    #[prost(string, tag = "1")]
+    pub sip_call_id: ::prost::alloc::string::String,
+}
 /// Details of a failed SIP transfer, attached to the error.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct SipTransferError {
@@ -7344,6 +7763,10 @@ pub struct SipCallInfo {
     pub provider_info: ::core::option::Option<ProviderInfo>,
     #[prost(string, tag = "28")]
     pub sip_call_id: ::prost::alloc::string::String,
+    /// ID of the agent thread that the call belongs to. The room server reports it
+    /// while the call is active, so it can be empty or change during the call.
+    #[prost(string, tag = "29")]
+    pub thread_id: ::prost::alloc::string::String,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct SipTransferInfo {
@@ -8291,6 +8714,62 @@ pub struct ConnectTwilioCallResponse {
     /// The websocket URL which twilio media stream will connect to
     #[prost(string, tag = "1")]
     pub connect_url: ::prost::alloc::string::String,
+    /// The LiveKit call ID
+    #[prost(string, tag = "2")]
+    pub call_id: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct StartConnectorSensitiveInputRequest {
+    #[prost(oneof = "start_connector_sensitive_input_request::Call", tags = "1, 2")]
+    pub call: ::core::option::Option<start_connector_sensitive_input_request::Call>,
+}
+/// Nested message and enum types in `StartConnectorSensitiveInputRequest`.
+pub mod start_connector_sensitive_input_request {
+    #[derive(Clone, PartialEq, Eq, Hash, ::prost::Oneof)]
+    pub enum Call {
+        /// DialWhatsAppCallResponse.whatsapp_call_id, or the ID passed to AcceptWhatsAppCall.
+        #[prost(string, tag = "1")]
+        WhatsappCallId(::prost::alloc::string::String),
+        /// ConnectTwilioCallResponse.call_id, not Twilio's CallSid.
+        #[prost(string, tag = "2")]
+        TwilioCallId(::prost::alloc::string::String),
+    }
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct StopConnectorSensitiveInputRequest {
+    #[prost(string, tag = "3")]
+    pub sensitive_input_id: ::prost::alloc::string::String,
+    #[prost(oneof = "stop_connector_sensitive_input_request::Call", tags = "1, 2")]
+    pub call: ::core::option::Option<stop_connector_sensitive_input_request::Call>,
+}
+/// Nested message and enum types in `StopConnectorSensitiveInputRequest`.
+pub mod stop_connector_sensitive_input_request {
+    #[derive(Clone, PartialEq, Eq, Hash, ::prost::Oneof)]
+    pub enum Call {
+        /// DialWhatsAppCallResponse.whatsapp_call_id, or the ID passed to AcceptWhatsAppCall.
+        #[prost(string, tag = "1")]
+        WhatsappCallId(::prost::alloc::string::String),
+        /// ConnectTwilioCallResponse.call_id, not Twilio's CallSid.
+        #[prost(string, tag = "2")]
+        TwilioCallId(::prost::alloc::string::String),
+    }
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ListConnectorSensitiveInputsRequest {
+    #[prost(oneof = "list_connector_sensitive_inputs_request::Call", tags = "1, 2")]
+    pub call: ::core::option::Option<list_connector_sensitive_inputs_request::Call>,
+}
+/// Nested message and enum types in `ListConnectorSensitiveInputsRequest`.
+pub mod list_connector_sensitive_inputs_request {
+    #[derive(Clone, PartialEq, Eq, Hash, ::prost::Oneof)]
+    pub enum Call {
+        /// DialWhatsAppCallResponse.whatsapp_call_id, or the ID passed to AcceptWhatsAppCall.
+        #[prost(string, tag = "1")]
+        WhatsappCallId(::prost::alloc::string::String),
+        /// ConnectTwilioCallResponse.call_id, not Twilio's CallSid.
+        #[prost(string, tag = "2")]
+        TwilioCallId(::prost::alloc::string::String),
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
 #[repr(i32)]
@@ -9008,6 +9487,13 @@ pub mod agent_db {
     /// by a client-chosen request_id. Result batches are paced by Credit, so the
     /// server never sends more un-consumed batches than granted. A frame is at
     /// most 16 MiB, both ways.
+    ///
+    /// Compression: an exec, query or batch, or a column batch, whose
+    /// serialization is 1 KiB or more may be sent as `zstd` (CompressedRequest,
+    /// CompressedAnswer), beside its request_id. Decompressed, it is at most
+    /// 16 MiB too. Nothing else is ever compressed. The Hello never is: it
+    /// carries the token, and a compressed secret beside data an attacker
+    /// influences leaks through the frame's length (CRIME).
     #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
     pub struct Wire {
     }
@@ -9017,7 +9503,7 @@ pub mod agent_db {
         pub struct ClientMessage {
             #[prost(uint32, tag = "1")]
             pub request_id: u32,
-            #[prost(oneof = "client_message::Message", tags = "2, 3, 4, 5, 6, 7, 8, 9, 10, 11")]
+            #[prost(oneof = "client_message::Message", tags = "2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 12")]
             pub message: ::core::option::Option<client_message::Message>,
         }
         /// Nested message and enum types in `ClientMessage`.
@@ -9048,13 +9534,21 @@ pub mod agent_db {
                 Credit(super::Credit),
                 #[prost(message, tag = "11")]
                 Ping(super::Ping),
+                /// answers Done
+                #[prost(message, tag = "13")]
+                Watch(super::Watch),
+                /// A CompressedRequest: a zstd frame whose header records the
+                /// decompressed size. A reader checks that size against its limit
+                /// before allocating, decompresses, then parses the CompressedRequest.
+                #[prost(bytes, tag = "12")]
+                Zstd(::prost::alloc::vec::Vec<u8>),
             }
         }
         #[derive(Clone, PartialEq, ::prost::Message)]
         pub struct ServerMessage {
             #[prost(uint32, tag = "1")]
             pub request_id: u32,
-            #[prost(oneof = "server_message::Message", tags = "2, 3, 4, 5, 6, 7, 8")]
+            #[prost(oneof = "server_message::Message", tags = "2, 3, 4, 5, 6, 7, 8, 10")]
             pub message: ::core::option::Option<server_message::Message>,
         }
         /// Nested message and enum types in `ServerMessage`.
@@ -9075,7 +9569,36 @@ pub mod agent_db {
                 Error(super::Error),
                 #[prost(message, tag = "8")]
                 Pong(super::Pong),
+                /// A CompressedAnswer: a zstd frame whose header records the
+                /// decompressed size. A reader checks that size against its limit
+                /// before allocating, decompresses, then parses the CompressedAnswer.
+                #[prost(bytes, tag = "10")]
+                Zstd(::prost::alloc::vec::Vec<u8>),
             }
+        }
+        /// What ClientMessage.zstd decompresses to.
+        #[derive(Clone, PartialEq, ::prost::Message)]
+        pub struct CompressedRequest {
+            #[prost(oneof = "compressed_request::Message", tags = "1, 2, 3")]
+            pub message: ::core::option::Option<compressed_request::Message>,
+        }
+        /// Nested message and enum types in `CompressedRequest`.
+        pub mod compressed_request {
+            #[derive(Clone, PartialEq, ::prost::Oneof)]
+            pub enum Message {
+                #[prost(message, tag = "1")]
+                Exec(super::Statement),
+                #[prost(message, tag = "2")]
+                Query(super::Statement),
+                #[prost(message, tag = "3")]
+                Batch(super::Batch),
+            }
+        }
+        /// What ServerMessage.zstd decompresses to.
+        #[derive(Clone, PartialEq, ::prost::Message)]
+        pub struct CompressedAnswer {
+            #[prost(message, optional, tag = "1")]
+            pub column_batch: ::core::option::Option<ColumnBatch>,
         }
         /// SQLite's five storage classes.
         #[derive(Clone, PartialEq, ::prost::Message)]
@@ -9134,6 +9657,19 @@ pub mod agent_db {
         }
         #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
         pub struct Cancel {
+        }
+        /// Waits until the database's tip passes `after`, or until timeout_ms
+        /// passes (the server clamps it), then answers Done with the tip then: a
+        /// tip still at `after` means the wait timed out. Only a signal that
+        /// something changed: read to learn what. A wait ended early by a move
+        /// of the database answers its Error, and the client watches again on
+        /// its next socket from the last tip it saw, so nothing is missed.
+        #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+        pub struct Watch {
+            #[prost(int64, tag = "1")]
+            pub after: i64,
+            #[prost(uint32, tag = "2")]
+            pub timeout_ms: u32,
         }
         #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
         pub struct Credit {
@@ -11218,6 +11754,12 @@ pub struct StartSession {
     /// API key that issued the join token, for correlating sessions with the key
     #[prost(string, tag = "27")]
     pub api_key: ::prost::alloc::string::String,
+    /// client preferred ICE candidate protocol, UDP means no preference
+    #[prost(enumeration = "CandidateProtocol", tag = "28")]
+    pub candidate_protocol: i32,
+    /// `timestamp` of the last Pong the client processed before a resume, 0 if not known
+    #[prost(int64, tag = "29")]
+    pub last_pong_timestamp: i64,
 }
 /// room info that should not be returned to clients
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -11238,6 +11780,10 @@ pub struct RoomInternal {
     pub export_room: bool,
     #[prost(map = "string, string", tag = "8")]
     pub tags: ::std::collections::HashMap<::prost::alloc::string::String, ::prost::alloc::string::String>,
+    #[prost(message, optional, tag = "9")]
+    pub participant_egress_config: ::core::option::Option<ParticipantEgressConfig>,
+    #[prost(message, optional, tag = "10")]
+    pub track_egress_config: ::core::option::Option<TrackEgressConfig>,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct IceConfig {

@@ -19,7 +19,7 @@ use std::{
     fmt::Debug,
     io::Write,
     sync::{
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering},
         Arc,
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -197,8 +197,15 @@ pub struct SignalOptions {
     /// Turn off when the caller runs its own region failover, so the two retry loops do not stack.
     ///
     /// Defaults to `true`. When off, `connect` returns the first error unchanged and does not
-    /// use the region cache. When on, every error, including a 401, starts the region fallback.
+    /// use the region cache. When on, every error except a cancel and a 401 starts the region
+    /// fallback: a token the server rejects fails in every region.
     pub region_failover: bool,
+    /// A region URL that [`SignalClient::connect`] dials instead of its `url`. The `url` still
+    /// keys the region list and the failover, and is what [`SignalClient::project_url`]
+    /// returns. A failed dial marks the region failed, and the failover skips it.
+    ///
+    /// Defaults to `None`. A full reconnect sets it to the region the session ran in.
+    pub initial_region_url: Option<String>,
     /// Signal protocol version sent to the server. Defaults to [`PROTOCOL_VERSION`].
     ///
     /// Lower it when the caller's media stack does not implement what a newer version implies.
@@ -224,7 +231,8 @@ pub struct SignalOptions {
     /// dropped. Unlike [`SignalClient::close`], which leaves the session resumable with
     /// [`SignalClient::restart`].
     ///
-    /// The default token is never cancelled.
+    /// The default token is never cancelled. A [`SignalClient`] runs on a child of this
+    /// token, which it cancels when dropped.
     pub cancellation_token: CancellationToken,
 }
 
@@ -237,6 +245,7 @@ impl Default for SignalOptions {
             single_peer_connection: false,
             connect_timeout: SIGNAL_CONNECT_TIMEOUT,
             region_failover: true,
+            initial_region_url: None,
             protocol_version: PROTOCOL_VERSION,
             client_capabilities: CLIENT_CAPABILITIES.to_vec(),
             client_protocol: CLIENT_PROTOCOL_VERSION,
@@ -360,9 +369,16 @@ struct SignalInner {
     /// sender cannot slip a newer signal between two held ones.
     queue: AsyncMutex<Vec<proto::signal_request::Message>>,
     url: String,
+    /// The URL the caller connected with. Its host keys the region cache, also when a region
+    /// failover dialed another URL.
+    project_url: String,
     options: SignalOptions,
     join_response: proto::JoinResponse,
     request_id: AtomicU32,
+    /// Server time of the last pong from a live transport, or zero before the first.
+    last_pong_timestamp: AtomicI64,
+    /// Number of [`SignalEvent::Close`] events emitted so far.
+    closes_reported: AtomicU64,
     /// Tracks whether single PC mode is active (v1 path succeeded)
     single_pc_mode_active: bool,
 }
@@ -371,6 +387,15 @@ pub struct SignalClient {
     inner: Arc<SignalInner>,
     emitter: SignalEmitter,
     handle: Mutex<Option<JoinHandle<()>>>,
+}
+
+/// Ends the session when the client is dropped without [`close`](SignalClient::close), as
+/// when the future that owns it is cancelled: the signal task holds the transport and would
+/// otherwise keep it, and the session on the server, alive.
+impl Drop for SignalClient {
+    fn drop(&mut self) {
+        self.inner.options.cancellation_token.cancel();
+    }
 }
 
 impl Debug for SignalClient {
@@ -390,6 +415,10 @@ impl SignalClient {
         options: SignalOptions,
         initial_publish: Option<InitialPublish>,
     ) -> SignalResult<(Self, proto::JoinResponse, SignalEvents)> {
+        // A token of the client's own, so that dropping the client ends this session without
+        // cancelling whatever else shares the caller's token.
+        let mut options = options;
+        options.cancellation_token = options.cancellation_token.child_token();
         let cancel = options.cancellation_token.clone();
         let handle_success = |inner: Arc<SignalInner>, join_response, stream_events| {
             let (emitter, events) = mpsc::unbounded_channel();
@@ -407,12 +436,38 @@ impl SignalClient {
             ))
         };
 
-        match SignalInner::connect(url, token, options.clone(), initial_publish.clone()).await {
+        // A connect after `RegionUrlProvider::prepare` stops its refresh and dials the best region.
+        // A connect that names its first region, like a full reconnect, or runs no failover leaves
+        // the prepare for the next connect.
+        let prepared_url = (options.region_failover && options.initial_region_url.is_none())
+            .then(|| RegionUrlProvider::take_prepared(url))
+            .flatten();
+        let first_url =
+            options.initial_region_url.as_deref().or(prepared_url.as_deref()).unwrap_or(url);
+
+        // Fetch the region list next to the first attempt, so a failover does not wait for it.
+        // The fetch is dropped when the attempt succeeds.
+        let attempt =
+            SignalInner::connect(first_url, url, token, options.clone(), initial_publish.clone());
+        let fetch = RegionUrlProvider::fetch_region_urls(url, token);
+        tokio::pin!(attempt, fetch);
+        let mut fetched = None;
+        let attempt_result = loop {
+            tokio::select! {
+                result = &mut attempt => break result,
+                urls = &mut fetch, if options.region_failover && fetched.is_none() => {
+                    fetched = Some(urls);
+                }
+            }
+        };
+
+        match attempt_result {
             Ok((inner, join_response, stream_events)) => {
                 handle_success(inner, join_response, stream_events)
             }
             Err(err @ SignalError::Cancelled) => Err(err),
             Err(err) if !options.region_failover => Err(err),
+            Err(err @ SignalError::Client(StatusCode::UNAUTHORIZED, _)) => Err(err),
             Err(err) => {
                 // fallback to region urls
                 if matches!(&err, SignalError::Handshake { status } if status.as_u16() != 403) {
@@ -426,14 +481,37 @@ impl SignalClient {
                 // that must NOT be fatal: log a warning and fall back to the
                 // original connection error rather than masking it with the
                 // fetch error.
-                let Some(urls) = cancel
-                    .run_until_cancelled(RegionUrlProvider::fetch_region_urls(url, token))
-                    .await
-                else {
+                let urls = match fetched {
+                    Some(urls) => urls,
+                    None => {
+                        let Some(urls) = cancel.run_until_cancelled(fetch).await else {
+                            return Err(SignalError::Cancelled);
+                        };
+                        urls
+                    }
+                };
+                // The attempt can outlast the list's max-age. Reading the list again through the
+                // cache refetches it only when it went stale, and checks the cancel token first,
+                // which a cancel during the attempt's cleanup needs.
+                let urls = match urls {
+                    Ok(_) => {
+                        cancel
+                            .run_until_cancelled(RegionUrlProvider::fetch_region_urls(url, token))
+                            .await
+                    }
+                    Err(err) => (!cancel.is_cancelled()).then_some(Err(err)),
+                };
+                let Some(urls) = urls else {
                     return Err(SignalError::Cancelled);
                 };
                 let urls = match urls {
                     Ok(urls) => urls,
+                    // The dial error may carry no status, for example when `rtc/validate` timed
+                    // out. A rejected token must still reach the caller as one, so that it
+                    // stops retrying.
+                    Err(region_err @ SignalError::Client(StatusCode::UNAUTHORIZED, _)) => {
+                        return Err(region_err)
+                    }
                     Err(region_err) => {
                         log::warn!(
                             "failed to fetch region urls: {region_err}; surfacing original connection error"
@@ -442,15 +520,20 @@ impl SignalClient {
                     }
                 };
 
+                if first_url != url {
+                    RegionUrlProvider::mark_failed(url, first_url);
+                }
+
                 // With no region URLs to try, this surfaces the original error.
                 // Otherwise we keep the most recent region attempt error, so that
                 // if every region fails the caller sees why the last region
                 // connection failed.
                 let mut last_err = err;
-                for region_url in urls.iter() {
+                for region_url in urls.iter().filter(|u| u.as_str() != first_url) {
                     log::info!("fallback connection to: {}", region_url);
                     match SignalInner::connect(
                         region_url,
+                        url,
                         token,
                         options.clone(),
                         initial_publish.clone(),
@@ -502,6 +585,14 @@ impl SignalClient {
         Ok(reconnect_response)
     }
 
+    /// Number of [`SignalEvent::Close`] events emitted so far. Events arrive in order, so the
+    /// n-th `Close` a reader receives is close number n. Once [`Self::restart`] has returned,
+    /// every close counted here came from a link that has been replaced: the restart waits
+    /// for the old link's task, which emits its `Close` before it ends.
+    pub fn closes_reported(&self) -> u64 {
+        self.inner.closes_reported.load(Ordering::Acquire)
+    }
+
     /// Mark the signal as fully reconnected: moves `Reconnecting` to `Connected` and drains
     /// the queue, so subsequent sends go straight through.
     ///
@@ -539,9 +630,16 @@ impl SignalClient {
         self.inner.options.clone()
     }
 
-    /// Returns the initial URL
+    /// Returns the URL this session dialed: the `url` passed to [`Self::connect`], or the region
+    /// it connected to instead.
     pub fn url(&self) -> String {
         self.inner.url.clone()
+    }
+
+    /// Returns the `url` passed to [`Self::connect`], which keys the region list. It differs from
+    /// [`Self::url`] when the session connected to a region.
+    pub fn project_url(&self) -> String {
+        self.inner.project_url.clone()
     }
 
     /// Returns the last refreshed token (Or initial token if not refreshed yet)
@@ -575,6 +673,7 @@ impl SignalClient {
 impl SignalInner {
     pub async fn connect(
         url: &str,
+        project_url: &str,
         token: &str,
         options: SignalOptions,
         initial_publish: Option<InitialPublish>,
@@ -619,8 +718,11 @@ impl SignalInner {
             queue: Default::default(),
             options,
             url: url.to_string(),
+            project_url: project_url.to_string(),
             join_response: join_response.clone(),
             request_id: AtomicU32::new(1),
+            last_pong_timestamp: AtomicI64::new(0),
+            closes_reported: AtomicU64::new(0),
             single_pc_mode_active,
         });
 
@@ -641,8 +743,8 @@ impl SignalInner {
     )> {
         // Try v1 path first if single_peer_connection is enabled
         let use_v1_path = options.single_peer_connection;
-        // For initial connection: reconnect=false, reconnect_reason=None, participant_sid=""
-        let lk_url = get_livekit_url(url, options, use_v1_path, false, None, "", initial_publish)?;
+        // A new join, so no resume.
+        let lk_url = get_livekit_url(url, options, use_v1_path, None, initial_publish)?;
         match SignalStream::connect(lk_url.clone(), token, options.connect_timeout).await {
             Ok((new_stream, stream_events)) => {
                 log::debug!(
@@ -670,7 +772,7 @@ impl SignalInner {
                     matches!(&err, SignalError::Handshake { status } if status.as_u16() == 404);
 
                 if use_v1_path && is_not_found {
-                    let lk_url_v0 = get_livekit_url(url, options, false, false, None, "", None)?;
+                    let lk_url_v0 = get_livekit_url(url, options, false, None, None)?;
                     log::warn!("v1 path not found (404), falling back to v0 path");
                     match SignalStream::connect(lk_url_v0.clone(), token, options.connect_timeout)
                         .await
@@ -771,15 +873,17 @@ impl SignalInner {
             old_stream.close(false).await;
         }
 
-        let sid = &self.join_response.participant.as_ref().unwrap().sid;
+        let resume = Resume {
+            participant_sid: &self.join_response.participant.as_ref().unwrap().sid,
+            reason,
+            last_pong_timestamp: self.last_pong_timestamp.load(Ordering::Relaxed),
+        };
         let token = self.token.lock().clone();
         let lk_url = get_livekit_url(
             &self.url,
             &self.options,
             self.single_pc_mode_active,
-            true,
-            Some(reason as i32),
-            sid,
+            Some(&resume),
             None,
         )
         .unwrap();
@@ -846,6 +950,7 @@ impl SignalInner {
         let Ok(released) = self.state.write().await.transition(SignalInput::TransportFailed) else {
             return;
         };
+        self.closes_reported.fetch_add(1, Ordering::AcqRel);
         let _ = emitter.send(SignalEvent::Close(reason.into()));
         if let Some(stream) = released {
             stream.close(true).await;
@@ -915,6 +1020,15 @@ impl SignalInner {
     pub fn next_request_id(&self) -> u32 {
         self.request_id.fetch_add(1, Ordering::SeqCst)
     }
+
+    /// Record the server time of a pong, but only while the transport is live.
+    async fn record_pong(&self, timestamp: i64) {
+        // The read guard is held across the store, so a close cannot land in between.
+        let state = self.state.read().await;
+        if state.stream().is_some() {
+            self.last_pong_timestamp.store(timestamp, Ordering::Relaxed);
+        }
+    }
 }
 
 /// Middleware task to receive SignalStream events and handle SignalClient specific logic
@@ -929,6 +1043,16 @@ async fn signal_task(
     tokio::pin!(ping_timeout);
 
     let mut rtt = 0; // TODO(theomonnom): Should we expose SignalClient rtt?
+
+    // Keeps the region list fresh for as long as this task runs. Never completes, so its
+    // branch below only drives it.
+    let region_refresh = async {
+        if inner.options.region_failover {
+            RegionUrlProvider::keep_fresh(&inner.project_url, || inner.token.lock().clone()).await;
+        }
+        std::future::pending::<()>().await
+    };
+    tokio::pin!(region_refresh);
 
     let reason = loop {
         tokio::select! {
@@ -949,7 +1073,20 @@ async fn signal_task(
                             // Refresh the token so the client can still reconnect if the initial join token expired
                             *inner.token.lock() = token.clone();
                         }
+                        proto::signal_response::Message::Leave(proto::LeaveRequest {
+                            regions: Some(ref regions),
+                            ..
+                        }) => {
+                            // The server sends its region list with a leave, so the reconnect
+                            // that follows can fail over without a fetch.
+                            RegionUrlProvider::set_server_regions(
+                                &inner.project_url,
+                                &inner.url,
+                                regions,
+                            );
+                        }
                         proto::signal_response::Message::PongResp(ref pong) => {
+                            inner.record_pong(pong.timestamp).await;
                             // Reset the ping_timeout if we received a pong
                             let now = SystemTime::now()
                                 .duration_since(UNIX_EPOCH)
@@ -988,6 +1125,7 @@ async fn signal_task(
                 // a resume reconnect (see SignalEvent::Close docs).
                 break "ping timeout";
             }
+            _ = &mut region_refresh => {}
         }
     };
 
@@ -1036,17 +1174,22 @@ fn client_info_sdk_for_name(sdk: &str) -> proto::client_info::Sdk {
     }
 }
 
+/// What a resume tells the server about the session it resumes.
+struct Resume<'a> {
+    participant_sid: &'a str,
+    reason: proto::ReconnectReason,
+    /// Server time of the last pong, or zero when none arrived. Sent only when non-zero.
+    last_pong_timestamp: i64,
+}
+
 /// Create the base64-encoded WrappedJoinRequest parameter required for v1 path
 ///
 /// Parameters:
 /// - options: SignalOptions containing auto_subscribe, adaptive_stream, etc.
-/// - reconnect: true if this is a reconnection attempt
-/// - participant_sid: the participant SID (only used during reconnection)
+/// - resume: the session to resume, `None` for a new join
 fn create_join_request_param(
     options: &SignalOptions,
-    reconnect: bool,
-    reconnect_reason: Option<i32>,
-    participant_sid: &str,
+    resume: Option<&Resume>,
     os: String,
     os_version: String,
     device_model: String,
@@ -1074,7 +1217,7 @@ fn create_join_request_param(
     let mut join_request = proto::JoinRequest {
         client_info: Some(client_info),
         connection_settings: Some(connection_settings),
-        reconnect,
+        reconnect: resume.is_some(),
         publisher_offer: initial_publish.map(|p| p.offer.clone()),
         add_track_requests: initial_publish
             .map(|p| p.add_track_requests.clone())
@@ -1082,14 +1225,11 @@ fn create_join_request_param(
         ..Default::default()
     };
 
-    // Only set participant_sid if non-empty (for reconnects)
-    if !participant_sid.is_empty() {
-        join_request.participant_sid = participant_sid.to_string();
-    }
-
-    // Only set reconnect_reason if provided
-    if let Some(reason) = reconnect_reason {
-        join_request.reconnect_reason = reason;
+    if let Some(resume) = resume {
+        join_request.participant_sid = resume.participant_sid.to_string();
+        join_request.reconnect_reason = resume.reason as i32;
+        // Zero is the protobuf default, so no pong encodes as an absent field.
+        join_request.last_pong_timestamp = resume.last_pong_timestamp;
     }
 
     // Serialize JoinRequest to bytes
@@ -1129,16 +1269,12 @@ fn create_join_request_param(
 /// - url: the base server URL
 /// - options: SignalOptions
 /// - use_v1_path: if true, use /rtc/v1 (single PC mode), otherwise /rtc (dual PC mode)
-/// - reconnect: true if this is a reconnection attempt
-/// - reconnect_reason: reason for reconnection (only used when reconnect=true)
-/// - participant_sid: the participant SID (only used during reconnection)
+/// - resume: the session to resume, `None` for a new join
 fn get_livekit_url(
     url: &str,
     options: &SignalOptions,
     use_v1_path: bool,
-    reconnect: bool,
-    reconnect_reason: Option<i32>,
-    participant_sid: &str,
+    resume: Option<&Resume>,
     initial_publish: Option<&InitialPublish>,
 ) -> SignalResult<url::Url> {
     let mut lk_url = url::Url::parse(url).map_err(|err| SignalError::UrlParse(err.to_string()))?;
@@ -1171,9 +1307,7 @@ fn get_livekit_url(
         // All other info (sdk, protocol, auto_subscribe, etc.) is inside the JoinRequest protobuf
         let join_request_param = create_join_request_param(
             options,
-            reconnect,
-            reconnect_reason,
-            participant_sid,
+            resume,
             os_info.os_type().to_string(),
             os_info.version().to_string(),
             device_model.to_string(),
@@ -1215,20 +1349,17 @@ fn get_livekit_url(
         }
 
         // For reconnects in v0 path, add reconnect and sid as separate query parameters
-        if reconnect {
+        if let Some(resume) = resume {
+            // The server parses `reconnect_reason` with `strconv.Atoi`: the number, not the name.
             lk_url
                 .query_pairs_mut()
                 .append_pair("reconnect", "1")
-                .append_pair("sid", participant_sid);
-
-            // The server parses this with `strconv.Atoi` (`rtcservice.go`), so it is the
-            // enum's numeric value stringified, not its name. `reconnect_reason` is already
-            // an `i32` (the caller casts), so `to_string` yields e.g. "3". On the v1 path the
-            // equivalent travels inside the JoinRequest protobuf as an integer field.
-            if let Some(reason_value) = reconnect_reason {
+                .append_pair("sid", resume.participant_sid)
+                .append_pair("reconnect_reason", &(resume.reason as i32).to_string());
+            if resume.last_pong_timestamp != 0 {
                 lk_url
                     .query_pairs_mut()
-                    .append_pair("reconnect_reason", reason_value.to_string().as_str());
+                    .append_pair("last_pong_timestamp", &resume.last_pong_timestamp.to_string());
             }
         }
     }
@@ -1403,8 +1534,6 @@ async fn get_reconnect_response(
 
 #[cfg(test)]
 mod tests {
-    use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-
     use super::*;
 
     fn signal_options_for_cpp(version: &str) -> SignalOptions {
@@ -1415,7 +1544,7 @@ mod tests {
     }
 
     fn decode_join_request_param_for_test(param: &str) -> proto::JoinRequest {
-        let wrapped_bytes = BASE64_STANDARD.decode(param).unwrap();
+        let wrapped_bytes = BASE64_URL_SAFE.decode(param).unwrap();
         let wrapped = proto::WrappedJoinRequest::decode(wrapped_bytes.as_slice()).unwrap();
         proto::JoinRequest::decode(wrapped.join_request.as_slice()).unwrap()
     }
@@ -1427,14 +1556,13 @@ mod tests {
     #[test]
     fn resume_reports_the_reconnect_reason_on_both_signalling_paths() {
         let reason = proto::ReconnectReason::RrSubscriberFailed;
+        let resume = Resume { participant_sid: "PA_test", reason, last_pong_timestamp: 1234 };
 
         let v0 = get_livekit_url(
             "ws://localhost:7880",
             &SignalOptions::default(),
             /* use_v1_path= */ false,
-            /* reconnect= */ true,
-            Some(reason as i32),
-            "PA_test",
+            Some(&resume),
             None,
         )
         .unwrap();
@@ -1448,14 +1576,24 @@ mod tests {
             v0_params.contains(&("reconnect_reason".to_string(), "3".to_string())),
             "v0 resume must send reconnect_reason as the stringified number, got {v0_params:?}"
         );
+        // The time of the last pong travels the same way, and only when a pong arrived.
+        assert!(v0_params.contains(&("last_pong_timestamp".to_string(), "1234".to_string())));
+        let no_pong = Resume { last_pong_timestamp: 0, ..resume };
+        let v0 = get_livekit_url(
+            "ws://localhost:7880",
+            &SignalOptions::default(),
+            /* use_v1_path= */ false,
+            Some(&no_pong),
+            None,
+        )
+        .unwrap();
+        assert!(v0.query_pairs().all(|(k, _)| k != "last_pong_timestamp"));
 
         let v1 = get_livekit_url(
             "ws://localhost:7880",
             &SignalOptions::default(),
             /* use_v1_path= */ true,
-            /* reconnect= */ true,
-            Some(reason as i32),
-            "PA_test",
+            Some(&resume),
             None,
         )
         .unwrap();
@@ -1464,7 +1602,9 @@ mod tests {
             .find(|(k, _)| k == "join_request")
             .map(|(_, v)| v.into_owned())
             .expect("v1 resume must carry a join_request");
-        assert_eq!(decode_join_request_param_for_test(&join_request_param).reconnect_reason, 3);
+        let join_request = decode_join_request_param_for_test(&join_request_param);
+        assert_eq!(join_request.reconnect_reason, 3);
+        assert_eq!(join_request.last_pong_timestamp, 1234);
     }
 
     /// An initial connect is not a reconnect, so it must not claim a reason.
@@ -1474,9 +1614,7 @@ mod tests {
             "ws://localhost:7880",
             &SignalOptions::default(),
             /* use_v1_path= */ false,
-            /* reconnect= */ false,
             None,
-            "",
             None,
         )
         .unwrap();
@@ -1509,9 +1647,12 @@ mod tests {
             token: Mutex::new(String::new()),
             queue: Default::default(),
             url: "wss://localhost:7880".to_string(),
+            project_url: "wss://localhost:7880".to_string(),
             options: SignalOptions::default(),
             join_response,
             request_id: AtomicU32::new(1),
+            last_pong_timestamp: AtomicI64::new(0),
+            closes_reported: AtomicU64::new(0),
             single_pc_mode_active: false,
         })
     }
@@ -1771,7 +1912,7 @@ mod tests {
         install_mock_transport();
         const SILENT_URL: &str = "wss://silent.localhost";
 
-        let err = SignalInner::connect(SILENT_URL, "", SignalOptions::default(), None)
+        let err = SignalInner::connect(SILENT_URL, SILENT_URL, "", SignalOptions::default(), None)
             .await
             .err()
             .expect("connect must fail without a join response");
@@ -1801,6 +1942,89 @@ mod tests {
             Ok(None)
         }
         async fn close(&self) {}
+    }
+
+    /// Delivers its frames in order, then stays open.
+    struct FramesConn {
+        frames: Mutex<Vec<Vec<u8>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl livekit_net::WsConnection for FramesConn {
+        async fn send(&self, _frame: Vec<u8>) -> Result<(), livekit_net::TransportError> {
+            Ok(())
+        }
+        async fn recv(&self) -> Result<Option<Vec<u8>>, livekit_net::TransportError> {
+            let frame = self.frames.lock().pop();
+            match frame {
+                Some(frame) => Ok(Some(frame)),
+                None => std::future::pending().await,
+            }
+        }
+        async fn close(&self) {}
+    }
+
+    /// The region list in a leave reaches the region cache, under the host the caller
+    /// connected with, so the reconnect that follows fails over without a fetch.
+    #[tokio::test]
+    async fn leave_regions_reach_the_region_cache() {
+        crate::test_transport::install_mock_transport();
+        const PROJECT_URL: &str = "wss://leave-regions.livekit.cloud";
+        let leave = proto::SignalResponse {
+            message: Some(proto::signal_response::Message::Leave(proto::LeaveRequest {
+                regions: Some(proto::RegionSettings {
+                    regions: vec![proto::RegionInfo {
+                        url: "wss://leave-region.livekit.cloud".into(),
+                        ..Default::default()
+                    }],
+                }),
+                ..Default::default()
+            })),
+        };
+        let conn = Arc::new(FramesConn { frames: Mutex::new(vec![leave.encode_to_vec()]) });
+
+        let (stream, stream_events) = SignalStream::spawn(conn);
+        let mut inner = make_stub_inner_with(resumable_join());
+        Arc::get_mut(&mut inner).expect("no other owner yet").project_url = PROJECT_URL.into();
+        *inner.state.try_write().expect("no other owner yet") = SignalState::Connected(stream);
+        let (emitter, mut events) = mpsc::unbounded_channel();
+        let task = tokio::spawn(signal_task(inner.clone(), emitter, stream_events));
+
+        let event = tokio::time::timeout(Duration::from_secs(5), events.recv())
+            .await
+            .expect("the leave must be forwarded");
+        assert!(matches!(event, Some(SignalEvent::Message(_))), "expected the leave");
+        // Without a token the mock answers a region fetch with a 401, so only a cache hit is Ok.
+        let urls = RegionUrlProvider::fetch_region_urls(PROJECT_URL, "").await;
+        assert_eq!(urls.expect("a cache hit"), vec!["wss://leave-region.livekit.cloud"]);
+        task.abort();
+    }
+
+    /// The signal task keeps the region list fresh with the session's token while it runs.
+    #[tokio::test(start_paused = true)]
+    async fn the_signal_task_refreshes_the_region_list() {
+        use crate::test_transport::{install_mock_transport, HTTP_REQUESTS};
+        install_mock_transport();
+        const PROJECT_URL: &str = "wss://maxage0-task-refresh.livekit.cloud";
+        // A first fetch fills the cache. The mock serves it with a zero max-age, so it is stale.
+        RegionUrlProvider::fetch_region_urls(PROJECT_URL, "tok").await.expect("first fetch");
+        let fetches = || {
+            let endpoint = "https://maxage0-task-refresh.livekit.cloud/settings/regions";
+            HTTP_REQUESTS.lock().unwrap().iter().filter(|url| *url == endpoint).count()
+        };
+
+        let conn = Arc::new(FramesConn { frames: Mutex::new(Vec::new()) });
+        let (stream, stream_events) = SignalStream::spawn(conn);
+        let mut inner = make_stub_inner_with(resumable_join());
+        Arc::get_mut(&mut inner).expect("no other owner yet").project_url = PROJECT_URL.into();
+        *inner.token.lock() = "tok".into();
+        *inner.state.try_write().expect("no other owner yet") = SignalState::Connected(stream);
+        let (emitter, _events) = mpsc::unbounded_channel();
+        let task = tokio::spawn(signal_task(inner.clone(), emitter, stream_events));
+
+        tokio::time::sleep(livekit_region::RegionCache::DEFAULT_TTL * 2).await;
+        assert!(fetches() >= 2, "the signal task did not refresh the region list");
+        task.abort();
     }
 
     /// A connected client with its signal task running over `conn`.
@@ -1837,6 +2061,52 @@ mod tests {
         assert!(matches!(event, Some(SignalEvent::Close(_))), "expected a Close event");
     }
 
+    /// Only closes that were emitted are counted, so the n-th `Close` received is number n.
+    #[tokio::test]
+    async fn closes_reported_counts_emitted_closes() {
+        crate::test_transport::install_mock_transport();
+        let (client, _events) =
+            client_over(Arc::new(RecordingConn { sent: Mutex::new(Vec::new()) }));
+        client.close().await;
+        assert_eq!(client.closes_reported(), 0, "a requested close was counted");
+
+        let (client, mut events) = client_over(Arc::new(EndedConn));
+        tokio::time::timeout(Duration::from_secs(5), events.recv())
+            .await
+            .expect("a lost transport must report Close");
+        assert_eq!(client.closes_reported(), 1);
+    }
+
+    /// The signal task records the server time of a pong, and a resume sends it.
+    #[tokio::test]
+    async fn a_resume_sends_the_time_of_the_last_pong() {
+        crate::test_transport::install_mock_transport();
+        let pong = proto::Pong { timestamp: 2000, ..Default::default() };
+        let frame = proto::SignalResponse {
+            message: Some(proto::signal_response::Message::PongResp(pong)),
+        }
+        .encode_to_vec();
+        let (client, mut events) =
+            client_over(Arc::new(FramesConn { frames: Mutex::new(vec![frame]) }));
+        let event = tokio::time::timeout(Duration::from_secs(5), events.recv()).await;
+        assert!(matches!(event, Ok(Some(SignalEvent::Message(_)))), "expected the pong");
+
+        let _ = client.restart(proto::ReconnectReason::RrUnknown).await;
+        let dialed = crate::test_transport::WS_CONNECTS.lock().unwrap().clone();
+        assert!(
+            dialed.iter().any(|url| url.contains("last_pong_timestamp=2000")),
+            "no last_pong_timestamp=2000 in {dialed:?}"
+        );
+    }
+
+    /// A pong that arrives after the transport was given up does not count.
+    #[tokio::test]
+    async fn a_pong_without_a_live_transport_is_ignored() {
+        let inner = make_stub_inner();
+        inner.record_pong(1000).await;
+        assert_eq!(inner.last_pong_timestamp.load(Ordering::Relaxed), 0);
+    }
+
     /// Polls `condition` until it holds, failing after five seconds.
     async fn eventually(mut condition: impl FnMut() -> bool, what: &str) {
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -1850,9 +2120,8 @@ mod tests {
     /// transport it opened. A cancelled connect is not retried on other regions.
     #[tokio::test]
     async fn cancel_interrupts_an_attempt_waiting_on_the_server() {
-        use crate::test_transport::{install_mock_transport, silent_conns, HTTP_REQUESTS};
+        use crate::test_transport::{install_mock_transport, silent_conns};
         install_mock_transport();
-        // A cloud host, so a region fallback would show up as a `/settings/regions` request.
         const URL: &str = "wss://silent-cancel.livekit.cloud";
 
         let options = SignalOptions::default();
@@ -1862,12 +2131,9 @@ mod tests {
         eventually(|| silent_conns(URL) == 1, "connect opened its transport").await;
         cancel.cancel();
         let result = connect.await.expect("connect task panicked");
+        // A region attempt would end with the error of the mock region instead.
         assert!(matches!(result, Err(SignalError::Cancelled)), "expected a cancel");
         assert_eq!(silent_conns(URL), 0, "a cancelled connect left the socket open");
-        assert!(
-            !HTTP_REQUESTS.lock().unwrap().iter().any(|url| url.contains("silent-cancel")),
-            "a cancelled connect fell back to other regions"
-        );
 
         let mut inner = make_stub_inner_with(resumable_join());
         let cancel = CancellationToken::new();
@@ -1911,6 +2177,41 @@ mod tests {
 
         drop(client);
         assert!(inner.upgrade().is_none(), "the signal client outlived its cancel");
+    }
+
+    /// Dropping a connect that is waiting on the server closes the transport it opened: the
+    /// stream is owned by the dropped future, so nothing else can.
+    #[tokio::test]
+    async fn dropping_a_connect_waiting_on_the_server_closes_its_transport() {
+        use crate::test_transport::{install_mock_transport, silent_conns};
+        install_mock_transport();
+        const URL: &str = "wss://silent-drop.example.com";
+
+        let connect = tokio::spawn(SignalClient::connect(URL, "t", SignalOptions::default(), None));
+        eventually(|| silent_conns(URL) == 1, "connect opened its transport").await;
+        connect.abort();
+        assert!(connect.await.is_err_and(|err| err.is_cancelled()), "connect was not dropped");
+        eventually(|| silent_conns(URL) == 0, "a dropped connect closed its transport").await;
+    }
+
+    /// Dropping a connected client without `close` ends its session: the signal task closes
+    /// the transport and stops, so nothing keeps the client or its socket alive.
+    #[tokio::test]
+    async fn dropping_a_connected_client_closes_its_transport() {
+        crate::test_transport::install_mock_transport();
+        let conn = Arc::new(RecordingConn { sent: Mutex::new(Vec::new()) });
+        let (client, mut events) = client_over(conn.clone());
+        let inner = Arc::downgrade(&client.inner);
+        let signal_task = client.handle.lock().take().expect("the signal task is running");
+
+        drop(client);
+        tokio::time::timeout(Duration::from_secs(5), signal_task)
+            .await
+            .expect("the signal task should end when its client is dropped")
+            .expect("the signal task panicked");
+        assert!(inner.upgrade().is_none(), "the signal client outlived its handle");
+        assert!(events.try_recv().is_err(), "a dropped client reported a Close");
+        eventually(|| Arc::strong_count(&conn) == 1, "the stream released the connection").await;
     }
 
     /// A connection whose writes never complete, as on a peer that stopped reading.
@@ -2060,39 +2361,30 @@ mod tests {
     fn livekit_url_test() {
         let io = SignalOptions::default();
 
-        assert!(get_livekit_url("localhost:7880", &io, false, false, None, "", None).is_err());
+        assert!(get_livekit_url("localhost:7880", &io, false, None, None).is_err());
         assert_eq!(
-            get_livekit_url("https://localhost:7880", &io, false, false, None, "", None)
-                .unwrap()
-                .scheme(),
+            get_livekit_url("https://localhost:7880", &io, false, None, None).unwrap().scheme(),
             "wss"
         );
         assert_eq!(
-            get_livekit_url("http://localhost:7880", &io, false, false, None, "", None)
-                .unwrap()
-                .scheme(),
+            get_livekit_url("http://localhost:7880", &io, false, None, None).unwrap().scheme(),
             "ws"
         );
         assert_eq!(
-            get_livekit_url("wss://localhost:7880", &io, false, false, None, "", None)
-                .unwrap()
-                .scheme(),
+            get_livekit_url("wss://localhost:7880", &io, false, None, None).unwrap().scheme(),
             "wss"
         );
         assert_eq!(
-            get_livekit_url("ws://localhost:7880", &io, false, false, None, "", None)
-                .unwrap()
-                .scheme(),
+            get_livekit_url("ws://localhost:7880", &io, false, None, None).unwrap().scheme(),
             "ws"
         );
-        assert!(get_livekit_url("ftp://localhost:7880", &io, false, false, None, "", None).is_err());
+        assert!(get_livekit_url("ftp://localhost:7880", &io, false, None, None).is_err());
     }
 
     #[test]
     fn livekit_url_v0_reports_cpp_sdk_and_version() {
         let io = signal_options_for_cpp("9.9.9-test");
-        let lk_url =
-            get_livekit_url("wss://localhost:7880", &io, false, false, None, "", None).unwrap();
+        let lk_url = get_livekit_url("wss://localhost:7880", &io, false, None, None).unwrap();
         let query: std::collections::HashMap<_, _> = lk_url.query_pairs().into_owned().collect();
 
         assert_eq!(query.get("sdk").map(String::as_str), Some("cpp"));
@@ -2109,8 +2401,7 @@ mod tests {
         io.client_capabilities = vec![Capability::CapCompressionDeflateRaw];
         io.client_protocol = 3;
 
-        let v0 =
-            get_livekit_url("wss://localhost:7880", &io, false, false, None, "", None).unwrap();
+        let v0 = get_livekit_url("wss://localhost:7880", &io, false, None, None).unwrap();
         let query: std::collections::HashMap<_, _> = v0.query_pairs().into_owned().collect();
         assert_eq!(query.get("protocol").map(String::as_str), Some("16"));
         assert_eq!(
@@ -2119,7 +2410,7 @@ mod tests {
         );
         assert_eq!(query.get("client_protocol").map(String::as_str), Some("3"));
 
-        let v1 = get_livekit_url("wss://localhost:7880", &io, true, false, None, "", None).unwrap();
+        let v1 = get_livekit_url("wss://localhost:7880", &io, true, None, None).unwrap();
         let join_request_param = v1
             .query_pairs()
             .find_map(|(key, value)| (key == "join_request").then(|| value.into_owned()))
@@ -2134,8 +2425,7 @@ mod tests {
     #[test]
     fn livekit_url_v1_join_request_reports_cpp_sdk_and_version() {
         let io = signal_options_for_cpp("9.9.9-test");
-        let lk_url =
-            get_livekit_url("wss://localhost:7880", &io, true, false, None, "", None).unwrap();
+        let lk_url = get_livekit_url("wss://localhost:7880", &io, true, None, None).unwrap();
         let join_request_param = lk_url
             .query_pairs()
             .find_map(|(key, value)| (key == "join_request").then(|| value.into_owned()))
@@ -2163,16 +2453,9 @@ mod tests {
                 ..Default::default()
             }],
         };
-        let lk_url = get_livekit_url(
-            "wss://localhost:7880",
-            &io,
-            true,
-            false,
-            None,
-            "",
-            Some(&initial_publish),
-        )
-        .unwrap();
+        let lk_url =
+            get_livekit_url("wss://localhost:7880", &io, true, None, Some(&initial_publish))
+                .unwrap();
         let join_request_param = lk_url
             .query_pairs()
             .find_map(|(key, value)| (key == "join_request").then(|| value.into_owned()))
@@ -2197,8 +2480,7 @@ mod tests {
         io.sdk_options.other_sdks = Some("ros_portal:1.2.3,another-sdk:2.0.0".to_string());
 
         // v1 path: other_sdks travels inside the join_request param
-        let lk_url =
-            get_livekit_url("wss://localhost:7880", &io, true, false, None, "", None).unwrap();
+        let lk_url = get_livekit_url("wss://localhost:7880", &io, true, None, None).unwrap();
         let join_request_param = lk_url
             .query_pairs()
             .find_map(|(key, value)| (key == "join_request").then(|| value.into_owned()))
@@ -2208,8 +2490,7 @@ mod tests {
         assert_eq!(client_info.other_sdks, "ros_portal:1.2.3,another-sdk:2.0.0");
 
         // v0 path: other_sdks is a query param
-        let lk_url =
-            get_livekit_url("wss://localhost:7880", &io, false, false, None, "", None).unwrap();
+        let lk_url = get_livekit_url("wss://localhost:7880", &io, false, None, None).unwrap();
         let other_sdks = lk_url
             .query_pairs()
             .find_map(|(key, value)| (key == "other_sdks").then(|| value.into_owned()))
@@ -2227,12 +2508,10 @@ mod tests {
             let mut io = SignalOptions::default();
             io.sdk_options.other_sdks = other_sdks;
 
-            let lk_url =
-                get_livekit_url("wss://localhost:7880", &io, false, false, None, "", None).unwrap();
+            let lk_url = get_livekit_url("wss://localhost:7880", &io, false, None, None).unwrap();
             assert!(lk_url.query_pairs().all(|(key, _)| key != "other_sdks"));
 
-            let lk_url =
-                get_livekit_url("wss://localhost:7880", &io, true, false, None, "", None).unwrap();
+            let lk_url = get_livekit_url("wss://localhost:7880", &io, true, None, None).unwrap();
             let join_request_param = lk_url
                 .query_pairs()
                 .find_map(|(key, value)| (key == "join_request").then(|| value.into_owned()))
@@ -2245,8 +2524,7 @@ mod tests {
     #[test]
     fn validate_url_test() {
         let io = SignalOptions::default();
-        let lk_url =
-            get_livekit_url("wss://localhost:7880", &io, false, false, None, "", None).unwrap();
+        let lk_url = get_livekit_url("wss://localhost:7880", &io, false, None, None).unwrap();
         let validate_url = get_validate_url(lk_url);
 
         // Should be /rtc/validate, not /rtc/rtc/validate
@@ -2259,8 +2537,7 @@ mod tests {
     fn livekit_url_reports_the_default_protocol_and_capabilities() {
         let io = SignalOptions::default();
 
-        let v0 =
-            get_livekit_url("wss://localhost:7880", &io, false, false, None, "", None).unwrap();
+        let v0 = get_livekit_url("wss://localhost:7880", &io, false, None, None).unwrap();
         let query: std::collections::HashMap<_, _> = v0.query_pairs().into_owned().collect();
         let expected = CLIENT_CAPABILITIES
             .iter()
@@ -2271,7 +2548,7 @@ mod tests {
         assert_eq!(query.get("capabilities"), Some(&expected));
         assert_eq!(query.get("client_protocol"), Some(&CLIENT_PROTOCOL_VERSION.to_string()));
 
-        let v1 = get_livekit_url("wss://localhost:7880", &io, true, false, None, "", None).unwrap();
+        let v1 = get_livekit_url("wss://localhost:7880", &io, true, None, None).unwrap();
         let join_request_param = v1
             .query_pairs()
             .find_map(|(key, value)| (key == "join_request").then(|| value.into_owned()))
@@ -2386,6 +2663,195 @@ mod tests {
 
         assert!(connect("failover-on.livekit.cloud", true).await.is_err());
         assert!(fetched_regions("failover-on.livekit.cloud"));
+    }
+
+    /// The region list is fetched while the first attempt still waits on the server, so a
+    /// failover does not wait for it.
+    #[tokio::test]
+    async fn connect_fetches_regions_during_the_first_attempt() {
+        use crate::test_transport::{install_mock_transport, silent_conns, HTTP_REQUESTS};
+        install_mock_transport();
+        const HOST: &str = "silent-early-fetch.livekit.cloud";
+
+        let options = SignalOptions::default();
+        let cancel = options.cancellation_token.clone();
+        let connect = tokio::spawn(async move {
+            SignalClient::connect(&format!("wss://{HOST}"), "t", options, None).await
+        });
+        let endpoint = format!("https://{HOST}/settings/regions");
+        eventually(
+            || HTTP_REQUESTS.lock().unwrap().contains(&endpoint),
+            "regions fetched during the first attempt",
+        )
+        .await;
+        assert_eq!(silent_conns(HOST), 1, "the first attempt is still waiting");
+
+        cancel.cancel();
+        let result = connect.await.expect("connect task panicked");
+        assert!(matches!(result, Err(SignalError::Cancelled)), "expected a cancel");
+    }
+
+    /// A connect after `prepare` dials the prepared region instead of the project URL, once.
+    #[tokio::test]
+    async fn connect_after_prepare_dials_the_prepared_region() {
+        use crate::test_transport::{install_mock_transport, WS_CONNECTS};
+        install_mock_transport();
+        const HOST: &str = "prepare-first.livekit.cloud";
+        let url = format!("wss://{HOST}");
+        let dialed_project = || WS_CONNECTS.lock().unwrap().iter().any(|u| u.contains(HOST));
+
+        RegionUrlProvider::prepare(&url, "tok").await.expect("prepare");
+        // The mock region closes before a join response, so the connect fails.
+        let _ = SignalClient::connect(&url, "tok", SignalOptions::default(), None).await;
+        assert!(!dialed_project(), "the prepared connect dialed the project URL");
+
+        let _ = SignalClient::connect(&url, "tok", SignalOptions::default(), None).await;
+        assert!(dialed_project(), "a second connect used the prepared region again");
+    }
+
+    /// A list that expired during the first attempt is fetched again before the failover. The
+    /// mock serves this host with a zero max-age, so the list is stale as soon as it arrives.
+    #[tokio::test]
+    async fn failover_refreshes_a_list_that_expired_during_the_attempt() {
+        use crate::test_transport::{install_mock_transport, HTTP_REQUESTS};
+        install_mock_transport();
+        const HOST: &str = "maxage0-failover.livekit.cloud";
+
+        // The mock region closes before a join response, so every attempt fails.
+        let _ =
+            SignalClient::connect(&format!("wss://{HOST}"), "tok", SignalOptions::default(), None)
+                .await;
+
+        let endpoint = format!("https://{HOST}/settings/regions");
+        let fetches = HTTP_REQUESTS.lock().unwrap().iter().filter(|u| **u == endpoint).count();
+        assert_eq!(fetches, 2, "expected the early fetch and one refresh at the failover");
+    }
+
+    /// A cancel that lands while a failed attempt closes its transport ends the connect with
+    /// `Cancelled`, also when the region fetch finished during the attempt.
+    #[tokio::test(start_paused = true)]
+    async fn cancel_during_the_attempt_cleanup_returns_cancelled() {
+        use crate::test_transport::{install_mock_transport, stalled_closes};
+        install_mock_transport();
+        // Not a cloud host, so the region list is empty and arrives at once.
+        const URL: &str = "wss://stalledclose-cancel.example.com";
+
+        let options = SignalOptions::default();
+        let cancel = options.cancellation_token.clone();
+        let connect =
+            tokio::spawn(async move { SignalClient::connect(URL, "t", options, None).await });
+        eventually(|| stalled_closes(URL) == 1, "the failed attempt is closing").await;
+        cancel.cancel();
+
+        let result = connect.await.expect("connect task panicked");
+        assert!(matches!(result, Err(SignalError::Cancelled)), "got {:?}", result.err());
+    }
+
+    /// A connect without failover leaves a prepare for the next connect.
+    #[tokio::test]
+    async fn prepare_survives_a_connect_without_failover() {
+        use crate::test_transport::install_mock_transport;
+        install_mock_transport();
+        let url = "wss://prepare-nofailover.livekit.cloud";
+
+        RegionUrlProvider::prepare(url, "tok").await.expect("prepare");
+        let options = SignalOptions { region_failover: false, ..Default::default() };
+        let _ = SignalClient::connect(url, "tok", options, None).await;
+
+        assert!(
+            RegionUrlProvider::take_prepared(url).is_some(),
+            "a connect without failover took the prepare"
+        );
+    }
+
+    /// A connect that names its first region, like a full reconnect, leaves a prepare for the
+    /// next connect. Its failover empties the cached list, so the test watches the refresh.
+    #[tokio::test(start_paused = true)]
+    async fn prepare_survives_a_connect_that_names_a_region() {
+        use crate::test_transport::{install_mock_transport, HTTP_REQUESTS};
+        install_mock_transport();
+        // The mock serves this host with a zero max-age, so every refresh fetches.
+        const HOST: &str = "maxage0-prepare-named.livekit.cloud";
+        let url = format!("wss://{HOST}");
+        let endpoint = format!("https://{HOST}/settings/regions");
+        let fetches = || HTTP_REQUESTS.lock().unwrap().iter().filter(|u| **u == endpoint).count();
+
+        RegionUrlProvider::prepare(&url, "tok").await.expect("prepare");
+        let options = SignalOptions {
+            initial_region_url: Some("wss://us-mock.livekit.cloud".into()),
+            ..Default::default()
+        };
+        let _ = SignalClient::connect(&url, "tok", options, None).await;
+        let after_connect = fetches();
+        sleep(livekit_region::RegionCache::DEFAULT_TTL * 2).await;
+
+        assert!(fetches() > after_connect, "the prepare's refresh stopped");
+        RegionUrlProvider::cancel_prepared(&url);
+    }
+
+    /// With `initial_region_url` set, the connect dials that region instead of its `url`. When the region
+    /// fails, the failover uses the regions of the `url`, without the failed one.
+    #[tokio::test]
+    async fn connect_dials_the_region_url_first() {
+        use crate::test_transport::{install_mock_transport, WS_CONNECTS};
+        install_mock_transport();
+        let dialed = |host: &str| WS_CONNECTS.lock().unwrap().iter().any(|u| u.contains(host));
+
+        let options = SignalOptions {
+            initial_region_url: Some("wss://dial-first-region.livekit.cloud".into()),
+            ..Default::default()
+        };
+        // The mock regions close before a join response, so the connect fails.
+        let _ = SignalClient::connect("wss://dial-first.livekit.cloud", "tok", options, None).await;
+
+        assert!(dialed("dial-first-region.livekit.cloud"), "the region URL was not dialed");
+        assert!(!dialed("://dial-first.livekit.cloud"), "the project URL was dialed");
+        assert!(dialed("us-mock.livekit.cloud"), "the failover did not use the project's regions");
+    }
+
+    /// A rejected token fails in every region, so a 401 from `rtc/validate` ends the connect.
+    /// The mock serves a region list for this host, and a region attempt would fail with
+    /// another error.
+    #[tokio::test]
+    async fn connect_skips_region_fallback_on_401() {
+        use crate::test_transport::install_mock_transport;
+        install_mock_transport();
+
+        let result = SignalClient::connect(
+            "wss://unauthorized-connect.livekit.cloud",
+            "tok",
+            SignalOptions::default(),
+            None,
+        )
+        .await;
+
+        assert!(
+            matches!(result, Err(SignalError::Client(StatusCode::UNAUTHORIZED, _))),
+            "expected the 401, got {:?}",
+            result.err()
+        );
+    }
+
+    /// A 401 from the region endpoint reaches the caller, also when the dial failed without an
+    /// auth status, so that the caller stops retrying a rejected token.
+    #[tokio::test]
+    async fn connect_returns_a_401_from_region_discovery() {
+        use crate::test_transport::install_mock_transport;
+        install_mock_transport();
+
+        let result = SignalClient::connect(
+            "wss://regions401-connect.livekit.cloud",
+            "tok",
+            SignalOptions::default(),
+            None,
+        )
+        .await;
+
+        assert!(
+            matches!(result, Err(SignalError::Client(StatusCode::UNAUTHORIZED, _))),
+            "expected the 401, got {:?}",
+            result.err()
+        );
     }
 
     #[tokio::test]

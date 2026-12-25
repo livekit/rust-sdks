@@ -21,6 +21,7 @@
 Object.defineProperty(exports, "__esModule", { value: true });
 
 const { proto2 } = require("@bufbuild/protobuf");
+const { FecProtection } = require("./room_pb.js");
 
 /**
  * Video quality for simulcasted tracks.
@@ -100,6 +101,53 @@ const SetRemoteTrackPublicationQualityResponse = /*@__PURE__*/ proto2.makeMessag
   [],
 );
 
+/**
+ * Request FlexFEC repair packets from the SFU for a subscribed video track.
+ * The protection is kept across resubscriptions and takes effect without renegotiation.
+ *
+ * @generated from message livekit.proto.SetRemoteTrackPublicationFecProtectionRequest
+ */
+const SetRemoteTrackPublicationFecProtectionRequest = /*@__PURE__*/ proto2.makeMessageType(
+  "livekit.proto.SetRemoteTrackPublicationFecProtectionRequest",
+  () => [
+    { no: 1, name: "track_publication_handle", kind: "scalar", T: 4 /* ScalarType.UINT64 */, req: true },
+    { no: 2, name: "protection", kind: "message", T: FecProtection, req: true },
+  ],
+);
+
+/**
+ * @generated from message livekit.proto.SetRemoteTrackPublicationFecProtectionResponse
+ */
+const SetRemoteTrackPublicationFecProtectionResponse = /*@__PURE__*/ proto2.makeMessageType(
+  "livekit.proto.SetRemoteTrackPublicationFecProtectionResponse",
+  [],
+);
+
+/**
+ * Change the FlexFEC protection a published video track sends, without renegotiation.
+ * The protection is kept for republishing after a full reconnect. It has no effect on audio or
+ * simulcast tracks, or when the room disables FlexFEC (RoomOptions.flex_fec).
+ *
+ * @generated from message livekit.proto.SetLocalTrackPublicationFecProtectionRequest
+ */
+const SetLocalTrackPublicationFecProtectionRequest = /*@__PURE__*/ proto2.makeMessageType(
+  "livekit.proto.SetLocalTrackPublicationFecProtectionRequest",
+  () => [
+    { no: 1, name: "track_publication_handle", kind: "scalar", T: 4 /* ScalarType.UINT64 */, req: true },
+    { no: 2, name: "protection", kind: "message", T: FecProtection, req: true },
+  ],
+);
+
+/**
+ * @generated from message livekit.proto.SetLocalTrackPublicationFecProtectionResponse
+ */
+const SetLocalTrackPublicationFecProtectionResponse = /*@__PURE__*/ proto2.makeMessageType(
+  "livekit.proto.SetLocalTrackPublicationFecProtectionResponse",
+  () => [
+    { no: 1, name: "error", kind: "scalar", T: 9 /* ScalarType.STRING */, opt: true },
+  ],
+);
+
 
 exports.VideoQuality = VideoQuality;
 exports.EnableRemoteTrackPublicationRequest = EnableRemoteTrackPublicationRequest;
@@ -108,3 +156,7 @@ exports.UpdateRemoteTrackPublicationDimensionRequest = UpdateRemoteTrackPublicat
 exports.UpdateRemoteTrackPublicationDimensionResponse = UpdateRemoteTrackPublicationDimensionResponse;
 exports.SetRemoteTrackPublicationQualityRequest = SetRemoteTrackPublicationQualityRequest;
 exports.SetRemoteTrackPublicationQualityResponse = SetRemoteTrackPublicationQualityResponse;
+exports.SetRemoteTrackPublicationFecProtectionRequest = SetRemoteTrackPublicationFecProtectionRequest;
+exports.SetRemoteTrackPublicationFecProtectionResponse = SetRemoteTrackPublicationFecProtectionResponse;
+exports.SetLocalTrackPublicationFecProtectionRequest = SetLocalTrackPublicationFecProtectionRequest;
+exports.SetLocalTrackPublicationFecProtectionResponse = SetLocalTrackPublicationFecProtectionResponse;

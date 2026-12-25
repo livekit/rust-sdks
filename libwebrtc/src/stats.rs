@@ -441,6 +441,8 @@ pub mod dictionaries {
         pub encoder_implementation: String,
         pub power_efficient_encoder: bool,
         pub active: bool,
+        // libwebrtc reports this stat as `scalabilityMode`.
+        #[serde(rename = "scalabilityMode")]
         pub scalibility_mode: String,
     }
 

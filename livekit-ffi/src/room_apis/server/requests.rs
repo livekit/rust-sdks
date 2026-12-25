@@ -119,6 +119,21 @@ fn on_simulate_scenario(
     Ok(proto::SimulateScenarioResponse { async_id })
 }
 
+/// Pick the best region before a connect. Best effort, so the callback carries no error.
+fn on_prepare_connection(
+    server: &'static FfiServer,
+    request: proto::PrepareConnectionRequest,
+) -> FfiResult<proto::PrepareConnectionResponse> {
+    let async_id = server.resolve_async_id(request.request_async_id);
+    let url = request.url.clone();
+    let handle = server.async_runtime.spawn(async move {
+        Room::prepare_connection(&request.url, &request.token).await;
+        let _ = server.send_event(proto::PrepareConnectionCallback { async_id }.into());
+    });
+    server.track_prepared_connection(url, server.watch_panic(handle));
+    Ok(proto::PrepareConnectionResponse { async_id })
+}
+
 /// Mark the room event listener as ready so room event forwarding can begin.
 /// The FFI client should send this once it has installed its event listener.
 fn on_ready_for_room_event(
@@ -251,6 +266,35 @@ fn on_set_remote_track_publication_quality(
     };
     publication.set_video_quality(quality);
     Ok(proto::SetRemoteTrackPublicationQualityResponse {})
+}
+
+fn on_set_remote_track_publication_fec_protection(
+    server: &'static FfiServer,
+    request: proto::SetRemoteTrackPublicationFecProtectionRequest,
+) -> FfiResult<proto::SetRemoteTrackPublicationFecProtectionResponse> {
+    let ffi_publication =
+        server.retrieve_handle::<FfiPublication>(request.track_publication_handle)?;
+
+    let TrackPublication::Remote(publication) = &ffi_publication.publication else {
+        return Err(FfiError::InvalidRequest("publication is not a RemotePublication".into()));
+    };
+    // Like the Rust API, a non-video track only logs a warning.
+    publication.set_fec_protection(request.protection.into());
+    Ok(proto::SetRemoteTrackPublicationFecProtectionResponse {})
+}
+
+fn on_set_local_track_publication_fec_protection(
+    server: &'static FfiServer,
+    request: proto::SetLocalTrackPublicationFecProtectionRequest,
+) -> FfiResult<proto::SetLocalTrackPublicationFecProtectionResponse> {
+    let ffi_publication =
+        server.retrieve_handle::<FfiPublication>(request.track_publication_handle)?;
+
+    let TrackPublication::Local(publication) = &ffi_publication.publication else {
+        return Err(FfiError::InvalidRequest("publication is not a LocalPublication".into()));
+    };
+    let error = publication.set_fec_protection(request.protection.into()).err();
+    Ok(proto::SetLocalTrackPublicationFecProtectionResponse { error: error.map(|e| e.to_string()) })
 }
 
 fn on_set_local_metadata(
@@ -1337,6 +1381,17 @@ fn on_local_data_track_is_published(
     Ok(proto::LocalDataTrackIsPublishedResponse { is_published })
 }
 
+fn on_local_data_track_has_subscribers(
+    server: &'static FfiServer,
+    request: proto::LocalDataTrackHasSubscribersRequest,
+) -> FfiResult<proto::LocalDataTrackHasSubscribersResponse> {
+    let track = server
+        .retrieve_handle::<Arc<data_track_ffi::LocalDataTrack>>(request.track_handle)?
+        .clone();
+    let has_subscribers = track.has_subscribers();
+    Ok(proto::LocalDataTrackHasSubscribersResponse { has_subscribers })
+}
+
 fn on_local_data_track_unpublish(
     server: &'static FfiServer,
     request: proto::LocalDataTrackUnpublishRequest,
@@ -1425,6 +1480,7 @@ pub fn handle_request(
         Request::Connect(req) => on_connect(server, req)?.into(),
         Request::Disconnect(req) => on_disconnect(server, req)?.into(),
         Request::SimulateScenario(req) => on_simulate_scenario(server, req)?.into(),
+        Request::PrepareConnection(req) => on_prepare_connection(server, req)?.into(),
         Request::ReadyForRoomEvent(req) => on_ready_for_room_event(server, req)?.into(),
         Request::PublishTrack(req) => on_publish_track(server, req)?.into(),
         Request::UnpublishTrack(req) => on_unpublish_track(server, req)?.into(),
@@ -1488,6 +1544,12 @@ pub fn handle_request(
         Request::SetRemoteTrackPublicationQuality(req) => {
             on_set_remote_track_publication_quality(server, req)?.into()
         }
+        Request::SetRemoteTrackPublicationFecProtection(req) => {
+            on_set_remote_track_publication_fec_protection(server, req)?.into()
+        }
+        Request::SetLocalTrackPublicationFecProtection(req) => {
+            on_set_local_track_publication_fec_protection(server, req)?.into()
+        }
         Request::SendStreamHeader(req) => on_send_stream_header(server, req)?.into(),
         Request::SendStreamChunk(req) => on_send_stream_chunk(server, req)?.into(),
         Request::SendStreamTrailer(req) => on_send_stream_trailer(server, req)?.into(),
@@ -1519,6 +1581,9 @@ pub fn handle_request(
         Request::PublishDataTrack(req) => on_publish_data_track(server, req)?.into(),
         Request::LocalDataTrackIsPublished(req) => {
             on_local_data_track_is_published(server, req)?.into()
+        }
+        Request::LocalDataTrackHasSubscribers(req) => {
+            on_local_data_track_has_subscribers(server, req)?.into()
         }
         Request::LocalDataTrackUnpublish(req) => on_local_data_track_unpublish(server, req)?.into(),
         Request::LocalDataTrackTryPush(req) => on_local_data_track_try_push(server, req)?.into(),
