@@ -167,6 +167,11 @@ pub enum EngineEvent {
         stream: MediaStream,
         transceiver: RtpTransceiver,
     },
+    /// The SFU detached the stream of an earlier `MediaTrack` from its transceiver.
+    MediaTrackRemoved {
+        mid: String,
+        stream_id: String,
+    },
     Data {
         participant_sid: Option<ParticipantSid>,
         participant_identity: Option<ParticipantIdentity>,
@@ -970,6 +975,9 @@ impl EngineInner {
             }
             SessionEvent::MediaTrack { track, stream, transceiver } => {
                 let _ = self.engine_tx.send(EngineEvent::MediaTrack { track, stream, transceiver });
+            }
+            SessionEvent::MediaTrackRemoved { mid, stream_id } => {
+                let _ = self.engine_tx.send(EngineEvent::MediaTrackRemoved { mid, stream_id });
             }
             SessionEvent::ParticipantUpdate { updates } => {
                 let _ = self.engine_tx.send(EngineEvent::ParticipantUpdate { updates });

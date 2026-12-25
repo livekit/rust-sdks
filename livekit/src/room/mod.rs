@@ -552,6 +552,9 @@ pub(crate) struct RoomSession {
     active_speakers: RwLock<Vec<Participant>>,
     local_participant: LocalParticipant,
     remote_participants: RwLock<HashMap<ParticipantIdentity, RemoteParticipant>>,
+    /// Remote tracks received on each `(mid, stream_id)`. The track SID is resolved when the
+    /// track arrives, because the mapping of its mid is replaced once the SFU reuses it.
+    received_media_tracks: Mutex<HashMap<(String, String), (ParticipantIdentity, TrackSid)>>,
     e2ee_manager: E2eeManager,
     incoming_data_stream_input: ds::incoming::ManagerInput,
     pub(crate) outgoing_stream_manager: ds::outgoing::Manager,
@@ -902,6 +905,7 @@ impl Room {
                 reliable_dc_options: Default::default(),
             }),
             remote_participants: Default::default(),
+            received_media_tracks: Default::default(),
             active_speakers: Default::default(),
             options: options.clone(),
             rtc_engine: rtc_engine.clone(),
@@ -1332,6 +1336,9 @@ impl RoomSession {
             EngineEvent::MediaTrack { track, stream, transceiver } => {
                 self.handle_media_track(track, stream, transceiver)
             }
+            EngineEvent::MediaTrackRemoved { mid, stream_id } => {
+                self.handle_media_track_removed(mid, stream_id)
+            }
             EngineEvent::RoomUpdate { room } => self.handle_room_update(room),
             EngineEvent::RoomMoved { moved } => self.handle_room_moved(moved),
             EngineEvent::Resuming(tx) => self.handle_resuming(tx),
@@ -1725,13 +1732,31 @@ impl RoomSession {
             .cloned();
 
         if let Some(remote_participant) = remote_participant {
+            if let Some(mid) = transceiver.mid() {
+                self.received_media_tracks
+                    .lock()
+                    .insert((mid, stream.id()), (remote_participant.identity(), track_id.clone()));
+            }
             tokio::spawn(async move {
-                remote_participant.add_subscribed_media_track(track_id, track, transceiver).await;
+                remote_participant
+                    .add_subscribed_media_track(track_id, track, stream, transceiver)
+                    .await;
             });
         } else {
             // The server should send participant updates before sending a new offer, this should
             // happen
             log::error!("received track from an unknown participant: {:?}", participant_sid);
+        }
+    }
+
+    /// The SFU stopped sending a track that may still be published, for example after a
+    /// server-side unsubscribe or when it could not match a codec.
+    fn handle_media_track_removed(&self, mid: String, stream_id: String) {
+        let received = self.received_media_tracks.lock().remove(&(mid.clone(), stream_id));
+        let Some((identity, sid)) = received else { return };
+        let participant = self.remote_participants.read().get(&identity).cloned();
+        if let Some(participant) = participant {
+            participant.remove_subscribed_media_track(&sid, &mid);
         }
     }
 
@@ -2077,6 +2102,8 @@ impl RoomSession {
             })
             .collect();
         *self.fec_protections_to_restore.lock() = fec_protections;
+        // Mids start over on the new session.
+        self.received_media_tracks.lock().clear();
 
         for (_, participant) in participants.iter() {
             self.clone().handle_participant_disconnect(participant.clone());
