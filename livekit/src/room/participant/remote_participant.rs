@@ -291,6 +291,7 @@ impl RemoteParticipant {
                     RemoteTrackPublication::new(track.clone(), None, self.remote.auto_subscribe);
 
                 self.add_publication_inner(TrackPublication::Remote(publication.clone()));
+                self.register_subscription_updates(&publication);
 
                 // This is a new track, dispatch publish event
                 if let Some(track_published) = self.remote.events.track_published.lock().as_ref() {
@@ -425,33 +426,6 @@ impl RemoteParticipant {
             panic!("expected remote publication");
         };
 
-        // Unbounded: one message per `set_subscribed` call, and a retry needs its unsubscribe sent.
-        let (subscription_updates, mut queued_updates) = mpsc::unbounded_channel();
-        tokio::spawn({
-            let rtc_engine = self.inner.rtc_engine.clone();
-            async move {
-                while let Some(update) = queued_updates.recv().await {
-                    rtc_engine
-                        .send_request(proto::signal_request::Message::Subscription(update))
-                        .await;
-                }
-            }
-        });
-        publication.on_subscription_update_needed({
-            let psid = self.sid();
-            move |publication, subscribed| {
-                let tsid: String = publication.sid().into();
-                let _ = subscription_updates.send(proto::UpdateSubscription {
-                    track_sids: vec![tsid.clone()],
-                    subscribe: subscribed,
-                    participant_tracks: vec![proto::ParticipantTracks {
-                        participant_sid: psid.clone().into(),
-                        track_sids: vec![tsid],
-                    }],
-                });
-            }
-        });
-
         publication.on_subscribed({
             let events = self.remote.events.clone();
             let participant = self.clone();
@@ -529,6 +503,36 @@ impl RemoteParticipant {
         });
         publication
             .on_fec_protection_changed(move |publication, _| send_settings(publication, true));
+    }
+
+    /// Sends subscription updates in order; called once per publication so it has a single queue.
+    fn register_subscription_updates(&self, publication: &RemoteTrackPublication) {
+        // Unbounded: one message per `set_subscribed` call, and a retry needs its unsubscribe sent.
+        let (subscription_updates, mut queued_updates) = mpsc::unbounded_channel();
+        tokio::spawn({
+            let rtc_engine = self.inner.rtc_engine.clone();
+            async move {
+                while let Some(update) = queued_updates.recv().await {
+                    rtc_engine
+                        .send_request(proto::signal_request::Message::Subscription(update))
+                        .await;
+                }
+            }
+        });
+        publication.on_subscription_update_needed({
+            let psid = self.sid();
+            move |publication, subscribed| {
+                let tsid: String = publication.sid().into();
+                let _ = subscription_updates.send(proto::UpdateSubscription {
+                    track_sids: vec![tsid.clone()],
+                    subscribe: subscribed,
+                    participant_tracks: vec![proto::ParticipantTracks {
+                        participant_sid: psid.clone().into(),
+                        track_sids: vec![tsid],
+                    }],
+                });
+            }
+        });
     }
 
     /// Removes callbacks while the caller holds the publication mutation lock.
