@@ -487,8 +487,11 @@ pub fn compute_video_encodings(
         (Some(low), Some(mid)) if size >= 960 => {
             into_rtp_encodings(width, height, &[low, mid, initial_preset])
         }
-        // A mid layer as large as the capture would only repeat it.
-        (Some(low), Some(mid)) if size >= 480 && u32::max(mid.width, mid.height) >= size => {
+        // A mid layer as large as the capture would only repeat it. Layers are scaled by
+        // their short side, so compare that.
+        (Some(low), Some(mid))
+            if size >= 480 && u32::min(mid.width, mid.height) >= u32::min(width, height) =>
+        {
             into_rtp_encodings(width, height, &[low, initial_preset])
         }
         (_, Some(mid)) if size >= 480 => into_rtp_encodings(width, height, &[mid, initial_preset]),
@@ -1166,6 +1169,14 @@ mod tests {
             assert!(encodings[1].max_bitrate < encodings[0].max_bitrate);
             assert!(encodings[1].scale_resolution_down_by > Some(1.0));
         }
+    }
+
+    #[test]
+    fn simulcast_keeps_the_mid_layer_when_only_its_width_matches() {
+        let options = TrackPublishOptions { video_codec: VideoCodec::VP8, ..Default::default() };
+        let encodings = compute_video_encodings(640, 400, &options);
+        assert_eq!(encodings.len(), 2);
+        assert_eq!(encodings[1].scale_resolution_down_by, Some(400.0 / 360.0));
     }
 
     #[test]
