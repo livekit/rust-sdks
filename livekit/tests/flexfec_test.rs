@@ -38,7 +38,7 @@ use {
         video_source::native::NativeVideoSource,
     },
     livekit::{
-        options::{FecProtection, FecProtectionLevel, TrackPublishOptions, VideoCodec},
+        options::{video43, FecProtection, FecProtectionLevel, TrackPublishOptions, VideoCodec},
         prelude::*,
         SimulateScenario,
     },
@@ -133,8 +133,13 @@ async fn publish_video(
             source.capture_frame(&VideoFrame::new(VideoRotation::VideoRotation0, buffer));
         }
     });
-    let mut options =
-        TrackPublishOptions { video_codec: VideoCodec::VP8, simulcast, ..Default::default() };
+    let mut options = TrackPublishOptions {
+        video_codec: VideoCodec::VP8,
+        // At the default 480p bitrate, frames span so few packets that FEC rounding hides MEDIUM.
+        video_encoding: Some(video43::H540.encoding),
+        simulcast,
+        ..Default::default()
+    };
     if let Some(fec) = fec {
         options.fec = fec;
     }

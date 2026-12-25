@@ -487,6 +487,13 @@ pub fn compute_video_encodings(
         (Some(low), Some(mid)) if size >= 960 => {
             into_rtp_encodings(width, height, &[low, mid, initial_preset])
         }
+        // A mid layer as large as the capture would only repeat it. Layers are scaled by
+        // their short side, so compare that.
+        (Some(low), Some(mid))
+            if size >= 480 && u32::min(mid.width, mid.height) >= u32::min(width, height) =>
+        {
+            into_rtp_encodings(width, height, &[low, initial_preset])
+        }
         (_, Some(mid)) if size >= 480 => into_rtp_encodings(width, height, &[mid, initial_preset]),
         // Other layers not needed, or none configured
         _ => into_rtp_encodings(width, height, &[initial_preset]),
@@ -584,7 +591,9 @@ pub fn compute_appropriate_encoding(
 
     for preset in presets {
         encoding = preset.encoding.clone();
-        if preset.width > size {
+        // Screenshare presets repeat a width at rising fps, so keep going past an exact match there.
+        let past_size = if is_screenshare { preset.width > size } else { preset.width >= size };
+        if past_size {
             break;
         }
     }
@@ -886,9 +895,10 @@ mod tests {
     use libwebrtc::video_codec::VideoCodec as EncoderCodec;
 
     use super::{
-        codec_source_backend, compute_video_encodings, disable_unsupported_svc_simulcast,
-        get_default_degradation_preference, is_svc_simulcast, select_video_codec,
-        server_supports_svc_simulcast, spatial_layers_from_scalability_mode, DegradationPreference,
+        codec_source_backend, compute_appropriate_encoding, compute_video_encodings,
+        disable_unsupported_svc_simulcast, get_default_degradation_preference, is_svc_simulcast,
+        screenshare, select_video_codec, server_supports_svc_simulcast,
+        spatial_layers_from_scalability_mode, video, video43, DegradationPreference,
         TrackPublishOptions, VideoCodec, VideoEncoderBackend, VideoEncoding, VideoPreset,
     };
     use crate::prelude::TrackSource;
@@ -1137,6 +1147,36 @@ mod tests {
         let mut vp8 = TrackPublishOptions::default();
         disable_unsupported_svc_simulcast(&mut vp8, None);
         assert!(vp8.simulcast);
+    }
+
+    #[test]
+    fn appropriate_encoding_uses_the_preset_matching_the_capture_width() {
+        let bitrate = |is_screenshare, w, h| {
+            compute_appropriate_encoding(is_screenshare, w, h, VideoCodec::VP8).max_bitrate
+        };
+        assert_eq!(bitrate(false, 960, 720), video43::H720.encoding.max_bitrate);
+        assert_eq!(bitrate(false, 1280, 720), video::H720.encoding.max_bitrate);
+        assert_eq!(bitrate(false, 1000, 750), video43::H1080.encoding.max_bitrate);
+        assert_eq!(bitrate(true, 1920, 1080), screenshare::H1080_FPS30.encoding.max_bitrate);
+    }
+
+    #[test]
+    fn simulcast_keeps_a_smaller_layer_at_360p() {
+        let options = TrackPublishOptions { video_codec: VideoCodec::VP8, ..Default::default() };
+        for (width, height) in [(640, 360), (360, 640), (480, 360)] {
+            let encodings = compute_video_encodings(width, height, &options);
+            assert_eq!(encodings.len(), 2);
+            assert!(encodings[1].max_bitrate < encodings[0].max_bitrate);
+            assert!(encodings[1].scale_resolution_down_by > Some(1.0));
+        }
+    }
+
+    #[test]
+    fn simulcast_keeps_the_mid_layer_when_only_its_width_matches() {
+        let options = TrackPublishOptions { video_codec: VideoCodec::VP8, ..Default::default() };
+        let encodings = compute_video_encodings(640, 400, &options);
+        assert_eq!(encodings.len(), 2);
+        assert_eq!(encodings[1].scale_resolution_down_by, Some(400.0 / 360.0));
     }
 
     #[test]
