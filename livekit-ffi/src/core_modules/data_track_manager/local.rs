@@ -131,6 +131,21 @@ impl LocalDataTrackManager {
 
         Ok(())
     }
+
+    /// Handles a serialized `DataTrackDemandUpdate` signal response from the SFU.
+    pub fn handle_sfu_demand_update(&self, res: &[u8]) -> Result<(), HandleSignalResponseError> {
+        let proto::signal_response::Message::DataTrackDemandUpdate(msg) =
+            deserialize_signal_response(res)?
+        else {
+            return Err(HandleSignalResponseError::UnsupportedType);
+        };
+
+        let event: local::SfuDemandUpdate =
+            msg.try_into().map_err(HandleSignalResponseError::Internal)?;
+        _ = self.input.send(event.into());
+
+        Ok(())
+    }
 }
 
 /// Task for forwarding manager output events to the foreign [`LocalDataTrackManagerDelegate`].
@@ -152,8 +167,8 @@ impl DelegateForwardTask {
 
     fn forward_event(&self, event: local::OutputEvent) {
         match event {
-            local::OutputEvent::PacketsAvailable(packets) => {
-                self.delegate.on_packets_available(packets)
+            local::OutputEvent::PacketsAvailable(event) => {
+                self.delegate.on_packets_available(event.packets)
             }
             local::OutputEvent::SfuPublishRequest(req) => {
                 let req = proto::signal_request::Message::PublishDataTrackRequest(req.into());

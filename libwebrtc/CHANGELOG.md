@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.5.2
+
+### Patch Changes
+
+- Fix `NativeBuffer::get_cv_pixel_buffer` on macOS and iOS keeping every pixel buffer it returned alive until the calling thread exited, which made a renderer that reads every frame on one thread hold all of them. - [#1763](https://github.com/livekit/rust-sdks/pull/1763) ([@hiroshihorie](https://github.com/hiroshihorie))
+- Updated dependencies: webrtc-sys@0.4.2
+
+## 0.5.1
+
+### Patch Changes
+
+- Allow a `KeyProvider` key ring of up to 256 keys again, so key index 255 can be set and read, as in the JavaScript SDK and LiveKit's WebRTC fork. - [#1779](https://github.com/livekit/rust-sdks/pull/1779) ([@NabiBukhsh-AI](https://github.com/NabiBukhsh-AI))
+- Updated dependencies: webrtc-sys@0.4.1
+
 ## 0.5.0
 
 ### Minor Changes

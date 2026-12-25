@@ -283,6 +283,20 @@ fn on_set_remote_track_publication_fec_protection(
     Ok(proto::SetRemoteTrackPublicationFecProtectionResponse {})
 }
 
+fn on_set_local_track_publication_fec_protection(
+    server: &'static FfiServer,
+    request: proto::SetLocalTrackPublicationFecProtectionRequest,
+) -> FfiResult<proto::SetLocalTrackPublicationFecProtectionResponse> {
+    let ffi_publication =
+        server.retrieve_handle::<FfiPublication>(request.track_publication_handle)?;
+
+    let TrackPublication::Local(publication) = &ffi_publication.publication else {
+        return Err(FfiError::InvalidRequest("publication is not a LocalPublication".into()));
+    };
+    let error = publication.set_fec_protection(request.protection.into()).err();
+    Ok(proto::SetLocalTrackPublicationFecProtectionResponse { error: error.map(|e| e.to_string()) })
+}
+
 fn on_set_local_metadata(
     server: &'static FfiServer,
     set_local_metadata: proto::SetLocalMetadataRequest,
@@ -1367,6 +1381,17 @@ fn on_local_data_track_is_published(
     Ok(proto::LocalDataTrackIsPublishedResponse { is_published })
 }
 
+fn on_local_data_track_has_subscribers(
+    server: &'static FfiServer,
+    request: proto::LocalDataTrackHasSubscribersRequest,
+) -> FfiResult<proto::LocalDataTrackHasSubscribersResponse> {
+    let track = server
+        .retrieve_handle::<Arc<data_track_ffi::LocalDataTrack>>(request.track_handle)?
+        .clone();
+    let has_subscribers = track.has_subscribers();
+    Ok(proto::LocalDataTrackHasSubscribersResponse { has_subscribers })
+}
+
 fn on_local_data_track_unpublish(
     server: &'static FfiServer,
     request: proto::LocalDataTrackUnpublishRequest,
@@ -1522,6 +1547,9 @@ pub fn handle_request(
         Request::SetRemoteTrackPublicationFecProtection(req) => {
             on_set_remote_track_publication_fec_protection(server, req)?.into()
         }
+        Request::SetLocalTrackPublicationFecProtection(req) => {
+            on_set_local_track_publication_fec_protection(server, req)?.into()
+        }
         Request::SendStreamHeader(req) => on_send_stream_header(server, req)?.into(),
         Request::SendStreamChunk(req) => on_send_stream_chunk(server, req)?.into(),
         Request::SendStreamTrailer(req) => on_send_stream_trailer(server, req)?.into(),
@@ -1553,6 +1581,9 @@ pub fn handle_request(
         Request::PublishDataTrack(req) => on_publish_data_track(server, req)?.into(),
         Request::LocalDataTrackIsPublished(req) => {
             on_local_data_track_is_published(server, req)?.into()
+        }
+        Request::LocalDataTrackHasSubscribers(req) => {
+            on_local_data_track_has_subscribers(server, req)?.into()
         }
         Request::LocalDataTrackUnpublish(req) => on_local_data_track_unpublish(server, req)?.into(),
         Request::LocalDataTrackTryPush(req) => on_local_data_track_try_push(server, req)?.into(),

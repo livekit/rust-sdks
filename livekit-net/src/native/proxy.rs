@@ -15,6 +15,7 @@
 use crate::TransportError;
 
 use std::env;
+use std::net::IpAddr;
 
 /// Map a tungstenite error from a WS handshake to a [`TransportError`].
 ///
@@ -38,21 +39,35 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 use tokio::net::TcpStream;
 
-pub(super) async fn connect_ws(
-    request: http::Request<()>,
-    url: &url::Url,
-) -> Result<WebSocketStream<MaybeTlsStream<TcpStream>>, TransportError> {
+/// The proxy for `url` from `HTTPS_PROXY` or `HTTP_PROXY`, unless `NO_PROXY` lists its host. An
+/// empty value means no proxy.
+pub(super) fn proxy_env(url: &url::Url) -> Result<String, env::VarError> {
+    // ponytail: the unit tests stay on the direct route without changing the environment of
+    // their shared process; tests/prepared_proxy.rs covers the variables.
+    if cfg!(test) {
+        return Err(env::VarError::NotPresent);
+    }
+    // Hosts listed in NO_PROXY connect directly, as reqwest already does for HTTP.
+    if bypasses_proxy(url) {
+        return Err(env::VarError::NotPresent);
+    }
     // Check for HTTP_PROXY or HTTPS_PROXY environment variables
-    let proxy_env = if url.scheme() == "wss" {
+    if url.scheme() == "wss" {
         env::var("HTTPS_PROXY").or_else(|_| env::var("https_proxy"))
     } else {
         env::var("HTTP_PROXY").or_else(|_| env::var("http_proxy"))
-    };
-    // Hosts listed in NO_PROXY connect directly, as reqwest already does for HTTP.
-    let proxy_env = proxy_env.ok().filter(|_| !bypasses_proxy(url));
+    }
+}
 
+/// Connects through the proxy in `proxy_env`, which [`proxy_env`] read for this connect, or
+/// directly when there is none.
+pub(super) async fn connect_ws(
+    request: http::Request<()>,
+    url: &url::Url,
+    proxy_env: Result<String, env::VarError>,
+) -> Result<WebSocketStream<MaybeTlsStream<TcpStream>>, TransportError> {
     // Connect directly or through proxy
-    let ws_stream = if let Some(proxy_url) = proxy_env {
+    let ws_stream = if let Ok(proxy_url) = proxy_env {
         if !proxy_url.is_empty() {
             let proxy_url = url::Url::parse(&proxy_url)
                 .map_err(|e| TransportError::Connection(format!("Invalid proxy URL: {}", e)))?;
@@ -227,28 +242,35 @@ fn bypasses_proxy(url: &url::Url) -> bool {
     env::var("NO_PROXY").or_else(|_| env::var("no_proxy")).is_ok_and(|v| no_proxy_matches(&v, url))
 }
 
-/// Matches `url` against a NO_PROXY list: `*`, exact hosts and domain suffixes
+/// Matches `url` against a NO_PROXY list: `*`, IP addresses, exact hosts and domain suffixes
 /// (`example.com`, `.example.com`, `*.example.com`), each with an optional `:port`.
 fn no_proxy_matches(no_proxy: &str, url: &url::Url) -> bool {
     let Some(host) = url.host_str() else { return false };
-    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let host = host.trim_start_matches('[').trim_end_matches(']').trim_end_matches('.');
+    let host_ip = host.parse::<IpAddr>().ok();
     no_proxy.split(',').map(str::trim).filter(|e| !e.is_empty()).any(|entry| {
-        if entry == "*" {
-            return true;
-        }
         let (name, port) = match entry.rsplit_once(':') {
             Some((name, port)) if !name.contains(':') || name.ends_with(']') => {
                 (name, port.parse::<u16>().ok())
             }
             _ => (entry, None),
         };
-        let name = name.trim_start_matches('[').trim_end_matches(']');
+        if port.is_some_and(|p| url.port_or_known_default() != Some(p)) {
+            return false;
+        }
+        if name == "*" {
+            return true;
+        }
+        let name = name.trim_start_matches('[').trim_end_matches(']').trim_end_matches('.');
+        // IPv6 has several spellings of one address, so compare parsed addresses.
+        if let (Some(host_ip), Ok(ip)) = (host_ip, name.parse::<IpAddr>()) {
+            return host_ip == ip;
+        }
         let name = name.trim_start_matches("*.").trim_start_matches('.');
-        let host_matches = host.eq_ignore_ascii_case(name)
+        host.eq_ignore_ascii_case(name)
             || host.len() > name.len()
                 && host.as_bytes()[host.len() - name.len() - 1] == b'.'
-                && host[host.len() - name.len()..].eq_ignore_ascii_case(name);
-        host_matches && port.is_none_or(|p| url.port_or_known_default() == Some(p))
+                && host[host.len() - name.len()..].eq_ignore_ascii_case(name)
     })
 }
 
@@ -276,5 +298,9 @@ mod tests {
         assert!(matches("127.0.0.1", "ws://127.0.0.1:7880"));
         assert!(matches("[::1]:7880", "ws://[::1]:7880"));
         assert!(matches("::1", "ws://[::1]:7880"));
+        assert!(matches("0:0:0:0:0:0:0:1", "ws://[::1]:7880"));
+        assert!(matches("*:443", "wss://example.com"));
+        assert!(!matches("*:443", "ws://example.com"));
+        assert!(matches(".cluster.local", "ws://livekit.cluster.local.:7880"));
     }
 }

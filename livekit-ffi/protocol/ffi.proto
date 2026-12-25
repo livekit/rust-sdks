@@ -160,6 +160,7 @@ message FfiRequest {
     LocalDataTrackTryPushRequest local_data_track_try_push = 70;
     LocalDataTrackUnpublishRequest local_data_track_unpublish = 71;
     LocalDataTrackIsPublishedRequest local_data_track_is_published = 72;
+    LocalDataTrackHasSubscribersRequest local_data_track_has_subscribers = 95;
 
     // Data Track (remote)
     SubscribeDataTrackRequest subscribe_data_track = 73;
@@ -198,8 +199,9 @@ message FfiRequest {
     PrepareConnectionRequest prepare_connection = 93;
 
     SetRemoteTrackPublicationFecProtectionRequest set_remote_track_publication_fec_protection = 94;
+    SetLocalTrackPublicationFecProtectionRequest set_local_track_publication_fec_protection = 96;
 
-    // NEXT_ID: 95
+    // NEXT_ID: 97
   }
 }
 
@@ -303,6 +305,7 @@ message FfiResponse {
     LocalDataTrackTryPushResponse local_data_track_try_push = 69;
     LocalDataTrackUnpublishResponse local_data_track_unpublish = 70;
     LocalDataTrackIsPublishedResponse local_data_track_is_published = 71;
+    LocalDataTrackHasSubscribersResponse local_data_track_has_subscribers = 95;
 
     // Data Track (remote)
     SubscribeDataTrackResponse subscribe_data_track = 72;
@@ -341,8 +344,9 @@ message FfiResponse {
     PrepareConnectionResponse prepare_connection = 93;
 
     SetRemoteTrackPublicationFecProtectionResponse set_remote_track_publication_fec_protection = 94;
+    SetLocalTrackPublicationFecProtectionResponse set_local_track_publication_fec_protection = 96;
 
-    // NEXT_ID: 95
+    // NEXT_ID: 97
   }
 }
 
