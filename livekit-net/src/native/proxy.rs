@@ -251,7 +251,9 @@ fn no_proxy_matches(no_proxy: &str, url: &url::Url) -> bool {
     no_proxy.split(',').map(str::trim).filter(|e| !e.is_empty()).any(|entry| {
         let (name, port) = match entry.rsplit_once(':') {
             Some((name, port)) if !name.contains(':') || name.ends_with(']') => {
-                (name, port.parse::<u16>().ok())
+                // An entry with an invalid port must not match every port.
+                let Ok(port) = port.parse::<u16>() else { return false };
+                (name, Some(port))
             }
             _ => (entry, None),
         };
@@ -301,6 +303,8 @@ mod tests {
         assert!(matches("0:0:0:0:0:0:0:1", "ws://[::1]:7880"));
         assert!(matches("*:443", "wss://example.com"));
         assert!(!matches("*:443", "ws://example.com"));
+        assert!(!matches("*:65536", "wss://example.com"));
+        assert!(!matches("example.com:65536", "wss://example.com"));
         assert!(matches(".cluster.local", "ws://livekit.cluster.local.:7880"));
     }
 }
