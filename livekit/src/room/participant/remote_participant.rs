@@ -22,7 +22,7 @@ use std::{
 use libwebrtc::prelude::*;
 use livekit_protocol as proto;
 use parking_lot::Mutex;
-use tokio::time::timeout;
+use tokio::{sync::mpsc, time::timeout};
 
 use super::{
     ClientCapability, ConnectionQuality, ParticipantInner, ParticipantKind, ParticipantKindDetail,
@@ -425,28 +425,29 @@ impl RemoteParticipant {
             panic!("expected remote publication");
         };
 
-        publication.on_subscription_update_needed({
+        // Unbounded: one message per `set_subscribed` call, and a retry needs its unsubscribe sent.
+        let (subscription_updates, mut queued_updates) = mpsc::unbounded_channel();
+        tokio::spawn({
             let rtc_engine = self.inner.rtc_engine.clone();
+            async move {
+                while let Some(update) = queued_updates.recv().await {
+                    rtc_engine
+                        .send_request(proto::signal_request::Message::Subscription(update))
+                        .await;
+                }
+            }
+        });
+        publication.on_subscription_update_needed({
             let psid = self.sid();
             move |publication, subscribed| {
-                let rtc_engine = rtc_engine.clone();
-                let psid = psid.clone();
-                tokio::spawn(async move {
-                    let tsid: String = publication.sid().into();
-                    let update_subscription = proto::UpdateSubscription {
-                        track_sids: vec![tsid.clone()],
-                        subscribe: subscribed,
-                        participant_tracks: vec![proto::ParticipantTracks {
-                            participant_sid: psid.into(),
-                            track_sids: vec![tsid],
-                        }],
-                    };
-
-                    let _ = rtc_engine
-                        .send_request(proto::signal_request::Message::Subscription(
-                            update_subscription,
-                        ))
-                        .await;
+                let tsid: String = publication.sid().into();
+                let _ = subscription_updates.send(proto::UpdateSubscription {
+                    track_sids: vec![tsid.clone()],
+                    subscribe: subscribed,
+                    participant_tracks: vec![proto::ParticipantTracks {
+                        participant_sid: psid.clone().into(),
+                        track_sids: vec![tsid],
+                    }],
                 });
             }
         });

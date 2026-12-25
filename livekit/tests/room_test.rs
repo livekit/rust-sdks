@@ -304,6 +304,51 @@ async fn check_remote_participant_release(encrypted: bool, cancel_close: bool) -
     Ok(())
 }
 
+/// The server must apply quick subscription changes in the order they were made.
+#[cfg(feature = "__lk-e2e-test")]
+#[test_log::test(tokio::test(flavor = "multi_thread", worker_threads = 4))]
+async fn test_subscription_updates_keep_their_order() -> Result<()> {
+    const TRACKS: usize = 20;
+
+    let mut sub_options = RoomOptions::default();
+    sub_options.auto_subscribe = false;
+    let mut rooms =
+        test_rooms_with_options([RoomOptions::default().into(), sub_options.into()]).await?;
+    let (_sub_room, mut sub_events) = rooms.pop().unwrap();
+    let (pub_room, _pub_events) = rooms.pop().unwrap();
+
+    for i in 0..TRACKS {
+        let source = NativeAudioSource::new(AudioSourceOptions::default(), 48_000, 1, 1000);
+        let track = LocalAudioTrack::create_audio_track(
+            &format!("audio-{i}"),
+            RtcAudioSource::Native(source),
+        );
+        pub_room
+            .local_participant()
+            .publish_track(LocalTrack::Audio(track), TrackPublishOptions::default())
+            .await?;
+    }
+
+    let mut subscribed = 0;
+    let wait_subscribed = async {
+        while subscribed < TRACKS {
+            match sub_events.recv().await {
+                Some(RoomEvent::TrackPublished { publication, .. }) => {
+                    for desired in [true, false, true, false, true] {
+                        publication.set_subscribed(desired);
+                    }
+                }
+                Some(RoomEvent::TrackSubscribed { .. }) => subscribed += 1,
+                Some(_) => {}
+                None => return Err(anyhow!("event channel closed")),
+            }
+        }
+        Ok(())
+    };
+    let result = timeout(Duration::from_secs(15), wait_subscribed).await;
+    result.map_err(|_| anyhow!("only {subscribed} of {TRACKS} tracks were subscribed"))?
+}
+
 /// `close()` must leave the room Disconnected and report it, every time.
 ///
 /// The room's event task used to be the only place that applied the engine's `Disconnected`
