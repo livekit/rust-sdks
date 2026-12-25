@@ -15,6 +15,7 @@
 use crate::TransportError;
 
 use std::env;
+use std::net::IpAddr;
 
 /// Map a tungstenite error from a WS handshake to a [`TransportError`].
 ///
@@ -38,11 +39,16 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 use tokio::net::TcpStream;
 
-/// The proxy for `url` from `HTTPS_PROXY` or `HTTP_PROXY`. An empty value means no proxy.
+/// The proxy for `url` from `HTTPS_PROXY` or `HTTP_PROXY`, unless `NO_PROXY` lists its host. An
+/// empty value means no proxy.
 pub(super) fn proxy_env(url: &url::Url) -> Result<String, env::VarError> {
     // ponytail: the unit tests stay on the direct route without changing the environment of
     // their shared process; tests/prepared_proxy.rs covers the variables.
     if cfg!(test) {
+        return Err(env::VarError::NotPresent);
+    }
+    // Hosts listed in NO_PROXY connect directly, as reqwest already does for HTTP.
+    if bypasses_proxy(url) {
         return Err(env::VarError::NotPresent);
     }
     // Check for HTTP_PROXY or HTTPS_PROXY environment variables
@@ -230,4 +236,75 @@ pub(super) async fn connect_ws(
     };
 
     Ok(ws_stream)
+}
+
+fn bypasses_proxy(url: &url::Url) -> bool {
+    env::var("NO_PROXY").or_else(|_| env::var("no_proxy")).is_ok_and(|v| no_proxy_matches(&v, url))
+}
+
+/// Matches `url` against a NO_PROXY list: `*`, IP addresses, exact hosts and domain suffixes
+/// (`example.com`, `.example.com`, `*.example.com`), each with an optional `:port`.
+fn no_proxy_matches(no_proxy: &str, url: &url::Url) -> bool {
+    let Some(host) = url.host_str() else { return false };
+    let host = host.trim_start_matches('[').trim_end_matches(']').trim_end_matches('.');
+    let host_ip = host.parse::<IpAddr>().ok();
+    no_proxy.split(',').map(str::trim).filter(|e| !e.is_empty()).any(|entry| {
+        let (name, port) = match entry.rsplit_once(':') {
+            Some((name, port)) if !name.contains(':') || name.ends_with(']') => {
+                // An entry with an invalid port must not match every port.
+                let Ok(port) = port.parse::<u16>() else { return false };
+                (name, Some(port))
+            }
+            _ => (entry, None),
+        };
+        if port.is_some_and(|p| url.port_or_known_default() != Some(p)) {
+            return false;
+        }
+        if name == "*" {
+            return true;
+        }
+        let name = name.trim_start_matches('[').trim_end_matches(']').trim_end_matches('.');
+        // IPv6 has several spellings of one address, so compare parsed addresses.
+        if let (Some(host_ip), Ok(ip)) = (host_ip, name.parse::<IpAddr>()) {
+            return host_ip == ip;
+        }
+        let name = name.trim_start_matches("*.").trim_start_matches('.');
+        host.eq_ignore_ascii_case(name)
+            || host.len() > name.len()
+                && host.as_bytes()[host.len() - name.len() - 1] == b'.'
+                && host[host.len() - name.len()..].eq_ignore_ascii_case(name)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::no_proxy_matches;
+
+    fn matches(no_proxy: &str, url: &str) -> bool {
+        no_proxy_matches(no_proxy, &url::Url::parse(url).unwrap())
+    }
+
+    #[test]
+    fn no_proxy_matching() {
+        let url = "ws://livekit.default.svc:7880";
+        assert!(matches(".svc,.cluster.local", url));
+        assert!(matches("svc", url));
+        assert!(matches("*.svc", url));
+        assert!(matches("livekit.default.svc:7880", url));
+        assert!(matches("*", url));
+        assert!(!matches("livekit.default.svc:443", url));
+        assert!(!matches("default", url));
+        assert!(!matches("", url));
+        assert!(!matches("example.com", "wss://notexample.com"));
+        assert!(matches("example.com", "wss://EXAMPLE.com"));
+        assert!(matches("127.0.0.1", "ws://127.0.0.1:7880"));
+        assert!(matches("[::1]:7880", "ws://[::1]:7880"));
+        assert!(matches("::1", "ws://[::1]:7880"));
+        assert!(matches("0:0:0:0:0:0:0:1", "ws://[::1]:7880"));
+        assert!(matches("*:443", "wss://example.com"));
+        assert!(!matches("*:443", "ws://example.com"));
+        assert!(!matches("*:65536", "wss://example.com"));
+        assert!(!matches("example.com:65536", "wss://example.com"));
+        assert!(matches(".cluster.local", "ws://livekit.cluster.local.:7880"));
+    }
 }
