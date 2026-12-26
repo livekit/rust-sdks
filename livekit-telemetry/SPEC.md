@@ -54,6 +54,10 @@ minutes). The call is cheap and idempotent. There is no client-side endpoint, he
   for LiveKit Cloud hosts only (`*.livekit.cloud`, including `*.staging.livekit.cloud`). Any other
   host (self-hosted, OSS) has no ingest: one local warning, and that room's records are dropped
   at the door instead of cached.
+- **SDK query:** when the platform names its SDK (`TelemetryConfig.sdk`), the ingest URL ends
+  with `?sdk=<sdk>&version=<version>`. These are the parameters and values of the signaling
+  connect URL (`reactnative` for React Native), so the collector can filter uploads by SDK
+  with the same parser and without decoding a batch. Without a named SDK, the URL has no query.
 - **Token:** `Authorization: Bearer <token>`. The core reads the token's *unverified* claims: the
   observability grant (`observability.write` or `observability.clientWrite`) and `exp`. It never
   sends a token known to be expired or refused; batches wait for the next token instead
