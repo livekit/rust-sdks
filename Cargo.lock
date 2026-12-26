@@ -1726,6 +1726,7 @@ checksum = "abd57806937c9cc163efc8ea3910e00a62e2aeb0b8119f1793a978088f8f6b04"
 name = "device-info"
 version = "0.1.1"
 dependencies = [
+ "android_system_properties",
  "core-foundation 0.10.1",
  "jni 0.21.1",
  "libc",
