@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.13.0
+
+### Minor Changes
+
+- Update the protocol to livekit/protocol#2063, which adds `thread_id` and `thread_session_channel` to `UpdateJobStatus`, `thread_id` to `SIPCallInfo`, and the `Watch` request to the AgentDB wire `ClientMessage`. - [#1853](https://github.com/livekit/rust-sdks/pull/1853) ([@chenghao-mou](https://github.com/chenghao-mou))
+
 ## 0.12.0
 
 ### Minor Changes

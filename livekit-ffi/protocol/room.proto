@@ -330,16 +330,18 @@ message TrackPublishOptions {
   optional string stream = 8;
   optional bool preconnect_buffer = 9;
   repeated FrameMetadataFeature frame_metadata_features = 10;
-  // RTP scalability mode (e.g. "L3T3_KEY"). When set, a single RTP
-  // encoding is produced with this mode, enabling true SVC for codecs
-  // that support it (VP9, AV1). Has no effect for VP8/H264.
+  // RTP scalability mode for VP9 and AV1. A mode with several spatial
+  // layers (e.g. "L3T3_KEY") publishes one SVC stream. A mode with one
+  // spatial layer (e.g. "L1T3") publishes simulcast when simulcast is
+  // enabled, one stream per layer, which requires server 1.13.7 or newer.
   optional string scalability_mode = 11;
   // Preferred encoder backend to use when publishing a video track.
   optional VideoEncoderBackend video_encoder = 12;
   // Controls how the encoder trades off between resolution and framerate
   // when bandwidth is constrained. Default is MAINTAIN_RESOLUTION.
   optional DegradationPreference degradation_preference = 13;
-  // Proactive FlexFEC protection for a video track. Defaults to disabled.
+  // Proactive FlexFEC protection for a video track. Defaults to adaptive.
+  // Ignored when the room disables FlexFEC, see RoomOptions.flex_fec.
   optional FecProtection fec = 14;
 }
 
@@ -449,6 +451,10 @@ message RoomOptions {
   // Comma separated list of additional LiveKit SDKs layered on top of this one, with versions,
   // e.g. "components-js:1.2.3,track-processors-js:1.2.3". Forwarded to ClientInfo.other_sdks.
   optional string other_sdks = 11;
+  // Negotiate FlexFEC for video (default: true). When enabled, published video tracks without
+  // simulcast use TrackPublishOptions.fec and subscribed video tracks request adaptive repairs
+  // until changed per track. When disabled, flexfec-03 is not negotiated in either direction.
+  optional bool flex_fec = 12;
 }
 
 //

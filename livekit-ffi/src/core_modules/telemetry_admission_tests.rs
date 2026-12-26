@@ -17,6 +17,18 @@ fn admitted(slot: &LifecycleSlot) -> usize {
     slot.admission.get().map_or(0, |active| active.load(Ordering::SeqCst))
 }
 
+/// The tasks alive on `tasks` once those that already answered their join handles have left.
+/// A finished task answers its join handle before the runtime stops counting it, so the count
+/// right after a join can still include it.
+fn alive_after_joins(tasks: &tokio::runtime::Runtime) -> usize {
+    let metrics = tasks.metrics();
+    let deadline = std::time::Instant::now() + END_BOUND;
+    while metrics.num_alive_tasks() > 0 && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    metrics.num_alive_tasks()
+}
+
 /// Three reservations block construction; the fourth returns without constructing anything.
 #[test]
 fn admission_precedes_construction_and_unwind_releases_its_reservation() {
@@ -124,7 +136,7 @@ fn admission_survives_actual_aborted_future_destruction_and_slot_restart() {
     let joined = runtime().block_on(task);
     let after = admitted(&slot);
     drop((second, third));
-    let tasks_left = tasks.metrics().num_alive_tasks();
+    let tasks_left = alive_after_joins(&tasks);
     assert!(dropping && still_full && retained);
     assert!(joined.is_err() && weak.upgrade().is_none());
     assert_eq!((after, admitted(&slot), tasks_left), (2, 0, 0));
@@ -181,7 +193,7 @@ fn admission_failed_delivery_and_ack_release_owned_resources() {
         assert!(!applied.load(Ordering::SeqCst));
         assert_eq!(admitted(&slot), 0);
         assert!(weak.upgrade().is_none());
-        assert_eq!(tasks.metrics().num_alive_tasks(), 0);
+        assert_eq!(alive_after_joins(&tasks), 0);
     }
 }
 

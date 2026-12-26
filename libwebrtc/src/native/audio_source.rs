@@ -203,3 +203,44 @@ impl From<AudioSourceOptions> for sys_at::ffi::AudioSourceOptions {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        future::Future,
+        pin::pin,
+        task::{Context, Poll, Waker},
+        time::Duration,
+    };
+
+    use super::NativeAudioSource;
+    use crate::{audio_frame::AudioFrame, audio_source::AudioSourceOptions};
+
+    /// A buffering source is drained by a task that runs every 10 ms on a queue of its own.
+    /// Dropping the source at any point of that task's work must end the task before the
+    /// buffer it drains is freed.
+    #[test]
+    fn dropping_a_buffering_source_ends_its_drain_task_first() {
+        const SAMPLE_RATE: u32 = 48_000;
+        const QUEUE_MS: u32 = 10_000;
+        // Fills the queue to the mark where a capture still completes at once, so every drain
+        // moves the whole buffer and is long enough for a drop to land inside it.
+        let samples = vec![0i16; (SAMPLE_RATE * QUEUE_MS / 1000) as usize];
+        let frame = AudioFrame {
+            data: samples.as_slice().into(),
+            sample_rate: SAMPLE_RATE,
+            num_channels: 1,
+            samples_per_channel: samples.len() as u32,
+        };
+        for round in 0..300u64 {
+            let source =
+                NativeAudioSource::new(AudioSourceOptions::default(), SAMPLE_RATE, 1, QUEUE_MS);
+            let captured =
+                pin!(source.capture_frame(&frame)).poll(&mut Context::from_waker(Waker::noop()));
+            assert!(matches!(captured, Poll::Ready(Ok(()))), "round {round}: {captured:?}");
+            // Spread the drops over the drain task's 10 ms period.
+            std::thread::sleep(Duration::from_micros(round * 37 % 10_000));
+            drop(source);
+        }
+    }
+}

@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.15.0
+
+### Minor Changes
+
+- Add `RoomOptions::flex_fec`, on by default, which negotiates FlexFEC and changes the default for published and subscribed video to adaptive FEC protection, also for every SDK built on `livekit-ffi` (set `RoomOptions::flex_fec = false` to opt out); add `LocalTrackPublication::set_fec_protection` to change a published track's protection without renegotiation, and keep subscriber FEC protection across full reconnects. - [#1846](https://github.com/livekit/rust-sdks/pull/1846) ([@cloudwebrtc](https://github.com/cloudwebrtc))
+
+### Patch Changes
+
+- Fix data track frames on different tracks evicting each other when sent together. - [#1792](https://github.com/livekit/rust-sdks/pull/1792) ([@ladvoc](https://github.com/ladvoc))
+- Stop Debug-formatting every engine event (including each data stream chunk's payload) just for the slow-handler warning. - [#1817](https://github.com/livekit/rust-sdks/pull/1817) ([@pablovela5620](https://github.com/pablovela5620))
+- Serialize remote track settings updates and read the latest subscription state before sending so queued FEC updates cannot overwrite newer quality, dimensions, or enabled state. Keep SFU forwarding preferences independent of local playback so quality updates do not pause forwarding before subscription or during a local-only pause. - [#1846](https://github.com/livekit/rust-sdks/pull/1846) ([@cloudwebrtc](https://github.com/cloudwebrtc))
+- Updated dependencies: libwebrtc@0.5.2, livekit-api@0.12.3, livekit-common@0.2.4, livekit-data-stream@0.3.4, livekit-datatrack@0.5.0, livekit-protocol@0.13.0, livekit-rpc@0.4.4, livekit-signaling@0.4.3, livekit-token@0.6.3
+
 ## 0.14.0
 
 ### Minor Changes

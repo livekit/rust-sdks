@@ -111,10 +111,17 @@ pub(crate) fn prepare_publish(
                     .map(|m| options::spatial_layers_from_scalability_mode(m) > 1)
                     .unwrap_or(false);
             if (options.simulcast && encodings.len() > 1) || is_svc_multilayer {
+                // Without an explicit mode the server assumes VP9/AV1 is SVC.
+                let video_layer_mode = if options::is_svc_simulcast(options) {
+                    proto::video_layer::Mode::OneSpatialLayerPerStream
+                } else {
+                    proto::video_layer::Mode::Unused
+                };
                 req.simulcast_codecs = vec![proto::SimulcastCodec {
                     codec: options.video_codec.as_str().to_string(),
                     cid: track.rtc_track().id(),
                     layers: req.layers.clone(),
+                    video_layer_mode: video_layer_mode as i32,
                     ..Default::default()
                 }];
             }
@@ -539,6 +546,16 @@ impl LocalParticipant {
             // the encodings, and a later republish all use the codec this
             // sender will actually produce.
             options.video_codec = negotiable_video_codec(&options)?;
+
+            // Every publish of a VP9/AV1 simulcast track passes this check. Room::connect
+            // publishes such tracks here after joining, and a full reconnect republishes
+            // through `publish_track`.
+            //
+            // `complete_publish` stores the checked options on the publication, and a
+            // republish starts from those. A track that fell back to a single encoding
+            // therefore stays on a single encoding.
+            let server_version = self.inner.rtc_engine.server_version().await?;
+            options::disable_unsupported_svc_simulcast(&mut options, server_version.as_deref());
         }
 
         let (req, encodings) =

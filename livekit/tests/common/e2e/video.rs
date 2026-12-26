@@ -81,7 +81,7 @@ impl SolidColorTrack {
         self.publish_with_options_without_video_send_encodings(options).await
     }
 
-    async fn publish_with_options(&mut self, options: TrackPublishOptions) -> RoomResult<()> {
+    pub async fn publish_with_options(&mut self, options: TrackPublishOptions) -> RoomResult<()> {
         let (close_tx, close_rx) = oneshot::channel();
         let track = LocalVideoTrack::create_video_track(
             "solid-color-track",

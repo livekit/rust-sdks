@@ -123,6 +123,31 @@ const SetRemoteTrackPublicationFecProtectionResponse = /*@__PURE__*/ proto2.make
   [],
 );
 
+/**
+ * Change the FlexFEC protection a published video track sends, without renegotiation.
+ * The protection is kept for republishing after a full reconnect. It has no effect on audio or
+ * simulcast tracks, or when the room disables FlexFEC (RoomOptions.flex_fec).
+ *
+ * @generated from message livekit.proto.SetLocalTrackPublicationFecProtectionRequest
+ */
+const SetLocalTrackPublicationFecProtectionRequest = /*@__PURE__*/ proto2.makeMessageType(
+  "livekit.proto.SetLocalTrackPublicationFecProtectionRequest",
+  () => [
+    { no: 1, name: "track_publication_handle", kind: "scalar", T: 4 /* ScalarType.UINT64 */, req: true },
+    { no: 2, name: "protection", kind: "message", T: FecProtection, req: true },
+  ],
+);
+
+/**
+ * @generated from message livekit.proto.SetLocalTrackPublicationFecProtectionResponse
+ */
+const SetLocalTrackPublicationFecProtectionResponse = /*@__PURE__*/ proto2.makeMessageType(
+  "livekit.proto.SetLocalTrackPublicationFecProtectionResponse",
+  () => [
+    { no: 1, name: "error", kind: "scalar", T: 9 /* ScalarType.STRING */, opt: true },
+  ],
+);
+
 
 exports.VideoQuality = VideoQuality;
 exports.EnableRemoteTrackPublicationRequest = EnableRemoteTrackPublicationRequest;
@@ -133,3 +158,5 @@ exports.SetRemoteTrackPublicationQualityRequest = SetRemoteTrackPublicationQuali
 exports.SetRemoteTrackPublicationQualityResponse = SetRemoteTrackPublicationQualityResponse;
 exports.SetRemoteTrackPublicationFecProtectionRequest = SetRemoteTrackPublicationFecProtectionRequest;
 exports.SetRemoteTrackPublicationFecProtectionResponse = SetRemoteTrackPublicationFecProtectionResponse;
+exports.SetLocalTrackPublicationFecProtectionRequest = SetLocalTrackPublicationFecProtectionRequest;
+exports.SetLocalTrackPublicationFecProtectionResponse = SetLocalTrackPublicationFecProtectionResponse;

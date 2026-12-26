@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.3
+
+### Patch Changes
+
+- Updated dependencies: livekit@0.15.0, livekit-api@0.12.3, livekit-protocol@0.13.0, livekit-token@0.6.3
+
 ## 0.1.2
 
 ### Patch Changes

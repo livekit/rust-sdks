@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.5.0
+
+### Minor Changes
+
+- Fix data track frames on different tracks evicting each other when sent together. - [#1792](https://github.com/livekit/rust-sdks/pull/1792) ([@ladvoc](https://github.com/ladvoc))
+
+### Patch Changes
+
+- Updated dependencies: livekit-common@0.2.4, livekit-protocol@0.13.0
+
 ## 0.4.0
 
 ### Minor Changes

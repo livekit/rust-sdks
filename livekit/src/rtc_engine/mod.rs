@@ -128,13 +128,27 @@ pub enum EngineError {
     Internal(Cow<'static, str>), // Unexpected error, generally we can't recover
 }
 
-#[derive(Default, Debug, Clone)]
+#[derive(Debug, Clone)]
 pub struct EngineOptions {
     pub rtc_config: RtcConfiguration,
     pub signal_options: SignalOptions,
     pub join_retries: u32,
     /// Enable single peer connection mode
     pub single_peer_connection: bool,
+    /// Negotiate `flexfec-03` for video, see [`crate::RoomOptions::flex_fec`].
+    pub flex_fec: bool,
+}
+
+impl Default for EngineOptions {
+    fn default() -> Self {
+        Self {
+            rtc_config: Default::default(),
+            signal_options: Default::default(),
+            join_retries: Default::default(),
+            single_peer_connection: Default::default(),
+            flex_fec: true,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -496,6 +510,21 @@ impl RtcEngine {
         session.create_sender(track, options, encodings).await
     }
 
+    /// Version reported by the server of the current session, read once any reconnect in
+    /// progress has finished. Servers that send no [`proto::ServerInfo`] report it in
+    /// [`proto::JoinResponse::server_version`].
+    pub(crate) async fn server_version(&self) -> EngineResult<Option<String>> {
+        let (handle, _r_lock) = self.inner.wait_reconnection().await?;
+        let join_response = handle.session.signal_client().join_response();
+        let legacy_version = join_response.server_version;
+        let version = join_response
+            .server_info
+            .map(|info| info.version)
+            .filter(|version| !version.is_empty())
+            .unwrap_or(legacy_version);
+        Ok(Some(version).filter(|version| !version.is_empty()))
+    }
+
     pub fn publisher_negotiation_needed(&self) {
         let inner = self.inner.clone();
         tokio::spawn(async move {
@@ -526,6 +555,11 @@ impl RtcEngine {
 
     pub fn session(&self) -> Arc<RtcSession> {
         self.inner.running_handle.read().session.clone()
+    }
+
+    /// Whether FlexFEC is negotiated for video, see [`crate::RoomOptions::flex_fec`].
+    pub(crate) fn flex_fec(&self) -> bool {
+        self.inner.options.flex_fec
     }
 
     /// Test-only: force the next `count` resume attempts to fail, so tests can

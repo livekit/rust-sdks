@@ -2062,9 +2062,10 @@ export declare class TrackPublishOptions extends Message<TrackPublishOptions> {
   frameMetadataFeatures: FrameMetadataFeature[];
 
   /**
-   * RTP scalability mode (e.g. "L3T3_KEY"). When set, a single RTP
-   * encoding is produced with this mode, enabling true SVC for codecs
-   * that support it (VP9, AV1). Has no effect for VP8/H264.
+   * RTP scalability mode for VP9 and AV1. A mode with several spatial
+   * layers (e.g. "L3T3_KEY") publishes one SVC stream. A mode with one
+   * spatial layer (e.g. "L1T3") publishes simulcast when simulcast is
+   * enabled, one stream per layer, which requires server 1.13.7 or newer.
    *
    * @generated from field: optional string scalability_mode = 11;
    */
@@ -2086,7 +2087,8 @@ export declare class TrackPublishOptions extends Message<TrackPublishOptions> {
   degradationPreference?: DegradationPreference;
 
   /**
-   * Proactive FlexFEC protection for a video track. Defaults to disabled.
+   * Proactive FlexFEC protection for a video track. Defaults to adaptive.
+   * Ignored when the room disables FlexFEC, see RoomOptions.flex_fec.
    *
    * @generated from field: optional livekit.proto.FecProtection fec = 14;
    */
@@ -2322,6 +2324,15 @@ export declare class RoomOptions extends Message<RoomOptions> {
    * @generated from field: optional string other_sdks = 11;
    */
   otherSdks?: string;
+
+  /**
+   * Negotiate FlexFEC for video (default: true). When enabled, published video tracks without
+   * simulcast use TrackPublishOptions.fec and subscribed video tracks request adaptive repairs
+   * until changed per track. When disabled, flexfec-03 is not negotiated in either direction.
+   *
+   * @generated from field: optional bool flex_fec = 12;
+   */
+  flexFec?: boolean;
 
   constructor(data?: PartialMessage<RoomOptions>);
 

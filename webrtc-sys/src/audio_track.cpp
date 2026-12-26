@@ -189,6 +189,12 @@ AudioTrackSource::InternalSource::InternalSource(
 }
 
 AudioTrackSource::InternalSource::~InternalSource() {
+  // The repeating task runs on audio_queue_ and uses buffer_ and sinks_. Those
+  // members are declared after audio_queue_, so without this they are
+  // destroyed first, while the task may still be running. Deleting the queue
+  // waits for a task that is running and discards the ones not yet started;
+  // it is the same deletion the member's own destructor does, only earlier.
+  audio_queue_ = nullptr;
 }
 
 bool AudioTrackSource::InternalSource::capture_frame(

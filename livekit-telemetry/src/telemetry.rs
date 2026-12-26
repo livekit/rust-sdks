@@ -276,6 +276,9 @@ pub(crate) struct Shared {
     /// Upload passes started, for tests that must see the exporter stay idle.
     #[cfg(test)]
     pub passes: std::sync::atomic::AtomicU64,
+    /// Periodic flush ticks completed, for tests that must act between two of them.
+    #[cfg(test)]
+    pub flush_ticks: std::sync::atomic::AtomicU64,
     /// Coalesced wake-ups for the exporter (see [`Exporter`]): notifications never queue up.
     pub wake: tokio::sync::Notify,
     /// The app went to the background since the exporter last looked.
@@ -583,6 +586,8 @@ impl Telemetry {
             purging: Mutex::new(()),
             #[cfg(test)]
             passes: Default::default(),
+            #[cfg(test)]
+            flush_ticks: Default::default(),
             #[cfg(test)]
             pause: Mutex::new(None),
             #[cfg(test)]
