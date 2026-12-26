@@ -95,24 +95,40 @@ std::vector<webrtc::SdpVideoFormat> VideoDecoderFactory::GetSupportedFormats()
     const {
   std::vector<webrtc::SdpVideoFormat> formats;
 
+  // A platform factory can already advertise one of the software fallbacks
+  // this function would otherwise add unconditionally below -- Apple's
+  // RTCDefaultVideoDecoderFactory bundles VP8 and VP9 alongside hardware
+  // H264/HEVC -- which gave webrtc_video_engine two identical entries for
+  // the same codec and a "Factory produced duplicate codecs, ignoring"
+  // warning for each. The capability was never wrong, just listed twice.
+  // IsCodecInList is the same equivalence QueryCodecSupport below already
+  // relies on, so a format skipped here is one Create() still finds through
+  // whichever factory offered it first. Deduplicating the aggregation loop
+  // itself, not only the fallbacks appended after it, matters too: fixing
+  // only the latter leaves some duplicates in place (confirmed by testing
+  // each half of this change independently against a real CreateOffer).
+  auto push_if_new = [&formats](const webrtc::SdpVideoFormat& format) {
+    if (!format.IsCodecInList(formats))
+      formats.push_back(format);
+  };
+
   for (const auto& factory : factories_) {
-    auto supported_formats = factory->GetSupportedFormats();
-    formats.insert(formats.end(), supported_formats.begin(),
-                   supported_formats.end());
+    for (const auto& format : factory->GetSupportedFormats())
+      push_if_new(format);
   }
 
-  formats.push_back(webrtc::SdpVideoFormat(webrtc::kVp8CodecName));
+  push_if_new(webrtc::SdpVideoFormat(webrtc::kVp8CodecName));
   for (const webrtc::SdpVideoFormat& format :
        webrtc::SupportedVP9DecoderCodecs())
-    formats.push_back(format);
+    push_if_new(format);
   if (internal_h264_decoder_works_) {
     for (const webrtc::SdpVideoFormat& h264_format :
          webrtc::SupportedH264DecoderCodecs()) {
-      formats.push_back(h264_format);
+      push_if_new(h264_format);
     }
   }
 
-  formats.push_back(webrtc::SdpVideoFormat(
+  push_if_new(webrtc::SdpVideoFormat(
       webrtc::SdpVideoFormat::AV1Profile0(),
       webrtc::LibaomAv1EncoderSupportedScalabilityModes()));
   return formats;
