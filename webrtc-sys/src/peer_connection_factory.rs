@@ -328,3 +328,23 @@ impl PeerConnectionObserverWrapper {
         self.observer.on_interesting_usage(usage_pattern);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    #[cxx::bridge(namespace = "livekit_ffi")]
+    pub mod ffi_tests {
+        unsafe extern "C++" {
+            include!("livekit/peer_connection_factory.h");
+
+            fn media_stream_track_count_for_test(dropped_tracks: u32) -> usize;
+        }
+    }
+
+    /// Dropped tracks are pruned from the runtime's wrapper list on the next
+    /// lookup, so creating and dropping tracks does not grow it without bound.
+    #[test]
+    fn dropped_tracks_are_pruned() {
+        // The live track, plus the last dropped one until the next lookup prunes it.
+        assert_eq!(ffi_tests::media_stream_track_count_for_test(100), 2);
+    }
+}
