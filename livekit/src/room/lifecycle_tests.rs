@@ -182,3 +182,57 @@ async fn reconnect_claim_respects_explicit_unpublish() {
     }
     room.close().await.unwrap();
 }
+
+/// `Room::server_info` must hide server metadata while reconnecting or disconnected,
+/// replace it on signal resume/restart (including clearing when absent), and ignore late
+/// updates after disconnect.
+#[tokio::test]
+async fn server_info_tracks_connection_lifecycle() {
+    let (room, _events) = test_room().await;
+    let initial = room.server_info().expect("connected room must report server info");
+    assert!(!initial.node_id.is_empty());
+
+    assert!(room.inner.update_connection_state(ConnectionState::Reconnecting));
+    assert!(room.server_info().is_none(), "server info must be hidden while reconnecting");
+
+    let resumed = proto::ServerInfo {
+        edition: proto::server_info::Edition::Cloud as i32,
+        version: "1.9.1".into(),
+        protocol: 16,
+        region: "us-west-2".into(),
+        node_id: "ND_resumed".into(),
+        debug_info: String::new(),
+        agent_protocol: 1,
+    };
+    room.inner.update_server_info(Some(resumed.clone()));
+    assert!(room.server_info().is_none(), "server info stays hidden until Connected");
+
+    assert!(room.inner.update_connection_state(ConnectionState::Connected));
+    assert_eq!(room.server_info(), Some(ServerInfo::from(resumed)));
+
+    // Absent ServerInfo on resume replaces rather than retaining stale metadata.
+    room.inner.update_server_info(None);
+    assert!(room.server_info().is_none());
+
+    let restarted = proto::ServerInfo {
+        edition: proto::server_info::Edition::Standard as i32,
+        version: "1.9.2".into(),
+        protocol: 16,
+        region: "eu-central-1".into(),
+        node_id: "ND_restarted".into(),
+        debug_info: "dev".into(),
+        agent_protocol: 2,
+    };
+    room.inner.update_server_info(Some(restarted.clone()));
+    assert_eq!(room.server_info(), Some(ServerInfo::from(restarted)));
+
+    room.close().await.unwrap();
+    assert!(room.server_info().is_none(), "server info must clear after close");
+
+    // Late signaling updates after disconnect must not repopulate server info.
+    room.inner.update_server_info(Some(proto::ServerInfo {
+        node_id: "ND_late".into(),
+        ..Default::default()
+    }));
+    assert!(room.server_info().is_none());
+}
