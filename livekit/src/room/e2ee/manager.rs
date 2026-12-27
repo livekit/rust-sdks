@@ -202,10 +202,12 @@ impl E2eeManager {
         self.setup_cryptor(&frame_cryptor);
 
         let mut inner = self.inner.lock();
-        // If the unpublish has already cleared the transceiver, it may not come back to remove
-        // the cryptor. Otherwise it still needs this lock to do so.
-        if track.transceiver().is_some() {
-            inner.frame_cryptors.insert((identity, publication.sid()), frame_cryptor);
+        // An unpublish takes the publication off the participant before it takes this lock to
+        // remove the cryptor. If the publication is gone, nothing would remove the cryptor. The
+        // track can't tell: it may have been published again.
+        let sid = publication.sid();
+        if participant.get_track_publication(&sid).is_some() {
+            inner.frame_cryptors.insert((identity, sid), frame_cryptor);
         }
     }
 

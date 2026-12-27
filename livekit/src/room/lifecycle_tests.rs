@@ -13,6 +13,10 @@
 // limitations under the License.
 
 use super::*;
+use crate::e2ee::{
+    key_provider::{KeyProvider, KeyProviderOptions},
+    E2eeOptions,
+};
 use libwebrtc::{
     prelude::{RtcVideoSource, VideoResolution},
     video_source::native::NativeVideoSource,
@@ -21,6 +25,12 @@ use livekit_token::{AccessToken, VideoGrants};
 
 /// Connects a single room so synthetic peers have no background server updates.
 async fn test_room() -> (Room, mpsc::UnboundedReceiver<RoomEvent>) {
+    test_room_with_options(RoomOptions::default()).await
+}
+
+async fn test_room_with_options(
+    options: RoomOptions,
+) -> (Room, mpsc::UnboundedReceiver<RoomEvent>) {
     let key = std::env::var("LIVEKIT_API_KEY").unwrap_or_else(|_| "devkey".into());
     let secret = std::env::var("LIVEKIT_API_SECRET").unwrap_or_else(|_| "secret".into());
     let url = std::env::var("LIVEKIT_URL").unwrap_or_else(|_| "http://localhost:7880".into());
@@ -33,7 +43,7 @@ async fn test_room() -> (Room, mpsc::UnboundedReceiver<RoomEvent>) {
         .with_identity("local")
         .to_jwt()
         .unwrap();
-    Room::connect(&url, &token, RoomOptions::default()).await.unwrap()
+    Room::connect(&url, &token, options).await.unwrap()
 }
 
 /// Describes an encrypted peer unknown to the server, eliminating background-event retention.
@@ -180,5 +190,43 @@ async fn reconnect_claim_respects_explicit_unpublish() {
         assert_eq!(unpublished.sid(), sid);
         assert_eq!(unpublished.was_unpublished_for_republish(), for_republish);
     }
+    room.close().await.unwrap();
+}
+
+/// The end of a publish can run after its track was unpublished, and even published again. It must
+/// not register a cryptor for the publication that is gone.
+#[tokio::test]
+async fn late_publish_does_not_register_a_cryptor() {
+    let key_provider = KeyProvider::with_shared_key(KeyProviderOptions::default(), b"key".to_vec());
+    let mut options = RoomOptions::default();
+    options.encryption = Some(E2eeOptions { encryption_type: EncryptionType::Gcm, key_provider });
+    let (room, _events) = test_room_with_options(options).await;
+    let participant = room.local_participant();
+    let manager = &room.inner.e2ee_manager;
+    let registered =
+        || manager.frame_cryptors().into_keys().map(|(_, sid)| sid).collect::<Vec<TrackSid>>();
+
+    let source = NativeVideoSource::new(VideoResolution { width: 64, height: 64 }, false);
+    let track = LocalTrack::Video(LocalVideoTrack::create_video_track(
+        "video",
+        RtcVideoSource::Native(source),
+    ));
+    let publication =
+        participant.publish_track(track.clone(), TrackPublishOptions::default()).await.unwrap();
+    let sid = publication.sid();
+    assert_eq!(registered(), [sid.clone()]);
+    let transceiver = track.transceiver();
+    participant.unpublish_track(&sid).await.unwrap();
+    assert!(registered().is_empty());
+
+    // The track is unpublished and has no transceiver.
+    manager.on_local_track_published(track.clone(), publication.clone(), participant.clone());
+    assert!(registered().is_empty());
+
+    // Publishing the track again gives it a transceiver, but not for this publication.
+    track.set_transceiver(transceiver);
+    manager.on_local_track_published(track, publication, participant.clone());
+    assert!(registered().is_empty());
+
     room.close().await.unwrap();
 }
