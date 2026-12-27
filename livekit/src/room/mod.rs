@@ -785,7 +785,10 @@ impl Room {
             let e2ee_manager = e2ee_manager.clone();
             move |participant, publication| {
                 log::debug!("local track published: {}", publication.sid());
-                let track = publication.track().unwrap();
+                // Another task can unpublish the track as soon as the publication is listed.
+                let Some(track) = publication.track() else {
+                    return;
+                };
                 let event = RoomEvent::LocalTrackPublished {
                     participant: participant.clone(),
                     publication: publication.clone(),

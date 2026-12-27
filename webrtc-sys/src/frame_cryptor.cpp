@@ -133,8 +133,9 @@ FrameCryptor::FrameCryptor(
       participant_id_(participant_id),
       key_provider_(key_provider),
       sender_(sender) {
+  // The sender has no track anymore if it was removed in the meantime.
   auto mediaType =
-      sender->track()->kind() == "audio"
+      sender->media_type() == webrtc::MediaType::AUDIO
           ? webrtc::FrameCryptorTransformer::MediaType::kAudioFrame
           : webrtc::FrameCryptorTransformer::MediaType::kVideoFrame;
   e2ee_transformer_ = webrtc::scoped_refptr<webrtc::FrameCryptorTransformer>(
@@ -156,7 +157,7 @@ FrameCryptor::FrameCryptor(
       key_provider_(key_provider),
       receiver_(receiver) {
   auto mediaType =
-      receiver->track()->kind() == "audio"
+      receiver->media_type() == webrtc::MediaType::AUDIO
           ? webrtc::FrameCryptorTransformer::MediaType::kAudioFrame
           : webrtc::FrameCryptorTransformer::MediaType::kVideoFrame;
   e2ee_transformer_ = webrtc::scoped_refptr<webrtc::FrameCryptorTransformer>(
