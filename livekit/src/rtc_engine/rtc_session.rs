@@ -1935,9 +1935,15 @@ impl SessionInner {
                 if !streams.is_empty() {
                     let stream = streams.remove(0);
                     let mid = transceiver.mid().unwrap_or_default();
-                    let already_dispatched = !mid.is_empty()
-                        && !self.dispatched_streams.lock().insert((mid, stream.id()));
-                    if !already_dispatched {
+                    let stream_id = stream.id();
+                    let is_new = {
+                        let mut dispatched = self.dispatched_streams.lock();
+                        // The stream may have been removed while this event was queued. Recording it
+                        // then would hide the stream when it comes back on the same mid.
+                        transceiver.receiver().streams().iter().any(|s| s.id() == stream_id)
+                            && (mid.is_empty() || dispatched.insert((mid, stream_id)))
+                    };
+                    if is_new {
                         let _ = self.emitter.send(SessionEvent::MediaTrack {
                             stream,
                             track,
