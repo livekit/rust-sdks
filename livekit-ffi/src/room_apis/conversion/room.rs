@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::{proto, server::room::FfiRoom};
+use crate::{proto, server::room::FfiRoom, FfiError, FfiResult};
 use livekit::{
     e2ee::{
         key_provider::{KeyProvider, KeyProviderOptions},
@@ -416,6 +416,24 @@ fn simulcast_layers_from_proto(layers: Vec<proto::VideoPreset>) -> Option<Vec<Vi
     Some(layers.into_iter().map(Into::into).collect())
 }
 
+/// Checks that every simulcast layer of a publish request has a non-zero width and height.
+///
+/// Protobuf accepts `0` for these fields, and a zero-sized layer has no valid scale against
+/// the track resolution.
+pub(crate) fn validate_simulcast_layers(layers: &[proto::VideoPreset]) -> FfiResult<()> {
+    let Some(index) = layers.iter().position(|layer| layer.width == 0 || layer.height == 0) else {
+        return Ok(());
+    };
+    let layer = &layers[index];
+    Err(FfiError::InvalidRequest(
+        format!(
+            "simulcast layer {index} is {}x{}, width and height must be non-zero",
+            layer.width, layer.height
+        )
+        .into(),
+    ))
+}
+
 impl From<proto::AudioEncoding> for AudioEncoding {
     fn from(opts: proto::AudioEncoding) -> Self {
         Self { max_bitrate: opts.max_bitrate }
@@ -433,9 +451,30 @@ mod tests {
     };
 
     use super::{
-        frame_metadata_features_from_proto, simulcast_layers_from_proto, video_encoder_from_proto,
+        frame_metadata_features_from_proto, simulcast_layers_from_proto, validate_simulcast_layers,
+        video_encoder_from_proto,
     };
-    use crate::proto;
+    use crate::{proto, FfiError};
+
+    #[test]
+    fn simulcast_layers_with_a_zero_dimension_are_rejected() {
+        let preset = |width, height| proto::VideoPreset {
+            width,
+            height,
+            encoding: proto::VideoEncoding { max_bitrate: 200_000, max_framerate: 30.0 },
+        };
+
+        assert!(validate_simulcast_layers(&[]).is_ok());
+        assert!(validate_simulcast_layers(&[preset(320, 180), preset(640, 360)]).is_ok());
+
+        for invalid in [preset(0, 180), preset(320, 0), preset(0, 0)] {
+            let result = validate_simulcast_layers(&[preset(320, 180), invalid]);
+            let Err(FfiError::InvalidRequest(reason)) = result else {
+                panic!("expected an invalid request error, got {result:?}");
+            };
+            assert!(reason.contains("simulcast layer 1"), "unexpected reason: {reason}");
+        }
+    }
 
     #[test]
     fn simulcast_layers_default_when_none_are_given() {
