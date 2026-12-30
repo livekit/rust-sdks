@@ -25,9 +25,6 @@ fn main() {
     let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap();
     let is_desktop = target_os == "linux" || target_os == "windows" || target_os == "macos";
 
-    println!("cargo:rerun-if-env-changed=LK_DEBUG_WEBRTC");
-    println!("cargo:rerun-if-env-changed=LK_CUSTOM_WEBRTC");
-
     let mut rust_files = vec![
         "src/peer_connection.rs",
         "src/peer_connection_factory.rs",
@@ -105,13 +102,10 @@ fn main() {
         builder.file("src/desktop_capturer.cpp");
     }
 
+    webrtc_sys_build::download_webrtc().unwrap();
     let webrtc_dir = webrtc_sys_build::webrtc_dir();
     let webrtc_include = webrtc_dir.join("include");
     let webrtc_lib = webrtc_dir.join("lib");
-
-    if !webrtc_dir.exists() {
-        webrtc_sys_build::download_webrtc().unwrap();
-    }
 
     builder.includes(&[
         path::PathBuf::from("./include"),
