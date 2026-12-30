@@ -56,6 +56,11 @@ async fn test_connect() -> Result<()> {
     let creation_time = Utc.timestamp_millis_opt(room.creation_time()).unwrap();
     assert!(creation_time.signed_duration_since(Utc::now()).abs() <= TimeDelta::seconds(10));
 
+    let server_info = room.server_info().expect("connected room should expose server info");
+    assert!(!server_info.version.is_empty());
+    assert!(!server_info.node_id.is_empty());
+    assert!(server_info.protocol > 0);
+
     let local_participant = room.local_participant();
     assert!(local_participant.sid().as_str().starts_with("PA_"));
     assert_eq!(local_participant.identity().as_str(), "p0");
@@ -154,6 +159,7 @@ async fn test_close_releases_room_session() -> Result<()> {
 
     drop(events);
     room.close().await?;
+    assert!(room.server_info().is_none(), "closed room must not report server info");
     drop(room);
 
     assert!(session_dropped(), "room callbacks retained the room session after close");
