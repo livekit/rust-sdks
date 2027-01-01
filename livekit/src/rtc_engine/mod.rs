@@ -130,6 +130,8 @@ pub enum EngineError {
 
 #[derive(Debug, Clone)]
 pub struct EngineOptions {
+    /// Optional constraints applied before a new publisher connection creates its first offer.
+    pub publisher_bitrate: Option<crate::PublisherBitrate>,
     pub rtc_config: RtcConfiguration,
     pub signal_options: SignalOptions,
     pub join_retries: u32,
@@ -142,6 +144,7 @@ pub struct EngineOptions {
 impl Default for EngineOptions {
     fn default() -> Self {
         Self {
+            publisher_bitrate: None,
             rtc_config: Default::default(),
             signal_options: Default::default(),
             join_retries: Default::default(),

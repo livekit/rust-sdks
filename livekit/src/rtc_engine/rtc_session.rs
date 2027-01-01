@@ -574,6 +574,9 @@ impl RtcSession {
         SessionEvents,
         Vec<(String, oneshot::Receiver<EngineResult<proto::TrackInfo>>)>,
     )> {
+        if let Some(bitrate) = options.publisher_bitrate {
+            bitrate.validate()?;
+        }
         let connect_started = Instant::now();
         let (emitter, session_events) = mpsc::unbounded_channel();
 
@@ -588,6 +591,7 @@ impl RtcSession {
             Self::create_early_publisher(
                 &options.rtc_config,
                 options.flex_fec,
+                options.publisher_bitrate,
                 &emitter,
                 e2ee_manager.as_ref().map_or(EncryptionType::None, |e2ee| e2ee.encryption_type()),
                 publish_tracks,
@@ -678,6 +682,13 @@ impl RtcSession {
                     proto::SignalTarget::Publisher,
                     single_pc_mode,
                 );
+                if let Err(error) =
+                    publisher_pc.configure_publisher_bitrate(options.publisher_bitrate).await
+                {
+                    publisher_pc.close();
+                    signal_client.close().await;
+                    return Err(error);
+                }
                 let dcs = Self::create_data_channels(&publisher_pc, &emitter, use_negotiated_dcs)?;
                 (publisher_pc, dcs.0, dcs.1, dcs.2)
             };
@@ -829,6 +840,7 @@ impl RtcSession {
     async fn create_early_publisher(
         rtc_config: &RtcConfiguration,
         flex_fec: bool,
+        publisher_bitrate: Option<crate::PublisherBitrate>,
         emitter: &mpsc::UnboundedSender<SessionEvent>,
         encryption_type: EncryptionType,
         publish_tracks: &[(LocalTrack, TrackPublishOptions)],
@@ -838,6 +850,11 @@ impl RtcSession {
             proto::SignalTarget::Publisher,
             true,
         );
+
+        if let Err(error) = pc.configure_publisher_bitrate(publisher_bitrate).await {
+            pc.close();
+            return Err(error);
+        }
 
         let prepared = async {
             // Negotiated channels are replaced after joining if the server turns out not to
@@ -3494,5 +3511,71 @@ mod tests {
     fn invalid_or_empty_value_returns_none() {
         assert_eq!(parse_sdp_max_message_size("a=max-message-size:abc\r\n"), None);
         assert_eq!(parse_sdp_max_message_size("a=max-message-size:\r\n"), None);
+    }
+}
+
+#[cfg(test)]
+mod publisher_session_tests {
+    use super::*;
+    use crate::PublisherBitrate;
+
+    #[tokio::test]
+    async fn early_offer_is_seeded_before_join_and_replacement_is_independent() {
+        let (emitter, _events) = mpsc::unbounded_channel();
+        // No signalling server is involved: this executes the actual join-time
+        // publisher constructor, including its negotiated channels and first offer.
+        for bps in [10_000_000, 7_500_000] {
+            let config = PublisherBitrate {
+                start_bitrate_bps: Some(bps),
+                max_bitrate_bps: Some(16_000_000),
+                ..Default::default()
+            };
+            let early = RtcSession::create_early_publisher(
+                &RtcConfiguration::default(),
+                true,
+                Some(config),
+                &emitter,
+                EncryptionType::None,
+                &[],
+            )
+            .await
+            .unwrap()
+            .expect("early offer prepared");
+            assert!(early
+                .initial_publish
+                .offer
+                .sdp
+                .contains(&format!("x-google-start-bitrate={}", bps / 1000)));
+            assert!(early.pc.configure_publisher_bitrate(Some(config)).await.is_err());
+            // The server fallback discards this transport; a new one must be
+            // allowed to receive its own seed instead of reusing shared state.
+            early.discard(&[]);
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_direct_session_options_fail_before_single_or_dual_pc_join() {
+        for single_pc in [false, true] {
+            let mut options = EngineOptions::default();
+            options.publisher_bitrate = Some(PublisherBitrate::default());
+            options.signal_options.single_peer_connection = single_pc;
+            let result = RtcSession::connect("not-a-url", "not-a-token", options, None, &[]).await;
+            assert!(matches!(result, Err(EngineError::Rtc(_))));
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_early_constraints_fail_before_preparing_an_offer() {
+        let (emitter, _events) = mpsc::unbounded_channel();
+        let result = RtcSession::create_early_publisher(
+            &RtcConfiguration::default(),
+            true,
+            Some(PublisherBitrate::default()),
+            &emitter,
+            EncryptionType::None,
+            &[],
+        )
+        .await;
+        assert!(result.is_err());
     }
 }
