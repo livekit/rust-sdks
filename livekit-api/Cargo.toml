@@ -80,7 +80,7 @@ livekit-region = { workspace = true, optional = true }
 livekit-token = { workspace = true, optional = true }
 thiserror = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
-sha2 = "0.10"
+sha2 = "0.11"
 url = "2.3"
 log = { workspace = true }
 prost = { workspace = true }
@@ -88,7 +88,7 @@ pbjson-types = "0.9"
 
 # webhooks
 serde_json = { workspace = true, optional = true }
-base64 = { version = "0.21", optional = true, features = ["std"] }
+base64 = { version = "0.23", optional = true, features = ["std"] }
 
 # signal_client
 tokio = { workspace = true, default-features = false, features = ["sync", "macros", "signal", "io-util", "net", "rt-multi-thread"], optional = true }
@@ -105,7 +105,7 @@ webpki-roots = { version = "1", optional = true }
 async-trait = { version = "0.1", optional = true }
 
 # public API client
-progenitor-client = { version = "0.15.1", optional = true }
+progenitor-client = { version = "0.17.0", optional = true }
 chrono = { version = "0.4", default-features = false, features = ["serde"], optional = true }
 
 rand = { workspace = true }
