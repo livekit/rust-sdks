@@ -21,7 +21,10 @@ android {
     defaultConfig {
         minSdk = 21
 
-        consumerProguardFiles("consumer-rules.pro")
+        consumerProguardFiles(
+            "consumer-rules.pro",
+            "../../../webrtc-sys/android/consumer-rules.pro",
+        )
     }
 
     buildTypes {

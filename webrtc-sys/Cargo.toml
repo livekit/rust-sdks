@@ -25,6 +25,10 @@ cxx-build = "1.0"
 glob = "0.3"
 cc = { workspace = true }
 pkg-config = "0.3.22"
+zip = { version = "9.0.4", default-features = false }
+
+[dev-dependencies]
+zip = { version = "9.0.4", default-features = false }
 
 [target.'cfg(target_os = "linux")'.build-dependencies]
 pkg-config = "0.3.22"

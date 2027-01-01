@@ -69,14 +69,22 @@ bool IsInternalH264DecoderAvailable() {
 }
 }  // namespace
 
+#ifdef WEBRTC_ANDROID
+VideoDecoderFactory::VideoDecoderFactory() : VideoDecoderFactory(0) {}
+VideoDecoderFactory::VideoDecoderFactory(uintptr_t android_egl_context)
+#else
 VideoDecoderFactory::VideoDecoderFactory()
+#endif
     : internal_h264_decoder_works_(IsInternalH264DecoderAvailable()) {
 #ifdef __APPLE__
   factories_.push_back(livekit_ffi::CreateObjCVideoDecoderFactory());
 #endif
 
 #ifdef WEBRTC_ANDROID
-  factories_.push_back(CreateAndroidVideoDecoderFactory());
+  if (auto factory = CreateAndroidVideoDecoderFactory(
+          reinterpret_cast<jobject>(android_egl_context))) {
+    factories_.push_back(std::move(factory));
+  }
 #endif
 
 #if defined(USE_NVIDIA_VIDEO_CODEC)

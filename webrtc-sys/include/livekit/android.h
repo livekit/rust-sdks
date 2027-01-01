@@ -23,9 +23,13 @@
 
 #include "api/video_codecs/video_decoder_factory.h"
 #include "api/video_codecs/video_encoder_factory.h"
+#include "livekit/android_egl_context.h"
 
 namespace livekit_ffi {
 typedef JavaVM JavaVM;
+class AndroidEglContext;
+class PeerConnectionFactory;
+class VideoFrameBuffer;
 }  // namespace livekit_ffi
 #include "webrtc-sys/src/android.rs.h"
 
@@ -40,17 +44,32 @@ namespace livekit_ffi {
 void init_android(JavaVM* jvm);
 
 /// Initialize Android WebRTC with the application context.
-/// This is the main initialization function - it calls init_android() internally
-/// and then initializes ContextUtils for PlatformAudio support.
-/// This function is idempotent - safe to call multiple times.
+/// This is the main initialization function - it calls init_android()
+/// internally and then initializes ContextUtils for PlatformAudio support. This
+/// function is idempotent - safe to call multiple times.
 ///
 /// @param jvm The JavaVM pointer
 /// @param context The Android application context (jobject cast to uintptr_t)
 /// @return true if context initialization was successful, false otherwise.
-///         Note: JVM init (init_android) always happens regardless of return value.
+///         Note: JVM init (init_android) always happens regardless of return
+///         value.
 bool init_android_context(JavaVM* jvm, uintptr_t context);
 
+std::shared_ptr<AndroidEglContext> create_android_egl_context(
+    uintptr_t env,
+    uintptr_t context);
+std::shared_ptr<PeerConnectionFactory>
+create_peer_connection_factory_with_android_context(
+    const AndroidEglContext& context,
+    bool zero_playout_delay,
+    bool enable_warp);
+AndroidTextureInfo android_texture_info(const VideoFrameBuffer& buffer);
+
+// Default factories log checked JNI failures and return null so callers can
+// skip the unavailable backend. An explicit decoder context propagates errors.
+// A Java exception pending on entry remains owned by the caller in either case.
 std::unique_ptr<webrtc::VideoEncoderFactory> CreateAndroidVideoEncoderFactory();
-std::unique_ptr<webrtc::VideoDecoderFactory> CreateAndroidVideoDecoderFactory();
+std::unique_ptr<webrtc::VideoDecoderFactory> CreateAndroidVideoDecoderFactory(
+    jobject shared_context = nullptr);
 
 }  // namespace livekit_ffi
