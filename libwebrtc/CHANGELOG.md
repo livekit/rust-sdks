@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.5.3
+
+### Patch Changes
+
+- Fix a use-after-free when a buffering `NativeAudioSource` is dropped: its 10 ms drain task could still be running while the buffer it reads was freed, which crashed or hung the process. - [#1878](https://github.com/livekit/rust-sdks/pull/1878) ([@changt](https://github.com/changt))
+- Fix the scalability mode of outbound RTP stats always being empty. - [#1870](https://github.com/livekit/rust-sdks/pull/1870) ([@changt](https://github.com/changt))
+- Updated dependencies: webrtc-sys@0.4.3
+
 ## 0.5.2
 
 ### Patch Changes
