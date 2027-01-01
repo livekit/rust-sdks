@@ -226,6 +226,24 @@ pub(crate) fn negotiable_video_codec(
     Ok(codec)
 }
 
+/// Switches `options` to a codec the server enabled, if it does not enable the requested one.
+fn use_enabled_video_codec(options: &mut TrackPublishOptions, enabled: &[proto::Codec]) {
+    let requested = options.video_codec;
+    let producible = LkRuntime::instance()
+        .pc_factory()
+        .video_encoder_codecs(options::codec_source_backend(options.video_encoder));
+    let codec =
+        options::select_enabled_video_codec(requested, options.video_encoder, &producible, enabled);
+    if codec != requested {
+        log::warn!(
+            "the server does not enable {}; publishing {} instead",
+            requested.as_str(),
+            codec.as_str()
+        );
+        options::replace_video_codec(options, codec);
+    }
+}
+
 #[derive(Default)]
 struct LocalEvents {
     local_track_published: Mutex<Option<LocalTrackPublishedHandler>>,
@@ -546,6 +564,8 @@ impl LocalParticipant {
             // the encodings, and a later republish all use the codec this
             // sender will actually produce.
             options.video_codec = negotiable_video_codec(&options)?;
+            let enabled_codecs = self.inner.rtc_engine.enabled_publish_codecs().await?;
+            use_enabled_video_codec(&mut options, &enabled_codecs);
 
             // Every publish of a VP9/AV1 simulcast track passes this check. Room::connect
             // publishes such tracks here after joining, and a full reconnect republishes
