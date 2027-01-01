@@ -446,6 +446,9 @@ fn dispose_cleans_up_resources() {
         Err(tokio::sync::oneshot::error::TryRecvError::Closed)
     ));
 
+    // Dispose stops the thread that delivers events to the host.
+    assert!(!FFI_SERVER.events.is_running());
+
     // A repeated shutdown is a no-op after the first cleanup.
     FFI_SERVER.async_runtime.block_on(FFI_SERVER.dispose());
     assert!(FFI_SERVER.ffi_handles.is_empty());

@@ -88,6 +88,8 @@ impl Log for FfiLogger {
             return self.env_logger.flush();
         }
 
+        // Returns once the pending logs are queued for the host callback, which receives them
+        // later on the event thread (see `FfiServer::send_event`).
         let (tx, rx) = oneshot::channel();
         self.log_tx.send(LogMsg::Flush(tx)).unwrap();
         let _ = self.async_runtime.block_on(rx); // should we block?
