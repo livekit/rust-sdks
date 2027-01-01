@@ -21,7 +21,7 @@ use {
         audio_source::native::NativeAudioSource,
         prelude::{
             AudioSourceOptions, PeerConnectionState, RtcAudioSource, RtcVideoSource,
-            VideoResolution,
+            RtpTransceiverDirection, VideoResolution,
         },
         video_source::native::NativeVideoSource,
     },
@@ -139,6 +139,56 @@ async fn test_cancelled_close_still_closes_peer_connections() -> Result<()> {
         "a cancelled close must not leave the publisher transport open: its ICE sockets are \
          only released by PeerConnection::close, so anything else leaks them permanently"
     );
+    Ok(())
+}
+
+/// Unpublishing a track must stop the RTP transceiver that carried it.
+///
+/// `remove_track` only detaches the sender. libwebrtc's `RemoveTrackOrError` clears the sender's
+/// track and leaves the transceiver attached but merely inactive, so without
+/// `RtpTransceiver::stop` every publish/unpublish cycle keeps one transceiver, its sender and
+/// their channels on the publisher PeerConnection for the lifetime of the session. A stopped
+/// transceiver reports `Stopped` instead of `Inactive`, and its m-line leaves the description,
+/// though libwebrtc may keep the object in the connection's list until that m-line is recycled.
+#[cfg(feature = "__lk-e2e-test")]
+#[test_log::test(tokio::test)]
+async fn test_unpublish_stops_transceiver() -> Result<()> {
+    let (room, events) = test_rooms(1).await?.pop().unwrap();
+    // Queued events hold publications, and so the track.
+    drop(events);
+
+    let source = NativeVideoSource::new(VideoResolution { width: 16, height: 16 }, false);
+    let track = LocalVideoTrack::create_video_track(
+        "unpublish-transceiver",
+        RtcVideoSource::Native(source),
+    );
+    let publication = room
+        .local_participant()
+        .publish_track(LocalTrack::Video(track), TrackPublishOptions::default())
+        .await?;
+
+    let transceiver = room
+        .publisher_transceivers()
+        .into_iter()
+        .find(|transceiver| transceiver.sender().track().is_some())
+        .ok_or_else(|| anyhow!("the published track has no transceiver"))?;
+
+    assert!(!transceiver.stopping(), "a published transceiver is not being stopped");
+
+    room.local_participant().unpublish_track(&publication.sid()).await?;
+
+    // This is the fix: `remove_track` alone leaves the transceiver live, only inactive.
+    assert!(
+        transceiver.stopping(),
+        "unpublishing must stop the track's transceiver, not only detach its sender"
+    );
+    assert_eq!(
+        transceiver.direction(),
+        RtpTransceiverDirection::Stopped,
+        "a stopped transceiver must not report a live direction"
+    );
+
+    room.close().await?;
     Ok(())
 }
 
