@@ -48,6 +48,8 @@ class MediaStreamTrack {
     return track_;
   }
 
+  std::shared_ptr<RtcRuntime> rtc_runtime() const { return rtc_runtime_; }
+
  protected:
   std::shared_ptr<RtcRuntime> rtc_runtime_;
   webrtc::scoped_refptr<webrtc::MediaStreamTrackInterface> track_;
