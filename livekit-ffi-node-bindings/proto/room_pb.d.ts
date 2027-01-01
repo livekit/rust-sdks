@@ -1924,15 +1924,23 @@ export declare class GetSessionStatsCallback extends Message<GetSessionStatsCall
 }
 
 /**
+ * With a single peer connection, its report is split by direction, and the
+ * stats both directions share (transport, candidates, certificates, data
+ * channels, the peer connection) appear in both lists.
+ *
  * @generated from message livekit.proto.GetSessionStatsCallback.Result
  */
 export declare class GetSessionStatsCallback_Result extends Message<GetSessionStatsCallback_Result> {
   /**
+   * Sending: outbound-rtp, remote-inbound-rtp, media-source and their codecs.
+   *
    * @generated from field: repeated livekit.proto.RtcStats publisher_stats = 1;
    */
   publisherStats: RtcStats[];
 
   /**
+   * Receiving: inbound-rtp, remote-outbound-rtp, media-playout and their codecs.
+   *
    * @generated from field: repeated livekit.proto.RtcStats subscriber_stats = 2;
    */
   subscriberStats: RtcStats[];

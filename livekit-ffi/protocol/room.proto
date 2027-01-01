@@ -292,8 +292,13 @@ message GetSessionStatsResponse {
   required uint64 async_id = 1;
 }
 message GetSessionStatsCallback {
+  // With a single peer connection, its report is split by direction, and the
+  // stats both directions share (transport, candidates, certificates, data
+  // channels, the peer connection) appear in both lists.
   message Result {
+    // Sending: outbound-rtp, remote-inbound-rtp, media-source and their codecs.
     repeated RtcStats publisher_stats = 1;
+    // Receiving: inbound-rtp, remote-outbound-rtp, media-playout and their codecs.
     repeated RtcStats subscriber_stats = 2;
   }
 
