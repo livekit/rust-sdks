@@ -201,6 +201,11 @@ pub enum SessionEvent {
         stream: MediaStream,
         transceiver: RtpTransceiver,
     },
+    /// The SFU detached the stream of an earlier `MediaTrack` from its transceiver.
+    MediaTrackRemoved {
+        mid: String,
+        stream_id: String,
+    },
     SpeakersChanged {
         speakers: Vec<proto::SpeakerInfo>,
     },
@@ -1260,12 +1265,16 @@ impl RtcSession {
 impl SessionInner {
     /// Walks the given peer connection's transceivers and synthesizes a
     /// `SessionEvent::MediaTrack` for any `(mid, stream_id)` pair we
-    /// haven't already dispatched.
+    /// haven't already dispatched, and a `SessionEvent::MediaTrackRemoved` for
+    /// any dispatched pair that is gone.
+    ///
+    /// Removals go out first: the SFU can hand a transceiver over to another
+    /// track in one negotiation, and both tracks then share one receiver.
     ///
     /// Mirrors `RTCPeerConnection::DidModifyTransceivers` in Chromium's
     /// blink renderer:
     /// `third_party/blink/renderer/modules/peerconnection/rtc_peer_connection.cc`.
-    fn process_remote_track_addition(&self, pc: &libwebrtc::peer_connection::PeerConnection) {
+    fn process_remote_track_changes(&self, pc: &libwebrtc::peer_connection::PeerConnection) {
         let mut current =
             HashMap::<(String, String), (MediaStream, MediaStreamTrack, RtpTransceiver)>::new();
         for transceiver in pc.transceivers() {
@@ -1281,7 +1290,15 @@ impl SessionInner {
         }
 
         let mut dispatched = self.dispatched_streams.lock();
-        dispatched.retain(|key| current.contains_key(key));
+        dispatched.retain(|key| {
+            let attached = current.contains_key(key);
+            if !attached {
+                let (mid, stream_id) = key.clone();
+                log::debug!("remote track removed: mid={}, stream_id={}", mid, stream_id);
+                let _ = self.emitter.send(SessionEvent::MediaTrackRemoved { mid, stream_id });
+            }
+            attached
+        });
 
         for (key, (stream, track, transceiver)) in current {
             if dispatched.insert(key.clone()) {
@@ -1611,7 +1628,7 @@ impl SessionInner {
                 let _ = self.emitter.send(SessionEvent::RefreshPublishingLayers);
 
                 if self.single_pc_mode {
-                    self.process_remote_track_addition(&self.publisher_pc.peer_connection());
+                    self.process_remote_track_changes(&self.publisher_pc.peer_connection());
                 }
 
                 if self.fast_publish.load(Ordering::Acquire) {
@@ -1634,12 +1651,11 @@ impl SessionInner {
                 let offer_sdp =
                     SessionDescription::parse(&offer.sdp, offer.r#type.parse().unwrap()).unwrap();
 
-                let answer = self
-                    .subscriber_pc
-                    .as_ref()
-                    .unwrap()
+                let subscriber_pc = self.subscriber_pc.as_ref().unwrap();
+                let answer = subscriber_pc
                     .create_anwser(offer_sdp, AnswerOptions::default(), self.options.flex_fec)
                     .await?;
+                self.process_remote_track_changes(&subscriber_pc.peer_connection());
 
                 self.signal_client
                     .send(proto::signal_request::Message::Answer(proto::SessionDescription {
@@ -1919,9 +1935,15 @@ impl SessionInner {
                 if !streams.is_empty() {
                     let stream = streams.remove(0);
                     let mid = transceiver.mid().unwrap_or_default();
-                    let already_dispatched = !mid.is_empty()
-                        && !self.dispatched_streams.lock().insert((mid, stream.id()));
-                    if !already_dispatched {
+                    let stream_id = stream.id();
+                    let is_new = {
+                        let mut dispatched = self.dispatched_streams.lock();
+                        // The stream may have been removed while this event was queued. Recording it
+                        // then would hide the stream when it comes back on the same mid.
+                        transceiver.receiver().streams().iter().any(|s| s.id() == stream_id)
+                            && (mid.is_empty() || dispatched.insert((mid, stream_id)))
+                    };
+                    if is_new {
                         let _ = self.emitter.send(SessionEvent::MediaTrack {
                             stream,
                             track,

@@ -17,11 +17,11 @@ use {
     anyhow::{anyhow, Ok, Result},
     common::TestEnvironment,
     common::{
-        test_rooms,
+        test_rooms, test_rooms_with_options,
         video::{SolidColorParams, SolidColorTrack},
     },
     futures_util::StreamExt,
-    libwebrtc::{stats::RtcStats, video_stream::native::NativeVideoStream},
+    libwebrtc::{prelude::BoxVideoFrame, stats::RtcStats, video_stream::native::NativeVideoStream},
     livekit::{
         options::{TrackPublishOptions, VideoCodec, VideoEncoding, VideoPreset},
         prelude::*,
@@ -262,4 +262,116 @@ impl std::fmt::Display for VideoTestParams {
             self.simulcast
         )
     }
+}
+
+#[cfg(feature = "__lk-e2e-test")]
+fn average_luma(frame: &BoxVideoFrame) -> f64 {
+    let i420 = frame.buffer.to_i420();
+    let (data_y, _, _) = i420.data();
+    data_y.iter().map(|&b| b as f64).sum::<f64>() / data_y.len() as f64
+}
+
+/// The SFU can stop forwarding a track that is still published, then reuse its transceiver for
+/// another participant. The first track must be reported as unsubscribed, or its holder keeps
+/// receiving frames that now belong to someone else.
+#[cfg(feature = "__lk-e2e-test")]
+#[test_log::test(tokio::test)]
+async fn track_removed_by_the_sfu_is_unsubscribed() -> Result<()> {
+    for single_peer_connection in [true, false] {
+        track_removed_by_the_sfu_is_unsubscribed_with(single_peer_connection).await?;
+    }
+    Ok(())
+}
+
+#[cfg(feature = "__lk-e2e-test")]
+async fn track_removed_by_the_sfu_is_unsubscribed_with(single_peer_connection: bool) -> Result<()> {
+    const ALICE_LUMA: u8 = 50;
+    const BOB_LUMA: u8 = 200;
+    const TIMEOUT: Duration = Duration::from_secs(15);
+
+    async fn next_subscribed(
+        events: &mut tokio::sync::mpsc::UnboundedReceiver<RoomEvent>,
+    ) -> Result<(RemoteParticipant, RemoteTrackPublication, RemoteVideoTrack)> {
+        timeout(TIMEOUT, async {
+            loop {
+                match events.recv().await.ok_or_else(|| anyhow!("room events closed"))? {
+                    RoomEvent::TrackSubscribed {
+                        track: RemoteTrack::Video(track),
+                        publication,
+                        participant,
+                    } => return Ok((participant, publication, track)),
+                    _ => continue,
+                }
+            }
+        })
+        .await?
+    }
+
+    let mut options = RoomOptions::default();
+    options.single_peer_connection = single_peer_connection;
+    let mut rooms = test_rooms_with_options((0..3).map(|_| options.clone().into())).await?;
+    let (bob_room, _bob_events) = rooms.pop().unwrap();
+    let (alice_room, _alice_events) = rooms.pop().unwrap();
+    let (sub_room, mut sub_events) = rooms.pop().unwrap();
+    let alice_identity = alice_room.local_participant().identity();
+    let bob_identity = bob_room.local_participant().identity();
+
+    let params = |luma| SolidColorParams { width: 640, height: 360, luma };
+    let mut alice = SolidColorTrack::new(Arc::new(alice_room), params(ALICE_LUMA));
+    alice.publish(VideoCodec::VP8, false).await?;
+    let (participant, alice_publication, alice_track) = next_subscribed(&mut sub_events).await?;
+    assert_eq!(participant.identity(), alice_identity);
+    let mut alice_stream = NativeVideoStream::new(alice_track.rtc_track());
+    let frame = timeout(TIMEOUT, alice_stream.next()).await?.expect("a frame from alice");
+    assert!((average_luma(&frame) - ALICE_LUMA as f64).abs() < 30.0);
+
+    let env = TestEnvironment::from_env_or_defaults();
+    let client = RoomClient::with_api_key(&env.server_url, &env.api_key, &env.api_secret);
+    let (room_name, sub_identity) = (sub_room.name(), sub_room.local_participant().identity());
+    let set_alice_subscribed = |subscribe| {
+        client.update_subscriptions(
+            &room_name,
+            sub_identity.as_str(),
+            vec![alice_publication.sid().to_string()],
+            subscribe,
+        )
+    };
+    set_alice_subscribed(false).await?;
+
+    let unsubscribed = timeout(Duration::from_secs(5), async {
+        loop {
+            match sub_events.recv().await {
+                Some(RoomEvent::TrackUnsubscribed { publication, participant, .. }) => {
+                    return (publication.sid(), participant.identity());
+                }
+                Some(_) => continue,
+                None => panic!("room events closed"),
+            }
+        }
+    })
+    .await
+    .expect("TrackUnsubscribed for the track the SFU removed");
+    drop(alice_stream);
+
+    let mut bob = SolidColorTrack::new(Arc::new(bob_room), params(BOB_LUMA));
+    bob.publish(VideoCodec::VP8, false).await?;
+    let (participant, bob_publication, bob_track) = next_subscribed(&mut sub_events).await?;
+    assert_eq!(participant.identity(), bob_identity);
+    let mut bob_stream = NativeVideoStream::new(bob_track.rtc_track());
+    let frame = timeout(TIMEOUT, bob_stream.next()).await?.expect("a frame from bob");
+    assert!((average_luma(&frame) - BOB_LUMA as f64).abs() < 30.0);
+
+    assert_eq!(unsubscribed, (alice_publication.sid(), alice_identity.clone()));
+    assert!(alice_publication.track().is_none());
+    assert!(bob_publication.track().is_some(), "the replacement stays subscribed");
+
+    set_alice_subscribed(true).await?;
+    let (participant, _, alice_track) = next_subscribed(&mut sub_events).await?;
+    assert_eq!(participant.identity(), alice_identity);
+    let mut alice_stream = NativeVideoStream::new(alice_track.rtc_track());
+    let frame = timeout(TIMEOUT, alice_stream.next()).await?.expect("a frame from alice again");
+    assert!((average_luma(&frame) - ALICE_LUMA as f64).abs() < 30.0);
+    let frame = timeout(TIMEOUT, bob_stream.next()).await?.expect("bob is unaffected");
+    assert!((average_luma(&frame) - BOB_LUMA as f64).abs() < 30.0);
+    Ok(())
 }

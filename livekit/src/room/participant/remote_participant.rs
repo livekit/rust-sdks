@@ -161,6 +161,7 @@ impl RemoteParticipant {
         &self,
         sid: TrackSid,
         media_track: MediaStreamTrack,
+        stream: MediaStream,
         transceiver: RtpTransceiver,
     ) {
         let wait_publication = {
@@ -184,6 +185,13 @@ impl RemoteParticipant {
         if let Ok(Some(remote_publication)) = timeout(ADD_TRACK_TIMEOUT, wait_publication).await {
             let closed = self.remote.closed.lock();
             if *closed {
+                return;
+            }
+            // The SFU may have removed the track, or given its transceiver to another one, while
+            // this waited for the publication.
+            let stream_id = stream.id();
+            if !transceiver.receiver().streams().iter().any(|s| s.id() == stream_id) {
+                log::debug!("track {} was removed before it was attached", sid);
                 return;
             }
             let track = match remote_publication.kind() {
@@ -247,6 +255,26 @@ impl RemoteParticipant {
                 );
             }
         }
+    }
+
+    /// Detaches a track the SFU removed from the transceiver `mid`. The publication stays, so the
+    /// track can be subscribed again.
+    ///
+    /// Unlike an unpublish this leaves the media track enabled: the transceiver, and with it the
+    /// native track, may already belong to the track that replaced this one.
+    pub(crate) fn remove_subscribed_media_track(&self, sid: &TrackSid, mid: &str) {
+        let closed = self.remote.closed.lock();
+        if *closed {
+            return;
+        }
+        let Some(publication) = self.get_track_publication(sid) else { return };
+        let Some(track) = publication.track() else { return };
+        // The same track may have been attached again on another transceiver.
+        let attached_mid = track.transceiver().and_then(|transceiver| transceiver.mid());
+        if attached_mid.is_some_and(|attached| attached != mid) {
+            return;
+        }
+        publication.set_track(None);
     }
 
     pub(crate) fn unpublish_track(&self, sid: &TrackSid) {
