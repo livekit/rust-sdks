@@ -26,6 +26,7 @@ use tokio::task::JoinHandle;
 use super::FfiDataBuffer;
 use crate::server::data_track as data_track_ffi;
 use crate::{
+    conversion::room::validate_simulcast_layers,
     proto,
     server::data_stream::{FfiByteStreamReader, FfiTextStreamReader},
     server::participant::FfiParticipant,
@@ -528,6 +529,8 @@ impl RoomInner {
 
                 let track = LocalTrack::try_from(ffi_track.track.clone())
                     .map_err(|_| FfiError::InvalidRequest("track is not a LocalTrack".into()))?;
+
+                validate_simulcast_layers(&publish.options.simulcast_layers)?;
 
                 let publication = inner
                     .room

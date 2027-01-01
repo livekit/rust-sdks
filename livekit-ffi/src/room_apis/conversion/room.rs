@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::{proto, server::room::FfiRoom};
+use crate::{proto, server::room::FfiRoom, FfiError, FfiResult};
 use livekit::{
     e2ee::{
         key_provider::{KeyProvider, KeyProviderOptions},
@@ -21,6 +21,7 @@ use livekit::{
     options::{
         AudioEncoding, DegradationPreference, FecProtection, FecProtectionLevel, FecProtectionMode,
         FrameMetadataFeatures, TrackPublishOptions, VideoEncoderBackend, VideoEncoding,
+        VideoPreset,
     },
     prelude::*,
     webrtc::{
@@ -377,7 +378,8 @@ impl From<proto::TrackPublishOptions> for TrackPublishOptions {
             red: opts.red.unwrap_or(default_publish_options.red),
             simulcast: opts.simulcast.unwrap_or(default_publish_options.simulcast),
             stream: opts.stream.unwrap_or(default_publish_options.stream),
-            simulcast_layers: default_publish_options.simulcast_layers,
+            simulcast_layers: simulcast_layers_from_proto(opts.simulcast_layers)
+                .or(default_publish_options.simulcast_layers),
             preconnect_buffer: opts
                 .preconnect_buffer
                 .unwrap_or(default_publish_options.preconnect_buffer),
@@ -399,6 +401,39 @@ impl From<proto::VideoEncoding> for VideoEncoding {
     }
 }
 
+impl From<proto::VideoPreset> for VideoPreset {
+    fn from(preset: proto::VideoPreset) -> Self {
+        Self { width: preset.width, height: preset.height, encoding: preset.encoding.into() }
+    }
+}
+
+/// Converts the simulcast layers of a publish request. An empty list means the caller did
+/// not choose any, so the SDK defaults apply.
+fn simulcast_layers_from_proto(layers: Vec<proto::VideoPreset>) -> Option<Vec<VideoPreset>> {
+    if layers.is_empty() {
+        return None;
+    }
+    Some(layers.into_iter().map(Into::into).collect())
+}
+
+/// Checks that every simulcast layer of a publish request has a non-zero width and height.
+///
+/// Protobuf accepts `0` for these fields, and a zero-sized layer has no valid scale against
+/// the track resolution.
+pub(crate) fn validate_simulcast_layers(layers: &[proto::VideoPreset]) -> FfiResult<()> {
+    let Some(index) = layers.iter().position(|layer| layer.width == 0 || layer.height == 0) else {
+        return Ok(());
+    };
+    let layer = &layers[index];
+    Err(FfiError::InvalidRequest(
+        format!(
+            "simulcast layer {index} is {}x{}, width and height must be non-zero",
+            layer.width, layer.height
+        )
+        .into(),
+    ))
+}
+
 impl From<proto::AudioEncoding> for AudioEncoding {
     fn from(opts: proto::AudioEncoding) -> Self {
         Self { max_bitrate: opts.max_bitrate }
@@ -415,8 +450,60 @@ mod tests {
         prelude::RoomOptions,
     };
 
-    use super::{frame_metadata_features_from_proto, video_encoder_from_proto};
-    use crate::proto;
+    use super::{
+        frame_metadata_features_from_proto, simulcast_layers_from_proto, validate_simulcast_layers,
+        video_encoder_from_proto,
+    };
+    use crate::{proto, FfiError};
+
+    #[test]
+    fn simulcast_layers_with_a_zero_dimension_are_rejected() {
+        let preset = |width, height| proto::VideoPreset {
+            width,
+            height,
+            encoding: proto::VideoEncoding { max_bitrate: 200_000, max_framerate: 30.0 },
+        };
+
+        assert!(validate_simulcast_layers(&[]).is_ok());
+        assert!(validate_simulcast_layers(&[preset(320, 180), preset(640, 360)]).is_ok());
+
+        for invalid in [preset(0, 180), preset(320, 0), preset(0, 0)] {
+            let result = validate_simulcast_layers(&[preset(320, 180), invalid]);
+            let Err(FfiError::InvalidRequest(reason)) = result else {
+                panic!("expected an invalid request error, got {result:?}");
+            };
+            assert!(reason.contains("simulcast layer 1"), "unexpected reason: {reason}");
+        }
+    }
+
+    #[test]
+    fn simulcast_layers_default_when_none_are_given() {
+        assert!(simulcast_layers_from_proto(Vec::new()).is_none());
+
+        let options = TrackPublishOptions::from(proto::TrackPublishOptions::default());
+        assert!(options.simulcast_layers.is_none());
+    }
+
+    #[test]
+    fn simulcast_layers_keep_their_order_and_limits() {
+        let preset = |width, height, max_bitrate| proto::VideoPreset {
+            width,
+            height,
+            encoding: proto::VideoEncoding { max_bitrate, max_framerate: 30.0 },
+        };
+        let options = TrackPublishOptions::from(proto::TrackPublishOptions {
+            simulcast_layers: vec![preset(320, 180, 200_000), preset(640, 360, 500_000)],
+            ..Default::default()
+        });
+
+        let layers = options.simulcast_layers.expect("layers are set");
+        let summary: Vec<_> = layers
+            .iter()
+            .map(|layer| (layer.width, layer.height, layer.encoding.max_bitrate))
+            .collect();
+        assert_eq!(summary, [(320, 180, 200_000), (640, 360, 500_000)]);
+        assert_eq!(layers[0].encoding.max_framerate, 30.0);
+    }
 
     #[test]
     fn frame_metadata_features_default_to_empty() {
