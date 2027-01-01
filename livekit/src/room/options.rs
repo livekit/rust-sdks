@@ -753,6 +753,14 @@ pub(crate) fn select_enabled_video_codec(
         .unwrap_or(requested)
 }
 
+/// Makes `options` publish `codec`, keeping the scalability mode only if `codec` uses one.
+pub(crate) fn replace_video_codec(options: &mut TrackPublishOptions, codec: VideoCodec) {
+    options.video_codec = codec;
+    if !codec.is_svc() {
+        options.scalability_mode = None;
+    }
+}
+
 pub fn video_layers_from_encodings(
     width: u32,
     height: u32,
@@ -911,10 +919,10 @@ mod tests {
 
     use super::{
         codec_source_backend, compute_video_encodings, disable_unsupported_svc_simulcast,
-        get_default_degradation_preference, is_svc_simulcast, select_enabled_video_codec,
-        select_video_codec, server_supports_svc_simulcast, spatial_layers_from_scalability_mode,
-        DegradationPreference, TrackPublishOptions, VideoCodec, VideoEncoderBackend, VideoEncoding,
-        VideoPreset,
+        get_default_degradation_preference, is_svc_simulcast, replace_video_codec,
+        select_enabled_video_codec, select_video_codec, server_supports_svc_simulcast,
+        spatial_layers_from_scalability_mode, DegradationPreference, TrackPublishOptions,
+        VideoCodec, VideoEncoderBackend, VideoEncoding, VideoPreset,
     };
     use crate::prelude::TrackSource;
     use livekit_protocol as proto;
@@ -941,6 +949,25 @@ mod tests {
         // A pre-encoded sender cannot transcode.
         let pre_encoded = VideoEncoderBackend::PreEncoded;
         assert_eq!(select(VideoCodec::VP8, pre_encoded, &h264_only), VideoCodec::VP8);
+    }
+
+    #[test]
+    fn replacing_the_codec_keeps_the_scalability_mode_only_for_svc_codecs() {
+        let replace = |codec| {
+            let mut options = svc_simulcast_options(VideoCodec::VP9, "L1T3");
+            replace_video_codec(&mut options, codec);
+            options
+        };
+
+        let av1 = replace(VideoCodec::AV1);
+        assert!(is_svc_simulcast(&av1));
+        let encodings = compute_video_encodings(1280, 720, &av1);
+        assert_eq!(encodings.len(), 3);
+        assert!(encodings.iter().all(|e| e.scalability_mode.as_deref() == Some("L1T3")));
+
+        for codec in [VideoCodec::VP8, VideoCodec::H264] {
+            assert_eq!(replace(codec).scalability_mode, None);
+        }
     }
 
     #[test]

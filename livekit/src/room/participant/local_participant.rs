@@ -240,9 +240,7 @@ fn use_enabled_video_codec(options: &mut TrackPublishOptions, enabled: &[proto::
             requested.as_str(),
             codec.as_str()
         );
-        options.video_codec = codec;
-        // It was chosen for the requested codec.
-        options.scalability_mode = None;
+        options::replace_video_codec(options, codec);
     }
 }
 
