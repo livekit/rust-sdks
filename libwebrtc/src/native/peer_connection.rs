@@ -651,9 +651,13 @@ impl sys_pcf::PeerConnectionObserver for PeerObserver {
 #[cfg(test)]
 mod tests {
     use crate::{
+        audio_source::{native::NativeAudioSource, AudioSourceOptions},
         peer_connection::{BitrateSettings, OfferOptions},
-        peer_connection_factory::{PeerConnectionFactory, RtcConfiguration},
-        RtcErrorType,
+        peer_connection_factory::{
+            native::PeerConnectionFactoryExt, PeerConnectionFactory, RtcConfiguration,
+        },
+        rtp_transceiver::{RtpTransceiverDirection, RtpTransceiverInit},
+        MediaType, RtcErrorType,
     };
 
     #[tokio::test]
@@ -702,5 +706,31 @@ mod tests {
         assert_eq!(convert(None), (-1, -1));
         assert_eq!(convert(Some(false)), (0, 0));
         assert_eq!(convert(Some(true)), (1, 1));
+    }
+
+    #[tokio::test]
+    async fn set_track_none_detaches_the_track() {
+        let factory = PeerConnectionFactory::default();
+        let pc = factory.create_peer_connection(RtcConfiguration::default()).unwrap();
+        let source = NativeAudioSource::new(AudioSourceOptions::default(), 48_000, 1, 100);
+        let track = factory.create_audio_track("mic", source);
+        let sender = pc.add_track(track.into(), &["stream"]).unwrap();
+
+        sender.set_track(None).expect("detaching the track should not crash");
+        assert!(sender.track().is_none());
+    }
+
+    #[test]
+    fn current_direction_is_none_before_negotiation() {
+        let factory = PeerConnectionFactory::default();
+        let pc = factory.create_peer_connection(RtcConfiguration::default()).unwrap();
+        let init = RtpTransceiverInit {
+            direction: RtpTransceiverDirection::SendRecv,
+            stream_ids: vec!["stream".into()],
+            send_encodings: vec![],
+        };
+        let transceiver = pc.add_transceiver_for_media(MediaType::Audio, init).unwrap();
+
+        assert_eq!(transceiver.current_direction(), None);
     }
 }

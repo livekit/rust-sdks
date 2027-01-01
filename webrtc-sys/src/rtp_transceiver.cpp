@@ -88,13 +88,19 @@ void RtpTransceiver::set_direction(RtpTransceiverDirection direction) const {
 }
 
 RtpTransceiverDirection RtpTransceiver::current_direction() const {
-  return static_cast<RtpTransceiverDirection>(
-      transceiver_->current_direction().value());
+  auto direction = transceiver_->current_direction();
+  if (!direction)
+    throw BridgeException(serialize_error(to_error(webrtc::RTCError(
+        webrtc::RTCErrorType::INVALID_STATE, "current direction is not set"))));
+  return static_cast<RtpTransceiverDirection>(*direction);
 }
 
 RtpTransceiverDirection RtpTransceiver::fired_direction() const {
-  return static_cast<RtpTransceiverDirection>(
-      transceiver_->fired_direction().value());
+  auto direction = transceiver_->fired_direction();
+  if (!direction)
+    throw BridgeException(serialize_error(to_error(webrtc::RTCError(
+        webrtc::RTCErrorType::INVALID_STATE, "fired direction is not set"))));
+  return static_cast<RtpTransceiverDirection>(*direction);
 }
 
 void RtpTransceiver::stop_standard() const {
