@@ -57,6 +57,9 @@ mod tests;
 #[cfg(test)]
 mod audio_filter_tests;
 
+#[cfg(test)]
+mod playout_tests;
+
 #[derive(Clone)]
 pub struct FfiConfig {
     pub callback_fn: Arc<dyn Fn(FfiEvent) + Send + Sync>,
