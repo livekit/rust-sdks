@@ -20,7 +20,7 @@ use std::sync::{
 
 use crate::id::ParticipantIdentity;
 
-pub use libwebrtc::native::frame_cryptor::KeyDerivationAlgorithm;
+pub use libwebrtc::native::frame_cryptor::{KeyDerivationAlgorithm, KeySize};
 
 pub const DEFAULT_RATCHET_SALT: &str = "LKFrameEncryptionKey";
 pub const DEFAULT_RATCHET_WINDOW_SIZE: i32 = 16;
@@ -28,6 +28,7 @@ pub const DEFAULT_FAILURE_TOLERANCE: i32 = -1; // no tolerance by default
 pub const DEFAULT_KEY_RING_SIZE: i32 = 16;
 pub const MAX_KEY_RING_SIZE: i32 = fc::MAX_KEY_RING_SIZE;
 pub const DEFAULT_KEY_DERIVATION_ALGORITHM: KeyDerivationAlgorithm = KeyDerivationAlgorithm::PBKDF2;
+pub const DEFAULT_KEY_SIZE: KeySize = KeySize::Bits128;
 
 #[derive(Clone)]
 pub struct KeyProviderOptions {
@@ -36,6 +37,9 @@ pub struct KeyProviderOptions {
     pub failure_tolerance: i32,
     pub key_ring_size: i32,
     pub key_derivation_algorithm: KeyDerivationAlgorithm,
+    /// The length of the AES key derived from the key material: 128 (default) or 256 bits.
+    /// Every participant of a room must use the same value.
+    pub key_size: KeySize,
 }
 
 impl Default for KeyProviderOptions {
@@ -46,6 +50,7 @@ impl Default for KeyProviderOptions {
             failure_tolerance: DEFAULT_FAILURE_TOLERANCE,
             key_ring_size: DEFAULT_KEY_RING_SIZE,
             key_derivation_algorithm: DEFAULT_KEY_DERIVATION_ALGORITHM,
+            key_size: DEFAULT_KEY_SIZE,
         }
     }
 }
@@ -67,6 +72,7 @@ impl KeyProvider {
                 failure_tolerance: options.failure_tolerance,
                 key_ring_size: options.key_ring_size,
                 key_derivation_algorithm: options.key_derivation_algorithm,
+                key_size: options.key_size,
             }),
             latest_key_index: Arc::new(AtomicI32::new(0)),
         }
@@ -80,6 +86,7 @@ impl KeyProvider {
             failure_tolerance: options.failure_tolerance,
             key_ring_size: options.key_ring_size,
             key_derivation_algorithm: options.key_derivation_algorithm,
+            key_size: options.key_size,
         });
         handle.set_shared_key(0, shared_key);
         Self { handle, latest_key_index: Arc::new(AtomicI32::new(0)) }
@@ -141,6 +148,7 @@ mod tests {
         let options = KeyProviderOptions::default();
         assert_eq!(options.key_ring_size, DEFAULT_KEY_RING_SIZE);
         assert_eq!(options.ratchet_window_size, DEFAULT_RATCHET_WINDOW_SIZE);
+        assert_eq!(options.key_size, KeySize::Bits128);
         assert_eq!(MAX_KEY_RING_SIZE, 256);
     }
 
@@ -166,5 +174,22 @@ mod tests {
         let key_provider =
             KeyProvider::new(KeyProviderOptions { key_ring_size: 300, ..Default::default() });
         assert_eq!(key_provider.key_ring_size(), 256);
+    }
+
+    #[test]
+    fn test_key_size_must_match() {
+        use libwebrtc::native::frame_cryptor::{DataPacketCryptor, EncryptionAlgorithm};
+
+        let cryptor = |key_size| {
+            let options = KeyProviderOptions { key_size, ..Default::default() };
+            let key_provider = KeyProvider::with_shared_key(options, b"password".to_vec());
+            DataPacketCryptor::new(EncryptionAlgorithm::AesGcm, key_provider.handle)
+        };
+        let aes128 = cryptor(KeySize::Bits128);
+        let aes256 = cryptor(KeySize::Bits256);
+
+        let sealed = aes256.encrypt("p", 0, b"payload").unwrap();
+        assert_eq!(aes256.decrypt("p", &sealed).unwrap(), b"payload");
+        assert!(aes128.decrypt("p", &sealed).is_err());
     }
 }

@@ -40,6 +40,19 @@ impl Into<sys_fc::ffi::KeyDerivationAlgorithm> for KeyDerivationAlgorithm {
     }
 }
 
+/// Length of the AES key that the frame cryptor derives from the key material.
+///
+/// Every participant of a room must use the same key size.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum KeySize {
+    /// A 128-bit AES key, the default.
+    #[default]
+    Bits128,
+    /// A 256-bit AES key.
+    Bits256,
+}
+
 #[derive(Debug, Clone)]
 pub struct KeyProviderOptions {
     pub shared_key: bool,
@@ -48,6 +61,9 @@ pub struct KeyProviderOptions {
     pub failure_tolerance: i32,
     pub key_ring_size: i32,
     pub key_derivation_algorithm: KeyDerivationAlgorithm,
+    /// The length of the derived AES key: 128 (default) or 256 bits. Every participant of a
+    /// room must use the same value.
+    pub key_size: KeySize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -325,6 +341,10 @@ impl From<KeyProviderOptions> for sys_fc::ffi::KeyProviderOptions {
             failure_tolerance: value.failure_tolerance,
             key_ring_size: value.key_ring_size,
             key_derivation_algorithm: value.key_derivation_algorithm.into(),
+            key_size: match value.key_size {
+                KeySize::Bits128 => 128,
+                KeySize::Bits256 => 256,
+            },
         }
     }
 }

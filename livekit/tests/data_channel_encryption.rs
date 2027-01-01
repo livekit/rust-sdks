@@ -18,7 +18,7 @@ use {
     anyhow::{Ok, Result},
     livekit::{
         e2ee::{
-            key_provider::{KeyProvider, KeyProviderOptions},
+            key_provider::{KeyProvider, KeyProviderOptions, KeySize},
             EncryptionType,
         },
         DataPacket, E2eeOptions, RoomEvent, RoomOptions,
@@ -32,18 +32,29 @@ mod common;
 #[cfg(feature = "__lk-e2e-test")]
 #[tokio::test]
 async fn test_data_channel_encryption() -> Result<()> {
+    data_channel_encryption(KeySize::Bits128).await
+}
+
+#[cfg(feature = "__lk-e2e-test")]
+#[tokio::test]
+async fn test_data_channel_encryption_aes256() -> Result<()> {
+    data_channel_encryption(KeySize::Bits256).await
+}
+
+#[cfg(feature = "__lk-e2e-test")]
+async fn data_channel_encryption(key_size: KeySize) -> Result<()> {
     const ITERATIONS: usize = 128;
     const PAYLOAD_SIZE: usize = 4096;
 
+    let options = KeyProviderOptions { key_size, ..Default::default() };
     let key_provider1 =
-        KeyProvider::with_shared_key(KeyProviderOptions::default(), "password".as_bytes().to_vec());
+        KeyProvider::with_shared_key(options.clone(), "password".as_bytes().to_vec());
 
     let mut options1 = RoomOptions::default();
     options1.encryption =
         Some(E2eeOptions { key_provider: key_provider1, encryption_type: EncryptionType::Gcm });
 
-    let key_provider2 =
-        KeyProvider::with_shared_key(KeyProviderOptions::default(), "password".as_bytes().to_vec());
+    let key_provider2 = KeyProvider::with_shared_key(options, "password".as_bytes().to_vec());
 
     let mut options2 = RoomOptions::default();
     options2.encryption =
