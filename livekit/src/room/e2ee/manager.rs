@@ -164,8 +164,12 @@ impl E2eeManager {
         publication: LocalTrackPublication,
         participant: LocalParticipant,
     ) {
+        // Unpublishing the track clears its transceiver, and can happen at any time.
+        let Some(transceiver) = track.transceiver() else {
+            return;
+        };
         let identity = participant.identity();
-        let sender = track.transceiver().unwrap().sender();
+        let sender = transceiver.sender();
 
         let packet_trailer_handler = if let LocalTrack::Video(video_track) = &track {
             let handler = video_track.packet_trailer_handler();
@@ -198,7 +202,13 @@ impl E2eeManager {
         self.setup_cryptor(&frame_cryptor);
 
         let mut inner = self.inner.lock();
-        inner.frame_cryptors.insert((identity, publication.sid()), frame_cryptor.clone());
+        // An unpublish takes the publication off the participant before it takes this lock to
+        // remove the cryptor. If the publication is gone, nothing would remove the cryptor. The
+        // track can't tell: it may have been published again.
+        let sid = publication.sid();
+        if participant.get_track_publication(&sid).is_some() {
+            inner.frame_cryptors.insert((identity, sid), frame_cryptor);
+        }
     }
 
     fn setup_cryptor(&self, frame_cryptor: &FrameCryptor) {

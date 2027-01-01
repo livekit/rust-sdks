@@ -348,10 +348,42 @@ impl From<EncryptedPacket> for sys_fc::ffi::EncryptedPacket {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        audio_source::{native::NativeAudioSource, AudioSourceOptions},
+        peer_connection_factory::{native::PeerConnectionFactoryExt, RtcConfiguration},
+    };
 
     #[test]
     fn test_key_ring_constants() {
         assert_eq!(DEFAULT_KEY_RING_SIZE, 16);
         assert_eq!(MAX_KEY_RING_SIZE, 256);
+    }
+
+    #[tokio::test]
+    async fn sender_cryptor_can_be_created_after_the_track_is_removed() {
+        let factory = PeerConnectionFactory::default();
+        let pc = factory.create_peer_connection(RtcConfiguration::default()).unwrap();
+        let source = NativeAudioSource::new(AudioSourceOptions::default(), 48_000, 1, 100);
+        let track = factory.create_audio_track("mic", source);
+        let sender = pc.add_track(track.into(), &["stream"]).unwrap();
+        pc.remove_track(sender.clone()).unwrap();
+        assert!(sender.track().is_none());
+
+        let key_provider = KeyProvider::new(KeyProviderOptions {
+            shared_key: true,
+            ratchet_window_size: 16,
+            ratchet_salt: b"salt".to_vec(),
+            failure_tolerance: -1,
+            key_ring_size: DEFAULT_KEY_RING_SIZE,
+            key_derivation_algorithm: KeyDerivationAlgorithm::PBKDF2,
+        });
+        let cryptor = FrameCryptor::new_for_rtp_sender(
+            &factory,
+            "participant".to_owned(),
+            EncryptionAlgorithm::AesGcm,
+            key_provider,
+            sender,
+        );
+        assert!(!cryptor.enabled());
     }
 }
