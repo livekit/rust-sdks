@@ -525,6 +525,12 @@ impl RtcEngine {
         Ok(Some(version).filter(|version| !version.is_empty()))
     }
 
+    /// Codecs the server lets this participant publish, from the join response.
+    pub(crate) async fn enabled_publish_codecs(&self) -> EngineResult<Vec<proto::Codec>> {
+        let (handle, _r_lock) = self.inner.wait_reconnection().await?;
+        Ok(handle.session.signal_client().join_response().enabled_publish_codecs)
+    }
+
     pub fn publisher_negotiation_needed(&self) {
         let inner = self.inner.clone();
         tokio::spawn(async move {
