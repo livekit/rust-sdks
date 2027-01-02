@@ -47,6 +47,10 @@
 #include "webrtc-sys/src/peer_connection.rs.h"
 #include "webrtc-sys/src/peer_connection_factory.rs.h"
 
+#if defined(WEBRTC_IOS)
+#include "sdk/objc/native/api/network_monitor_factory.h"
+#endif
+
 namespace livekit_ffi {
 namespace {
 
@@ -178,6 +182,14 @@ PeerConnectionFactory::PeerConnectionFactory(
   dependencies.socket_factory = rtc_runtime_->network_thread()->socketserver();
   dependencies.event_log_factory = std::make_unique<webrtc::RtcEventLogFactory>();
   dependencies.env = env_;
+
+#if defined(WEBRTC_IOS)
+  // Without a network monitor, ICE gathers candidates on every interface that
+  // is up, including system tunnels and link-local interfaces that are not part
+  // of the current network path. The monitor limits ICE to the interfaces that
+  // iOS lists in that path.
+  dependencies.network_monitor_factory = webrtc::CreateNetworkMonitorFactory();
+#endif
 
   if (zero_playout_delay) {
     RTC_LOG(LS_INFO) << "WebRTC zero playout delay enabled with field trial: "
