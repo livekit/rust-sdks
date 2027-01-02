@@ -1960,7 +1960,10 @@ impl SessionInner {
                     detail: DataChannelEventDetail::BufferedAmountChange(sent),
                 };
                 if let Err(err) = self.dc_emitter.send(ev) {
-                    log::error!("failed to send dc_event buffer_amount_change: {:?}", err);
+                    // Closing the peer connections can report this after the data channel task has stopped.
+                    if !self.closed.load(Ordering::Acquire) {
+                        log::error!("failed to send dc_event buffer_amount_change: {:?}", err);
+                    }
                 }
             }
         }
