@@ -1539,7 +1539,7 @@ impl RoomSession {
 
     /// Synthesize the disconnection of every known remote participant missing
     /// from `present`, for syncs where the server's participant list is
-    /// authoritative (post-resume reconcile, room move): a participant who
+    /// authoritative (post-resume reconcile, full reconnect, room move): a participant who
     /// left while our signal link was down never got its DISCONNECTED update
     /// delivered to us, and would otherwise stay in the room forever.
     fn reconcile_absent_participants(
@@ -2166,6 +2166,11 @@ impl RoomSession {
     ) {
         self.local_participant.update_info(join_response.participant.unwrap()); // The sid may have changed
 
+        // `handle_restarting` only runs before the first attempt. Participants added by an attempt
+        // that then failed may have left before this one.
+        self.reconcile_absent_participants(
+            join_response.other_participants.iter().map(|pi| pi.identity.clone().into()),
+        );
         self.handle_participant_update(join_response.other_participants);
         self.handle_room_update(join_response.room.unwrap());
 
