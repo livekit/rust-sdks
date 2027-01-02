@@ -16,12 +16,16 @@
 
 #pragma once
 
+#include <memory>
+
+#include "api/audio/neural_residual_echo_estimator.h"
 #include "api/environment/environment_factory.h"
 #include "api/peer_connection_interface.h"
 #include "api/scoped_refptr.h"
 #include "api/task_queue/task_queue_factory.h"
 #include "livekit/adm_proxy.h"
 #include "livekit/audio_device_controller.h"
+#include "livekit/neural_residual_echo_model.h"
 #include "media_stream.h"
 #include "rtp_parameters.h"
 #include "rust/cxx.h"
@@ -51,6 +55,13 @@ class PeerConnectionFactory {
   PeerConnectionFactory(std::shared_ptr<RtcRuntime> rtc_runtime,
                         bool zero_playout_delay,
                         bool enable_warp);
+  // `neural_residual_echo_estimator` may be null. When set, the echo canceller
+  // of the factory's audio processing module uses it.
+  PeerConnectionFactory(std::shared_ptr<RtcRuntime> rtc_runtime,
+                        bool zero_playout_delay,
+                        bool enable_warp,
+                        std::unique_ptr<webrtc::NeuralResidualEchoEstimator>
+                            neural_residual_echo_estimator);
   ~PeerConnectionFactory();
 
   std::shared_ptr<PeerConnection> create_peer_connection(
@@ -104,4 +115,10 @@ create_peer_connection_factory_with_zero_playout_delay();
 std::shared_ptr<PeerConnectionFactory>
 create_peer_connection_factory_with_options(bool zero_playout_delay,
                                             bool enable_warp);
+// Throws if an estimator can't be created from `model`.
+std::shared_ptr<PeerConnectionFactory>
+create_peer_connection_factory_with_neural_residual_echo_model(
+    bool zero_playout_delay,
+    bool enable_warp,
+    const NeuralResidualEchoModel& model);
 }  // namespace livekit_ffi

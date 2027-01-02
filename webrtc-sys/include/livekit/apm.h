@@ -23,6 +23,7 @@
 #include "api/video_codecs/video_encoder_factory.h"
 #include "modules/audio_processing/aec3/echo_canceller3.h"
 #include "modules/audio_processing/audio_buffer.h"
+#include "livekit/neural_residual_echo_model.h"
 
 namespace livekit_ffi {
 
@@ -45,7 +46,10 @@ struct AudioProcessingConfig {
 
 class AudioProcessingModule {
  public:
-  AudioProcessingModule(const AudioProcessingConfig& config);
+  AudioProcessingModule(
+      const AudioProcessingConfig& config,
+      std::unique_ptr<webrtc::NeuralResidualEchoEstimator>
+          neural_residual_echo_estimator = nullptr);
 
   int process_stream(const int16_t* src,
                      size_t src_len,
@@ -72,5 +76,15 @@ std::unique_ptr<AudioProcessingModule> create_apm(
     bool gain_controller_enabled,
     bool high_pass_filter_enabled,
     bool noise_suppression_enabled);
+
+// Same as create_apm, with an echo canceller that runs `model` to estimate
+// residual echo. Throws if an estimator can't be created from the model.
+std::unique_ptr<AudioProcessingModule>
+create_apm_with_neural_residual_echo_model(
+    bool echo_canceller_enabled,
+    bool gain_controller_enabled,
+    bool high_pass_filter_enabled,
+    bool noise_suppression_enabled,
+    const NeuralResidualEchoModel& model);
 
 }  // namespace livekit_ffi

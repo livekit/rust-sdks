@@ -151,6 +151,20 @@ pub fn webrtc_defines() -> Vec<(String, Option<String>)> {
     vec
 }
 
+/// Whether the boolean GN arg `name` is set to true in the `args.gn` that
+/// libwebrtc was built with. Returns false when the file is missing.
+pub fn gn_arg_enabled(name: &str) -> bool {
+    let Ok(args) = fs::read_to_string(webrtc_dir().join("args.gn")) else {
+        return false;
+    };
+    args.lines().any(|line| {
+        let Some((key, value)) = line.split_once('=') else {
+            return false;
+        };
+        key.trim() == name && value.trim() == "true"
+    })
+}
+
 pub fn configure_jni_symbols() -> Result<()> {
     download_webrtc().context("Failed to download WebRTC binaries for JNI configuration")?;
 

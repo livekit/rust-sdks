@@ -54,6 +54,7 @@ fn main() {
         "src/android.rs",
         "src/prohibit_libsrtp_initialization.rs",
         "src/apm.rs",
+        "src/neural_residual_echo_model.rs",
         "src/audio_mixer.rs",
         "src/packet_trailer.rs",
     ];
@@ -95,6 +96,7 @@ fn main() {
         "src/global_task_queue.cpp",
         "src/prohibit_libsrtp_initialization.cpp",
         "src/apm.cpp",
+        "src/neural_residual_echo_model.cpp",
         "src/audio_mixer.cpp",
         "src/av1_bitstream.cpp",
         "src/packet_trailer.cpp",
@@ -130,6 +132,13 @@ fn main() {
     for (key, value) in webrtc_sys_build::webrtc_defines() {
         let value = value.as_deref();
         builder.define(key.as_str(), value);
+    }
+
+    // Older libwebrtc builds lack the neural residual echo estimator, so its
+    // binding only calls into libwebrtc when the build says it is there.
+    println!("cargo:rerun-if-changed={}", webrtc_dir.join("args.gn").display());
+    if webrtc_sys_build::gn_arg_enabled("rtc_use_neural_residual_echo_estimator") {
+        builder.define("LK_NEURAL_RESIDUAL_ECHO_ESTIMATOR", None);
     }
 
     // Link webrtc library

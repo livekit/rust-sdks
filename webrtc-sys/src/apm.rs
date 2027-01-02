@@ -20,6 +20,8 @@ pub mod ffi {
         include!("livekit/apm.h");
 
         type AudioProcessingModule;
+        type NeuralResidualEchoModel =
+            crate::neural_residual_echo_model::ffi::NeuralResidualEchoModel;
 
         unsafe fn process_stream(
             self: Pin<&mut AudioProcessingModule>,
@@ -49,6 +51,14 @@ pub mod ffi {
             high_pass_filter_enabled: bool,
             noise_suppression_enabled: bool,
         ) -> UniquePtr<AudioProcessingModule>;
+
+        fn create_apm_with_neural_residual_echo_model(
+            echo_canceller_enabled: bool,
+            gain_controller_enabled: bool,
+            high_pass_filter_enabled: bool,
+            noise_suppression_enabled: bool,
+            model: &NeuralResidualEchoModel,
+        ) -> Result<UniquePtr<AudioProcessingModule>>;
     }
 }
 
