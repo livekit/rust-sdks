@@ -28,7 +28,9 @@ use std::{mem::size_of, slice};
 
 use crate::{proto, server::requests::handle_request, FfiHandleId, FFI_SERVER};
 
-fn request(message: impl Into<proto::ffi_request::Message>) -> proto::ffi_response::Message {
+pub(crate) fn request(
+    message: impl Into<proto::ffi_request::Message>,
+) -> proto::ffi_response::Message {
     let response = handle_request(&FFI_SERVER, proto::FfiRequest { message: Some(message.into()) })
         .expect("request failed");
     response.message.expect("response carried no message")
