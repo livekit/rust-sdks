@@ -486,19 +486,22 @@ bool EncodeFrame(VaapiH264EncoderWrapper& encoder,
                  bool force_idr,
                  bool* encode_result = nullptr) {
   static int frame_index = 0;
-  static std::vector<uint8_t> y(kWidth * kHeight);
-  static std::vector<uint8_t> u(kWidth * kHeight / 4, 128);
-  static std::vector<uint8_t> v(kWidth * kHeight / 4, 128);
+  constexpr int stride_y = kWidth + 8, stride_u = kWidth / 2 + 4,
+                stride_v = kWidth / 2 + 12;
+  static std::vector<uint8_t> y(stride_y * kHeight);
+  static std::vector<uint8_t> u(stride_u * (kHeight / 2), 128);
+  static std::vector<uint8_t> v(stride_v * (kHeight / 2), 128);
   // A moving gradient, so that consecutive frames differ.
   for (int row = 0; row < kHeight; ++row) {
     for (int col = 0; col < kWidth; ++col) {
-      y[row * kWidth + col] = static_cast<uint8_t>(row + col + frame_index);
+      y[row * stride_y + col] = static_cast<uint8_t>(row + col + frame_index);
     }
   }
   ++frame_index;
   std::vector<uint8_t> output;
-  const bool result = encoder.Encode(VA_FOURCC_I420, y.data(), u.data(),
-                                     v.data(), force_idr, output);
+  const bool result = encoder.Encode(VA_FOURCC_I420, {y.data(), stride_y},
+                                     {u.data(), stride_u}, {v.data(), stride_v},
+                                     force_idr, output);
   if (encode_result) {
     *encode_result = result;
   }

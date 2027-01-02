@@ -61,9 +61,9 @@ static int upload_surface_yuv(VADisplay va_dpy,
                               int src_fourcc,
                               int src_width,
                               int src_height,
-                              uint8_t* src_Y,
-                              uint8_t* src_U,
-                              uint8_t* src_V) {
+                              livekit_ffi::YuvPlane src_Y,
+                              livekit_ffi::YuvPlane src_U,
+                              livekit_ffi::YuvPlane src_V) {
   VAImage surface_image;
   uint8_t *surface_p = NULL, *Y_start = NULL, *U_start = NULL;
   int Y_pitch = 0, U_pitch = 0, row;
@@ -109,21 +109,21 @@ static int upload_surface_yuv(VADisplay va_dpy,
   /* copy Y plane */
   for (row = 0; row < src_height; row++) {
     uint8_t* Y_row = Y_start + row * Y_pitch;
-    memcpy(Y_row, src_Y + row * src_width, src_width);
+    memcpy(Y_row, src_Y.row(row), src_width);
   }
   for (row = 0; row < src_height / 2; row++) {
     uint8_t* U_row = U_start + row * U_pitch;
-    uint8_t *u_ptr = NULL, *v_ptr = NULL;
+    const uint8_t *u_ptr = NULL, *v_ptr = NULL;
     int j;
     if (src_fourcc == VA_FOURCC_NV12) {
-      memcpy(U_row, src_U + row * src_width, src_width);
+      memcpy(U_row, src_U.row(row), src_width);
       break;
     } else if (src_fourcc == VA_FOURCC_I420) {
-      u_ptr = src_U + row * (src_width / 2);
-      v_ptr = src_V + row * (src_width / 2);
+      u_ptr = src_U.row(row);
+      v_ptr = src_V.row(row);
     } else if (src_fourcc == VA_FOURCC_YV12) {
-      v_ptr = src_U + row * (src_width / 2);
-      u_ptr = src_V + row * (src_width / 2);
+      v_ptr = src_U.row(row);
+      u_ptr = src_V.row(row);
     }
     if ((src_fourcc == VA_FOURCC_I420) || (src_fourcc == VA_FOURCC_YV12)) {
       for (j = 0; j < src_width / 2; j++) {
@@ -1824,9 +1824,9 @@ bool VaapiH264EncoderWrapper::Initialize(int width,
 }
 
 bool VaapiH264EncoderWrapper::Encode(int fourcc,
-                                     const uint8_t* y,
-                                     const uint8_t* u,
-                                     const uint8_t* v,
+                                     YuvPlane y,
+                                     YuvPlane u,
+                                     YuvPlane v,
                                      bool forceIDR,
                                      std::vector<uint8_t>& encoded) {
   if (forceIDR) {
@@ -1840,7 +1840,7 @@ bool VaapiH264EncoderWrapper::Encode(int fourcc,
       context_->src_surface[context_->current_frame_encoding % SURFACE_NUM];
   int retv = upload_surface_yuv(
       context_->va_dpy, surface, fourcc, context_->config.frame_width,
-      context_->config.frame_height, (uint8_t*)y, (uint8_t*)u, (uint8_t*)v);
+      context_->config.frame_height, y, u, v);
 
   if (retv != 0) {
     RTC_LOG(LS_ERROR) << "Failed to upload surface";

@@ -87,6 +87,13 @@ typedef struct {
 
 namespace livekit_ffi {
 
+// A borrowed input plane; rows may include trailing padding.
+struct YuvPlane {
+  const uint8_t* data;
+  int stride;
+  const uint8_t* row(int index) const { return data + index * stride; }
+};
+
 class VaapiH264EncoderWrapper {
  public:
   VaapiH264EncoderWrapper();
@@ -105,9 +112,9 @@ class VaapiH264EncoderWrapper {
 
   // Encode a frame and return the encoded data.
   bool Encode(int fourcc,
-              const uint8_t* y,
-              const uint8_t* u,
-              const uint8_t* v,
+              YuvPlane y,
+              YuvPlane u,
+              YuvPlane v,
               bool forceIDR,
               std::vector<uint8_t>& output);
 
