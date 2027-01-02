@@ -73,6 +73,10 @@ async fn assert_recovers(
     scenario: SimulateScenario,
 ) -> Result<()> {
     assert_eq!(room.connection_state(), ConnectionState::Connected);
+    assert!(
+        room.server_info().is_some(),
+        "connected room should report server info before reconnect"
+    );
 
     // Kick off the reconnection. These scenarios return promptly (they close the
     // local signal channel or ask the server to issue a Leave); recovery then
@@ -110,6 +114,8 @@ async fn assert_recovers(
         ConnectionState::Connected,
         "room should be Connected after recovery"
     );
+    let server_info = room.server_info().expect("room should report server info after recovery");
+    assert!(!server_info.node_id.is_empty(), "server info should carry node_id after recovery");
     Ok(())
 }
 
