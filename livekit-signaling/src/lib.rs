@@ -42,6 +42,7 @@ use tokio_util::sync::CancellationToken;
 use crate::signal_stream::SignalStream;
 use livekit_net::HttpClientExt;
 
+mod platform;
 mod region_url_provider;
 mod signal_stream;
 
@@ -50,6 +51,7 @@ mod signal_stream;
 #[cfg(test)]
 mod test_transport;
 
+pub use platform::{platform_info, PlatformInfo};
 pub use region_url_provider::RegionUrlProvider;
 
 pub type SignalEmitter = mpsc::UnboundedSender<SignalEvent>;
@@ -1299,8 +1301,11 @@ fn get_livekit_url(
         }
     }
 
-    let os_info = os_info::get();
-    let device_model = device_info::device_info().map(|info| info.model).unwrap_or_default();
+    let platform = platform_info();
+    let os = platform.os;
+    // the strings sent before platform_info() existed: os_info's "Unknown" and an empty model
+    let os_version = platform.os_version.unwrap_or_else(|| os_info::Version::Unknown.to_string());
+    let device_model = platform.device_model.unwrap_or_default();
 
     if use_v1_path {
         // For v1 path (single PC mode): only join_request param
@@ -1308,9 +1313,9 @@ fn get_livekit_url(
         let join_request_param = create_join_request_param(
             options,
             resume,
-            os_info.os_type().to_string(),
-            os_info.version().to_string(),
-            device_model.to_string(),
+            os,
+            os_version,
+            device_model,
             initial_publish,
         );
         lk_url.query_pairs_mut().append_pair("join_request", &join_request_param);
@@ -1319,9 +1324,9 @@ fn get_livekit_url(
         lk_url
             .query_pairs_mut()
             .append_pair("sdk", options.sdk_options.sdk.as_str())
-            .append_pair("os", os_info.os_type().to_string().as_str())
-            .append_pair("os_version", os_info.version().to_string().as_str())
-            .append_pair("device_model", device_model.to_string().as_str())
+            .append_pair("os", &os)
+            .append_pair("os_version", &os_version)
+            .append_pair("device_model", &device_model)
             .append_pair("protocol", options.protocol_version.to_string().as_str())
             .append_pair("client_protocol", options.client_protocol.to_string().as_str())
             .append_pair("auto_subscribe", if options.auto_subscribe { "1" } else { "0" })

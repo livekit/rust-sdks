@@ -42,6 +42,9 @@ pub mod signaling;
 /// Client telemetry core from [`livekit-telemetry`].
 pub mod telemetry;
 
+/// The OS and device details sent when connecting, from [`livekit-signaling`].
+pub mod platform_info;
+
 /// Forward log messages from Rust.
 pub mod log_forward;
 

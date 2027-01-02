@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use crate::{DeviceInfo, DeviceInfoError, DeviceType};
+use android_system_properties::AndroidSystemProperties;
 use jni::objects::{GlobalRef, JObject, JValue};
 use jni::JavaVM;
 use std::sync::OnceLock;
@@ -38,7 +39,9 @@ pub fn init(vm: &JavaVM, context: JObject) {
 }
 
 pub fn device_info() -> Result<DeviceInfo, DeviceInfoError> {
-    let vm = ANDROID_VM.get().ok_or(DeviceInfoError::NotInitialized)?;
+    let Some(vm) = ANDROID_VM.get() else {
+        return device_info_from_properties();
+    };
 
     let mut env = vm.attach_current_thread().map_err(|e| DeviceInfoError::Jni(e.to_string()))?;
 
@@ -51,6 +54,21 @@ pub fn device_info() -> Result<DeviceInfo, DeviceInfoError> {
     let device_type = detect_device_type(&manufacturer);
 
     Ok(DeviceInfo { model, name, device_type })
+}
+
+/// Reads the system properties that `Build.MODEL` and `Build.MANUFACTURER` come from, for a
+/// library loaded without `JNI_OnLoad` (for example through `dlopen` from Dart), where no
+/// JavaVM was passed to [`init_vm`] or [`init`]. The name falls back to the model, as it does
+/// without a `Context`.
+fn device_info_from_properties() -> Result<DeviceInfo, DeviceInfoError> {
+    let properties = AndroidSystemProperties::new();
+    let model = properties
+        .get("ro.product.model")
+        .filter(|model| !model.is_empty())
+        .ok_or(DeviceInfoError::NotInitialized)?;
+    let manufacturer = properties.get("ro.product.manufacturer").unwrap_or_default();
+
+    Ok(DeviceInfo { name: model.clone(), device_type: detect_device_type(&manufacturer), model })
 }
 
 fn get_build_field(env: &mut jni::JNIEnv, field: &str) -> Result<String, DeviceInfoError> {
