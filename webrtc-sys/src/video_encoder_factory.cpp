@@ -386,13 +386,22 @@ std::vector<webrtc::SdpVideoFormat>
 VideoEncoderFactory::InternalFactory::GetSupportedFormats() const {
   std::vector<webrtc::SdpVideoFormat> formats = Factory().GetSupportedFormats();
 
+  // A hardware backend (VideoToolbox, Android MediaCodec, ...) can support a
+  // codec the software `Factory()` above already does -- H264 on a machine
+  // with both a software and a hardware encoder is the common case -- which
+  // gave webrtc_video_engine two identical entries for the same codec and a
+  // "Factory produced duplicate codecs, ignoring" warning for each. The
+  // capability was never wrong, just listed twice; IsCodecInList is the same
+  // equivalence this class already relies on elsewhere for matching a format
+  // back to the factory that offers it.
   for (const auto& backend_factory : factories_) {
     if (backend_factory.backend == VideoEncoderBackend::PreEncoded) {
       continue;
     }
-    auto supported_formats = backend_factory.factory->GetSupportedFormats();
-    formats.insert(formats.end(), supported_formats.begin(),
-                   supported_formats.end());
+    for (const auto& format : backend_factory.factory->GetSupportedFormats()) {
+      if (!format.IsCodecInList(formats))
+        formats.push_back(format);
+    }
   }
 
   // Pre-encoded publishing forwards access units the application already

@@ -425,4 +425,108 @@ mod tests {
     fn severity_none_is_dropped() {
         assert_eq!(log_level(LoggingSeverity::None), None);
     }
+
+    /// `VideoDecoderFactory::GetSupportedFormats` used to append VP8, VP9 and (when
+    /// available) H264 unconditionally, after already collecting whatever the platform
+    /// factory supports. On a platform whose factory already lists one of those --
+    /// `RTCDefaultVideoDecoderFactory` on macOS bundles VP8 and VP9 alongside hardware
+    /// H264/HEVC -- the codec was listed twice, and `webrtc_video_engine.cc` logged
+    /// "Factory produced duplicate codecs, ignoring" once it noticed. The capability was
+    /// never wrong, only doubled, which is why calls still worked while the log filled
+    /// with noise.
+    ///
+    /// Needs its own process: it installs the only logger this test binary may have, so
+    /// it cannot share one with `libwebrtc_warnings_and_errors_map_to_visible_levels`'s
+    /// sibling tests or anything else that might call `env_logger::try_init`.
+    #[test]
+    fn video_decoder_factory_advertises_no_duplicate_codecs() {
+        let name = "imp::peer_connection_factory::tests::\
+                     child_checks_the_decoder_factory_for_duplicates";
+        let Some((passed, output)) = in_child(name) else {
+            panic!("the child did not finish within 20s");
+        };
+        assert!(passed, "{output}");
+    }
+
+    #[test]
+    #[ignore = "run alone in a child process by video_decoder_factory_advertises_no_duplicate_codecs"]
+    fn child_checks_the_decoder_factory_for_duplicates() {
+        struct Capturing(Mutex<Vec<String>>);
+        impl log::Log for Capturing {
+            fn enabled(&self, _: &log::Metadata) -> bool {
+                true
+            }
+            fn log(&self, record: &log::Record) {
+                if record.target() == "libwebrtc" {
+                    self.0.lock().unwrap().push(record.args().to_string());
+                }
+            }
+            fn flush(&self) {}
+        }
+        let logger: &'static Capturing = Box::leak(Box::new(Capturing(Mutex::new(Vec::new()))));
+        log::set_logger(logger).expect("the only logger this process installs");
+        log::set_max_level(log::LevelFilter::Warn);
+
+        // `ensure_log_sink` only registers the C++ side; messages reach whatever logger
+        // is installed when they are actually emitted, which construction triggers by
+        // building the media engine's codec list.
+        let factory = PeerConnectionFactory::default();
+        // Capabilities are requested at least once in practice (offer/answer creation),
+        // so ask directly rather than relying on construction alone being eager about it.
+        let _ = factory.get_rtp_receiver_capabilities(crate::MediaType::Video);
+
+        // Capability introspection alone did not exercise whatever codepath the customer's
+        // real repro (an actual call with real SDP negotiation) hits, so build a real offer:
+        // a video transceiver plus CreateOffer is what actually walks the codec list this
+        // bug is about.
+        let config = crate::peer_connection_factory::RtcConfiguration::default();
+        let pc = factory.create_peer_connection(config).expect("peer connection");
+        let _ = pc.add_transceiver_for_media(
+            crate::MediaType::Video,
+            crate::rtp_transceiver::RtpTransceiverInit {
+                direction: crate::rtp_transceiver::RtpTransceiverDirection::RecvOnly,
+                stream_ids: Vec::new(),
+                send_encodings: Vec::new(),
+            },
+        );
+        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        let _ = rt.block_on(pc.create_offer(Default::default()));
+
+        let lines = logger.0.lock().unwrap();
+        let duplicates: Vec<_> =
+            lines.iter().filter(|line| line.contains("duplicate codecs")).collect();
+        assert!(duplicates.is_empty(), "duplicate codec warnings: {duplicates:?}");
+        println!("CHILD ok");
+    }
+
+    /// Run the ignored test `name` alone in a child process: `None` when it did not end
+    /// within 20 s (it is killed then), else whether it passed, with its output.
+    fn in_child(name: &str) -> Option<(bool, String)> {
+        use std::io::Read;
+        let mut child = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args(["--exact", name, "--ignored", "--nocapture", "--test-threads=1"])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("child");
+        let mut stdout = child.stdout.take().expect("stdout");
+        let mut stderr = child.stderr.take().expect("stderr");
+        let (read, output) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let mut text = String::new();
+            let _ = stdout.read_to_string(&mut text);
+            let mut err = String::new();
+            let _ = stderr.read_to_string(&mut err);
+            text.push_str(&err);
+            let _ = read.send(text.clone());
+            text
+        });
+        let ended = output.recv_timeout(std::time::Duration::from_secs(20)).is_ok();
+        if !ended {
+            let _ = child.kill();
+        }
+        let status = child.wait().expect("child status");
+        let text = reader.join().expect("reader");
+        ended.then_some((status.success(), text))
+    }
 }
