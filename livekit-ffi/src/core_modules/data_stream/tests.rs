@@ -27,11 +27,11 @@ use tokio::sync::{mpsc, oneshot};
 
 use super::common::{
     ClientCapability, DataStreamError, EncryptionType, PacketDeliveryError, StreamByteOptions,
-    StreamProgress, StreamTextOptions, TextStreamInfo,
+    StreamHandlerError, StreamProgress, StreamTextOptions, TextStreamInfo,
 };
 use super::incoming::{
-    ByteStreamReader, IncomingDataStreamManager, IncomingDataStreamManagerDelegate,
-    TextStreamReader,
+    ByteStreamReader, IncomingDataStreamHandler, IncomingDataStreamManager,
+    IncomingDataStreamManagerDelegate, IncomingStreamAck, TextStreamReader,
 };
 use super::outgoing::{
     OutgoingDataStreamManager, OutgoingDataStreamManagerDelegate,
@@ -1137,5 +1137,220 @@ fn polled_acks_are_released_across_repeated_sends() {
         drop(manager);
         drop(queue);
         assert_forwarding_task_finished(sink_alive).await;
+    });
+}
+
+// MARK: - Ordered handling (`IncomingDataStreamManager::with_handler`)
+
+/// Handles each text stream as a host that wants wire order does: reads it to the end, waits for
+/// the time its payload names, reports the payload, then completes the acknowledgment. Fails the
+/// call for a stream whose id starts with "fail", and never releases that acknowledgment.
+struct AckingHandler(mpsc::UnboundedSender<String>);
+
+impl IncomingDataStreamHandler for AckingHandler {
+    fn handle_byte_stream(
+        &self,
+        _reader: Arc<ByteStreamReader>,
+        _identity: String,
+        _ack: Arc<IncomingStreamAck>,
+    ) -> Result<(), StreamHandlerError> {
+        Ok(())
+    }
+
+    fn handle_text_stream(
+        &self,
+        reader: Arc<TextStreamReader>,
+        _identity: String,
+        ack: Arc<IncomingStreamAck>,
+    ) -> Result<(), StreamHandlerError> {
+        let id = reader.info().id;
+        if id.starts_with("fail") {
+            let _ = self.0.send(id.clone());
+            std::mem::forget(ack);
+            return Err(failed(&id));
+        }
+        let tx = self.0.clone();
+        crate::runtime::runtime().spawn(async move {
+            let payload = reader.read_all().await.unwrap_or_default();
+            let millis = payload.split(':').nth(1).and_then(|m| m.parse().ok()).unwrap_or(0);
+            tokio::time::sleep(Duration::from_millis(millis)).await;
+            let _ = tx.send(payload);
+            ack.complete();
+        });
+        Ok(())
+    }
+}
+
+/// Hands the reader to the test and releases the acknowledgment at once, as a host does for a
+/// concurrent topic.
+struct DetachingHandler(mpsc::UnboundedSender<Arc<TextStreamReader>>);
+
+impl IncomingDataStreamHandler for DetachingHandler {
+    fn handle_byte_stream(
+        &self,
+        _reader: Arc<ByteStreamReader>,
+        _identity: String,
+        _ack: Arc<IncomingStreamAck>,
+    ) -> Result<(), StreamHandlerError> {
+        Ok(())
+    }
+
+    fn handle_text_stream(
+        &self,
+        reader: Arc<TextStreamReader>,
+        _identity: String,
+        _ack: Arc<IncomingStreamAck>,
+    ) -> Result<(), StreamHandlerError> {
+        let _ = self.0.send(reader);
+        Ok(())
+    }
+}
+
+fn failed(reason: &dyn std::fmt::Display) -> StreamHandlerError {
+    StreamHandlerError::Failed { reason: reason.to_string() }
+}
+
+async fn collect<T>(rx: &mut mpsc::UnboundedReceiver<T>, count: usize) -> Vec<T> {
+    let mut received = Vec::new();
+    while received.len() < count {
+        let next = tokio::time::timeout(TIMEOUT, rx.recv()).await.expect("a handler should run");
+        received.push(next.expect("the handler is alive"));
+    }
+    received
+}
+
+fn feed(manager: &IncomingDataStreamManager, packet: Bytes) {
+    manager.handle_packet_received(packet, EncryptionType::None);
+}
+
+/// Streams sent one after another are handled in wire order, even when an earlier handler takes
+/// longer than a later one. Every stream waits on its predecessor, which itself still waits.
+#[test]
+fn handler_gets_sequential_streams_in_wire_order() {
+    crate::runtime::runtime().block_on(async {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let manager = IncomingDataStreamManager::with_handler(Arc::new(AckingHandler(tx)), None);
+
+        let count = 16;
+        let payloads: Vec<String> =
+            (0..count).map(|i| format!("{i}:{}", (count - i) * 3)).collect();
+        for (index, payload) in payloads.iter().enumerate() {
+            feed(&manager, inline_text_packet(&format!("s{index}"), "alice", "deltas", payload));
+        }
+
+        assert_eq!(collect(&mut rx, count).await, payloads);
+    });
+}
+
+/// Ordering is per topic: a slow handler on one topic does not hold back another topic.
+#[test]
+fn handler_order_is_per_topic() {
+    crate::runtime::runtime().block_on(async {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let manager = IncomingDataStreamManager::with_handler(Arc::new(AckingHandler(tx)), None);
+
+        feed(&manager, inline_text_packet("s0", "alice", "slow", "slow:300"));
+        feed(&manager, inline_text_packet("s1", "alice", "fast", "fast:0"));
+
+        assert_eq!(collect(&mut rx, 2).await, ["fast:0", "slow:300"]);
+    });
+}
+
+/// A stream that is still open does not hold back a stream that opens after it.
+#[test]
+fn handler_is_not_held_back_by_an_open_stream() {
+    crate::runtime::runtime().block_on(async {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let manager = IncomingDataStreamManager::with_handler(Arc::new(AckingHandler(tx)), None);
+
+        feed(&manager, multipacket_text_header_packet("a", "alice", "deltas", 1));
+        feed(&manager, inline_text_packet("b", "alice", "deltas", "b"));
+        assert_eq!(collect(&mut rx, 1).await, ["b"]);
+
+        feed(&manager, chunk_packet("a", "alice", 0, b"a"));
+        feed(&manager, trailer_packet("a", "alice", &[]));
+        assert_eq!(collect(&mut rx, 1).await, ["a"]);
+    });
+}
+
+/// A handler that returns at once, and reads the stream elsewhere, keeps its topic concurrent:
+/// later streams arrive while the first readers are still unread.
+#[test]
+fn handler_that_returns_at_once_keeps_a_topic_concurrent() {
+    crate::runtime::runtime().block_on(async {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let manager = IncomingDataStreamManager::with_handler(Arc::new(DetachingHandler(tx)), None);
+
+        for index in 0..3 {
+            feed(&manager, inline_text_packet(&format!("s{index}"), "alice", "rpc", "x"));
+        }
+        let readers = collect(&mut rx, 3).await;
+        let ids: Vec<String> = readers.iter().map(|reader| reader.info().id).collect();
+        assert_eq!(ids, ["s0", "s1", "s2"]);
+    });
+}
+
+/// A sender can use a stream id again once the first stream closed. The second stream still
+/// waits for the first, and still holds back the third.
+#[test]
+fn handler_order_survives_a_reused_stream_id() {
+    crate::runtime::runtime().block_on(async {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let manager = IncomingDataStreamManager::with_handler(Arc::new(AckingHandler(tx)), None);
+
+        let payloads = ["a:60", "b:30", "c:0"];
+        for payload in payloads {
+            feed(&manager, inline_text_packet("reused", "alice", "t", payload));
+        }
+
+        assert_eq!(collect(&mut rx, 3).await, payloads);
+    });
+}
+
+/// A handler that fails does not stall its topic: the next stream is still handled.
+#[test]
+fn handler_failure_does_not_stall_its_topic() {
+    crate::runtime::runtime().block_on(async {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let manager = IncomingDataStreamManager::with_handler(Arc::new(AckingHandler(tx)), None);
+
+        feed(&manager, inline_text_packet("fail", "alice", "t", "x"));
+        feed(&manager, inline_text_packet("s1", "alice", "t", "ok:0"));
+
+        assert_eq!(collect(&mut rx, 2).await, ["fail", "ok:0"]);
+    });
+}
+
+/// Overlapping streams are handed over in the order they opened, although none of them waits for
+/// another to be handled.
+#[test]
+fn handler_gets_overlapping_streams_in_open_order() {
+    crate::runtime::runtime().block_on(async {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let manager = IncomingDataStreamManager::with_handler(Arc::new(DetachingHandler(tx)), None);
+
+        let count = 64;
+        for index in 0..count {
+            feed(&manager, multipacket_text_header_packet(&format!("s{index}"), "alice", "t", 1));
+        }
+
+        let ids: Vec<String> =
+            collect(&mut rx, count).await.iter().map(|reader| reader.info().id).collect();
+        let expected: Vec<String> = (0..count).map(|index| format!("s{index}")).collect();
+        assert_eq!(ids, expected);
+    });
+}
+
+/// The delegate constructor is unchanged: calls announce streams and are not awaited, so a host
+/// that never finishes with one stream still gets the next.
+#[test]
+fn delegate_calls_are_still_not_awaited() {
+    crate::runtime::runtime().block_on(async {
+        let (manager, mut events) = manager_with_events();
+        for index in 0..3 {
+            feed(&manager, inline_text_packet(&format!("s{index}"), "alice", "t", "x"));
+        }
+        assert_eq!(collect(&mut events.text, 3).await.len(), 3);
+        assert_eq!(collect(&mut events.closed, 3).await, ["s0", "s1", "s2"]);
     });
 }

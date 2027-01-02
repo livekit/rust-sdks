@@ -415,6 +415,22 @@ impl From<uniffi::UnexpectedUniFFICallbackError> for PacketDeliveryError {
     }
 }
 
+/// A host failed to handle an incoming stream; thrown by hosts from
+/// [`IncomingDataStreamHandler`](super::incoming::IncomingDataStreamHandler). The manager logs it
+/// and goes on to the next stream.
+#[derive(uniffi::Error, thiserror::Error, Debug)]
+pub enum StreamHandlerError {
+    #[error("failed to handle the stream: {reason}")]
+    Failed { reason: String },
+}
+
+// As for `PacketDeliveryError`: any other exception from the host arrives here, not as an abort.
+impl From<uniffi::UnexpectedUniFFICallbackError> for StreamHandlerError {
+    fn from(error: uniffi::UnexpectedUniFFICallbackError) -> Self {
+        Self::Failed { reason: error.reason }
+    }
+}
+
 impl From<PacketDeliveryError> for DataStreamError {
     fn from(error: PacketDeliveryError) -> Self {
         log::error!("outbound packet delivery failed: {error}");
