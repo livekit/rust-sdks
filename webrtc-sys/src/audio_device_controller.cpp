@@ -16,10 +16,72 @@
 
 #include "livekit/audio_device_controller.h"
 
+#include <algorithm>
+#include <cstring>
 #include <string>
 #include <utility>
 
 namespace livekit_ffi {
+
+namespace {
+
+// Length of the string held in a fixed-size buffer filled by the platform ADM.
+//
+// The ADMs truncate long names in ways that break a plain C string:
+// - PulseAudio copies with strncpy(); the "default: <name>" entry is left
+//   without a terminating NUL when the name is 119 bytes or longer, and every
+//   name is cut at a byte limit, possibly in the middle of a UTF-8 sequence.
+// - Windows converts with WideCharToMultiByte(CP_UTF8) into the same buffer;
+//   when the name does not fit, the call fails with ERROR_INSUFFICIENT_BUFFER,
+//   the error is only logged and the buffer content is unspecified.
+// So stop at the first NUL but never past the end of the buffer, and drop a
+// trailing UTF-8 sequence that was cut in half.
+size_t AdmStringLength(const char* buffer, size_t size) {
+  const size_t len =
+      static_cast<size_t>(std::find(buffer, buffer + size, '\0') - buffer);
+  // Walk back over up to three continuation bytes to the last lead byte.
+  size_t start = len;
+  while (start > 0 && len - start < 3 &&
+         (static_cast<unsigned char>(buffer[start - 1]) & 0xC0) == 0x80) {
+    --start;
+  }
+  if (start == 0) {
+    return len;
+  }
+  const unsigned char lead = static_cast<unsigned char>(buffer[start - 1]);
+  size_t need = 1;
+  if ((lead & 0xE0) == 0xC0) {
+    need = 2;
+  } else if ((lead & 0xF0) == 0xE0) {
+    need = 3;
+  } else if ((lead & 0xF8) == 0xF0) {
+    need = 4;
+  }
+  const size_t have = len - start + 1;
+  return have < need ? start - 1 : len;
+}
+
+// Converts a fixed-size device name or GUID buffer filled by the platform ADM
+// into a Rust string: never reads past `size` bytes, drops a UTF-8 sequence cut
+// in half at the end and replaces any other invalid UTF-8 with U+FFFD instead
+// of aborting like rust::String(const char*) does.
+rust::String adm_buffer_to_string(const char* buffer, size_t size) {
+  return rust::String::lossy(buffer, AdmStringLength(buffer, size));
+}
+
+}  // namespace
+
+rust::String adm_buffer_to_string_for_test(rust::Slice<const uint8_t> bytes) {
+  struct {
+    char name[webrtc::kAdmMaxDeviceNameSize];
+    char guard[8];
+  } buffer;
+  std::memset(buffer.name, 0, sizeof(buffer.name));
+  std::memset(buffer.guard, 'X', sizeof(buffer.guard));
+  std::memcpy(buffer.name, bytes.data(),
+              std::min(bytes.size(), sizeof(buffer.name)));
+  return adm_buffer_to_string(buffer.name, sizeof(buffer.name));
+}
 
 AudioDeviceController::AudioDeviceController(
     std::shared_ptr<RtcRuntime> rtc_runtime,
@@ -38,14 +100,14 @@ rust::String AudioDeviceController::playout_device_name(uint16_t index) const {
   char name[webrtc::kAdmMaxDeviceNameSize] = {0};
   char guid[webrtc::kAdmMaxGuidSize] = {0};
   adm_proxy_->PlayoutDeviceName(index, name, guid);
-  return rust::String(name);
+  return adm_buffer_to_string(name, sizeof(name));
 }
 
 rust::String AudioDeviceController::recording_device_name(uint16_t index) const {
   char name[webrtc::kAdmMaxDeviceNameSize] = {0};
   char guid[webrtc::kAdmMaxGuidSize] = {0};
   adm_proxy_->RecordingDeviceName(index, name, guid);
-  return rust::String(name);
+  return adm_buffer_to_string(name, sizeof(name));
 }
 
 rust::String AudioDeviceController::playout_device_guid(uint16_t index) const {
@@ -53,7 +115,7 @@ rust::String AudioDeviceController::playout_device_guid(uint16_t index) const {
   char guid[webrtc::kAdmMaxGuidSize] = {0};
   adm_proxy_->PlayoutDeviceName(index, name, guid);
   if (guid[0] != '\0') {
-    return rust::String(guid);
+    return adm_buffer_to_string(guid, sizeof(guid));
   }
   // Linux PulseAudio/ALSA does not populate device GUIDs in WebRTC.
   // Synthesize an index-based identifier so callers can distinguish and select devices.
@@ -65,7 +127,7 @@ rust::String AudioDeviceController::recording_device_guid(uint16_t index) const 
   char guid[webrtc::kAdmMaxGuidSize] = {0};
   adm_proxy_->RecordingDeviceName(index, name, guid);
   if (guid[0] != '\0') {
-    return rust::String(guid);
+    return adm_buffer_to_string(guid, sizeof(guid));
   }
   // Linux PulseAudio/ALSA does not populate device GUIDs in WebRTC.
   // Synthesize an index-based identifier so callers can distinguish and select devices.
@@ -105,7 +167,9 @@ bool AudioDeviceController::set_playout_device_by_guid(rust::String guid) const 
     char name[webrtc::kAdmMaxDeviceNameSize] = {0};
     char device_guid[webrtc::kAdmMaxGuidSize] = {0};
     if (adm_proxy_->PlayoutDeviceName(i, name, device_guid) == 0) {
-      if (device_guid[0] != '\0' && target_guid == std::string(device_guid)) {
+      if (device_guid[0] != '\0' &&
+          target_guid == std::string(adm_buffer_to_string(
+                             device_guid, sizeof(device_guid)))) {
         return adm_proxy_->SetPlayoutDevice(i) == 0;
       }
     }
@@ -116,7 +180,8 @@ bool AudioDeviceController::set_playout_device_by_guid(rust::String guid) const 
     char name[webrtc::kAdmMaxDeviceNameSize] = {0};
     char device_guid[webrtc::kAdmMaxGuidSize] = {0};
     if (adm_proxy_->PlayoutDeviceName(i, name, device_guid) == 0) {
-      if (target_guid == std::string(name)) {
+      if (target_guid ==
+          std::string(adm_buffer_to_string(name, sizeof(name)))) {
         return adm_proxy_->SetPlayoutDevice(i) == 0;
       }
     }
@@ -158,7 +223,9 @@ bool AudioDeviceController::set_recording_device_by_guid(rust::String guid) cons
     char name[webrtc::kAdmMaxDeviceNameSize] = {0};
     char device_guid[webrtc::kAdmMaxGuidSize] = {0};
     if (adm_proxy_->RecordingDeviceName(i, name, device_guid) == 0) {
-      if (device_guid[0] != '\0' && target_guid == std::string(device_guid)) {
+      if (device_guid[0] != '\0' &&
+          target_guid == std::string(adm_buffer_to_string(
+                             device_guid, sizeof(device_guid)))) {
         return adm_proxy_->SetRecordingDevice(i) == 0;
       }
     }
@@ -169,7 +236,8 @@ bool AudioDeviceController::set_recording_device_by_guid(rust::String guid) cons
     char name[webrtc::kAdmMaxDeviceNameSize] = {0};
     char device_guid[webrtc::kAdmMaxGuidSize] = {0};
     if (adm_proxy_->RecordingDeviceName(i, name, device_guid) == 0) {
-      if (target_guid == std::string(name)) {
+      if (target_guid ==
+          std::string(adm_buffer_to_string(name, sizeof(name)))) {
         return adm_proxy_->SetRecordingDevice(i) == 0;
       }
     }

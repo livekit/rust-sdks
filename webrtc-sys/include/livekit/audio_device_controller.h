@@ -26,6 +26,11 @@ namespace livekit_ffi {
 
 class RtcRuntime;
 
+/// Test helper: copies `bytes` into a kAdmMaxDeviceNameSize buffer the way a
+/// truncating ADM does (no terminating NUL when it is full), followed by
+/// non-NUL guard bytes, and converts it like the device name getters do.
+rust::String adm_buffer_to_string_for_test(rust::Slice<const uint8_t> bytes);
+
 class AudioDeviceController {
  public:
   AudioDeviceController(std::shared_ptr<RtcRuntime> rtc_runtime,
