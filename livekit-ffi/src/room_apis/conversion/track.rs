@@ -111,8 +111,9 @@ impl From<ParticipantTrackPermission> for proto::ParticipantTrackPermission {
             allow_all: Some(value.allow_all),
             allowed_track_sids: value
                 .allowed_track_sids
-                .into_iter()
-                .map(|sid| sid.to_string())
+                .iter()
+                .map(ToString::to_string)
+                .chain(value.allowed_data_track_sids.iter().map(ToString::to_string))
                 .collect(),
         }
     }
@@ -120,14 +121,21 @@ impl From<ParticipantTrackPermission> for proto::ParticipantTrackPermission {
 
 impl From<proto::ParticipantTrackPermission> for ParticipantTrackPermission {
     fn from(value: proto::ParticipantTrackPermission) -> Self {
+        let mut allowed_track_sids = Vec::new();
+        let mut allowed_data_track_sids = Vec::new();
+        for sid in value.allowed_track_sids {
+            match TrackSid::try_from(sid) {
+                Ok(sid) => allowed_track_sids.push(sid),
+                Err(sid) => {
+                    allowed_data_track_sids.push(sid.try_into().expect("Invalid track SID"))
+                }
+            }
+        }
         Self {
             participant_identity: value.participant_identity.into(),
             allow_all: value.allow_all.unwrap_or(false),
-            allowed_track_sids: value
-                .allowed_track_sids
-                .into_iter()
-                .map(|sid| sid.try_into().unwrap())
-                .collect(),
+            allowed_track_sids,
+            allowed_data_track_sids,
         }
     }
 }

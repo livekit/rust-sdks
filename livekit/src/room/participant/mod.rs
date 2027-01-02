@@ -184,6 +184,8 @@ pub struct ParticipantTrackPermission {
     pub participant_identity: ParticipantIdentity,
     pub allow_all: bool,
     pub allowed_track_sids: Vec<TrackSid>,
+    /// Data tracks the participant may subscribe to, in addition to [`Self::allowed_track_sids`].
+    pub allowed_data_track_sids: Vec<DataTrackSid>,
 }
 
 pub(super) fn new_inner(
