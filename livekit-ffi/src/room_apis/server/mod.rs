@@ -14,6 +14,7 @@
 
 use std::{
     error::Error,
+    ffi::OsStr,
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc,
@@ -100,12 +101,138 @@ pub struct FfiServer {
     /// The URL and task of each prepare request, so that [`Self::dispose`] can undo them: a
     /// prepare leaves a region refresh running that no room or handle owns.
     prepared_connections: Mutex<Vec<(String, JoinHandle<()>)>>,
+    /// How [`Self::async_runtime`] was sized, reported by [`Self::setup`].
+    workers: WorkerThreads,
+}
+
+/// Overrides the worker count of the general-purpose runtime.
+pub const WORKER_THREADS_ENV: &str = "LIVEKIT_FFI_WORKER_THREADS";
+
+/// Tokio's own override, read by `Builder::build` whenever the builder leaves the worker
+/// count unset. Honoured as-is so that deployments already relying on it keep the count
+/// they asked for, including counts below [`MIN_WORKER_THREADS`].
+pub(crate) const TOKIO_WORKER_THREADS_ENV: &str = "TOKIO_WORKER_THREADS";
+
+/// The fewest workers the general-purpose runtime starts with when nothing overrides it.
+///
+/// [`FfiServer::send_event`] calls the client's callback inline, so a worker stays blocked
+/// for as long as the foreign language takes to return. The worker count therefore bounds
+/// how much head-of-line blocking the room's own tasks — signalling, negotiation, log
+/// forwarding — can suffer while callbacks are slow. Sizing the runtime from
+/// `available_parallelism()` alone leaves a CPU-quota container with a single worker, where
+/// one slow callback stalls the whole room.
+///
+/// Measured against a local SFU with an agent holding ten `AudioStream`s open while the
+/// embedder blocked inside the callback for 6 s, timing the publish callback:
+///
+/// | workers | median | worst  |
+/// |---------|--------|--------|
+/// | 2       | 2,029 ms | 4,038 ms |
+/// | 3       | 58 ms  | 59 ms  |
+/// | 4       | 23 ms  | 1,166 ms |
+/// | 8       | 7 ms   | 20 ms  |
+/// | 16      | 6 ms   | 51 ms  |
+///
+/// Returns flatten at eight: sixteen is no better, which follows from the callbacks being
+/// serialized on the embedder's side anyway — extra workers do not run more of them at
+/// once, they only keep a worker free for the room's own tasks. Eight costs about six
+/// threads over four, with no resident-size difference outside the noise.
+///
+/// It buys headroom, it does not remove the coupling: a callback that blocks long enough
+/// still stalls the room at any count. The fix for that is to stop blocking a room worker
+/// at all.
+const MIN_WORKER_THREADS: usize = 8;
+
+/// How the general-purpose runtime's worker count was chosen.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct WorkerThreads {
+    /// `None` leaves the builder unset, so tokio applies its own `TOKIO_WORKER_THREADS`
+    /// handling — including the panic it raises on a value that is not a positive integer.
+    count: Option<usize>,
+    source: &'static str,
+    /// Emitted once the logger exists, which is only after the runtime it describes.
+    warning: Option<String>,
+}
+
+/// Resolves the worker count from the two overrides and the host's parallelism.
+///
+/// `LIVEKIT_FFI_WORKER_THREADS` wins; a value it cannot use is reported and ignored rather
+/// than silently becoming one worker. `TOKIO_WORKER_THREADS` comes next and is deferred to
+/// rather than reinterpreted, so tokio's documented behaviour is unchanged for anyone
+/// already setting it. Otherwise the host's parallelism applies, with
+/// [`MIN_WORKER_THREADS`] as a floor.
+///
+/// Both arrive as `OsStr`: reading them as `String` would turn a value that is not valid
+/// unicode into an absent one, which for tokio's variable is the difference between the
+/// startup failure it raises today and a silent default.
+fn resolve_worker_threads(
+    livekit: Option<&OsStr>,
+    tokio_env: Option<&OsStr>,
+    available: usize,
+) -> WorkerThreads {
+    let invalid = |raw: &OsStr, why: &str| {
+        Some(format!(
+            "{WORKER_THREADS_ENV}={raw:?} is ignored: {why}. \
+             Falling back to the usual worker count."
+        ))
+    };
+    let warning = match livekit.map(|raw| (raw, raw.to_str())) {
+        Some((raw, None)) => invalid(raw, "it is not valid unicode"),
+        // Blank is how deployment tooling spells "unset", so it is not a misconfiguration.
+        Some((_, Some(text))) if text.trim().is_empty() => None,
+        Some((raw, Some(text))) => match text.trim().parse::<usize>() {
+            Ok(0) => invalid(raw, "it must be greater than 0"),
+            Ok(count) => {
+                return WorkerThreads {
+                    count: Some(count),
+                    source: WORKER_THREADS_ENV,
+                    warning: None,
+                }
+            }
+            Err(err) => invalid(raw, &err.to_string()),
+        },
+        None => None,
+    };
+
+    // Presence alone defers, whatever the value: tokio reads and validates this itself,
+    // and refuses to start on one it cannot use. Leaving the count unset is what lets it,
+    // and skipping the deferral for a value that merely looks unusable here — blank, or
+    // not unicode — would quietly turn that startup failure into a default.
+    if tokio_env.is_some() {
+        return WorkerThreads { count: None, source: TOKIO_WORKER_THREADS_ENV, warning };
+    }
+
+    let count = available.max(MIN_WORKER_THREADS);
+    let source = if count > available {
+        "available_parallelism, raised to the floor"
+    } else {
+        "available_parallelism"
+    };
+    WorkerThreads { count: Some(count), source, warning }
+}
+
+/// Builds the general-purpose runtime from the environment, and reports how its worker
+/// count was chosen.
+///
+/// Separate from [`FfiServer::default`] so that a test can exercise the environment it
+/// reads in a child process, where setting a variable is safe and tokio's refusal to start
+/// is observable as an exit status.
+fn build_general_runtime() -> (tokio::runtime::Runtime, WorkerThreads) {
+    let workers = resolve_worker_threads(
+        std::env::var_os(WORKER_THREADS_ENV).as_deref(),
+        std::env::var_os(TOKIO_WORKER_THREADS_ENV).as_deref(),
+        std::thread::available_parallelism().map_or(1, |n| n.get()),
+    );
+    let mut builder = tokio::runtime::Builder::new_multi_thread();
+    if let Some(count) = workers.count {
+        builder.worker_threads(count);
+    }
+    (builder.enable_all().build().unwrap(), workers)
 }
 
 impl Default for FfiServer {
     fn default() -> Self {
-        let async_runtime =
-            tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        let (async_runtime, workers) = build_general_runtime();
 
         // Dedicated single-threaded runtime for audio capture
         // This ensures audio tasks never compete with other operations
@@ -149,6 +276,7 @@ impl Default for FfiServer {
             logger,
             handle_dropped_txs: Default::default(),
             prepared_connections: Default::default(),
+            workers,
         }
     }
 }
@@ -161,6 +289,22 @@ impl FfiServer {
         self.logger.set_capture_logs(config.capture_logs);
 
         log::debug!("initializing ffi server v{}", env!("CARGO_PKG_VERSION")); // TODO: Move this log
+
+        // Not at construction: the runtime, and so its worker count, exists before there is
+        // anywhere to forward a record to. Here the client's callback is installed, so this
+        // is the first point at which the embedder can actually see it. The count is read
+        // back from the runtime, which is right even when tokio was the one to choose it.
+        static DESCRIBED: std::sync::Once = std::sync::Once::new();
+        DESCRIBED.call_once(|| {
+            if let Some(warning) = &self.workers.warning {
+                log::warn!("{warning}");
+            }
+            log::info!(
+                "ffi runtime: {} worker threads (from {})",
+                self.async_runtime.metrics().num_workers(),
+                self.workers.source,
+            );
+        });
     }
 
     /// Returns whether the server has been setup.

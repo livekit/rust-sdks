@@ -451,3 +451,147 @@ fn dispose_cleans_up_resources() {
     assert!(FFI_SERVER.ffi_handles.is_empty());
     assert!(!FFI_SERVER.is_setup());
 }
+
+mod worker_threads {
+    use std::ffi::OsStr;
+
+    use crate::server::{resolve_worker_threads, MIN_WORKER_THREADS, WORKER_THREADS_ENV};
+
+    fn resolve(
+        livekit: Option<&str>,
+        tokio_env: Option<&str>,
+        available: usize,
+    ) -> crate::server::WorkerThreads {
+        resolve_worker_threads(livekit.map(OsStr::new), tokio_env.map(OsStr::new), available)
+    }
+
+    /// A host with plenty of cores keeps them; a constrained one is raised to the floor,
+    /// so a CPU-quota container never ends up with the single worker that stalls a room.
+    #[test]
+    fn the_floor_only_applies_below_it() {
+        let roomy = resolve(None, None, 16);
+        assert_eq!((roomy.count, roomy.warning), (Some(16), None));
+        assert_eq!(roomy.source, "available_parallelism");
+
+        let constrained = resolve(None, None, 1);
+        assert_eq!(constrained.count, Some(MIN_WORKER_THREADS));
+        assert_eq!(constrained.source, "available_parallelism, raised to the floor");
+    }
+
+    /// The explicit override wins over everything, including the floor: an embedder asking
+    /// for fewer workers than the floor is making a choice, not a mistake.
+    #[test]
+    fn the_livekit_override_wins() {
+        let over = resolve(Some("32"), Some("8"), 4);
+        assert_eq!((over.count, over.source, over.warning), (Some(32), WORKER_THREADS_ENV, None));
+        assert_eq!(resolve(Some("2"), None, 16).count, Some(2));
+        // Padding from a templated environment variable must not change the answer.
+        assert_eq!(resolve(Some(" 6 "), None, 16).count, Some(6));
+    }
+
+    /// A value that cannot be used is reported and ignored. It must never turn into one
+    /// worker, which is the configuration this floor exists to prevent.
+    #[test]
+    fn an_unusable_override_warns_and_falls_back() {
+        for raw in ["0", "-1", "many", "4.5"] {
+            let bad = resolve(Some(raw), None, 1);
+            assert_eq!(bad.count, Some(MIN_WORKER_THREADS), "{raw:?} must not be honoured");
+            let warning = bad.warning.expect("an ignored value is reported");
+            assert!(warning.contains(WORKER_THREADS_ENV) && warning.contains(raw), "{warning}");
+        }
+        // An empty or unset value is the normal case, not a misconfiguration.
+        for raw in [Some(""), Some("  "), None] {
+            assert_eq!(resolve(raw, None, 8).warning, None);
+        }
+    }
+
+    /// Bytes that are not unicode are reported too. Reading the variable as a `String`
+    /// would drop them, leaving the value silently ignored.
+    #[test]
+    #[cfg(unix)]
+    fn an_override_that_is_not_unicode_is_reported() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let mangled = OsStr::from_bytes(&[b'8', 0xff]);
+        let bad = resolve_worker_threads(Some(mangled), None, 1);
+        assert_eq!(bad.count, Some(MIN_WORKER_THREADS));
+        assert!(bad.warning.is_some_and(|w| w.contains("not valid unicode")));
+    }
+
+    /// `TOKIO_WORKER_THREADS` is left to tokio: the builder keeps its count unset so the
+    /// value a deployment already relies on still applies, floor included.
+    #[test]
+    fn tokios_own_override_is_deferred_to() {
+        let deferred = resolve(None, Some("16"), 1);
+        assert_eq!(deferred.count, None, "setting a count here would override tokio");
+        assert_eq!(deferred.source, "TOKIO_WORKER_THREADS");
+
+        // An unusable LiveKit override is still reported before deferring.
+        let both = resolve(Some("0"), Some("16"), 8);
+        assert_eq!(both.count, None);
+        assert!(both.warning.is_some(), "the ignored override is still reported");
+    }
+
+    /// The decisions above only matter if leaving the count unset really does hand the
+    /// value back to tokio. Each case runs in a child process: setting an environment
+    /// variable is safe there, and tokio's refusal to start shows up as an exit status.
+    #[test]
+    fn tokio_still_refuses_to_start_on_a_value_it_cannot_use() {
+        for (value, starts) in
+            [("4", true), ("", false), ("   ", false), ("0", false), ("x", false)]
+        {
+            assert_eq!(
+                child_builds_runtime(OsStr::new(value)),
+                starts,
+                "TOKIO_WORKER_THREADS={value:?} must {} startup",
+                if starts { "allow" } else { "fail" }
+            );
+        }
+        // Bytes that are not unicode are tokio's to reject as well; reading them as a
+        // `String` here would drop the value and start on the floor instead.
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            assert!(!child_builds_runtime(OsStr::from_bytes(&[0xff])));
+        }
+    }
+
+    /// Whether a child process built the runtime with `TOKIO_WORKER_THREADS` set to `value`.
+    fn child_builds_runtime(value: &OsStr) -> bool {
+        std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([CHILD, "--exact", "--ignored", "--nocapture", "--test-threads=1"])
+            .env(crate::server::TOKIO_WORKER_THREADS_ENV, value)
+            .env_remove(WORKER_THREADS_ENV)
+            .output()
+            .expect("the child runs")
+            .status
+            .success()
+    }
+
+    const CHILD: &str =
+        "room_apis::server::tests::worker_threads::child_builds_the_general_runtime";
+
+    #[test]
+    #[ignore = "spawned by tokio_still_refuses_to_start_on_a_value_it_cannot_use"]
+    fn child_builds_the_general_runtime() {
+        let (runtime, _) = crate::server::build_general_runtime();
+        drop(runtime);
+    }
+
+    /// Tokio refuses to start on a value it cannot use, and that stays its decision:
+    /// treating one as absent here would turn a startup failure into a silent default.
+    #[test]
+    fn a_tokio_value_that_looks_unusable_still_defers() {
+        for raw in ["", "   ", "0", "nonsense"] {
+            let deferred = resolve(None, Some(raw), 1);
+            assert_eq!(deferred.count, None, "{raw:?} is tokio's to reject, not ours");
+            assert_eq!(deferred.source, "TOKIO_WORKER_THREADS");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let mangled = OsStr::from_bytes(&[0xff]);
+            assert_eq!(resolve_worker_threads(None, Some(mangled), 1).count, None);
+        }
+    }
+}
