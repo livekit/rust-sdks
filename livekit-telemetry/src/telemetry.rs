@@ -574,7 +574,9 @@ impl Telemetry {
             // pipeline's own session, for everything emitted outside a room.
             process: ScopeState::new(),
             global: Mutex::new(Vec::new()),
-            destinations: Mutex::new(Destinations::new(endpoint_override.as_deref())),
+            destinations: Mutex::new(
+                Destinations::new(endpoint_override.as_deref()).with_sdk(config.sdk.as_ref()),
+            ),
             status: Mutex::new(TelemetryStatus::Ok),
             scopes: Mutex::new(Vec::new()),
             guard: Mutex::new(FloodGuard::new(config.max_events_per_10min)),
@@ -994,6 +996,14 @@ impl Sdk {
             Self::ReactNative => "react-native",
             Self::Unity => "unity",
             Self::Rust => "rust",
+        }
+    }
+
+    /// The `sdk` value of signaling's connect URL, which the server parses into `ClientInfo`.
+    pub(crate) fn client_info_name(self) -> &'static str {
+        match self {
+            Self::ReactNative => "reactnative",
+            other => other.as_str(),
         }
     }
 }

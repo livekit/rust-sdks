@@ -32,7 +32,7 @@ use base64::{
 };
 use tokio::time::Instant;
 
-use crate::cache::diagnostic;
+use crate::{cache::diagnostic, telemetry::TelemetryResource};
 
 /// The environment variable that points every upload at a collector of your own — a local
 /// OpenTelemetry collector for end-to-end tests. Not part of any platform API: set it in the
@@ -288,6 +288,8 @@ pub(crate) struct Destinations {
     latest: Option<String>,
     /// [`ENDPOINT_OVERRIDE_ENV`]: every batch goes there, no Cloud rules, no token.
     endpoint_override: Option<Target>,
+    /// The query that Cloud ingest URLs carry: see [`client_query`].
+    client_query: String,
 }
 
 impl Destinations {
@@ -300,6 +302,13 @@ impl Destinations {
                 .and_then(override_target),
             ..Self::default()
         }
+    }
+
+    /// Name the reporting SDK in every Cloud ingest URL (see [`client_query`]). Without one, the
+    /// URLs carry no query.
+    pub fn with_sdk(mut self, sdk: Option<&TelemetryResource>) -> Self {
+        self.client_query = sdk.map(client_query).unwrap_or_default();
+        self
     }
 
     /// The first project a Room session was routed to: where what it captured before it had a
@@ -370,8 +379,8 @@ impl Destinations {
             Resolved::Override(target) => Route::Send(target.clone()),
             Resolved::Send { host, token } => Route::Send(Target {
                 project: Some(host.to_owned()),
-                logs: ingest_url(host, Signal::Logs),
-                traces: ingest_url(host, Signal::Traces),
+                logs: ingest_url(host, Signal::Logs, &self.client_query),
+                traces: ingest_url(host, Signal::Traces, &self.client_query),
                 token: Some(token.raw.clone()),
             }),
             Resolved::Wait => Route::Wait,
@@ -621,12 +630,23 @@ fn file_safe(text: &str) -> String {
 }
 
 /// `https://<host>/observability/client/{logs,traces}/otlp/v0`: the client table set.
-fn ingest_url(host: &str, signal: Signal) -> String {
+fn ingest_url(host: &str, signal: Signal, query: &str) -> String {
     let signal = match signal {
         Signal::Logs => "logs",
         Signal::Traces => "traces",
     };
-    format!("https://{host}/observability/client/{signal}/otlp/v0")
+    format!("https://{host}/observability/client/{signal}/otlp/v0{query}")
+}
+
+/// `?sdk=<sdk>&version=<version>`, the parameters and values that signaling's connect URL
+/// carries, so the collector can read them with the same parser and filter uploads by SDK
+/// without decoding a batch.
+fn client_query(sdk: &TelemetryResource) -> String {
+    let query = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("sdk", sdk.sdk.client_info_name())
+        .append_pair("version", &sdk.sdk_version)
+        .finish();
+    format!("?{query}")
 }
 
 /// The targets of [`ENDPOINT_OVERRIDE_ENV`]; `None` (logged) when it is not an HTTP URL, so no
@@ -684,6 +704,35 @@ pub(crate) mod tests {
             Route::Send(target) => target,
             other => panic!("expected a target, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn cloud_ingest_urls_name_the_sdk_as_signaling_does() {
+        let sdk = |sdk, version: &str| TelemetryResource {
+            sdk,
+            sdk_version: version.into(),
+            os_name: "iOS".into(),
+            os_version: "18.5".into(),
+            device_model: None,
+        };
+        let token = granted(600);
+        for (resource, query) in [
+            (sdk(crate::Sdk::Swift, "2.9.0"), "?sdk=swift&version=2.9.0"),
+            (sdk(crate::Sdk::ReactNative, "2.9.0-beta.1"), "?sdk=reactnative&version=2.9.0-beta.1"),
+            (sdk(crate::Sdk::Flutter, "2.5.0+1"), "?sdk=flutter&version=2.5.0%2B1"),
+        ] {
+            let mut d = Destinations::new(None).with_sdk(Some(&resource));
+            let host = d.set("wss://proj.livekit.cloud", &token, "s");
+            let target = send(d.route(host.as_deref(), Some("s")));
+            let base = "https://proj.livekit.cloud/observability/client";
+            assert_eq!(target.logs, format!("{base}/logs/otlp/v0{query}"));
+            assert_eq!(target.traces, format!("{base}/traces/otlp/v0{query}"));
+        }
+
+        let mut unnamed = Destinations::new(None).with_sdk(None);
+        let host = unnamed.set("wss://proj.livekit.cloud", &token, "s");
+        let target = send(unnamed.route(host.as_deref(), Some("s")));
+        assert_eq!(target.logs, "https://proj.livekit.cloud/observability/client/logs/otlp/v0");
     }
 
     #[test]
