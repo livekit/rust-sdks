@@ -95,11 +95,12 @@ Several crates export items to Swift/Kotlin/Python through UniFFI — `livekit-f
 
 ## CI workflow structure
 
-`.github/workflows/ci.yml` is the pull request, `main` push, and manual-dispatch aggregator. It computes path changes once and calls the validation workflows through `workflow_call`; repository rulesets should require only its final `CI` job.
+`.github/workflows/ci.yml` is the pull request, merge queue, `main` push, and manual-dispatch aggregator. It computes path changes once and calls the validation workflows through `workflow_call`; repository rulesets should require only its final `CI` job.
 
 - Keep build and test implementation details in their reusable workflows. The aggregator owns event handling, path filters, and the final dependency list.
 - Manual runs intentionally execute every aggregated stage, including stages skipped by normal path filters.
 - Pull requests use path filters, while every `main` push runs builds, tests, feature-combination checks, and Dart tests.
+- Merge groups use the same path filters as pull requests, compared between the base and the head of the group. The changeset check does not run for them: it ran on the pull request.
 - Formatting, API tests, and license checks retain their broad existing coverage. The changeset check runs only for pull requests and responds to label changes.
 - The protobuf generation workflows remain standalone because they write generated changes back to pull request branches. Release and package-publishing workflows are also outside the review aggregate.
 - When adding or renaming files that affect a filtered stage, update the corresponding filter in `ci.yml` in the same change.
