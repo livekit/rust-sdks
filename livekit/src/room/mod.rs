@@ -1728,6 +1728,9 @@ impl RoomSession {
             tokio::spawn(async move {
                 remote_participant.add_subscribed_media_track(track_id, track, transceiver).await;
             });
+        } else if self.closing.load(Ordering::Relaxed) {
+            // close() empties the participant map before the engine stops delivering tracks.
+            log::debug!("ignoring track from {:?}: room is closing", participant_sid);
         } else {
             // The server should send participant updates before sending a new offer, this should
             // happen
