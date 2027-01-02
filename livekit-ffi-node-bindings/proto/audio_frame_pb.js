@@ -25,6 +25,34 @@ const { TrackSource } = require("./track_pb.js");
 const { FfiOwnedHandle } = require("./handle_pb.js");
 
 /**
+ * @generated from enum livekit.proto.ApmNoiseSuppressionLevel
+ */
+const ApmNoiseSuppressionLevel = /*@__PURE__*/ proto2.makeEnum(
+  "livekit.proto.ApmNoiseSuppressionLevel",
+  [
+    {no: 0, name: "APM_NOISE_SUPPRESSION_LOW"},
+    {no: 1, name: "APM_NOISE_SUPPRESSION_MODERATE"},
+    {no: 2, name: "APM_NOISE_SUPPRESSION_HIGH"},
+    {no: 3, name: "APM_NOISE_SUPPRESSION_VERY_HIGH"},
+  ],
+);
+
+/**
+ * Highest rate at which the APM processes audio internally. At 32 kHz, a
+ * 48 kHz stream loses everything above about 14 kHz when the high-pass filter,
+ * the noise suppressor or the echo canceller is enabled.
+ *
+ * @generated from enum livekit.proto.ApmMaxProcessingRate
+ */
+const ApmMaxProcessingRate = /*@__PURE__*/ proto2.makeEnum(
+  "livekit.proto.ApmMaxProcessingRate",
+  [
+    {no: 0, name: "APM_MAX_PROCESSING_RATE_32KHZ"},
+    {no: 1, name: "APM_MAX_PROCESSING_RATE_48KHZ"},
+  ],
+);
+
+/**
  * @generated from enum livekit.proto.SoxResamplerDataType
  */
 const SoxResamplerDataType = /*@__PURE__*/ proto2.makeEnum(
@@ -280,6 +308,13 @@ const NewApmRequest = /*@__PURE__*/ proto2.makeMessageType(
     { no: 2, name: "gain_controller_enabled", kind: "scalar", T: 8 /* ScalarType.BOOL */, req: true },
     { no: 3, name: "high_pass_filter_enabled", kind: "scalar", T: 8 /* ScalarType.BOOL */, req: true },
     { no: 4, name: "noise_suppression_enabled", kind: "scalar", T: 8 /* ScalarType.BOOL */, req: true },
+    { no: 5, name: "gain_controller_initial_gain_db", kind: "scalar", T: 2 /* ScalarType.FLOAT */, opt: true },
+    { no: 6, name: "gain_controller_headroom_db", kind: "scalar", T: 2 /* ScalarType.FLOAT */, opt: true },
+    { no: 7, name: "gain_controller_max_gain_db", kind: "scalar", T: 2 /* ScalarType.FLOAT */, opt: true },
+    { no: 8, name: "gain_controller_max_gain_change_db_per_second", kind: "scalar", T: 2 /* ScalarType.FLOAT */, opt: true },
+    { no: 9, name: "gain_controller_max_output_noise_level_dbfs", kind: "scalar", T: 2 /* ScalarType.FLOAT */, opt: true },
+    { no: 10, name: "noise_suppression_level", kind: "enum", T: proto2.getEnumType(ApmNoiseSuppressionLevel), opt: true },
+    { no: 11, name: "max_processing_rate", kind: "enum", T: proto2.getEnumType(ApmMaxProcessingRate), opt: true },
   ],
 );
 
@@ -834,6 +869,8 @@ const StopRecordingResponse = /*@__PURE__*/ proto2.makeMessageType(
 );
 
 
+exports.ApmNoiseSuppressionLevel = ApmNoiseSuppressionLevel;
+exports.ApmMaxProcessingRate = ApmMaxProcessingRate;
 exports.SoxResamplerDataType = SoxResamplerDataType;
 exports.SoxQualityRecipe = SoxQualityRecipe;
 exports.SoxFlagBits = SoxFlagBits;

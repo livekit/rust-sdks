@@ -18,6 +18,7 @@
 
 #include <memory>
 
+#include "api/audio/audio_processing.h"
 #include "api/scoped_refptr.h"
 #include "api/video_codecs/video_decoder_factory.h"
 #include "api/video_codecs/video_encoder_factory.h"
@@ -25,27 +26,16 @@
 #include "modules/audio_processing/audio_buffer.h"
 
 namespace livekit_ffi {
+class AudioProcessingModule;
+struct ApmConfig;
+}  // namespace livekit_ffi
+#include "webrtc-sys/src/apm.rs.h"
 
-struct AudioProcessingConfig {
-  bool echo_canceller_enabled;
-  bool gain_controller_enabled;
-  bool high_pass_filter_enabled;
-  bool noise_suppression_enabled;
-
-  webrtc::AudioProcessing::Config ToWebrtcConfig() const {
-    webrtc::AudioProcessing::Config config;
-    config.echo_canceller.enabled = echo_canceller_enabled;
-    config.gain_controller2.enabled = gain_controller_enabled;
-    config.gain_controller2.adaptive_digital.enabled = gain_controller_enabled;
-    config.high_pass_filter.enabled = high_pass_filter_enabled;
-    config.noise_suppression.enabled = noise_suppression_enabled;
-    return config;
-  }
-};
+namespace livekit_ffi {
 
 class AudioProcessingModule {
  public:
-  AudioProcessingModule(const AudioProcessingConfig& config);
+  explicit AudioProcessingModule(const webrtc::AudioProcessing::Config& config);
 
   int process_stream(const int16_t* src,
                      size_t src_len,
@@ -72,5 +62,10 @@ std::unique_ptr<AudioProcessingModule> create_apm(
     bool gain_controller_enabled,
     bool high_pass_filter_enabled,
     bool noise_suppression_enabled);
+
+ApmConfig default_apm_config();
+
+std::unique_ptr<AudioProcessingModule> create_apm_with_config(
+    const ApmConfig& config);
 
 }  // namespace livekit_ffi
