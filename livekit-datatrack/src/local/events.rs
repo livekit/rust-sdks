@@ -15,6 +15,7 @@
 use crate::{
     api::{DataTrackInfo, DataTrackOptions, LocalDataTrack, PublishError},
     packet::Handle,
+    priority::TrackPriority,
     schema::{DataTrackFrameEncoding, DataTrackSchemaId},
 };
 use bytes::Bytes;
@@ -140,6 +141,7 @@ pub struct SfuPublishRequest {
     pub uses_e2ee: bool,
     pub schema: Option<DataTrackSchemaId>,
     pub frame_encoding: Option<DataTrackFrameEncoding>,
+    pub priority: Option<TrackPriority>,
 }
 
 /// Serialized packets for a single frame are ready to be sent over the transport.
