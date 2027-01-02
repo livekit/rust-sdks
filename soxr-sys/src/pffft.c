@@ -1134,8 +1134,8 @@ static void rffti1_ps(int n, float *wa, int *ifac)
       for (ii = 3; ii <= ido; ii += 2) {
         i += 2;
         fi += 1;
-        wa[i - 2] = cos((float)fi*argld);
-        wa[i - 1] = sin((float)fi*argld);
+        wa[i - 2] = (float)cos((float)((double)fi*argld));
+        wa[i - 1] = (float)sin((float)((double)fi*argld));
       }
       is += ido;
     }
@@ -1170,8 +1170,8 @@ void cffti1_ps(int n, float *wa, int *ifac)
       for (ii = 4; ii <= idot; ii += 2) {
         i += 2;
         fi += 1;
-        wa[i-1] = cos((float)fi*argld);
-        wa[i] = sin((float)fi*argld);
+        wa[i-1] = (float)cos((float)((double)fi*argld));
+        wa[i] = (float)sin((float)((double)fi*argld));
       }
       if (ip > 5) {
         wa[i1-1] = wa[i-1];
@@ -1355,8 +1355,8 @@ void pffft_zreorder(PFFFT_Setup *setup, const float *in, float *out, pffft_direc
         INTERLEAVE2(vin[k*8 + 0], vin[k*8 + 1], vout[2*(0*dk + k) + 0], vout[2*(0*dk + k) + 1]);
         INTERLEAVE2(vin[k*8 + 4], vin[k*8 + 5], vout[2*(2*dk + k) + 0], vout[2*(2*dk + k) + 1]);
       }
-      reversed_copy(dk, vin+2, 8, (v4sf*)(out + N/2));
-      reversed_copy(dk, vin+6, 8, (v4sf*)(out + N));
+      reversed_copy(dk, (const v4sf*)(in + 2*SIMD_SZ), 8, (v4sf*)(out + N/2));
+      reversed_copy(dk, (const v4sf*)(in + 6*SIMD_SZ), 8, (v4sf*)(out + N));
     } else {
       for (k=0; k < dk; ++k) {
         UNINTERLEAVE2(vin[2*(0*dk + k) + 0], vin[2*(0*dk + k) + 1], vout[k*8 + 0], vout[k*8 + 1]);
